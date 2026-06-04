@@ -4,7 +4,7 @@ Current GUI version: `v0.9`
 
 Etherium Command Center, or ECC, is a Windows desktop app for running and managing local dedicated game servers from one control panel.
 
-ECC is open-source software released under the MIT License.
+ECC is open-source software
 
 ECC can start servers, stop servers, restart servers, show logs, edit server config files, send commands, talk to Discord, run auto-save, run scheduled restarts, and help with game-specific tools such as the Project Zomboid item and vehicle command builder.
 
