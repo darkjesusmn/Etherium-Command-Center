@@ -42,7 +42,7 @@ This README is written for a new user. You do not need to know PowerShell to use
 - [Security Notes](#security-notes)
 - [License](#license)
 
-## Quick Answer
+## Quick Start
 
 If you just want to try ECC:
 
