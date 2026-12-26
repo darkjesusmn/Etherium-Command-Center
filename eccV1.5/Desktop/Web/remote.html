@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en" data-lan>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Etherium Command Center · LAN</title>
+  <link rel="stylesheet" href="remote.css">
+  <link rel="stylesheet" href="embed-editor.css">
+  <link rel="stylesheet" href="reply-library.css">
+  <link rel="stylesheet" href="lan-users.css">
+  <link rel="stylesheet" href="performance.css">
+  <link rel="stylesheet" href="personalize.css">
+  <script defer src="icons.js"></script>
+  <script defer src="performance.js"></script>
+  <script defer src="lan-users.js"></script>
+  <script defer src="art.js"></script><script defer src="images.js"></script>
+  <script defer src="reply-library.js"></script>
+  <script defer src="embed-editor.js"></script>
+  <script defer src="remote.js"></script>
+</head>
+<body>
+  <header>
+    <img id="patch" src="patch.png" alt="Patch" width="48" height="48">
+    <div><h1>Etherium Command Center</h1><small>eccV1.5 · LAN console</small></div>
+    <span id="link" role="status">Checking session…</span>
+    <button id="personal" hidden><span id="avatar"></span> My account</button>
+    <button id="manage" hidden>Users &amp; permissions</button>
+    <button id="leave" hidden>Sign out / switch user</button>
+  </header>
+  <main>
+    <form id="login" hidden>
+      <h2>Sign in to ECC</h2>
+      <strong id="host"></strong>
+      <p>Before entering the password, compare this site’s SHA-256 certificate fingerprint with the one shown in ECC on the server PC. Close this page if they differ.</p>
+      <label for="username">Username</label>
+      <input id="username" maxlength="48" required autocomplete="username" autocapitalize="none" spellcheck="false">
+      <label for="secret">Password</label>
+      <input id="secret" type="password" maxlength="256" required autocomplete="off" spellcheck="false">
+      <label class="trust"><input id="remember" autocomplete="off" type="checkbox">Stay signed in on this trusted device for 30 days</label>
+      <small>On a shared device, leave this unchecked and sign out before you leave.</small>
+      <button class="primary" id="connect">Sign in</button>
+      <output id="failure" role="alert"></output>
+    </form>
+    <section id="administration" hidden>
+      <div class="title"><h2>Users &amp; permissions</h2><button id="back">Back to overview</button></div>
+      <div id="users"></div>
+    </section>
+    <p id="noAccess" hidden>This account has no ECC access. Contact your administrator to change permissions.</p>
+    <section id="chooser" hidden>
+      <h2>Choose a workspace</h2>
+      <button class="primary" id="openEcc">Etherium Command Center</button>
+    </section>
+    <section id="dashboard" hidden>
+      <div id="metrics">
+        <div>CPU<strong id="cpu">—</strong></div>
+        <div>RAM<strong id="ram">—</strong></div>
+        <div>GPU<strong id="gpu">—</strong></div>
+        <div>Online<strong id="running">—</strong></div>
+      </div>
+
+      <output id="warning" role="alert"></output>
+      <output id="result" role="status"></output>
+      <nav id="sessionBar" aria-label="Browser session"><h2 id="workspaceName">Dashboard</h2><small id="integrations" hidden></small><small id="last"></small>
+        <button id="chooseWorkspace">Workspaces</button>
+        <button id="overview" aria-pressed="false">Server overview</button>
+        <button id="fullscreen">Fullscreen</button>
+        <button id="disconnect">Disconnect</button>
+        <button id="exitReview" hidden>Close ECC…</button>
+      </nav>
+      <div id="workspaceShell">
+      <nav id="workspaceBar" aria-label="Workspace">
+        <button id="home">Dashboard</button>
+        <button data-view="performance">Performance</button>
+        <button data-view="library">Profiles</button>
+        <button data-view="operations">Operations</button>
+        <button data-view="schedules" data-owner-view hidden>Schedules</button>
+        <button data-view="discord" data-owner-view hidden>Discord</button>
+        <button data-view="embeds" data-owner-view hidden>Send embed</button>
+        <button data-view="replies" data-owner-view hidden>Manage replies</button>
+        <button data-view="agents" data-owner-view hidden>AI Agents</button>
+        <button data-view="providers" data-owner-view hidden>Providers</button>
+        <button id="accountSettings">My settings</button>
+      </nav>
+      <div id="desktop"></div>
+      </div>
+      <section id="overviewPanel" hidden>
+      <div id="servers"></div>
+      <p id="empty" hidden>No server profiles are available.</p>
+      </section>
+      <section id="logs">
+        <div class="title"><h2>Live logs</h2><nav id="logSources" aria-label="Live log sources"></nav><button id="follow" aria-pressed="true">Follow latest</button><button id="foldLogs" aria-controls="feed" aria-expanded="true">Collapse</button></div>
+        <pre id="feed" tabindex="0" aria-label="Recent log entries"></pre>
+        <div id="gameComposer" hidden>
+          <input id="liveText" maxlength="2048" autocomplete="off" aria-label="Message to server players">
+          <button id="liveSend" class="primary">Send chat</button>
+          <output id="delivery" role="status"></output>
+        </div>
+      </section>
+    </section>
+  </main>
+  <template id="trendTemplate">
+    <div class="trend">
+      <div><strong></strong><b></b></div>
+      <svg viewBox="0 0 300 80" preserveAspectRatio="none" aria-hidden="true">
+        <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" vector-effect="non-scaling-stroke"></path>
+      </svg>
+      <small></small>
+    </div>
+  </template>
+  <dialog id="personalDialog" aria-labelledby="personalHeading">
+    <div class="title"><h2 id="personalHeading">My account</h2><button id="closeAccount">Close</button></div>
+    <form id="preferences">
+      <label for="picture">Avatar</label>
+      <select id="picture">
+        <option value="user">👤 User</option><option value="fox">🦊 Fox</option>
+        <option value="owl">🦉 Owl</option><option value="wolf">🐺 Wolf</option>
+        <option value="star">⭐ Star</option><option value="moon">🌙 Moon</option>
+      </select>
+      <label for="theme">Appearance</label>
+      <select id="theme">
+        <optgroup label="ECC neon"><option>ECC Original</option><option>Neon Black</option><option>Inferno</option><option>Discord</option><option>TeamSpeak</option><option>Mumble</option><option>Codex Dark</option></optgroup>
+        <optgroup label="Classic browser"><option value="system">System</option><option value="dark">Dark</option><option value="light">Light</option></optgroup>
+      </select>
+      <label class="trust"><input type="checkbox" id="compact"> Compact server rows</label>
+      <button class="primary">Save preferences</button>
+    </form>
+    <button type="button" id="motionPreview" aria-pressed="false">Preview navigation motion</button>
+    <output id="personalMessage" role="status"></output>
+    <h3>Browsers and devices</h3><div id="devices"></div>
+  </dialog>
+  <dialog id="confirm" aria-labelledby="question">
+    <h2 id="question"></h2>
+    <p id="impact"></p>
+    <div class="actions"><button id="cancel" autofocus>Cancel</button><button id="apply"></button></div>
+  </dialog>
+  <dialog id="toolReview" aria-labelledby="toolTitle">
+    <h2 id="toolTitle">Review operation</h2>
+    <p id="toolImpact"></p>
+    <div class="actions"><button id="toolCancel" autofocus>Cancel</button><button id="toolConfirm" class="primary">Confirm</button></div>
+  </dialog>
+  <dialog id="exitDialog" aria-labelledby="exitTitle">
+    <h2 id="exitTitle">Request host shutdown review?</h2>
+    <p>This opens the ECC exit review on the server computer. Closing ECC affects every user. To leave only this browser, use Disconnect.</p>
+    <button id="exitCancel" autofocus>Cancel</button>
+    <button id="exitRequest">Request local review</button>
+  </dialog>
+</body>
+</html>

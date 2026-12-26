@@ -1,0 +1,346 @@
+'use strict'
+;globalThis.eccScriptTrace?.('start','mod-view.js')
+;(()=>{
+  const views=['Installed','Discover','Downloads','Updates']
+  const icons=['mods','modCompass','modDownload','refresh']
+  Object.assign(paths,{
+    modCompass:'M2 12a10 10 0 1 0 20 0a10 10 0 1 0-20 0M16.5 7.5l-3 6-6 3 3-6z',
+    modDownload:'M12 2v13M6 9l6 6 6-6M3 16v5h18v-5'
+  })
+  const diagnostics=(level,message,ms=0)=>window.eccDiagnostic?.(level,'Mod catalog',message,ms)
+  function add(parent,tag,cls,text){
+    const node=document.createElement(tag)
+    if(cls)node.className=cls
+    if(text!=null)node.textContent=text
+    parent.append(node)
+    return node
+  }
+  function icon(parent,key){
+    // ico only receives names from the local icon registry. Never parse provider markup.
+    const name=typeof key==='string'&&Object.hasOwn(paths,key)?key:'mods'
+    parent.insertAdjacentHTML('afterbegin',ico(name))
+  }
+  function tabs(body,selected,onSelect){
+    const bar=add(body,'div','mv-tabs')
+    bar.setAttribute('role','group')
+    bar.setAttribute('aria-label','Mod views')
+    views.forEach((name,i)=>{
+      const button=add(bar,'button','',name)
+      button.type='button'
+      button.dataset.tab=name
+      button.setAttribute('aria-pressed',String(name===selected))
+      icon(button,icons[i])
+      button.onclick=()=>{
+        if(name===selected)return
+        const focus=button===document.activeElement
+        onSelect(name)
+        if(focus&&!button.isConnected)body.querySelector('.mv-tabs [aria-pressed=true]')?.focus({preventScroll:true})
+      }
+    })
+    return bar
+  }
+  const text=value=>value==null?'':String(value).trim()
+  const refs=value=>Array.isArray(value)?value.map(item=>text(item?.name||item?.key||item)).filter(Boolean).join(', ')||'None listed':text(value)
+  const format=new Intl.NumberFormat()
+  const downloads=value=>Number.isSafeInteger(value)&&value>=0?format.format(value):text(value)
+  const backgrounds=new Map()
+  function backdrop(id){
+    if(id==='mc')return 'landscape.svg'
+    if(!['hy','pz','spt'].includes(id)||typeof gameArt!=='function')return ''
+    if(!backgrounds.has(id))backgrounds.set(id,'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(gameArt(id)))
+    return backgrounds.get(id)
+  }
+  function thumbnail(parent,row){
+    const holder=add(parent,'span','mv-thumb'),src=row.thumbnail
+    holder.setAttribute('aria-hidden','true')
+    const remote=typeof src==='string'&&src.length<=1024&&(
+      /^https:\/\/files\.sp-mod\.com\/mods\/[A-Za-z0-9_-]{1,128}\.(?:png|jpe?g|webp)$/.test(src)||
+      /^https:\/\/(?:media|mediafilez)\.forgecdn\.net\/avatars\/[A-Za-z0-9_./%-]+\.(?:png|jpe?g|webp)$/.test(src)&&
+      !/(?:\.\.|%(?:2e|2f|5c|25))/i.test(src))
+    if(remote||typeof src==='string'&&src.length<=1048576&&/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(src)){
+      const image=add(holder,'img')
+      image.alt=''
+      image.decoding='async'
+      image.loading='lazy'
+      image.referrerPolicy='no-referrer'
+      image.onerror=()=>{
+        image.remove();icon(holder,row.icon)
+        holder.title='Cover unavailable'
+        const warning=parent.closest('.mv-details')?.querySelector('.mv-cover-note')
+        if(warning)warning.hidden=false
+      }
+      image.src=src
+    }else icon(holder,row.icon)
+  }
+  function identity(parent,row){
+    thumbnail(parent,row)
+    const labels=add(parent,'div','mv-identity')
+    add(labels,'strong','',text(row.name)||'Unnamed mod')
+    add(labels,'small','',text(row.author)||'Author unavailable')
+  }
+  function dropdown(parent,label,items){
+    const control=add(parent,'select')
+    control.setAttribute('aria-label',label)
+    for(const item of items)add(control,'option','',item)
+    return control
+  }
+  let serial=0
+  function catalog(body,{rows=[],selected,onSelect,empty,provider,actions,title='Mods',search=true,gameId=body.dataset.game,more}){
+    const start=performance.now(),prefix='mv-'+(++serial)+'-'
+    const root=add(body,'section','mv-catalog')
+    root.setAttribute('aria-label',title)
+    const filters=add(root,'div','mv-filters')
+    const pane=add(root,'div','mv-pane'),left=add(pane,'div','mv-master')
+    const summary=add(left,'div','mv-summary')
+    add(summary,'strong','',title)
+    const count=add(summary,'span')
+    count.setAttribute('role','status')
+    add(summary,'small','',provider)
+    const list=add(left,'div','mv-list'),spacer=add(list,'div','mv-spacer')
+    list.setAttribute('role','listbox')
+    list.setAttribute('aria-label',title)
+    list.tabIndex=0
+    const message=add(left,'div','mv-empty')
+    message.setAttribute('role','status')
+    const detail=add(pane,'aside','mv-details')
+    detail.setAttribute('aria-label','Mod details')
+    const art=backdrop(gameId)
+    // The SVG landscape can contain thousands of paths. Rasterize once per
+    // open catalog, then let object-fit crop the same bitmap on every resize.
+    let scene
+    function mountScene(banner){
+      if(scene){banner.append(scene);return}
+      const image=scene=add(banner,'img','mv-scene')
+      image.alt=''
+      image.decoding='async'
+      image.onload=()=>{
+        const began=performance.now()
+        try{
+          const canvas=document.createElement('canvas')
+          canvas.className='mv-scene'
+          canvas.setAttribute('aria-hidden','true')
+          canvas.width=gameId==='mc'?1440:1400
+          canvas.height=gameId==='mc'?640:600
+          const ctx=canvas.getContext('2d',{willReadFrequently:true})
+          if(!ctx)throw Error('Canvas unavailable')
+          ctx.drawImage(image,0,0,canvas.width,canvas.height)
+          image.replaceWith(canvas)
+          scene=canvas
+          diagnostics('CONTEXT','Mod selections and window resizes now reuse the rendered banner.')
+        }catch{
+          diagnostics('ERROR','Could not cache the mod banner. Keeping the original image.')
+        }finally{
+          diagnostics('PERF','Rendered the mod banner.',performance.now()-began)
+        }
+      }
+      image.onerror=()=>diagnostics('ERROR','The bundled mod banner could not load.')
+      diagnostics('DEBUG','Preparing the local game banner for the mod catalog.')
+      image.src=art
+    }
+    let visible=rows,index=-1,height=68,frame=0,lastFirst=-1,lastEnd=-1,loading=false
+    let lastSize=0,lastSelection=-1
+    const mounted=new Map()
+    function clearRows(){
+      mounted.clear()
+      spacer.replaceChildren()
+      lastFirst=lastEnd=-1
+    }
+    function draw(force=false){
+      if(!visible.length||list.hidden)return
+      // Read geometry before writing the spacer or its rows. When resizing
+      // shortens the scroll range, account for the browser's pending clamp.
+      const viewport=list.clientHeight
+      const h=Math.round(Math.max(60,Math.min(86,viewport/5)))
+      const extent=visible.length*h
+      const offset=Math.min(list.scrollTop,Math.max(0,extent-viewport))
+      const nearEnd=offset>0&&extent-offset-viewport<=h*1.5
+      const first=Math.max(0,Math.floor(offset/h)-3)
+      const end=Math.min(visible.length,Math.ceil((offset+viewport)/h)+3)
+      const resized=height!==h,sizeChanged=lastSize!==visible.length
+      if(!force&&!resized&&!sizeChanged&&first===lastFirst&&end===lastEnd)return nearEnd
+      if(resized||sizeChanged)spacer.style.height=extent+'px'
+      height=h
+      lastSize=visible.length
+      lastFirst=first;lastEnd=end
+      // Keep overlapping rows mounted. Recreating raster images on every
+      // wheel step repeatedly decodes catalog thumbnails on a busy UI.
+      for(const [i,node] of mounted){
+        if(i>=first&&i<end)continue
+        node.remove()
+        mounted.delete(i)
+      }
+      let previous=null
+      for(let i=first;i<end;i++){
+        const row=visible[i]
+        let option=mounted.get(i)
+        const created=!option
+        if(created){
+          option=document.createElement('div')
+          option.className='mv-row'
+          option.id=prefix+i
+          option.dataset.index=i
+          option.dataset.id=row.id
+          option.setAttribute('role','option')
+          option.setAttribute('aria-posinset',i+1)
+          identity(option,row)
+          add(option,'span','mv-meta',text(row.category)||text(row.version))
+          add(option,'span','mv-state',text(row.status)||text(row.version))
+          mounted.set(i,option)
+          spacer.insertBefore(option,previous?previous.nextSibling:spacer.firstChild)
+        }
+        previous=option
+        if(created||sizeChanged)option.setAttribute('aria-setsize',visible.length)
+        if(created||(index!==lastSelection&&(i===index||i===lastSelection)))option.setAttribute('aria-selected',i===index)
+        if(created||resized){
+          option.style.top=i*height+'px'
+          option.style.height=height+'px'
+        }
+      }
+      lastSelection=index
+      const active=index>=first&&index<end?prefix+index:null
+      if(!active)list.removeAttribute('aria-activedescendant')
+      else if(list.getAttribute('aria-activedescendant')!==active)list.setAttribute('aria-activedescendant',active)
+      return nearEnd
+    }
+    function showDetails(row){
+      detail.replaceChildren()
+      const banner=add(detail,'div','mv-banner')
+      if(art)mountScene(banner)
+      identity(banner,row)
+      const back=add(banner,'button','mv-back','List')
+      back.type='button'
+      back.onclick=()=>{root.classList.remove('mv-open');list.focus()}
+      const facts=add(detail,'div','mv-facts')
+      facts.tabIndex=0
+      if(row.guidance)add(facts,'div','mv-guidance',row.guidance)
+      add(facts,'p','',text(row.description)||'Description unavailable.')
+      const fields=add(facts,'dl')
+      const field=(name,value)=>{
+        const pair=add(fields,'div')
+        add(pair,'dt','',name)
+        add(pair,'dd','',value||'Unavailable')
+      }
+      field('Version',text(row.version))
+      field('Game / loader',[text(row.game),text(row.loader)].filter(Boolean).join(' · '))
+      if(row.category)field('Category',text(row.category))
+      if(row.side)field('Installation',text(row.side))
+      if(row.fika)field('Fika',text(row.fika))
+      if(row.origin)field('Ownership',text(row.origin))
+      field('Required',refs(row.required))
+      field('Optional',refs(row.optional))
+      field('Conflicts',refs(row.conflicts))
+      field('Downloads',downloads(row.downloads))
+      if(row.providerMeta){
+        field('Source',row.source||'Unavailable')
+        add(facts,'small','mv-cover-note','Cover unavailable').hidden=!!banner.querySelector('.mv-thumb img')
+      }
+      if(row.status)add(facts,'small','',row.status)
+      const controls=actions?.(row)
+      if(controls)add(detail,'div','mv-actions').append(controls)
+    }
+    function reveal(){
+      const top=index*height
+      if(top<list.scrollTop)list.scrollTop=top
+      else if(top+height>list.scrollTop+list.clientHeight)list.scrollTop=Math.max(0,top+height-list.clientHeight)
+    }
+    function choose(next,open=false){
+      if(!visible.length)return
+      index=Math.min(Math.max(0,next),visible.length-1)
+      const row=visible[index]
+      selected=row.id
+      reveal();draw(true);showDetails(row)
+      if(open){
+        root.classList.add('mv-open')
+        const back=detail.querySelector('.mv-back')
+        if(back.offsetWidth)back.focus()
+        else list.focus({preventScroll:true})
+      }
+      onSelect?.(row)
+    }
+    list.onclick=e=>{
+      const option=e.target.closest('.mv-row')
+      if(option)choose(Number(option.dataset.index),true)
+    }
+    list.onkeydown=e=>{
+      const page=Math.max(1,Math.floor(list.clientHeight/height))
+      const next={ArrowUp:index-1,ArrowDown:index+1,Home:0,End:visible.length-1,PageUp:index-page,PageDown:index+page,Enter:index,' ':index}[e.key]
+      if(typeof next==='number'){e.preventDefault();choose(next,e.key==='Enter'||e.key===' ')}
+    }
+    async function continueList(){
+      if(!more||loading||visible!==rows)return
+      loading=true
+      list.setAttribute('aria-busy','true')
+      try{
+        const next=await more()
+        if(!root.isConnected||!next?.length)return
+        rows.push(...next)
+        if(visible===rows){
+          count.textContent=format.format(rows.length)
+          draw(true)
+        }else filters.oninput()
+      }finally{
+        loading=false
+        list.removeAttribute('aria-busy')
+      }
+    }
+    list.onscroll=()=>{
+      if(!frame)frame=requestAnimationFrame(()=>{
+        frame=0
+        if(root.isConnected&&draw())continueList()
+      })
+    }
+    // The observer is owned by this list. No global collection retains replaced windows.
+    new ResizeObserver(()=>{if(list.clientHeight)draw()}).observe(list)
+    function paint(initial){
+      clearRows()
+      root.classList.remove('mv-open')
+      count.textContent=format.format(visible.length)
+      list.hidden=detail.hidden=!visible.length
+      message.hidden=!!visible.length
+      if(!visible.length){
+        detail.replaceChildren()
+        list.removeAttribute('aria-activedescendant')
+        message.textContent=rows.length?'No matches. Clear the search or adjust the filters.':empty||'No mods available.'
+        return
+      }
+      index=visible.findIndex(r=>r.id===selected)
+      const changed=index<0
+      if(changed)index=0
+      const row=visible[index]
+      selected=row.id
+      list.scrollTop=0
+      draw(true);reveal();draw();showDetails(row)
+      if(changed&&!initial)onSelect?.(row)
+    }
+    if(search&&(search===true||rows.length)){
+      const label=add(filters,'label')
+      label.hidden=search!==true
+      icon(label,'search')
+      const input=add(label,'input','mv-search')
+      input.type='search';input.placeholder='Search mods or authors'
+      input.setAttribute('aria-label',input.placeholder)
+      const unique=key=>[...new Set(rows.map(row=>text(row[key])).filter(Boolean))].sort()
+      const categories=unique('category'),loaders=unique('loader')
+      const category=dropdown(filters,'Category',['All categories',...categories])
+      category.hidden=!categories.length||search==='provider'
+      const sort=dropdown(filters,'Sort by',rows.some(row=>row.downloads!=null)?['Default order','Name','Downloads']:['Default order','Name'])
+      const loader=dropdown(filters,'Loader',['All loaders',...loaders])
+      loader.hidden=!loaders.length||search==='provider'
+      filters.oninput=()=>{
+        const query=input.value.trim().toLowerCase()
+        visible=!query&&!category.selectedIndex&&!loader.selectedIndex&&!sort.selectedIndex?rows:
+          rows.filter(row=>(!query||(text(row.name)+' '+text(row.author)).toLowerCase().includes(query))&&
+          (!category.selectedIndex||text(row.category)===category.value)&&(!loader.selectedIndex||text(row.loader)===loader.value))
+        if(sort.selectedIndex===1)visible.sort((a,b)=>text(a.name).localeCompare(text(b.name)))
+        if(sort.selectedIndex===2)visible.sort((a,b)=>(Number(b.downloads)||0)-(Number(a.downloads)||0))
+        paint(false)
+      }
+    }else filters.remove()
+    paint(true)
+    diagnostics('DEBUG','Rendered '+rows.length+' mod records using a windowed list.')
+    diagnostics('PERF','Mod catalog initial render',performance.now()-start)
+    return root
+  }
+  window.eccModView=Object.freeze({tabs,catalog})
+})()
+;globalThis.eccScriptTrace?.('finish','mod-view.js')

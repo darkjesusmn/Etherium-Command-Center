@@ -1,0 +1,10 @@
+<Project>
+  <PropertyGroup>
+    <Version>1.5.0</Version>
+    <InformationalVersion>$(Version)</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <PackageVersion>$(Version)</PackageVersion>
+    <EccManifestVersion>$(Version)</EccManifestVersion>
+    <EccReleaseTag>v$(Version)</EccReleaseTag>
+  </PropertyGroup>
+</Project>

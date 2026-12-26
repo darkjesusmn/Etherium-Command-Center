@@ -1,0 +1,20 @@
+.lan-users,.lan-users .lu-account,.lan-users .lu-fields,.lan-users .lu-field{display:grid;gap:.72rem;min-width:0;overflow-wrap:anywhere}
+.lan-users{width:100%}
+.lan-users .lu-account{border-top:1px solid var(--line);padding-top:.85rem}
+.lan-users summary{cursor:pointer;color:var(--cyan);margin-bottom:.5rem}
+.lan-users .lu-row,.lan-users .lu-check{display:flex;flex-wrap:wrap;align-items:center;gap:.65rem}
+.lan-users details .lu-row{margin-top:.5rem}
+.lan-users .lu-check{cursor:pointer}
+.lan-users .lu-check input{order:-1;accent-color:var(--cyan);min-height:1rem;width:1.15rem;height:1.15rem}
+.lan-users .lu-field{flex:1 1 12rem;gap:.35rem}
+.lan-users .lu-field input,.lan-users select{font:inherit;color:inherit;min-width:0;background:var(--lu-input,#060f23);padding:.48rem .65rem;border:1px solid var(--line);border-radius:.45rem}
+.lan-users dialog{width:min(37rem,94vw);max-height:90dvh;overflow:auto;color:#f2f6ff;background:linear-gradient(140deg,#0c2441,#0b0d24);padding:1.2rem;border:1px solid var(--cyan);border-radius:.9rem;box-shadow:0 10px 54px #000b}
+.lan-users dialog::backdrop{background:#010617ce}
+.lan-users dialog form{display:grid;gap:.8rem;width:100%;padding:0;margin:1rem 0 0;box-shadow:none;background:none;border:none}
+.lan-users fieldset{display:grid;gap:.5rem;min-width:0;border:1px solid var(--line);border-radius:.65rem;max-height:32vh;overflow:auto}
+.lan-users legend,.lan-users output{color:var(--cyan)}
+.lan-users [hidden],.lan-users output:empty,.lan-users .lu-preview:empty{display:none!important}
+.lan-users .lu-preview p{border-top:1px solid var(--line);margin:.6rem 0 0;padding-top:.6rem}
+.light .lan-users{--lu-input:#fff}
+.light .lan-users dialog{background:#fff;color:#102442}
+.lan-users details fieldset{margin:.65rem 0}

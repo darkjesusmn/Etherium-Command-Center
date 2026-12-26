@@ -1,0 +1,43 @@
+#dashboard[hidden],#desk[hidden]{display:none}
+#dashboard{display:grid;grid-template-columns:minmax(0,1fr) clamp(256px,22vw,430px);padding:.3rem .65rem .45rem;gap:.8rem;min-height:0;min-width:0}
+.overview{min-width:0;min-height:0;display:flex;flex-direction:column;gap:.75rem}
+.overview-title{display:flex;align-items:center;gap:.7rem;min-height:2.65rem}
+.overview-title h2{font-size:1.4rem;white-space:nowrap;margin-right:.3rem}
+.overview-title h2 .icon{color:var(--cyan)}
+.overview-title strong{padding:.36rem .72rem;white-space:nowrap;border:1px solid #355478;border-radius:.5rem;background:#0b1732;font-size:.91rem;font-weight:600}
+#runningTotal{color:var(--green);border-color:#15896d;background:#082227}
+#playerTotal{color:#99ecff}
+.overview-title button{padding:.43rem .78rem;font-size:.93rem}
+#startAll{color:var(--green);border-color:#18ca98;background:linear-gradient(#0e3437,#06141d)}
+#stopAll{color:#ff9ea8;border-color:var(--red);background:linear-gradient(#38142e,#170d20)}
+.fleet-list{overflow:auto;min-height:0;flex:1;border-radius:.75rem;background:linear-gradient(135deg,#0a1630,#040818 80%);border:1px solid #327898}
+.fleet-list table{border-spacing:0;width:100%;font-size:.91rem;font-variant-numeric:tabular-nums}
+.fleet-list th,.fleet-list td{white-space:nowrap;text-align:left;padding:.45rem .72rem;border-bottom:1px solid #253857}
+.fleet-list th{height:2.55rem;position:sticky;top:0;z-index:1;background:#111f3b;color:#aac8e9;font-size:.94em;font-weight:600}
+.fleet-list td{height:clamp(48px,6.1vh,78px);cursor:pointer}
+.fleet-list tbody tr:hover,.fleet-list tbody tr:focus-within{background:#102546}
+.fleet-list tr:last-child td{border:none}
+.fleet-list td:first-child button{border:0;display:grid;grid-template-columns:auto 1fr;gap:.1rem .75rem;text-align:left;padding:0;background:none;box-shadow:none;font-size:1.04em;width:100%}
+.fleet-list td:first-child .block{grid-row:1/3;width:2.35em;height:2.35em}
+.fleet-list small{font-weight:400;color:#a8b9d4;grid-column:2;max-width:13em;text-overflow:ellipsis;overflow:hidden}
+.fleet-list td:nth-child(2){color:#b0c1d9}
+.fleet-list tr[data-state=Online] td:nth-child(2){color:var(--green)}
+.fleet-list tr[data-state="Setup needed"] td:nth-child(2){color:#ffcf59}
+.fleet-list td:nth-child(2)::before{content:"";display:inline-block;border-radius:100%;width:.56em;height:.56em;background:currentColor;box-shadow:0 0 8px currentColor;margin-right:.55em}
+.fleet-list td:nth-child(4){color:var(--cyan)}
+.fleet-list td:nth-child(5){color:var(--violet)}
+.fleet-list .more{padding:.25rem .65rem;letter-spacing:.08em}
+#serverActions{position:fixed;inset:auto;margin:0;background:#081531;color:white;padding:.5rem;border:1px solid var(--cyan);border-radius:.65rem;box-shadow:0 12px 35px #0009;max-height:90vh}
+#serverActions strong{display:block;color:var(--cyan);padding:.5rem}
+#serverActions button{width:100%;justify-content:flex-start;background:none;border-color:transparent;font-size:.93rem}
+#serverActions hr{border:none;border-top:1px solid var(--line)}
+dialog#fleetPerformance{width:min(46rem,90vw)}
+dialog#fleetPerformance[open]{display:grid;grid-template-columns:1fr 1fr;gap:1.2rem}
+dialog#fleetPerformance h2,dialog#fleetPerformance form{grid-column:span 2}
+dialog#fleetPerformance svg{display:block;width:100%;height:5rem}
+@media(max-width:1370px){#dashboard{gap:.55rem;grid-template-columns:minmax(0,1fr) 24%}.fleet-list th,.fleet-list td{padding:.36rem .45rem}.overview-title{gap:.36rem}.overview-title h2{font-size:1.2rem}}
+@media(max-width:1130px){#dashboard{grid-template-columns:minmax(0,1fr) 215px}.overview-title{flex-wrap:wrap}.overview-title strong,.overview-title button{font-size:.85rem;padding:.32rem}.fleet-list th:nth-child(6),.fleet-list td:nth-child(6){display:none}.overview-title h2 .icon{display:none}}
+dialog.serverConfirm{width:min(35rem,94vw)}
+dialog.serverConfirm p{white-space:pre-line;overflow-wrap:anywhere;max-height:46vh;overflow:auto}
+#fleet tr[data-state="Running"] td:nth-child(2){color:var(--green)}
+#fleet tr[data-state$="…"] td:nth-child(2),#fleet tr[data-state="Queued"] td:nth-child(2){color:var(--cyan)}

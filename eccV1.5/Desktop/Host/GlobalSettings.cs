@@ -1,0 +1,235 @@
+using Microsoft.Web.WebView2.Core;
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+
+namespace Ecc.Desktop;
+
+internal sealed partial class DesktopWindow
+{
+    private EccUpdates? updates;
+    private int pendingWrites;
+    private bool savingSettings=>pendingWrites!=0;
+    private bool pendingSettings, diagnosticsBusy;
+    // Each process touches one local snapshot. No WebView HTTP routes or server worker locks.
+    private void AttachSettings(CoreWebView2 core, Uri home, string dataRoot, CancellationToken token)
+    {
+        var exports = new DiagnosticExports(dataRoot);
+        var history = new HistoryMaintenance(dataRoot);
+        var gate = new SemaphoreSlim(1);
+        var updater = updates = new EccUpdates(dataRoot, token);
+        bool pickingUpdate = false;
+        int generation = 0;
+        core.NavigationStarting += (_, _) => { generation++;pendingSettings=false; };
+        core.WebMessageReceived += async (_, e) =>
+        {
+            if(updateClosing)return;
+            if (!Uri.TryCreate(e.Source, UriKind.Absolute, out var source) ||
+                source.GetLeftPart(UriPartial.Path) != home.GetLeftPart(UriPartial.Path)) return;
+            string raw = e.WebMessageAsJson;
+            if(raw is "{\"type\":\"settings.draft\",\"pending\":true}" or "{\"type\":\"settings.draft\",\"pending\":false}"){
+                pendingSettings=raw.EndsWith("true}",StringComparison.Ordinal);
+                return;
+            }
+            if (raw.Length > 65536 || !raw.Contains("\"settings.request\"", StringComparison.Ordinal)) return;
+            var timer = Stopwatch.StartNew();
+            int page = generation, requestId = 0;
+            string area = "Global Settings";
+            bool health=false,write=false;
+            string response;
+            try
+            {
+                using var message = JsonDocument.Parse(raw);
+                var body = message.RootElement;
+                if (body.GetProperty("type").GetString() != "settings.request") return;
+                requestId = body.GetProperty("requestId").GetInt32();
+                var input = body.GetProperty("profile");
+                var op = input.GetProperty("op").GetString();
+                area=DesktopTrace.Context("Global Settings",requestId,default);
+
+                if(op is "InstallUpdate" or "RollbackUpdate"){
+                    area="ECC Updates";
+                    if(pickingUpdate)throw new InvalidOperationException();
+                    pickingUpdate=true;
+                    string? reason;
+                    try{reason=await RequestUpdateAsync(updater,input,op=="RollbackUpdate",token);}
+                    finally{pickingUpdate=false;}
+                    if(reason!=null){
+                        DesktopTrace.Log("CONTEXT",area,"Update postponed. "+reason);
+                        if(!token.IsCancellationRequested&&page==generation)core.PostWebMessageAsJson(JsonSerializer.Serialize(new{requestId,ok=false,error=reason}));
+                    }
+                    return;
+                }
+                if(op=="VerifyOffline"){
+                    area="ECC Updates";
+                    if(pickingUpdate || lan!=null || screenshot!=null || !updater.Status.ready){
+                        core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId,ok=false,error="Wait for startup and any current picker, then turn off LAN access to choose a local file."}));
+                        return;
+                    }
+                    pickingUpdate=true;
+                    offlinePath=offlineVersion="";
+                    try {
+                        using var picker=new OpenFileDialog{Title="Verify offline ECC update",Filter="ECC Windows update|ECC-*-win-x64.zip",
+                            AddToRecent=false,RestoreDirectory=true,DereferenceLinks=false,CheckFileExists=true};
+                        DesktopTrace.Log("DEBUG",area,"Opening the local update picker. No installation requested.");
+                        string version="",summary="Selection cancelled.";
+                        if(picker.ShowDialog(this)==DialogResult.OK && lan==null){
+                            var path=picker.FileName;
+                            var channel=updater.Status.channel;
+                            version=await Task.Run(()=>EccUpdateDownload.VerifyOffline(path,channel,token),token);
+                            offlinePath=path;
+                            offlineVersion=version;
+                            summary="Signature, compatibility and inventory passed. Nothing installed.";
+                        }
+                        DesktopTrace.Log("CONTEXT",area,summary);
+                        response=JsonSerializer.Serialize(new {requestId,ok=true,result=new {message=summary,version}});
+                    }catch(Exception ex){
+                        DesktopTrace.Log("ERROR",area,$"Offline package rejected ({ex.GetType().Name}). Check channel, signed manifest and archive. No files changed.");
+                        response=JsonSerializer.Serialize(new {requestId,ok=false,error="Verification failed. Check the selected channel and keep the matching .json and .json.sig beside the original ZIP."});
+                    }finally{pickingUpdate=false;}
+                    if(!token.IsCancellationRequested&&page==generation)core.PostWebMessageAsJson(response);
+                    return;
+                }
+                if(op is "CheckRelease" or "UpdateStatus" or "CancelUpdate" or "SaveUpdatePreferences" or "DownloadRelease" or "LaterRelease"){
+                    area="ECC Updates";
+                    health=op=="UpdateStatus";
+                    if(op=="CheckRelease") _=updater.Check();
+                    if(op=="DownloadRelease") _=updater.Download();
+                    if(op=="LaterRelease") updater.Later();
+                    if(op=="CancelUpdate") updater.Cancel();
+                    if(op=="SaveUpdatePreferences")
+                        await updater.SaveAsync(input.GetProperty("channel").GetString(),input.GetProperty("automatic").GetBoolean(),input.GetProperty("download").GetBoolean());
+                    if(!token.IsCancellationRequested&&page==generation)
+                        core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId,ok=true,result=UpdateView(updater)}));
+                    return;
+                }
+                if(op is "Journal" or "Incident"){
+                    area="Desktop Journal";
+                    DesktopTrace.Log("DEBUG",area,"Preparing the current session's redacted diagnostic view.");
+                    var result=await Task.Run(()=>{
+                        var view=DesktopTrace.JournalView(op=="Incident"?input:null);
+                        if(view==null){
+                            DesktopTrace.Log("DEBUG",area,"Incident action refused. Refresh the current session.");
+                            return JsonSerializer.Serialize(new {requestId,ok=false,error="Incident unavailable or already updated. Refresh the Journal."});
+                        }
+                        if(op=="Incident")DesktopTrace.Log("CONTEXT",area,"Updated the incident in this session. No server action was performed.");
+                        return JsonSerializer.Serialize(new {requestId,ok=true,result=view});
+                    },token);
+                    if(!token.IsCancellationRequested&&page==generation){
+                        core.PostWebMessageAsJson(result);
+                        DesktopTrace.Log("CONTEXT",area,"Opened recent activity without exposing raw logs or server commands.");
+                    }
+                    return;
+                }
+                if(op=="Health"){
+                    health=true;
+                    var after=input.TryGetProperty("after",out var cursor)?cursor.GetInt64():0;
+                    var badge=updater.Status.badge;
+                    var feed=telemetry;
+                    var snapshot=await Task.Run(()=>JsonSerializer.Serialize(new {requestId,ok=true,result=new {writer=DesktopTrace.Health(),events=DesktopTrace.Recent(after),recording=feed?.RecordingStatus,updateBadge=badge}}),token);
+                    if(!token.IsCancellationRequested&&generation==page)core.PostWebMessageAsJson(snapshot);
+                    return;
+                }
+                if(op is "HistoryPreview" or "HistoryArchive" or "Private" or "Replay" or "Sanitized" or "Preview" or "Cleanup" or "RetryRecording"){
+                    area=DesktopTrace.Context("Diagnostics · "+op,requestId,default);
+                    if(diagnosticsBusy || servers?.Exiting==true || (op!="RetryRecording" && DesktopPreferences.Recording)){
+                        core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId,ok=false,error="Stop recording, save settings and wait for active diagnostics to finish."}));
+                        return;
+                    }
+                    var ticket=input.TryGetProperty("ticket",out var t)?t.GetString():null;
+                    diagnosticsBusy=true;
+                    try{
+                        DesktopTrace.Log("DEBUG",area,"Accepted the local diagnostics action.");
+                        object result;
+                        if(op=="RetryRecording"){
+                            telemetry?.RetryRecording();
+                            result=new {ok=true,message="Recording retry requested. Check the next sample."};
+                        }else if(op is "HistoryPreview" or "HistoryArchive")
+                            result=await Task.Run(()=>history.RunAsync(op,ticket,token),token);
+                        else result=await Task.Run(()=>exports.RunAsync(op,ticket,token),token);
+                        if(op is "Cleanup" or "HistoryArchive")telemetry?.RetryRecording();
+                        var data=JsonSerializer.SerializeToElement(result);
+                        bool success=data.GetProperty("ok").GetBoolean();
+                        DesktopTrace.Log(success?"CONTEXT":"ERROR",area,success?(op=="HistoryArchive"?"Reviewed history archived. Check the removal summary.":"Local action completed. Original files retained."):"Local action failed. Review Logging & recording.");
+                        if(!token.IsCancellationRequested&&generation==page)
+                            core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId,ok=true,result=data}));
+                    }finally{diagnosticsBusy=false;}
+                    return;
+                }
+                if(op=="Save"&&diagnosticsBusy){
+                    core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId,ok=false,error="Wait for diagnostics to finish before saving."}));
+                    return;
+                }
+                if (op is not ("Get" or "Save")) throw new InvalidDataException();
+                var payload = input.GetRawText();
+                DesktopTrace.Log("DEBUG", area, op == "Get" ? "Queued local settings load." : "Queued validated settings update.");
+                if(op=="Save"){pendingWrites++;write=true;}
+                await gate.WaitAsync(token);
+                try
+                {
+                    if (page != generation || updateClosing) return;
+
+                    var reply = await Task.Run(() => RunSettingsWorker(dataRoot, payload, token), token);
+                    DesktopTrace.Worker(reply,area,"SettingsBridge.ps1");
+                    if (token.IsCancellationRequested || page != generation) return;
+                    if (!reply.GetProperty("ok").GetBoolean())
+                    {
+                        var error = reply.GetProperty("error").GetString();
+                        DesktopTrace.Log("ERROR", area, error ?? "Settings worker rejected the request.");
+                        response = JsonSerializer.Serialize(new { requestId, ok=false, error });
+                    }
+                    else
+                    {
+                        var result = reply.GetProperty("result");
+                        ApplyGlobalSettings(result.GetProperty("values"),area);
+                        var settings = result.EnumerateObject().ToDictionary(p => p.Name, p => p.Value);
+                        settings["installedVersion"] = JsonSerializer.SerializeToElement(EccReleaseFeed.Current);
+                        response = JsonSerializer.Serialize(new { requestId, ok=true, result=settings });
+                        DesktopTrace.Log("CONTEXT", area, op == "Get" ? "Loaded local settings and defaults." :
+                            "Confirmed the settings write by reading the saved file.");
+                    }
+                }
+                finally { gate.Release(); }
+            }
+            catch (Exception ex)
+            {
+                if (token.IsCancellationRequested) return;
+                DesktopTrace.Log("ERROR", area, $"Local settings request interrupted ({ex.GetType().Name}). Check package files and Config permissions.");
+                response = JsonSerializer.Serialize(new { requestId, ok=false, error="Settings request interrupted. Reload to check the saved version before retrying." });
+            }
+            finally { if(write)pendingWrites--; if(!health)DesktopTrace.Log("PERF", area, "Settings worker and queue duration", timer.Elapsed.TotalMilliseconds); }
+            if (!token.IsCancellationRequested && page == generation) core.PostWebMessageAsJson(response);
+        };
+    }
+
+    private async Task<JsonElement> RunSettingsWorker(string dataRoot, string input, CancellationToken token, bool profiles=false)
+    {
+        var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
+        {
+            WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            StandardInputEncoding = new UTF8Encoding(false), StandardOutputEncoding = Encoding.UTF8
+        };
+        info.Environment.Remove("PSModulePath");
+        foreach (var arg in new[] { "-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass",
+            "-File", Path.Combine(root,"Desktop",profiles?"ProfileBridge.ps1":"SettingsBridge.ps1"), "-Root", dataRoot })
+            info.ArgumentList.Add(arg);
+        if(profiles){info.ArgumentList.Add("-Action");info.ArgumentList.Add("List");}
+        using var process = Process.Start(info) ?? throw new InvalidOperationException();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        try
+        {
+            var output = process.StandardOutput.ReadToEndAsync(timeout.Token);
+            var discard = process.StandardError.BaseStream.CopyToAsync(Stream.Null, timeout.Token);
+            await process.StandardInput.WriteAsync(input.AsMemory(), timeout.Token);
+            process.StandardInput.Close();
+            await process.WaitForExitAsync(timeout.Token);
+            await discard;
+            if (process.ExitCode != 0) throw new InvalidDataException();
+            using var result = JsonDocument.Parse(await output);
+            return result.RootElement.Clone();
+        }
+        finally { if (!process.HasExited) process.Kill(true); }
+    }
+}

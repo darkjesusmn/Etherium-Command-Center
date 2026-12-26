@@ -1,0 +1,22 @@
+#eccContext,#serverActions{
+  position:fixed;inset:auto;margin:0;padding:.5rem;overflow:auto;
+  max-height:calc(100dvh - 16px);min-width:min(14rem,92vw);max-width:calc(100vw - 16px);
+  color:#edf7ff;border:1px solid var(--cyan);border-radius:.8rem;
+  background:linear-gradient(145deg,#0b2140,#080e21 50%,#180f30);
+  box-shadow:0 16px 42px #000b,0 0 16px #00d8ff20;
+}
+#eccContext strong,#serverActions strong{
+  display:block;padding:.5rem .7rem .65rem;color:var(--cyan);font-size:.93rem;
+  border-bottom:1px solid var(--line);margin-bottom:.28rem;overflow-wrap:anywhere;
+}
+#eccContext button,#serverActions button{
+  width:100%;background:transparent;justify-content:flex-start;font-size:.94rem;
+  text-align:left;white-space:normal;overflow-wrap:anywhere;border-color:transparent;
+}
+#eccContext button:not(:disabled):is(:hover,:focus-visible),#serverActions button:not(:disabled):is(:hover,:focus-visible){
+  color:white;background:linear-gradient(105deg,#11619988,#703cc570);border-color:var(--cyan)
+}
+#eccContext .icon,#serverActions .icon{color:var(--cyan)}
+#eccContext .block,#serverActions .block{width:1.3em;height:1.3em;flex:none}
+#serverActions button:last-child:has(.icon){margin-bottom:.1rem}
+#eccContext button:disabled{cursor:default}

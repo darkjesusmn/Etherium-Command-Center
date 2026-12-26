@@ -1,0 +1,196 @@
+.content.eccEditor{container-type:inline-size;padding:.6rem;gap:.5rem;font-size:.88rem;overflow:auto;user-select:text}
+.eccEditor :is(.edheading,.edbar,.edfoot,.edstatus,.edfind){display:flex;align-items:center;gap:.45rem;flex-wrap:wrap}
+.eccEditor button{padding:.36rem .64rem;font-size:.94em}
+.cfgHistory{width:min(640px,93vw);max-height:85vh;margin:auto;padding:0;color:inherit;background:var(--panel,#09132c);border:1px solid var(--cyan);border-radius:14px;box-shadow:0 12px 60px #000a}
+.cfgHistory::backdrop{background:#02061799}
+.cfgHistory[open]{display:flex;flex-direction:column;overflow:auto}
+.cfgHistory header,.cfgHistory footer{display:flex;align-items:center;gap:.75em;padding:1em;flex-wrap:wrap}
+.cfgHistory header{border-bottom:1px solid var(--editor-edge);color:var(--cyan);font-size:1.06em}
+.cfgHistory header span{overflow-wrap:anywhere;font-size:.9em}
+.cfgHistory footer{justify-content:flex-end}
+.cfgHistory .cfgVersions{overflow:auto;max-height:36vh;min-height:4em;display:grid;gap:.45em;padding:.75em 1em}
+.cfgHistory .cfgVersions:empty{display:none}
+.cfgHistory .cfgRevision{display:grid;gap:.35em;text-align:left;padding:.7em;white-space:normal;overflow-wrap:anywhere}
+.cfgHistory .cfgRevision[aria-pressed=true]{border-color:var(--cyan);background:color-mix(in srgb,var(--cyan) 12%,var(--editor-bg))}
+.cfgHistory .cfgReview{padding:1em;background:var(--editor-bg)}
+.cfgHistory p{color:var(--cyan);margin:.5em 0;white-space:normal}
+.cfgHistory p[data-error]{color:var(--red,#ff949f)}
+.cfgHistory .cfgReview,.cfgHistory .cfgRevision{overflow-wrap:anywhere}
+.cfgHistory .cfgVersions{grid-auto-rows:max-content;grid-template-columns:minmax(0,1fr)}
+.cfgHistory [aria-pressed=true]{scroll-margin:.4em}
+.cfgHistory[aria-busy=true] .cfgReview p{color:var(--muted,#bcd0e2)}
+.cfgHistory small,.cfgHistory header span{color:var(--muted,#bcd0e2);line-height:1.45}
+.eccEditor .edheading{justify-content:space-between;padding:0 .2rem .5rem;border-bottom:1px solid var(--line)}
+.eccEditor .edheading span{font-size:.9em;color:var(--green)}
+.eccEditor .edheading .edwarn{color:#ffce76}
+.eccEditor .edmain{display:grid;grid-template-columns:8.2rem 1fr;gap:.55rem;min-height:120px;flex:1}
+.eccEditor .ednav{display:flex;flex-direction:column;gap:.24rem;padding:.15rem .25rem .3rem 0;overflow:auto}
+.eccEditor .ednav button{justify-content:start;min-height:1.96rem}
+.eccEditor .edgrid{overflow:auto;min-width:0;display:grid;align-content:start;align-items:end;grid-template-columns:repeat(auto-fit,minmax(min(175px,100%),1fr));gap:.68rem;padding:.4rem .5rem .7rem}
+.eccEditor .edgrid label{color:#b1d8ff;min-width:0;overflow-wrap:anywhere;content-visibility:auto;contain-intrinsic-block-size:auto 4em}
+.eccEditor :is(input,select){width:100%;min-width:0;font:inherit;color:white;background:#030b20;padding:.46rem .6rem}
+.eccEditor .edcheck{display:flex;align-items:center;justify-content:space-between;padding:.6rem;background:#0a1630;border:1px solid var(--line);border-radius:.45rem}
+.eccEditor .edcheck input{flex:none;width:1.05rem;height:1.05rem;accent-color:var(--cyan)}
+.eccEditor :is(.edhint,.edwide){grid-column:1/-1}
+.eccEditor .edextended{display:block;box-sizing:border-box;width:100%;margin-top:.3rem;resize:vertical;padding:.6rem;background:#061022;color:#acf4ff;border:1px solid #355587;border-radius:.45rem;font:13px/1.55 Consolas,monospace;tab-size:2}
+.eccEditor .edhint{white-space:pre-wrap;overflow-wrap:anywhere;padding:.6rem;border-left:2px solid var(--cyan);background:#0b1a33;color:#c8e7ff}
+.eccEditor .edfoot{border-top:1px solid var(--line);padding-top:.5rem}
+.eccEditor output{flex:1;min-width:80px;color:#acdaff;overflow-wrap:anywhere;font-size:.9em}
+.eccEditor.cfg{background:#151827;padding:0;gap:0}
+.eccEditor .edbar{padding:.4rem;background:#09132c;border-bottom:1px solid #424965}
+.eccEditor .edbar select{flex:1;min-width:110px}
+.eccEditor .edstage{min-height:130px;flex:1}
+.eccEditor .edstage:not(.edgrid){display:flex;flex-direction:column}
+.eccEditor .edfind{padding:.35rem .5rem;color:#b2c8e8;font-size:.94em}
+.eccEditor .edfind input{flex:1;min-width:70px;padding:.35rem}
+.eccEditor .edstatus{background:#124f96;color:white;justify-content:space-between;padding:.32rem .6rem;font-size:.92em}
+.eccEditor .edstatus output{color:white;font-size:inherit}
+.eccEditor .edcode{position:relative;flex:1;background:#10121f}
+.eccEditor .edcode :is(pre,textarea){position:absolute;inset:0 0 0 3.1rem;white-space:pre;tab-size:2;font:14px/1.55 Consolas,monospace;padding:8px 10px 30px;margin:0;border:0;border-radius:0;background:none;letter-spacing:normal}
+.eccEditor .edcode pre{pointer-events:none;overflow:hidden;color:#98d9ff}
+.eccEditor .edcode .edlines{left:0;width:3.1rem;text-align:right;color:#8290ad;background:#141a2a;border-right:1px solid #283552}
+.eccEditor .edcode textarea{color:transparent;caret-color:white;outline:none;overflow:auto;resize:none}
+.eccEditor .edcode textarea::selection{color:#fff;background:#164a85}
+.eccEditor .tok1{color:#77b575}.eccEditor .tok2{color:#ffb88c}.eccEditor .tok3{color:#bcf3a9}.eccEditor .tok4{color:#7bd2ff}.eccEditor .tok5{color:#ffd969}
+@container (max-width:420px){.eccEditor .edmain{display:flex;flex-direction:column}.eccEditor .ednav{flex-direction:row;flex-shrink:0}.eccEditor .edgrid{grid-template-columns:1fr}.eccEditor .edbar select{min-width:90%}}
+
+/* Native documents. Query the floating window, independent of the desktop size. */
+.eccEditor.nativeCfg{
+  --editor-bg:#101421;--editor-edge:#28374e;
+  flex-flow:row wrap;align-content:stretch;background:var(--editor-bg);
+  scrollbar-color:#425579 #090f20;scrollbar-width:thin
+}
+.nativeCfg :is(.cfgExplorer,.cfgWork){
+  display:flex;flex-direction:column;min-width:0;min-height:255px;height:100%
+}
+.nativeCfg .cfgExplorer{
+  flex:0 0 clamp(155px,26%,270px);background:#091024;border-right:1px solid var(--editor-edge)
+}
+.nativeCfg .cfgHeader{
+  display:flex;justify-content:space-between;align-items:center;gap:.3em;
+  padding:.42em .65em;color:#9cbada;text-transform:uppercase;font-size:.8em;letter-spacing:.09em;font-weight:650
+}
+.nativeCfg .cfgHeader button{color:#a6e5ff;padding:.3em .5em;background:none;border-color:transparent;font-size:1.1em}
+.nativeCfg input[type=search]{flex:none;font-size:.92em;padding:.35em .55em;background:#101e37;border-color:#334963;border-radius:.3em}
+.nativeCfg .cfgExplorer>input{margin:0 .6em .6em;width:calc(100% - 1.2em)}
+.nativeCfg .cfgFiles{min-height:0;overflow:auto;border-top:1px solid var(--editor-edge)}
+.nativeCfg :is(.cfgFile,.cfgTab){
+  background:none;color:#b6cae5;font-weight:400;border:0;border-radius:0;
+  font-size:.93em;gap:.4em;transition:background-color .12s,color .12s
+}
+.nativeCfg .cfgFile{
+  display:grid;grid-template-columns:1.35em minmax(0,1fr);gap:.1em .5em;
+  text-align:left;padding:.5em .64em;width:100%
+}
+.nativeCfg .cfgFile span,.nativeCfg .cfgFile small,.nativeCfg .cfgPath{
+  overflow:hidden;white-space:nowrap;text-overflow:ellipsis
+}
+.nativeCfg .cfgFile small{grid-column:2;color:#859fbe}
+.nativeCfg :is(.cfgFile,.cfgTab)::before{
+  content:"≡";font:600 1em/1 Consolas,monospace;color:#a4b7cf;text-align:center;flex:none
+}
+.nativeCfg :is([data-ext=ini],[data-ext=properties],[data-ext=cfg],[data-ext=conf])::before{content:"⚙";color:#59d5ff}
+.nativeCfg :is([data-ext=json],[data-ext=jsonc],[data-ext=toml])::before{content:"{}";color:#ffcf62}
+.nativeCfg :is([data-ext=xml],[data-ext=html])::before{content:"<>";color:#ff996e}
+.nativeCfg :is([data-ext=yaml],[data-ext=yml],[data-ext=lua])::before{content:"≡";color:#cc92ff}
+.nativeCfg :is(.cfgFile,.cfgTab):not(:disabled):hover{transform:none;box-shadow:none;background-color:#1a304d;color:white}
+.nativeCfg .cfgFile[aria-current=true]{box-shadow:inset 2px 0 var(--cyan);background-color:#113b5d;color:white}
+.nativeCfg .cfgFile[aria-current=true] small{color:#aad6f9}
+.nativeCfg .cfgWork{flex:1 1 0}
+.nativeCfg .cfgTabs{
+  display:flex;flex:none;overflow-x:auto;min-height:2.4em;background:#080e1e;
+  box-shadow:inset 0 -1px var(--editor-edge)
+}
+.nativeCfg .cfgTab{
+  flex:none;padding:.5em .72em;border-right:1px solid var(--editor-edge);border-top:2px solid transparent
+}
+.nativeCfg .cfgTab[aria-current=true]{color:#fff;background:var(--editor-bg);border-top-color:var(--cyan)}
+.nativeCfg [data-close]{color:#adc6df;padding:.08em .33em;border-radius:.25em;margin-left:.25em}
+.nativeCfg [data-close]:hover{background:#384760;color:#fff}
+.nativeCfg .edbar{padding:.32em .6em;border-color:var(--editor-edge);background:var(--editor-bg);gap:.32em}
+.nativeCfg .cfgPath{flex:1 1 8em;min-width:0;color:#a3b9d7;font-size:.87em}
+.nativeCfg :is(.edbar,.edfind) button{font-size:.9em;padding:.3em .65em;border-radius:.3em}
+.nativeCfg .edbar [data-action=save]{background:linear-gradient(#7727d4,#4b1b9d);border-color:#a174ff;color:white}
+.nativeCfg .edstage{min-height:78px;overflow:auto}
+.nativeCfg .edstage.edgrid{padding:.75em 1em;align-content:start}
+.nativeCfg .edfind{padding:.32em .65em;flex-wrap:nowrap;background:#111b30;border-bottom:1px solid var(--editor-edge)}
+.nativeCfg .edfind input[type=search]{flex:1;min-width:52px;width:auto}
+.nativeCfg .edfind span{color:#b3caed;white-space:nowrap;font-size:.9em;font-variant-numeric:tabular-nums}
+.nativeCfg .edcode{min-height:54px;background:var(--editor-bg)}
+.nativeCfg .edcode :is(pre,textarea){
+  left:3.75em;font:14px/1.55 Consolas,"Cascadia Mono",monospace;font-variant-ligatures:none
+}
+/* Allow the mirrored text and gutter to follow the caret to the final row
+   even when the textarea has both scrollbars and the overlays have none. */
+.nativeCfg .edcode pre{padding-block-end:52px;padding-inline-end:32px}
+.nativeCfg .edcode .edlines{padding-inline:4px 8px}
+.nativeCfg .edcode .edlines{left:0;width:3.75em;background:#0d1220;color:#8999b6}
+.nativeCfg .edcode .edcolor{color:#dce5f5}
+.nativeCfg .edcode textarea:focus-visible{box-shadow:inset 1px 0 #00caff80}
+.nativeCfg .edcode textarea::selection{background:#245485;color:white}
+.nativeCfg .cfgEmpty{padding:1em;color:#a8bed9;overflow-wrap:anywhere}
+.nativeCfg .edstatus{
+  flex:none;max-height:5.6em;overflow:auto;padding:.38em 1em .38em .7em;
+  background:linear-gradient(105deg,#084b8b,#253d88);font-variant-numeric:tabular-nums
+}
+@container (max-width:670px){
+  .nativeCfg .cfgPath{flex-basis:100%}
+  .nativeCfg .edbar button{flex:1}
+}
+@container (max-width:525px){
+  .nativeCfg .cfgExplorer{
+    flex-basis:100%;display:grid;grid-template-columns:minmax(135px,auto) minmax(0,1fr);
+    height:auto;min-height:0;border:0
+  }
+  .nativeCfg .cfgExplorer>input{margin:.28em .6em}
+  .nativeCfg .cfgFiles{grid-column:1/-1;display:flex;max-height:4.5em;border-bottom:1px solid var(--editor-edge)}
+  .nativeCfg .cfgFile{flex:none;width:auto;max-width:75%;font-size:.88em}
+  .nativeCfg .cfgWork{flex-basis:100%;height:auto;min-height:235px}
+  .nativeCfg .edbar button{padding:.3em .42em}
+}
+@media (forced-colors:active){
+  .nativeCfg .edcolor{visibility:hidden}
+  .nativeCfg .edcode textarea{color:CanvasText}
+}
+.ecc-finding{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;padding:.5rem .65rem;margin:.35rem 0;border-left:2px solid var(--cyan);background:#0b1a33;border-radius:6px;overflow-wrap:anywhere}
+.ecc-finding span{flex:1 1 14rem}
+.ecc-finding small{flex-basis:100%;user-select:text}
+.ecc-finding strong{color:var(--cyan)}
+.ecc-finding[data-severity="ready"] strong{color:#5ef2b5}
+.ecc-finding[data-severity="blocked"] strong{color:#ff818a}
+.ecc-finding[data-severity="optional"] strong{color:#ffda75}
+.ecc-finding[data-severity="mismatch"] strong{color:#ff9b63}
+.ecc-finding[data-severity="untested"] strong{color:#b3bed6}
+.ecc-launch-reference{max-height:14rem;overflow:auto;color:#d3e4fe;overflow-wrap:anywhere;user-select:text}
+.ecc-launch-reference summary,.ecc-launch-reference code{color:var(--cyan)}
+.ecc-launch-reference summary{cursor:pointer}
+.eccEditor .ednav button{flex-shrink:0}
+.eccEditor .cfgIdentity{display:flex;align-items:center;gap:.65em;background:linear-gradient(110deg,#153958,#191f3b 70%);padding:.6em .95em;border-bottom:1px solid #35486b;color:#edf8ff}
+.eccEditor .cfgIdentity :is(svg,img){width:2em;height:2em;flex:none}
+.eccEditor .cfgIdentity strong{font-size:1.1em;white-space:nowrap}
+.eccEditor .cfgIdentity span{margin-left:auto;min-width:0;color:#bfd6ea;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.eccEditor .edfind.cfgSearch{flex-wrap:wrap;padding:.55em .85em;background:#101b30;gap:.5em}
+.eccEditor .cfgSearch select{width:auto;max-width:36%;padding:.36em .5em}
+.eccEditor .cfgSearch input[type=search]{flex:1 1 9em}
+.eccEditor .edgrid.cfgSettings{display:block;flex:1;min-height:0;container-type:inline-size;background:#0b1222;padding:0 .95em 1.25em;scrollbar-gutter:stable}
+.eccEditor .cfgSettings h3{font-size:.85em;color:#78e0f0;letter-spacing:.11em;text-transform:uppercase;margin:1.35em 0 .6em;overflow-wrap:anywhere}
+.eccEditor .cfgSettings label{display:grid;grid-template-columns:minmax(0,1fr) minmax(8em,38%);align-items:center;gap:1em;background:#131f35;padding:.78em 1em;margin:.28em 0;border-radius:.55em;border:1px solid #243553;content-visibility:visible}
+.eccEditor .cfgSettings label:hover{background:#192a45}
+.eccEditor .cfgSettings label:focus-within{border-color:#68ccd9}
+.eccEditor .cfgSettings strong{color:#eef6ff;font-weight:600}
+.eccEditor .cfgSettings :is(code,small){display:block;color:#aac2dc;font-size:.88em;line-height:1.4;margin-top:.18em}
+.eccEditor .cfgSettings code{color:#81a2c4;font: .85em Consolas,monospace}
+.eccEditor .cfgSettings input{box-sizing:border-box;border:1px solid #375174;border-radius:.45em;padding:.54em .65em}
+.eccEditor .cfgSettings input[aria-invalid]{border-color:#ff8080}
+.eccEditor .cfgSettings input[role=switch]{appearance:none;justify-self:end;cursor:pointer;width:3em;height:1.65em;background:#3d516e;padding:.18em;border:0;border-radius:1em}
+.eccEditor .cfgSettings input[role=switch]::before{display:block;content:"";background:white;width:1.29em;height:1.29em;border-radius:50%}
+.eccEditor .cfgSettings input[role=switch]:checked{background:#11817b}
+.eccEditor .cfgSettings input[role=switch]:checked::before{transform:translateX(1.35em)}
+@container (max-width:390px){
+  .eccEditor .cfgSettings label:not(:has(input[role=switch])){grid-template-columns:1fr;gap:.45em}
+  .eccEditor .cfgSettings label:has(input[role=switch]){grid-template-columns:1fr auto}
+}
+@media (forced-colors:active){
+  .eccEditor .cfgSettings input[role=switch]{appearance:auto}
+  .eccEditor .cfgSettings input[role=switch]::before{display:none}
+}

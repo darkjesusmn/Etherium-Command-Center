@@ -1,0 +1,1160 @@
+﻿[CmdletBinding()]
+param([Parameter(Mandatory)][string]$Root)
+# One process per native desktop session. Keep stdin handles, job objects and
+# process identity in this runspace, never accept executable paths from the UI.
+$ErrorActionPreference='Stop'
+. "$PSScriptRoot\WorkerTiming.ps1"
+$WarningPreference='SilentlyContinue'
+$InformationPreference='SilentlyContinue'
+$utf8=[Text.UTF8Encoding]::new($false)
+[Console]::InputEncoding=$utf8
+[Console]::OutputEncoding=$utf8
+$replyPrefix='ECC:'
+if($env:ECC_SERVER_NONCE){$replyPrefix+=$env:ECC_SERVER_NONCE+':';$env:ECC_SERVER_NONCE=$null}
+# Native children may inherit stdout. Keep protocol traffic (including progress)
+# on a non-inheritable handle. Standalone bridge clients still use stdout.
+$replyPipe=$null
+$script:detachSignal=$null
+if($env:ECC_DETACH_EVENT -and $env:ECC_SERVER_PIPE){
+    $script:detachSignal=[Threading.EventWaitHandle]::OpenExisting($env:ECC_DETACH_EVENT)
+    $env:ECC_DETACH_EVENT=$null
+}
+if($env:ECC_SERVER_PIPE){
+    $replyPipe=[IO.Pipes.NamedPipeClientStream]::new('.',$env:ECC_SERVER_PIPE,[IO.Pipes.PipeDirection]::Out)
+    $env:ECC_SERVER_PIPE=$null
+    $replyPipe.Connect(10000)
+    $replyWriter=[IO.StreamWriter]::new($replyPipe,$utf8)
+    $replyWriter.AutoFlush=$true
+    [Console]::SetOut($replyWriter)
+}
+$tails=[Collections.Generic.List[object]]::new()
+. (Join-Path $PSScriptRoot LocalGuards.ps1)
+. (Join-Path $PSScriptRoot ManagedLauncher.ps1)
+function LoadProfile($key,$revision,[switch]$RevisionOnly){
+    $eccSpan=[Diagnostics.Stopwatch]::StartNew()
+    $eccFailed=$false
+    try {
+
+    $found=$null
+    $dir=LocalPath ([IO.Path]::Combine($Root,'Profiles'))
+    foreach($file in [IO.DirectoryInfo]::new($dir).EnumerateFiles('*.json')){
+        # Match ProfileBridge eligibility. Keep identity and revision failures outside this catch.
+        try{
+            if(($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.Length -gt 1MB){continue}
+            $data=[Ecc.ConfigFiles]::Read($file.FullName,$null)
+            if(!$data.Text.TrimStart().StartsWith('{')){continue}
+            $item=ConvertFrom-Json -InputObject $data.Text
+        }catch{continue}
+        if($item.Prefix -isnot [string] -or $item.Prefix -ne $key){continue}
+        if($found -or $data.Hash -cne $revision){Refuse 'Profile changed. Reload it before launching.'}
+        $found=ConvertTo-Hashtable $item
+    }
+    if(!$found){Refuse 'Saved profile not found.'}
+    if($RevisionOnly){return}
+    $found.Prefix=$key
+    $folder=LocalPath ([Environment]::ExpandEnvironmentVariables([string]$found.FolderPath))
+    if(![IO.Directory]::Exists($folder) -or $folder.Length -le 3){Refuse 'Server folder is missing.'}
+    $found.FolderPath=$folder
+    [void](Initialize-EccProfileSchema -Profile $found)
+    [void](Test-ProfileSafety -Profile $found)
+    $exe=[string]$found.Executable
+    if(($exe -in 'java','java.exe' -or $exe -match '\.jar$') -and $found.DesktopJavaPath){
+        $java=LocalPath $found.DesktopJavaPath
+        if([IO.Path]::GetFileName($java) -ine 'java.exe' -or ![IO.File]::Exists($java)){Refuse 'Check the Java path in Server Manager before starting.'}
+        $found.DesktopJavaPath=$java
+    }
+    if($exe -notin 'java','java.exe'){
+        $path=LocalPath ([IO.Path]::Combine($folder,$exe))
+        if(!$path.StartsWith($folder.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase) -or
+           $exe -notmatch '\.(exe|bat|jar|lnk)$' -or ![IO.File]::Exists($path)){Refuse 'Check the saved server executable in Server Manager.'}
+        if($exe -match '\.lnk$'){
+            $shell=New-Object -ComObject WScript.Shell
+            try{
+                $shortcut=$shell.CreateShortcut($path)
+                [void](LocalPath ([Environment]::ExpandEnvironmentVariables($shortcut.TargetPath)))
+                if($shortcut.WorkingDirectory){[void](LocalPath ([Environment]::ExpandEnvironmentVariables($shortcut.WorkingDirectory)))}
+                if($shortcut.Arguments -match '\\\\'){Refuse 'Network paths are not supported.'}
+            }finally{
+                if($shortcut){[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shortcut)}
+                [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
+            }
+        }
+    }
+    if($found.LaunchArgs -match '\\\\'){Refuse 'Network launch paths are not supported.'}
+    if($found.EccDesktop.launch -eq 'Managed copy' -and $exe -match '\.bat$'){
+        $check=Invoke-DesktopLauncher -Profile $found -Operation Inspect
+        $level=if($check.state -eq 'Ready'){'INFO'}else{'ERROR'}
+        $script:launcherChecks.Add(@{prefix=$key;level=$level;text=("Managed launcher check took {0} ms. {1}" -f $check.durationMs,$check.message)})
+        if($check.state -ne 'Ready'){Refuse $check.message}
+        $found.Executable=$check.managedFile
+    }
+    if($found.ServerLogPath -match '[*?]' -and $found.LogStrategy -eq 'NewestFile'){
+        $found.ServerLogRoot=[IO.Path]::GetDirectoryName($found.ServerLogPath)
+        $found.ServerLogFile=[IO.Path]::GetFileName($found.ServerLogPath)
+        $found.ServerLogPath=''
+    }
+    # Match ServerManager's NewestFile fallback. An explicit root already includes the subdirectory.
+    if(!$found.ServerLogRoot -and $found.LogStrategy -eq 'NewestFile'){
+        $found.ServerLogRoot=[IO.Path]::Combine($folder,[string]$found.ServerLogSubDir)
+    }
+    if($found.LogStrategy -eq 'ValheimUserFolder' -and !$found.ServerLogPath){
+        if(!$found.ServerLogRoot){
+            $low=& (Get-Module ProfileManager) { _GetWindowsLocalLowPath }
+            if(!$low){Refuse 'Select the Valheim log folder in Server Manager.'}
+            $found.ServerLogRoot=[IO.Path]::Combine($low,'IronGate','Valheim')
+        }
+        $found.ServerLogPath=[IO.Path]::Combine($found.ServerLogRoot,'valheim_server.log')
+    }
+    foreach($setting in 'WorkingDirectory','ServerLogPath','ServerLogRoot'){
+        if($found[$setting]){
+            $found[$setting]=LocalPath ([IO.Path]::Combine($folder,[Environment]::ExpandEnvironmentVariables([string]$found[$setting])))
+        }
+    }
+    if($found.StopMethod -notin '','stdin','processKill','processName','SatisfactoryApi' -or
+       $found.SaveMethod -notin '','none','stdin','rest','SatisfactoryApi'){
+        Refuse 'This profile uses a shutdown transport not supported by local Server Control.'
+    }
+    foreach($setting in 'SatisfactoryApiHost','TelnetHost','RestHost','RconHost'){
+        if($found[$setting] -and $found[$setting] -notin 'localhost','127.0.0.1','::1'){Refuse 'Use a loopback command address for local Server Control.'}
+    }
+    # Job tracking is independent of an explicit priority override.
+    if(!$found.ProcessPriority){$found.ProcessPriority='Default'}
+    if($found.ProcessPriority -notin 'Default','Idle','BelowNormal','Normal','AboveNormal','High','RealTime'){Refuse 'Invalid process priority.'}
+    # Never redirect a console onto the game's own log. Only supply a local
+    # capture when no file strategy is available. This copy is never persisted.
+    if($found.LogStrategy -eq 'ValheimUserFolder' -and !$found.DisableFileTail){
+        # Valheim owns this log. Redirecting stdout onto it risks truncation.
+        $found.CaptureOutput=$false
+    }
+    if($found.Executable -notmatch '\.lnk$' -and ($found.DisableFileTail -or
+        (!$found.ServerLogPath -and $found.LogStrategy -notin 'NewestFile','PZSessionFolder','SPTSessionFolder'))){
+        $found.ServerLogPath=LocalPath ([IO.Path]::Combine($Root,'Logs','ServerControl',($key+'-'+[guid]::NewGuid().ToString('N')+'.log')))
+        $found.CaptureOutput=$true
+        $found.CaptureOutputMode='Native'
+    }
+    return $found
+
+    }catch{$eccFailed=$true;throw}
+    finally{
+        if($script:eccWork){Complete-EccSpan 'LoadProfile' $eccSpan $eccFailed}
+    }
+}
+function Protect-DesktopLine([string]$text,$profile){
+    $text=$text -replace '\x1b\[[0-9;]*m',''
+    if($text -match '\[HytaleServer\]\s+No server tokens configured\.'){return '[Hytale] Server login required before players can join.'}
+    if($text -match '\[AbstractCommand\]\s+DEVICE AUTHORIZATION'){return '[Hytale] Open Server Login for the private approval link and code.'}
+    if($text -match '\[AbstractCommand\]\s+Waiting for authorization'){return '[Hytale] Waiting for browser approval.'}
+    if($text -match 'user_code\s*=|Enter\s+code\s*:|\[AbstractCommand\]\s+(?:Or )?Visit:'){return ''}
+    foreach($field in $profile.Keys){
+        if($field -match 'password|secret|token|apikey' -and $profile[$field] -is [string] -and $profile[$field]){
+            $text=$text.Replace([string]$profile[$field],'[redacted]')
+        }
+    }
+    if($text -match '(?i)(password|passwd|secret|token|api[-_]?key|authorization)\W{1,6}\S'){return '[Sensitive log line omitted]'}
+    return ($text -replace '[\x00-\x08\x0b-\x1f]',' ')
+}
+function Resolve-DesktopLogs($tail){
+    $p=$tail.Profile
+    if($tail.Runtime -and $tail.Runtime -notmatch '[*?]|\$LOGFILE'){return $tail.Runtime}
+    if(!$p.ServerLogRoot){return}
+    $rootDir=LocalPath $p.ServerLogRoot
+    if(![IO.Directory]::Exists($rootDir)){return}
+    $searchDirs=@($rootDir)
+    $session=$p.LogStrategy -in 'PZSessionFolder','SPTSessionFolder'
+    if($session){
+        $latest=[IO.DirectoryInfo]::new($rootDir).EnumerateDirectories() |
+            Where-Object {!($_.Attributes -band [IO.FileAttributes]::ReparsePoint)} |
+            Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+        if($latest){$searchDirs+=LocalPath $latest.FullName}
+    }
+    $patterns=if($p.LogStrategy -eq 'PZSessionFolder'){
+        @($p.ServerLogFileDebug,$p.ServerLogFileUser,$p.ServerLogFileChat,'DebugLog-server.txt','*_DebugLog-server.txt','*_user.txt','*_chat.txt') |
+            Where-Object {$_} | Select-Object -Unique
+    }
+        elseif($p.ServerLogFile -and $p.ServerLogFile -ne '$LOGFILE'){$p.ServerLogFile}
+        else{'*.log'}
+    foreach($pattern in $patterns){
+        if($pattern -match '[/\\:]' -or $pattern -notmatch '\.(log|txt)$'){continue}
+        $file=$null
+        foreach($folder in $searchDirs){
+            foreach($entry in [IO.DirectoryInfo]::new($folder).EnumerateFiles($pattern)){
+                if($entry.Attributes -band [IO.FileAttributes]::ReparsePoint){continue}
+                if(!$file -or $entry.LastWriteTimeUtc -gt $file.LastWriteTimeUtc){$file=$entry}
+            }
+        }
+        if($file){$file.FullName}
+    }
+}
+function Invoke-DesktopLogBatch($key,$secrets,$history,$lines){
+    $ErrorActionPreference='Stop'
+    if($history){
+        $file=[IO.File]::Open($history.Path,'Open','Read','ReadWrite, Delete')
+        try{
+            $probe=[IO.StreamReader]::new($file,[Text.Encoding]::UTF8,$true,1024,$true)
+            try{[void]$probe.Peek();$encoding=$probe.CurrentEncoding}finally{$probe.Dispose()}
+            $start=[math]::Max([long]0,([long]$history.End-32768))
+            $start-=$start%4
+            $file.Position=$start
+            $bytes=[byte[]]::new($history.End-$start)
+            for($n=0;$n -lt $bytes.Length;$n+=$read){
+                $read=$file.Read($bytes,$n,$bytes.Length-$n)
+                if(!$read){throw 'History truncated.'}
+            }
+        }finally{$file.Dispose()}
+        $lines=$encoding.GetString($bytes).TrimStart([char]0xfeff) -split '\r\n|\r|\n'
+        $skip=[math]::Max([int]($start -gt 0),($lines.Length-41))
+        $lines=@($lines | Select-Object -Skip $skip)
+    }
+    foreach($raw in $lines){
+        $text=Protect-DesktopLine $raw $secrets
+        if(!$text){continue}
+        $level=if($text -match '\b(ERROR|FATAL|EXCEPTION)\b'){'ERROR'}elseif($text -match '\bWARN(ING)?\b'){'WARN'}else{'INFO'}
+        if($history){$text='[History] '+$text}
+        @{prefix=$key;level=$level;text=$text}
+    }
+}
+function Stop-DesktopLogBatch($source){
+    if($source.Work){$source.Work.Stop();$source.Work.Dispose();$source.Work=$null}
+    $source.History=$null
+    $source.Ready.Clear()
+}
+function Start-DesktopLogBatch($source,$tail,$lines){
+    if(!$script:logPool){
+        $script:logPool=[RunspaceFactory]::CreateRunspacePool(1,2)
+        $script:logPool.Open()
+        $script:logCode='param($key,$secrets,$history,$lines) function Protect-DesktopLine {'+${function:Protect-DesktopLine}+'} & {'+${function:Invoke-DesktopLogBatch}+'} $key $secrets $history $lines'
+    }
+    $ps=[PowerShell]::Create()
+    try{
+        $ps.RunspacePool=$script:logPool
+        $null=$ps.AddScript($script:logCode).AddArgument($tail.Key).AddArgument($tail.Secrets).AddArgument($source.History).AddArgument($lines)
+        $source.Pending=$ps.BeginInvoke()
+        $source.Work=$ps
+    }catch{$ps.Dispose();throw}
+}
+function Update-DesktopReaders($tail,[switch]$BeforeLaunch){
+    $now=[datetime]::UtcNow
+    if(!$BeforeLaunch -and $tail.Rescan -gt $now){return}
+    $tail.Rescan=$now.AddSeconds(3)
+    $next=@{}
+    foreach($path in (Resolve-DesktopLogs $tail)){
+        $path=LocalPath $path
+        if($tail.Readers[$path]){$next[$path]=$tail.Readers[$path];continue}
+        $anchor=$BeforeLaunch -and [IO.File]::Exists($path)
+        $reader=[Ecc.BoundedLogReader]::new($path,$anchor,32768)
+        $source=@{Reader=$reader;Ready=[Collections.Generic.Queue[object]]::new()}
+        # A newly discovered file may predate the launch. Only pre-anchored
+        # readers and fresh files can supply startup evidence. Exclude player chat.
+        $source.ReadyEligible=[IO.Path]::GetFileName($path) -notmatch '(?:chat|_user)\.' -and
+            ($BeforeLaunch -or [IO.File]::GetCreationTimeUtc($path) -ge $tail.ReadySince)
+        if($anchor){
+            [void]$reader.Read(1,1)
+            if($reader.Position){$source.History=@{Path=$path;End=$reader.Position}}
+        }
+        $next[$path]=$source
+    }
+    foreach($old in $tail.Readers.Keys){
+        if(!$next[$old]){Stop-DesktopLogBatch $tail.Readers[$old];$tail.Cancelled=$true}
+    }
+    $tail.Readers=$next
+    if($tail.Session){
+        $source=@($next.Keys | Select-Object -First 1)
+        $state.GameLogSources[$tail.Key]=@{Identity=[string]$source[0]}
+    }
+}
+function Read-DesktopLogs {
+    $eccSpan=[Diagnostics.Stopwatch]::StartNew()
+    $eccFailed=$false
+    try {
+
+    $rows=[Collections.Generic.List[object]]::new()
+    if($reply.trailing){$rows.AddRange([object[]]$reply.trailing);[void]$reply.Remove('trailing')}
+    # Forward lifecycle notices, never command payloads, arguments or debug traces.
+    $notice=$null
+    while($state.LogQueue.TryDequeue([ref]$notice)){
+        if($rows.Count -ge 16 -or $notice -notmatch '^\[[^]]+\]\[(INFO|WARN|ERROR)\]\[ServerManager\] (.+)$'){continue}
+        $level=$Matches[1];$text=$Matches[2]
+        if($text -notmatch '^\[[^\]]+\] (Started \(PID|Shutdown complete|Graceful shutdown|Safe shutdown|Attempting save command|Save command (sent|failed)|No save method|Restart (initiated|launched))'){continue}
+        $rows.Add(@{prefix='';level=$level;text=$text})
+    }
+    $limit=200
+    $readers=0
+    foreach($tail in $tails){$readers+=[math]::Max(1,$tail.Readers.Count)}
+    $perReader=[math]::Max(1,[math]::Floor(($limit-$rows.Count)/[math]::Max(1,$readers)))
+    # Rotate priority so a backlog or newly discovered multi-file stream cannot
+    # starve later profiles when a poll reaches its global line budget.
+    if($tails.Count -gt 1){$first=$tails[0];$tails.RemoveAt(0);$tails.Add($first)}
+    foreach($tail in $tails.ToArray()){
+        if($rows.Count -ge $limit){break}
+        $pending=$false
+        try{
+            if(!$tail.Closed){Update-DesktopReaders $tail}
+            if($tail.Cancelled){$rows.Add(@{prefix=$tail.Key;level='INFO';text='Log read cancelled after source change.'});$tail.Cancelled=$false}
+            $available=$false
+            foreach($path in $tail.Readers.Keys){
+                if($rows.Count -ge $limit){$pending=$true;break}
+                $source=$tail.Readers[$path]
+                $reader=$source.Reader
+                if(![IO.File]::Exists((LocalPath $path))){Stop-DesktopLogBatch $source;continue}
+                $available=$true
+                if($tail.Closed -and $source.History){
+                    Stop-DesktopLogBatch $source
+                    $rows.Add(@{prefix=$tail.Key;level='INFO';text='History cancelled on stop.'})
+                    continue
+                }
+                if($source.Work){
+                    if(!$source.Pending.IsCompleted){$pending=$true;continue}
+                    try{
+                        foreach($row in $source.Work.EndInvoke($source.Pending)){$source.Ready.Enqueue($row)}
+                        if($source.History){$source.Ready.Enqueue(@{prefix=$tail.Key;level='INFO';logEvent='resumed';text='History loaded. Live capture resumed.'})}
+                    }catch{$source.Ready.Enqueue(@{prefix=$tail.Key;level='ERROR';logEvent='failed';text='Log parsing failed. Resuming capture.'})}
+                    finally{$source.Work.Dispose();$source.Work=$null;$source.History=$null}
+                }
+                if($source.History){
+                    Start-DesktopLogBatch $source $tail @()
+                    $rows.Add(@{prefix=$tail.Key;level='INFO';logEvent='loading';text='Loading recent log history.'})
+                    $pending=$true
+                    continue
+                }
+                $max=[math]::Min([int]$perReader,$limit-$rows.Count)
+                # Validate identity before publishing results. While output is
+                # backed up, advance by at most the available queue capacity.
+                $budget=$max
+                $max=[math]::Min($max,[math]::Max(1,200-$source.Ready.Count))
+                $lines=$reader.Read(32768,$max)
+                if($reader.ResetReason -in 'Replaced','Truncated'){
+                    if($tail.Launch -and $tail.Profile.KnownGame -eq 'Valheim'){
+                        $tail.Launch.ValheimNames=@{}
+                        $tail.Launch.ValheimSample=$null
+                    }
+                    Stop-DesktopLogBatch $source
+                    $source.Ready.Enqueue(@{prefix=$tail.Key;level='WARN';logEvent='reset';text='Previous log read cancelled. Source changed.'})
+                }
+                while($source.Ready.Count -and $budget-- -gt 0){$rows.Add($source.Ready.Dequeue())}
+                if($lines.Length){Start-DesktopLogBatch $source $tail $lines;$pending=$true}
+                foreach($raw in $lines){
+                    if(!$tail.Closed){
+                        if($tail.Profile.KnownGame -ne 'Hytale' -or
+                           ($source.ReadyEligible -and [object]::ReferenceEquals($tail.Launch,$state.RunningServers[$tail.Key]))){
+                            Observe-DesktopPlayers $tail.Key $raw $source
+                        }
+                        if($source.ReadyEligible -and !$tail.ReadyEvidence -and $tail.Launch -and !$tail.Launch.DesktopReadyReported -and
+                           [object]::ReferenceEquals($tail.Launch,$state.RunningServers[$tail.Key])){
+                            if(Test-DesktopReadyLine $tail.Profile.KnownGame $raw){
+                                $tail.ReadyEvidence=$true
+                                $tail.Launch.DesktopReadyEvidence=$true
+                            }
+                        }
+                        # Match GameLogParser's SPT readiness marker only on new session output.
+                        if(!$tail.FikaChecked -and $tail.Profile.KnownGame -eq 'SPT' -and
+                           $tail.Profile.EnableFikaHeadlessManager -is [bool] -and $tail.Profile.EnableFikaHeadlessManager -and
+                           $raw -match 'Server has started, happy playing' -and $state.PriorityLaunchJobs[$tail.Key+':Server']){
+                            $tail.FikaChecked=$true
+                            if(!$state.PriorityLaunchJobs[$tail.Key+':Fika']){
+                                $watch=[Diagnostics.Stopwatch]::StartNew()
+                                try{
+                                    $null=Invoke-DesktopFika $tail.Key 'Start'
+                                    $rows.Add(@{prefix=$tail.Key;level='INFO';text="SPT reported ready. ECC started Fika in $($watch.ElapsedMilliseconds) ms."})
+                                }catch{
+                                    $rows.Add(@{prefix=$tail.Key;level='ERROR';text="Fika auto-start failed after $($watch.ElapsedMilliseconds) ms. Check the manager in Fika Headless."})
+                                }
+                            }
+                        }
+                        if($tail.Session -and $source.ReadyEligible -and $tail.Launch -and
+                           [object]::ReferenceEquals($tail.Launch,$state.RunningServers[$tail.Key])){
+                            $null=Update-EccHytaleDeviceAuth $state @{Prefix=$tail.Key;Session=$tail.Session;SourceIdentity=$path;AuthGeneration=$tail.Session;Line=$raw;IsHistory=$false;AuthLive=$true}
+                        }
+                    }
+                }
+                if($reader.BacklogBytes -or $reader.BufferedChars -or $source.Ready.Count){$pending=$true}
+            }
+            if(!$available -and !$tail.Missing -and $rows.Count -lt $limit){$rows.Add(@{prefix=$tail.Key;level='WARN';logEvent='missing';text='Log source missing. Waiting for the file.'})}
+            if($available -and ($tail.Missing -or $tail.Warned) -and $rows.Count -lt $limit){$rows.Add(@{prefix=$tail.Key;level='INFO';logEvent='resumed';text='Log reads resumed.'})}
+            $tail.Missing=!$available
+            $tail.FeedAvailable=$available
+            $tail.Warned=$false
+        }catch{
+            $tail.FeedAvailable=$false
+            if(!$tail.Warned -and $rows.Count -lt $limit){$rows.Add(@{prefix=$tail.Key;level='WARN';text='Log reader unavailable. Check the local path, file size and permissions.'})}
+            $tail.Warned=$true
+        }
+        if(!$state.PriorityLaunchJobs.ContainsKey($tail.Key+':Server')){$tail.Closed=$true}
+        if($tail.Closed -and (!$pending -or ++$tail.Drains -gt 20)){
+            foreach($source in $tail.Readers.Values){Stop-DesktopLogBatch $source}
+            [void]$tails.Remove($tail)
+        }
+    }
+    $rows.ToArray()
+
+    }catch{$eccFailed=$true;throw}
+    finally{
+        if($script:eccWork){Complete-EccSpan 'Read-DesktopLogs' $eccSpan $eccFailed}
+    }
+}
+$script:uncertain=@{}
+$script:stopRows=@{}
+function Get-DesktopOwnerPath([string]$key){
+    if($key -notmatch '^[A-Z0-9_-]{1,32}$'){Refuse 'Invalid ownership prefix.'}
+    LocalPath ([IO.Path]::Combine($Root,'Config','DesktopOwners',($key+'.json')))
+}
+function Save-DesktopOwnerReceipt([string]$key,[object[]]$members){
+    if(!$members.Count){return}
+    $path=Get-DesktopOwnerPath $key
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+    $records=@(foreach($member in $members){@{pid=[int]$member.Pid;birth=[string]$member.StartedUtc}})
+    $temp=$path+'.'+[guid]::NewGuid().ToString('N')
+    [IO.File]::WriteAllText($temp,(ConvertTo-Json -InputObject $records -Compress))
+    if([IO.File]::Exists($path)){
+        # Windows PowerShell binds a null backup path as an empty string.
+        [IO.File]::Replace($temp,$path,$temp+'.previous')
+        [IO.File]::Delete($temp+'.previous')
+    }
+    else{[IO.File]::Move($temp,$path)}
+}
+function Save-DesktopDetachedOwners {
+    $failed=@();$identities=@{}
+    foreach($binding in @($state.PriorityLaunchJobs.Keys)){
+        if($binding -notmatch '^([a-z0-9_-]+):(Server|Fika)$'){continue}
+        $key=$Matches[1]
+        try{$identities[$key]=@($state.PriorityLaunchJobs[$binding].Owner.Snapshot())+@($identities[$key] | Where-Object {$_})}
+        catch{$failed+=$key}
+    }
+    foreach($key in $identities.Keys){
+        if($key -in $failed){continue}
+        try{Save-DesktopOwnerReceipt $key $identities[$key]}
+        catch{$failed+=$key}
+    }
+    if($failed.Count){Refuse ('Could not preserve process identities for '+($failed -join ', '))}
+}
+function Assert-DesktopNoPreviousOwner([string]$key,$candidate=$null){
+    $path=Get-DesktopOwnerPath $key
+    if(![IO.File]::Exists($path)){return}
+    $records=ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path)) -ErrorAction Stop
+    if(!$records){Refuse 'Cannot verify prior ownership. Check the desktop journal.'}
+    foreach($record in $records){
+        if($record.pid -le 0 -or [long]$record.birth -le 0){Refuse 'Invalid previous ownership record.'}
+        try{$proc=[Diagnostics.Process]::GetProcessById($record.pid)}
+        catch [ArgumentException]{continue}
+        try{
+            $birth=$proc.StartTime.ToUniversalTime().Ticks
+            if(($birth-($birth%10L)) -eq [long]$record.birth){
+                Refuse "An earlier game or launcher (PID $($record.pid)) is still open. Close it before starting again."
+            }
+        }finally{$proc.Dispose()}
+    }
+}
+function Invoke-DesktopHytaleStatus($key,$entry,$prompt,$now){
+    if(!$prompt -or $entry.ShutdownIssue -or $state.AppClosing -or $state.StopMonitor -or
+       $script:stopRows[$key] -or ($entry.AuthNext -and $now -lt $entry.AuthNext)){return}
+    if(!$entry.AuthNext){$entry.AuthNext=$now.AddSeconds(5);return}
+    $entry.AuthNext=$now.AddSeconds(5)
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    $script:launcherChecks.Add(@{prefix=$key;level='DEBUG';text='Checking pending Hytale device approval for the owned process.'})
+    try{
+        $sent=& $state.DesktopAuthSend $key '/auth status'
+        if($sent.outcome -ne 'adapter_returned'){throw 'Unconfirmed'}
+        if(!$entry.AuthPolling){
+            $script:launcherChecks.Add(@{prefix=$key;level='CONTEXT';text='Hytale login is pending. Checking approval every five seconds until completion or expiry.'})
+        }
+        $entry.AuthPolling=$true
+    }catch{
+        $entry.AuthNext=$now.AddSeconds(20)
+        $script:launcherChecks.Add(@{prefix=$key;level='ERROR';text='Hytale did not accept the login status check. Check the server console. Retrying in 20 seconds.'})
+    }finally{
+        $script:launcherChecks.Add(@{prefix=$key;level='PERF';text=('Login status request took {0:N1} ms.' -f $clock.Elapsed.TotalMilliseconds)})
+    }
+}
+function Snapshot {
+    if($state.FailedPriorityLaunches.Count){Refuse 'A failed native launch still has unresolved ownership.'}
+    if($state.PriorityLaunchJobs.Count -and !$script:stopRows.Count -and [datetime]::UtcNow -ge $script:priorityPoll){
+        $script:priorityPoll=[datetime]::UtcNow.AddSeconds(2)
+        Invoke-EccPriorityDescendantCycle $state -NativeJobsOnly
+        $check=$state.PriorityDescendantStatus
+        if($check.Considered -or $check.Failure -ne $script:priorityFailure){
+            $script:priorityFailure=$check.Failure
+            $script:launcherChecks.Add(@{prefix='';level='DEBUG';text="Priority checks considered $($check.Considered) owned children and deferred $($check.Deferred)."})
+            $script:launcherChecks.Add(@{prefix='';level='CONTEXT';text="Applied saved launch priorities to $($check.Applied) new child processes."})
+            if($check.Failure){$script:launcherChecks.Add(@{prefix='';level='ERROR';text="Child priority check failed. $($check.Failure)"})}
+            $script:launcherChecks.Add(@{prefix='';level='PERF';text=('Owned child priority check took {0:N2} ms.' -f $check.ElapsedMs)})
+        }
+    }
+    foreach($binding in @($state.PriorityLaunchJobs.Keys)){
+        if($binding -match '^([a-z0-9_-]+):Fika$'){
+            $ownerKey=$Matches[1]
+            if(!$state.PriorityLaunchJobs[$ownerKey+':Server']){
+                if(!(Stop-FikaHeadlessManager -Prefix $ownerKey -SharedState $state)){Refuse 'Fika shutdown after server exit was not confirmed.'}
+            }
+            continue
+        }
+        if($binding -notmatch '^([a-z0-9_-]+):Server$'){continue}
+        $key=$Matches[1]
+        # Status polls must not dispose the job while the stop owner is using it.
+        if($script:stopRows[$key]){
+            $script:stopRows[$key]
+            continue
+        }
+        try{$status=& $manager {param($k) _GetNativeServerStatus -Prefix $k} $key}catch{
+            $status=$null
+            if(!$script:uncertain[$key]){
+                $script:launcherChecks.Add(@{prefix=$key;level='ERROR';text="Process identity check failed ($($_.Exception.GetType().Name)). ECC will recheck without issuing server commands."})
+            }
+        }
+        if($null -eq $status -or $status.RunningKnown -eq $false){
+            if(!$script:uncertain[$key]){
+                $script:launcherChecks.Add(@{prefix=$key;level='WARN';text='Server ownership uncertain. Automatic actions paused for this profile.'})
+                $script:uncertain[$key]=$true
+            }
+            @{prefix=$key;unknown=$true;online=$false;pid=0;started=0}
+            continue
+        }
+        $script:uncertain.Remove($key)
+        if(!$status.Running){Set-DesktopCrashExit $key;continue}
+        $entry=$state.RunningServers[$key]
+        if($entry.DesktopRoleView.Pending){
+            @{prefix=$key;online=$false;launcherPending=$true;pid=0;started=0
+              launcherPids=@($entry.DesktopRoleView.Launchers|ForEach-Object {$_.Pid})
+              launcherMessage='Game exited. A launcher remains open. Check its console and any backups before starting again.'}
+            continue
+        }
+        $row=@{prefix=$key;online=$true;pid=[int]$entry.Pid;started=([DateTimeOffset]$entry.StartTime).ToUnixTimeMilliseconds()}
+        $row.profileRevision=$entry.DesktopRevision
+        $row.knownGame=[string]$state.Profiles[$key].KnownGame
+        $row.autoRestart=[bool]$state.Profiles[$key].EnableAutoRestart
+        $row.joinable=[bool]$entry.DesktopReadyConfirmed
+        if($state.Profiles[$key].KnownGame -eq 'Palworld' -and !($entry.DesktopRoster -and
+           $entry.DesktopRoster.Observed -ge $entry.StartTime -and $entry.DesktopRoster.Until -gt [datetime]::UtcNow)){
+            $row.joinable=$false
+        }
+        $row.readyExpired=[bool]($entry.DesktopReadyReported -and !$entry.DesktopReadyConfirmed)
+        $row.gamePids=@($entry.DesktopRoleView.Games|ForEach-Object {$_.Pid})
+        if($entry.ShutdownIssue){$row.shutdown=$entry.ShutdownIssue}
+        if($entry.ServerLogPath -and $state.Profiles[$key].KnownGame -eq 'Minecraft'){$row.observationPath=$entry.ServerLogPath}
+        if($entry.DesktopRoster -and [datetime]::UtcNow -lt $entry.DesktopRoster.Until){
+            $row.rosterComplete=$entry.DesktopRoster.Observed -ge $entry.StartTime
+            $row.players=$entry.DesktopRoster.Count
+            $row.playersObserved=([datetimeoffset]$entry.DesktopRoster.Observed).ToUnixTimeMilliseconds()
+            $row.playersUntil=([datetimeoffset]$entry.DesktopRoster.Until).ToUnixTimeMilliseconds()
+        }
+        if($entry.ValheimSample -and $entry.ValheimSample.Until -gt [datetime]::UtcNow){
+            $row.rosterComplete=$false
+            $row.players=$entry.ValheimSample.Count
+            $row.playersObserved=([datetimeoffset]$entry.ValheimSample.Observed).ToUnixTimeMilliseconds()
+            $row.playersUntil=([datetimeoffset]$entry.ValheimSample.Until).ToUnixTimeMilliseconds()
+        }
+        Add-DesktopPlayerStatus $row $entry
+        Add-DesktopRoutineStatus $key $row
+        if($state.Profiles[$key].KnownGame -eq 'Hytale'){
+            $prompt=Get-EccHytaleDevicePrompt $state $key
+            $summary=Get-EccHytaleServerLoginSummary $state $key
+            $row.login=@{state=$summary.State;text=$summary.Text;joinable=(Test-EccHytaleJoinable $state $key)}
+            if($prompt -and $summary.State -eq 'Pending' -and !$row.login.joinable){
+                Invoke-DesktopHytaleStatus $key $entry $prompt ([datetime]::UtcNow)
+            }else{$entry.AuthNext=$null;$entry.AuthPolling=$false}
+            if($prompt){
+                $row.device=@{url=$prompt.Url;code=$prompt.Code}
+                if($prompt.ExpiresUtc){$row.device.expires=([DateTimeOffset]$prompt.ExpiresUtc).ToUnixTimeMilliseconds()}
+            }
+        }
+        $row
+    }
+}
+function AssertCommandOwner($key){
+    $profile=$state.Profiles[$key]
+    $ports=@()
+    if($profile.SaveMethod -eq 'rest'){$ports+=[int]$profile.RestPort}
+    if('SatisfactoryApi' -in @($profile.StopMethod,$profile.SaveMethod)){
+        $ports+=if($profile.SatisfactoryApiPort){[int]$profile.SatisfactoryApiPort}else{7777}
+    }
+    if($profile.KnownGame -eq '7DaysToDie' -and $profile.TelnetPort){$ports+=[int]$profile.TelnetPort}
+    if(!$ports.Count){return}
+    # A stale port number must never make a control command target another local server.
+    $listeners=Get-NetTCPConnection -State Listen -ErrorAction Stop
+    $members=@($state.PriorityLaunchJobs[$key+':Server'].Owner.Snapshot())
+    foreach($listener in $listeners){
+        if($listener.LocalPort -in $ports -and $listener.OwningProcess -notin $members.Pid){
+            Refuse 'The configured command port belongs to another process. No command was sent.'
+        }
+    }
+}
+function Invoke-DesktopFika($key,$op){
+    $profile=$state.Profiles[$key]
+    if($profile.KnownGame -ne 'SPT'){Refuse 'Fika requires an SPT profile.'}
+    $binding=$key+':Fika'
+    if($op -eq 'Start'){
+        $path=LocalPath (Join-Path $profile.FolderPath 'FikaHeadlessManager.exe')
+        if(![IO.File]::Exists($path)){Refuse 'Fika Headless Manager was not found in the SPT folder.'}
+        $manual=$profile.Clone()
+        $manual.EnableFikaHeadlessManager=$true
+        $ok=& $manager {param($k,$p,$s) Start-FikaHeadlessManager -Prefix $k -Profile $p -SharedState $s} $key $manual $state
+        if(!$ok){Refuse 'ECC could not start Fika Headless Manager.'}
+    }elseif($op -eq 'Stop'){
+        if(!$state.PriorityLaunchJobs[$binding]){Refuse 'This session does not own a Fika process.'}
+        if(!(Stop-FikaHeadlessManager -Prefix $key -SharedState $state)){Refuse 'Fika shutdown was not confirmed.'}
+    }elseif($op -ne 'Status'){Refuse 'Unknown Fika request.'}
+    $job=$state.PriorityLaunchJobs[$binding]
+    @{pids=@(if($job){foreach($member in $job.Owner.Snapshot()){$member.Pid}})}
+}
+$script:deferredRestarts=@{}
+function Execute($request){
+    $eccSpan=[Diagnostics.Stopwatch]::StartNew()
+    $eccFailed=$false
+    try {
+
+    if($request.action -eq 'Status'){return}
+    if($request.action -eq 'CancelRecovery'){
+        $key=[string]$request.prefix
+        if($key -notmatch '^[a-z0-9_-]{1,32}$' -or !$script:crashWatches[$key].Pending -or
+           $request.started -ne ([DateTimeOffset]$script:crashWatches[$key].Pending.DueAt).ToUnixTimeMilliseconds()){Refuse 'Recovery changed. Refresh status.'}
+        Suspend-DesktopCrashWatch $key
+        $script:launcherChecks.Add(@{prefix=$key;level='INFO';text='Operator cancelled the pending crash recovery.'})
+        return
+    }
+    if($request.action -notin 'Start','Stop','Restart','Send','Players','Fika','Transport','Preflight','Priority' -or $request.prefix -notmatch '^[a-z0-9_-]{1,32}$'){Refuse 'Invalid server action.'}
+    $key=$request.prefix.ToUpperInvariant()
+    if($script:deferredRestarts.ContainsKey($key)){Refuse 'A verified restart is already waiting for its launch deadline.'}
+    if($script:stopRows[$key]){Refuse 'Shutdown is in progress for this server. Follow the save and exit progress in Server Control.'}
+    $current=@(Snapshot | Where-Object prefix -eq $key)
+    if($current.Count -and $current[0].unknown){Refuse 'Server ownership could not be verified.'}
+    if($current.Count -and $current[0].launcherPending){Refuse $current[0].launcherMessage}
+    if($current.Count -and $current[0].shutdown.phase -in 'timeout','failed' -and $request.action -in 'Stop','Restart'){
+        Refuse 'Previous shutdown remains unresolved. No save or stop was repeated. Check the game console.'
+    }
+    if($request.action -in 'Start','Preflight'){
+        if($current.Count){Refuse 'This server is already running.'}
+        if($request.action -eq 'Preflight'){
+            $candidate=LoadProfile $key $request.profileRevision
+            if($request.requiredGame -and $candidate.KnownGame -cne $request.requiredGame){
+                Refuse 'The selected profile does not match the requested game.'
+            }
+            Assert-DesktopNoPreviousOwner $key $candidate
+            if($candidate.WorkingDirectory -and ![IO.Directory]::Exists($candidate.WorkingDirectory)){
+                Refuse 'Saved working directory is missing. Review the launcher settings.'
+            }
+            $reply.result=@{eligible=$true}
+            return
+        }
+        Assert-DesktopNoPreviousOwner $key
+    }else{
+        if($current.Count -ne 1 -or $current[0].pid -ne $request.pid -or $current[0].started -ne $request.started){
+            Refuse 'Server process changed. Refresh its status before trying again.'
+        }
+    }
+    if($request.action -eq 'Priority'){
+        AssertCommandOwner $key
+        $saved=LoadProfile $key $request.profileRevision
+        $priority=[string]$saved.ProcessPriority
+        if($priority -ne $request.mode){Refuse 'Saved priority changed. Review the profile before applying.'}
+        if($priority -eq 'RealTime' -and $request.op -cne 'ConfirmRealtime'){Refuse 'Confirm Realtime before applying.'}
+        # Pinned launch paths, transports and lifecycle settings must not change.
+        $state.Profiles[$key].ProcessPriority=$priority
+        $plan=New-EccPriorityApplyRequest $state $key $priority -RealTimeConfirmed:($request.op -ceq 'ConfirmRealtime')
+        $applied=Invoke-EccLiveProcessPriority $state $plan
+        if(!$applied.Success){
+            $missing=@($applied.Rows|Where-Object {$_.Failure -like 'No recorded baseline*'}).Count
+            if($missing){$applied.Message+=" $missing target(s) have no tracked baseline. Their priority was left unchanged."}
+            $script:launcherChecks.Add(@{prefix=$key;level='ERROR';text=$applied.Message})
+        }
+        $reply.result=@{success=$applied.Success;message=$applied.Message;outcome=$applied.Outcome;applied=$applied.Applied;failed=$applied.Failed}
+        return
+    }
+    if($request.action -eq 'Transport'){
+        $reply.result=Test-DesktopTransport $key $request
+        return
+    }
+    if($request.action -eq 'Players'){
+        $reply.result=Get-DesktopPlayers $key $request
+        $roster=$state.RunningServers[$key].DesktopRoster
+        if($roster -and !$reply.result.pending){$roster.Names=@($reply.result.players)}
+        return
+    }
+    if($request.action -eq 'Fika'){$reply.result=Invoke-DesktopFika $key $request.op;return}
+    if($request.action -eq 'Send'){
+        # Keep the launch transport pinned. A recently edited UI may also hold
+        # the current saved revision (e.g. after applying a priority change).
+        # Only that slower path needs disk validation on the worker.
+        if($request.profileRevision -cne $state.RunningServers[$key].DesktopRevision){
+            if(!$request.profileRevision){Refuse 'Reload the saved profile before sending.'}
+            LoadProfile $key $request.profileRevision -RevisionOnly
+        }
+        $reply.result=Send-DesktopServerMessage $key $request
+        return
+    }
+    # Stop uses the settings pinned at launch. A later profile edit cannot
+    # redirect a running server's shutdown to a different port or command.
+    if($request.action -ne 'Stop'){$profile=LoadProfile $key $request.profileRevision}
+    if($request.action -eq 'Restart'){
+        $delay=if($null -eq $profile.RestartDelaySeconds){10}else{[int]$profile.RestartDelaySeconds}
+        if($delay -lt 0 -or $delay -gt 300){Refuse 'Review the restart delay in Server Manager before restarting.'}
+    }
+    if($request.action -ne 'Start'){
+        AssertCommandOwner $key
+        if($state.PriorityLaunchJobs[$key+':Fika']){[void](Invoke-DesktopFika $key 'Stop')}
+        Suspend-DesktopCrashWatch $key
+        $ownedEntry=$state.RunningServers[$key]
+        $script:stopRows[$key]=$current[0].Clone()
+        try{
+            if($request.maintenance){$stopped=Stop-GameServer -Prefix $key -Maintenance}
+            else{$stopped=Stop-GameServer -Prefix $key}
+        }catch{
+            $last=$script:stopRows[$key].shutdown
+            $timedOut=$_.Exception.Message -like 'Shutdown still pending after *'
+            $ownedEntry.ShutdownIssue=@{
+                phase=$(if($timedOut){'timeout'}else{'failed'})
+                elapsed=[int]$last.elapsed;seconds=[int]$last.seconds
+                message=$(if($timedOut){'Exit timed out. Check the game console and any backups. ECC is monitoring for exit without repeating the stop.'}else{'Exit not confirmed. Check the game console and Desktop Journal. ECC will not repeat this stop.'})
+            }
+            throw
+        }finally{$script:stopRows.Remove($key)}
+        $remaining=@(Snapshot | Where-Object prefix -eq $key)
+        if($stopped -ne $true -or ($remaining.Count -and !$remaining[0].launcherPending)){Refuse 'Shutdown was not confirmed.'}
+        foreach($tail in $tails){if($tail.Key -eq $key){$tail.Closed=$true}}
+        if($request.action -eq 'Stop'){return}
+        if($remaining.Count){Refuse 'Game exited. Restart blocked while the launcher remains open.'}
+        if($delay -gt 0){
+            # Release the process gate and game-file lease. Only the host holds
+            # this one-use continuation. Revalidate the revision on resume.
+            $reply.deferred=@{prefix=$key;token=[guid]::NewGuid().ToString('N');due=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()+1000L*$delay;delay=$delay}
+            $script:deferredRestarts[$key]=@{Ticket=$reply.deferred;Ready=[Diagnostics.Stopwatch]::GetTimestamp()+[Diagnostics.Stopwatch]::Frequency*$delay;Revision=$request.profileRevision;Discord=$discordAction}
+            return
+        }
+        $profile=LoadProfile $key $request.profileRevision
+    }
+    # Drain an old stream before reuse so it cannot read the next launch twice.
+    if($tails.Where({$_.Key -eq $key}).Count){
+        $reply.trailing=@(Read-DesktopLogs)
+        foreach($previous in $tails.ToArray()){if($previous.Key -eq $key){
+            foreach($source in $previous.Readers.Values){Stop-DesktopLogBatch $source}
+            [void]$tails.Remove($previous)
+        }}
+    }
+    $state.Profiles[$key]=$profile
+    $secrets=@{}
+    foreach($field in $profile.Keys){if($field -match 'password|secret|token|apikey'){$secrets[$field]=$profile[$field]}}
+    $tail=@{Profile=$profile;Key=$key;Runtime=$profile.ServerLogPath;Readers=@{};Drains=0;Secrets=$secrets}
+    $tail.ReadySince=[datetime]::UtcNow
+    try{Update-DesktopReaders $tail -BeforeLaunch}catch{}
+    $started=Start-GameServer -Prefix $key -FromEccButton
+    if($started -is [string] -and $started -eq 'already_running'){Refuse 'A matching process already exists outside this session. ECC did not take ownership.'}
+    if($started -ne $true){Refuse 'Server launch failed. Check the profile, memory limits and launcher.'}
+    $tail.Runtime=$state.RunningServers[$key].ServerLogPath
+    $state.RunningServers[$key].DesktopRevision=$request.profileRevision
+    $tail.Launch=$state.RunningServers[$key]
+    $tail.Launch.DesktopReadyDeadline=([datetime]$tail.Launch.StartTime).ToUniversalTime().AddSeconds((& $manager {param($p) _GetProfileStartupTimeoutSeconds $p} $profile))
+    if($tail.Profile.KnownGame -eq 'Hytale'){
+        $tail.Session=Get-EccHytaleDeviceSession $state $key
+        $state.HytaleAuthGenerations[$key]=$tail.Session
+    }
+    $tail.Rescan=[datetime]::MinValue
+    $tails.Add($tail)
+    if(!@(Snapshot | Where-Object {$_.prefix -eq $key -and $_.online}).Count){Refuse 'The launched process exited or could not be verified.'}
+    Register-DesktopCrashWatch $key $request.profileRevision
+
+    }catch{$eccFailed=$true;throw}
+    finally{
+        if($script:eccWork){Complete-EccSpan 'Execute' $eccSpan $eccFailed}
+    }
+}
+$Root=LocalPath $Root
+$modules=Join-Path (Split-Path $PSScriptRoot) 'Modules'
+$compiled=Join-Path $PSScriptRoot 'Host\bin\Portable\Ecc.ProfileTypes.dll'
+[void][Reflection.Assembly]::Load([IO.File]::ReadAllBytes($compiled))
+if(!('Ecc.BoundedLogReader' -as [type])){Add-Type -LiteralPath (Join-Path $modules BoundedLogReader.cs)}
+Import-Module (Join-Path $modules ProfileManager.psm1) -DisableNameChecking
+$manager=Import-Module (Join-Path $modules ServerManager.psm1) -DisableNameChecking -PassThru
+Import-Module (Join-Path $modules ProcessPriority.psm1) -DisableNameChecking
+Import-Module (Join-Path $modules PriorityDescendants.psm1) -DisableNameChecking
+$script:priorityPoll=[datetime]::MinValue
+$script:priorityFailure=''
+$state=[hashtable]::Synchronized(@{Root=$Root;Profiles=@{};Settings=@{};LogQueue=[Collections.Concurrent.ConcurrentQueue[string]]::new()})
+$state.DesktopTrackLaunch=$true
+$state.DesktopLauncherNotice={
+    param($key,$level,$message)
+    $script:launcherChecks.Add(@{prefix=$key;level=$level;text=$message})
+}
+$state.DesktopRoleNotice={
+    param($key,$view,$ms)
+    $script:launcherChecks.Add(@{prefix=$key;level='DEBUG';text=('Owned process check: '+$view.Details)})
+    $script:launcherChecks.Add(@{prefix=$key;level='CONTEXT';text=$view.Reason})
+    try{Save-DesktopOwnerReceipt $key $view.Members}
+    catch{$script:launcherChecks.Add(@{prefix=$key;level='ERROR';text='Could not save owned process identities. Verify the game and launcher before reopening ECC.'})}
+    $script:launcherChecks.Add(@{prefix=$key;level='PERF';text=('Owned process check took {0:N2} ms.' -f $ms)})
+}
+Initialize-ServerManager $state
+Import-Module (Join-Path $modules HytaleDeviceAuth.psm1) -DisableNameChecking
+Initialize-EccHytaleDeviceAuth $state
+if(!$state.GameLogSources){$state.GameLogSources=@{}}
+. (Join-Path $PSScriptRoot ServerMessages.ps1)
+$state.DesktopAuthSend={
+    param($prefix,$command)
+    if(!(Get-ServerStatus -Prefix $prefix).Running){throw 'Hytale stopped.'}
+    Send-DesktopServerMessage $prefix @{mode='command';text=$command}
+}
+. (Join-Path $PSScriptRoot CommandBridge.ps1)
+. (Join-Path $PSScriptRoot ScheduleStore.ps1)
+. (Join-Path $PSScriptRoot DiscordTemplates.ps1)
+. (Join-Path $PSScriptRoot Automation.ps1)
+function Write-DesktopScheduleProgress($item){
+    $event=@{id=$item.id;prefix=$item.prefix;kind=$item.kind}
+    [Console]::WriteLine('PROGRESS-'+$replyPrefix+(ConvertTo-Json -InputObject $event -Compress))
+}
+function Get-MaintenanceBackupFolder($profile){
+    if($profile.KnownGame -ne 'Hytale' -or [string]::IsNullOrWhiteSpace($profile.BackupDir) -or
+       $profile.BackupDir -match '(^|[\\/])\.\.([\\/]|$)'){Refuse 'Backup checks require a configured local Hytale backup directory.'}
+    $path=LocalPath ([IO.Path]::Combine($profile.FolderPath,$profile.BackupDir))
+    if(![IO.Directory]::Exists($path)){Refuse 'The configured backup folder is missing.'}
+    return $path
+}
+function Confirm-MaintenanceBackup($profile,[datetime]$since,[datetime]$until=[datetime]::UtcNow){
+    $folder=Get-MaintenanceBackupFolder $profile
+    $latest=$null
+    $count=0
+    foreach($file in [IO.DirectoryInfo]::new($folder).EnumerateFiles('*.zip')){
+        if(++$count -gt 4096){Refuse 'Too many backup archives to check safely.'}
+        if($file.Attributes -band [IO.FileAttributes]::ReparsePoint){continue}
+        if($file.LastWriteTimeUtc -lt $since -or $file.LastWriteTimeUtc -gt $until){continue}
+        if(!$latest -or $latest.LastWriteTimeUtc -lt $file.LastWriteTimeUtc){$latest=$file}
+    }
+    if(!$latest){Refuse 'No new game backup ZIP was found since shutdown began.'}
+    # Keep expensive decompression off the server pipe. Only the desktop host sees this identity.
+    return @{path=(LocalPath $latest.FullName);size=$latest.Length;written=$latest.LastWriteTimeUtc.ToFileTimeUtc()}
+}
+$script:maintenanceStops=@{}
+function Assert-MaintenanceTransport($key,$profile){
+    $owner=$state.PriorityLaunchJobs[$key+':Server'].Owner
+    if(!$owner){Refuse 'The maintenance target has no native owner.'}
+    if($profile.KnownGame -eq 'Palworld'){
+        # Maintenance uses graceful shutdown via the same REST adapter as Server Control.
+        # Never route Palworld through legacy console-window selection or forced termination.
+        if($profile.EccDesktop.protocol -ne 'REST' -or $profile.SaveMethod -ne 'rest'){
+            Refuse 'Palworld requires REST for a confirmed restart. Check the saved connection before maintenance.'
+        }
+        Assert-DesktopListener $owner $profile Rest 8212
+        return
+    }
+    if($profile.StopMethod -eq 'SatisfactoryApi' -and $profile.KnownGame -eq 'Satisfactory' -and
+       $profile.SaveMethod -in 'SatisfactoryApi','none',''){
+        Assert-DesktopListener $owner $profile SatisfactoryApi 7777
+        return
+    }
+    if($profile.StopMethod -ne 'stdin' -or [string]::IsNullOrWhiteSpace($profile.StdinStopCommand) -or
+       $profile.SaveMethod -notin 'stdin','none','' -or ($profile.SaveMethod -eq 'stdin' -and
+       [string]::IsNullOrWhiteSpace($profile.StdinSaveCommand) -and [string]::IsNullOrWhiteSpace($profile.StdinSave))){
+        Refuse 'Maintenance requires a configured graceful stop. Process termination is unsupported.'
+    }
+    if($profile.StdinPreferWindow -or !$owner.StandardInput -or
+       ![object]::ReferenceEquals($owner.StandardInput,$state.StdinHandles[$key])){
+        Refuse 'Maintenance requires the original owned console input stream.'
+    }
+}
+$state.DesktopMaintenanceCheck={param($key,$profile) Assert-MaintenanceTransport $key $profile}
+function Update-MaintenanceReadiness($request){
+    # During maintenance the normal idle/restart monitor is suspended. The
+    # Palworld ready signal still needs a fresh read-only roster from this launch.
+    $key=$request.prefix
+    $entry=$state.RunningServers[$key]
+    if(!$entry -or $state.Profiles[$key].KnownGame -ne 'Palworld' -or
+       $entry.Pid -ne $request.pid -or ([datetimeoffset]$entry.StartTime).ToUnixTimeMilliseconds() -ne $request.started -or
+       $entry.DesktopRevision -cne $request.profileRevision){return}
+    $now=[datetime]::UtcNow
+    if($entry.MaintenanceRosterDue -gt $now -or
+       (!$entry.DesktopReadyConfirmed -and ($entry.DesktopReadyReported -or $entry.DesktopReadyDeadline -le $now)) -or
+       ($entry.DesktopRoster -and $entry.DesktopRoster.Observed -ge $entry.StartTime -and $entry.DesktopRoster.Until -gt $now)){return}
+    $entry.MaintenanceRosterDue=$now.AddSeconds(10)
+    try{
+        AssertCommandOwner $key
+        $null=Get-DesktopPlayers $key $request
+    }catch{
+        if(!$entry.MaintenanceRosterWarned){
+            $entry.MaintenanceRosterWarned=$true
+            $script:launcherChecks.Add(@{prefix=$key;level='WARN';text='Waiting for the Palworld REST roster after maintenance. Check server startup and REST credentials.'})
+        }
+    }
+}
+function Assert-MaintenanceStep($request){
+    $key=$request.prefix
+    if($key -cnotmatch '\A[A-Z0-9_-]{1,32}\z'){Refuse 'Invalid maintenance target.'}
+    $profile=LoadProfile $key $request.profileRevision
+    if($request.kind -eq 'Backup'){
+        $stop=$script:maintenanceStops[$key]
+        if(!$stop -or $stop.revision -cne $request.profileRevision -or $stop.pid -ne $request.pid -or
+           $stop.started -ne $request.started -or $state.RunningServers[$key]){Refuse 'A verified maintenance stop is required.'}
+        $reply.maintenanceBackup=Confirm-MaintenanceBackup $profile $stop.since $stop.until
+        return
+    }
+    $target=@(Snapshot | Where-Object prefix -eq $key)
+    if($target.Count -ne 1 -or !$target[0].online -or $target[0].shutdown -or
+       $target[0].pid -ne $request.pid -or $target[0].started -ne $request.started -or
+       $target[0].profileRevision -cne $request.profileRevision){Refuse 'The maintenance process or profile changed. Check ownership before rescheduling.'}
+    # A launcher alone can be online while ECC is still looking for the actual game.
+    if(!$target[0].gamePids.Count){Refuse 'Game process not verified. Check the launcher before sending another command.'}
+    Assert-MaintenanceTransport $key $profile
+    if($profile.KnownGame -notin 'Hytale','Minecraft','ProjectZomboid','Valheim','SPT','7DaysToDie','Satisfactory','Palworld'){
+        Refuse 'No supported startup readiness check for this game.'
+    }
+    if($request.update -and $profile.KnownGame -ne 'Hytale'){Refuse 'Automatic game updates are only supported for Hytale.'}
+    if($request.players -and ($profile.EccDesktop.protocol -eq 'Disabled' -or
+       ($profile.KnownGame -notin 'Minecraft','Hytale','ProjectZomboid','7DaysToDie','Palworld' -and
+        $profile.ChatCommand -notmatch '^[/.a-z0-9_-]+ +"\{message\}"$|^[/.a-z0-9_-]+ +\{message\}$'))){
+        Refuse 'Enable a supported player notice command or turn off player notices before scheduling.'
+    }
+    if($request.backup){[void](Get-MaintenanceBackupFolder $profile)}
+    AssertCommandOwner $key
+}
+function Invoke-ScheduledServerAction($item){
+    $key=[string]$item.prefix
+    if($key -notmatch '^[A-Z0-9_-]{1,32}$' -or $item.kind -notin 'Start','Stop','Restart'){Refuse 'Invalid scheduled operation.'}
+    $target=@(Snapshot | Where-Object prefix -eq $key)
+    $command=@{action=$item.kind;prefix=$key;profileRevision=$item.profileRevision}
+    if($item.kind -ne 'Start'){
+        if($target.Count -ne 1){Refuse 'No running server owned by this desktop session.'}
+        if($item.enqueued -and $target[0].started -ge $item.enqueued){Refuse 'A newer process replaced the scheduled operation target.'}
+        if($state.RunningServers[$key].DesktopRevision -cne $item.profileRevision){Refuse 'The running process uses a different profile revision.'}
+        $command.pid=$target[0].pid
+        $command.started=$target[0].started
+    }
+    Invoke-GuardedServerAction $command
+}
+function Invoke-GuardedServerAction($request){
+    $guard=$null
+    $lifecycle=$request.action -cin 'Start','Stop','Restart'
+    if($lifecycle){
+        $discordAction.kind=$request.action
+        $discordAction.prefix=([string]$request.prefix).ToUpperInvariant()
+        $discordAction.revision=$request.profileRevision
+        if($request.action -eq 'Stop' -and $state.RunningServers[$discordAction.prefix]){
+            $discordAction.revision=$state.RunningServers[$discordAction.prefix].DesktopRevision
+        }
+        $discordAction.reviewed=$true
+    }
+    try{
+        if($request.action -in 'Start','Restart' -and $request.prefix -match '^[a-z0-9_-]{1,32}$'){
+            $lock=LocalPath ([IO.Path]::Combine($Root,'Profiles',('.ecc-game-tool-'+$request.prefix.ToUpperInvariant()+'.lock')))
+            try{$guard=[IO.File]::Open($lock,'OpenOrCreate','ReadWrite','None')}catch{Refuse 'Game files are busy or not writable. Wait for updates before starting.'}
+        }
+        Execute $request | Out-Null
+        if($lifecycle -and !$reply.deferred){$discordAction.confirmed=$true}
+    }finally{if($guard){$guard.Dispose()}}
+}
+. (Join-Path $PSScriptRoot PerformanceBridge.ps1)
+# Only the native host negotiates cooperative waits on the private pipe.
+# Keep one runspace and one owner for each native handle. Never replay a stop.
+if($replyPipe -and $env:ECC_SHUTDOWN_PUMP -eq '1'){
+    $env:ECC_SHUTDOWN_PUMP=$null
+    $script:stopTickets=@{}
+    $state.DesktopShutdownPump={
+        param($target,$phase,$seconds,$elapsed,$wrapper)
+        if($script:detachSignal -and $script:detachSignal.WaitOne(0)){throw 'Operator exited without stopping servers.'}
+        $row=$script:stopRows[$target]
+        if(!$row){throw 'Missing shutdown owner.'}
+        $message=if($phase -eq 'saving'){'Waiting before sending the stop command.'}
+            elseif($wrapper -eq 'launcher'){'Minecraft exited. Checking the waiting launcher.'}
+            elseif($wrapper -eq 'refused'){'Launcher identity or final save unconfirmed. Waiting for natural exit.'}
+            else{'Stop sent. Waiting for the game, backups and launcher to exit.'}
+        $row.shutdown=@{phase=$phase;seconds=[int]$seconds;elapsed=[int][Math]::Floor($elapsed);message=$message}
+        $ticket=[guid]::NewGuid().ToString('N')
+        $script:stopTickets[$ticket]=$true
+        $checks=$script:launcherChecks
+        try{
+            [Console]::WriteLine('WAIT-'+$script:replyPrefix+$ticket)
+            while($null -ne ($incoming=[Console]::ReadLine())){
+                if($incoming -ceq "CONTINUE-$ticket"){return}
+                # A nested stop can finish first. Yield the suspended caller again.
+                if($incoming -cmatch '^CONTINUE-([a-f0-9]{32})$' -and $script:stopTickets[$Matches[1]]){
+                    [Console]::WriteLine('WAIT-'+$script:replyPrefix+$Matches[1])
+                    continue
+                }
+                Invoke-DesktopWorkerRequest $incoming
+            }
+            throw 'Desktop host disconnected during shutdown.'
+        }finally{
+            $script:stopTickets.Remove($ticket)
+            $script:launcherChecks=$checks
+        }
+    }
+}
+function Invoke-DesktopWorkerRequest([string]$line){
+    if($script:detachSignal -and $script:detachSignal.WaitOne(0)){return}
+    $request=$null
+    $resume=$null
+    $discordAction=@{}
+    $script:launcherChecks=[Collections.Generic.List[object]]::new()
+    $reply=@{ok=$true;servers=@()}
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    try{
+        $request=ConvertFrom-Json -InputObject $line
+        if($request.action -eq 'Status' -and $request.syncId -cmatch '\A[a-f0-9]{32}\z'){$reply.syncId=$request.syncId}
+        if($request.action -eq 'Resume'){
+            $resume=$null
+            foreach($pending in $script:deferredRestarts.Values){
+                if($pending.Ticket.token -ceq $request.token){$resume=$pending;break}
+            }
+            if(!$resume -or [Diagnostics.Stopwatch]::GetTimestamp() -lt $resume.Ready){$resume=$null;Refuse 'Restart ticket is stale or not yet due.'}
+            $key=$resume.Ticket.prefix
+            $script:deferredRestarts.Remove($key)
+            $request=$resume.Original
+            $discordAction=$resume.Discord
+            try{Invoke-GuardedServerAction @{action='Start';prefix=$key;profileRevision=$resume.Revision}}
+            finally{$discordAction.kind='Restart'}
+        }
+        elseif($request.action -eq 'Discord'){
+            if($request.kind -cnotin 'Start','Stop','Restart','Status','Players','Save','Info','Version' -or
+               $request.prefix -cnotmatch '\A[A-Z0-9_-]{1,32}\z'){Refuse 'Unsupported Discord action.'}
+            $discordAction=@{remote=$true;prefix=$request.prefix;kind=$request.kind}
+            $identity=Assert-DesktopScheduleProfile $request -PublicIdentity
+            $discordAction.reviewed=$true
+            if($request.acknowledge -eq $true){
+                Write-DiscordAcknowledgement $request $identity
+            }
+            if($request.kind -in 'Status','Players','Save','Info','Version'){
+                $owned=$state.RunningServers[$request.prefix]
+                if($owned -and $owned.DesktopRevision -cne $request.profileRevision){Refuse 'Running profile changed.'}
+                if($request.kind -in 'Info','Version'){
+                    $discordAction.detail=Invoke-DesktopDiscordQuery $request.prefix $request.kind
+                }elseif($request.kind -eq 'Save'){
+                    if(!$owned){Refuse 'Save requires a managed running server.'}
+                    $saved=Invoke-ProfileCommand -Prefix $request.prefix -CommandName 'save' -SharedState $state -DiscordReply
+                    if(!$saved.Success){Refuse 'The profile did not confirm a save request.'}
+                }
+                $discordAction.confirmed=$true
+            }else{Invoke-ScheduledServerAction $request}
+        }
+        elseif($request.action -eq 'Maintenance'){Assert-MaintenanceStep $request}
+        elseif($request.maintenance -and $request.action -eq 'Status' -and $request.kind -in 'Joinable','Complete'){
+            Update-MaintenanceReadiness $request
+        }
+        elseif($request.action -eq 'Monitor'){Invoke-DesktopAutomation $request.settings}
+        elseif($request.action -eq 'Operations'){$reply.result=Invoke-DesktopSchedule $request}
+        elseif($request.maintenance -and $request.action -eq 'Send'){
+            Assert-MaintenanceStep $request
+            Invoke-GuardedServerAction $request
+        }
+        elseif($request.maintenance -and $request.action -eq 'Stop'){
+            Assert-MaintenanceStep $request
+            if($request.requireEmpty){
+                if($request.requiredGame -and $request.requiredGame -cne $state.Profiles[$request.prefix].KnownGame){
+                    Refuse 'The game changed before the last-player shutdown.'
+                }
+                Assert-EmptyRoster $state.RunningServers[$request.prefix] $request.emptyObserved
+            }
+            $since=[datetime]::UtcNow
+            Invoke-GuardedServerAction $request
+            $script:maintenanceStops[$request.prefix]=@{since=$since;until=[datetime]::UtcNow;revision=$request.profileRevision
+                pid=$request.pid;started=$request.started}
+        }
+        else{Invoke-GuardedServerAction $request}
+    }catch{
+        $reply.ok=$false
+        $reply.error=if($_.Exception -is [IO.InvalidDataException]){$_.Exception.Message}else{'ECC could not complete the server operation. Check the saved profile, process status and local permissions.'}
+    }
+    try{$reply.servers=@(Snapshot)}catch{
+        [void]$reply.Remove('servers')
+        $reply.ok=$false
+        $reply.error='Server ownership could not be verified. Retry status.'
+    }
+    if($reply.deferred){
+        $script:deferredRestarts[$reply.deferred.prefix].Original=$request
+    }elseif($resume -and $resume.Event){
+        try{
+            $reply.result=Invoke-DesktopSchedule @{op='FinishRestart';event=$resume.Event;original=$request.op;success=[bool]$discordAction.confirmed} -FinishRestart
+        }catch{$reply.ok=$false;$reply.error='Restart finished but history could not be confirmed. Check server status.'}
+    }
+    if(!$reply.deferred -and $request.action -eq 'Monitor' -and $discordAction.kind){
+        try{Add-DesktopManualHistory @{prefix=$discordAction.prefix;action=$discordAction.kind;automatic=$true} ([bool]$discordAction.confirmed)}
+        catch{$reply.historyWarning='Automatic action history could not be saved.'}
+    }
+    if(!$reply.deferred -and $discordAction.kind){Complete-DesktopDiscordResponse $discordAction $reply}
+    if(!$reply.deferred -and $request.action -eq 'Discord'){$request.action=$request.kind}
+    if(!$reply.deferred -and $request.action -in 'Start','Stop','Restart'){
+        try{Add-DesktopManualHistory $request $reply.ok}
+        catch{$reply.historyWarning='Server Control returned a result but ECC could not record it in Operations History. Check Config folder access.'}
+    }
+    if($reply.ContainsKey('servers')){
+        try{
+            Update-DesktopPerformance $state $reply.servers
+            if($script:treeFeed){
+                $latestTree=$script:treeFeed.Mail.Result
+                if($script:treeFeed.Mail.Error){
+                    $reply.treeSample=@{failed=$true}
+                }elseif($latestTree -and ![object]::ReferenceEquals($latestTree,$script:lastTreeSample)){
+                    $script:lastTreeSample=$latestTree
+                    $reply.treeSample=@{elapsed=$latestTree.elapsed;failed=$latestTree.failed;roots=$latestTree.Roots.Count}
+                }
+            }
+        }
+        catch{$script:launcherChecks.Add(@{prefix='';level='WARN';text='Process metrics unavailable.'})}
+    }
+    $operationMs=[math]::Round($timer.Elapsed.TotalMilliseconds,3)
+    $timer.Restart()
+    # The host consumes an intermediate restart ticket internally. Leave other
+    # servers' unread output for the next status or completion packet.
+    try{if($reply.deferred){$reply.logs=@()}else{$reply.logs=@(Read-DesktopLogs)}}
+    catch{$reply.logs=@(@{prefix='';level='WARN';text='ECC could not read local server logs. Retry on the next status refresh.'})}
+    # Reuse this poll's reader state. A quiet log is still a valid source.
+    if($reply.servers){
+        $feeds=@{}
+        foreach($tail in $tails){
+            if(!$tail.Closed -and $tail.FeedAvailable){$feeds[$tail.Key]=$true}
+        }
+        foreach($server in $reply.servers){$server.logAvailable=[bool]$feeds[$server.prefix]}
+    }
+    if(!$reply.deferred){
+        try{Update-DesktopDiscordReadiness $reply}
+        catch{$reply.discordWarning='Could not evaluate Discord startup readiness. Check server status in ECC.'}
+    }
+    $reply.recoveries=@(Get-DesktopPendingRestarts)
+    if($script:launcherChecks.Count){$reply.notices=$script:launcherChecks.ToArray();$reply.logs+=$script:launcherChecks.ToArray()}
+    if($reply.historyWarning){$reply.logs+=@(@{prefix='';level='WARN';text=$reply.historyWarning})}
+    if($reply.discordWarning){$reply.logs+=@(@{prefix='';level='WARN';text=$reply.discordWarning})}
+    $reply.work=$script:eccWork
+    $reply.timings=@{operationMs=$operationMs;logMs=[math]::Round($timer.Elapsed.TotalMilliseconds,3)}
+    [Console]::WriteLine($replyPrefix+(ConvertTo-Json -InputObject $reply -Depth 5 -Compress))
+    $script:eccWork.Clear()
+}
+try{
+    while($null -ne ($line=[Console]::ReadLine())){
+        if($script:detachSignal -and $script:detachSignal.WaitOne(0)){break}
+        Invoke-DesktopWorkerRequest $line
+    }
+}finally{
+    $detached=$script:detachSignal -and $script:detachSignal.WaitOne(0)
+    try {
+        if($detached){
+            try{Save-DesktopDetachedOwners}
+            catch{[Console]::Error.WriteLine('Unable to checkpoint detached processes. Check game consoles before resuming recovery.')}
+        }
+        if($replyPipe){try{$replyWriter.Dispose()}catch [IO.IOException]{}}
+        Stop-DesktopPerformance
+        foreach($tail in $tails){foreach($source in $tail.Readers.Values){Stop-DesktopLogBatch $source}}
+        if($script:logPool){$script:logPool.Dispose()}
+    }finally{
+        if($script:detachSignal){$script:detachSignal.Dispose()}
+        # No commands or timers after detachment. Preserve stdin and output
+        # drains so closing the UI cannot send EOF to a running server.
+        if($detached){
+            $lastMembership=$null
+            while($state.PriorityLaunchJobs.Count){
+                $alive=$false
+                $membership=foreach($binding in @($state.PriorityLaunchJobs.Keys)){
+                    $job=$state.PriorityLaunchJobs[$binding]
+                    try{
+                        foreach($member in $job.Owner.Snapshot()){
+                            $alive=$true
+                            "$binding-$($member.Pid)-$($member.StartedUtc)"
+                        }
+                    }catch{if(!$job.Owner.IsDisposed){$alive=$true}}
+                }
+                if(!$alive){break}
+                $stamp=$membership -join '|'
+                if($stamp -ne $lastMembership){
+                    try{Save-DesktopDetachedOwners;$lastMembership=$stamp}catch{$lastMembership=$null}
+                }
+                Start-Sleep -Seconds 3
+            }
+            if($state.DesktopLaunchCopies){
+                foreach($key in @($state.DesktopLaunchCopies.Keys)){
+                    & $manager {param($k,$s) Remove-EccDesktopLaunchCopies $k $s -Detached} $key $state
+                }
+            }
+        }
+    }
+}

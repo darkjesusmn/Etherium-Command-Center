@@ -1,0 +1,93 @@
+# The launcher runs separately from WebView2. A host-wide Start-Transcript
+# would capture arbitrary output, credentials and environment details. Instead
+# record only lifecycle codes, elapsed time and the launcher's own child ID.
+function New-EccDesktopTranscript([string]$Root) {
+    return @{
+        Root=$Root;Id=[guid]::NewGuid().ToString('N');Clock=[Diagnostics.Stopwatch]::StartNew()
+        Lease=$null;Writer=$null;Path=$null;Failed=$false;Skipped=0;Recovered=0
+        LastProgress=-1;Closed=$false
+    }
+}
+function Move-EccDesktopTranscript($Session) {
+    $path=$Session.Path
+    if (![IO.File]::Exists($path)) { return }
+    # Use Classic's same-folder rotation contract. Load its operations types
+    # lazily, after the UI closes or when recovering an interrupted session.
+    $module=Join-Path (Split-Path $PSScriptRoot) 'Modules\Transcript.psm1'
+    Import-Module $module -Scope Local -ErrorAction Stop -DisableNameChecking
+    $plan=Transcript\Get-EccTranscriptPlan -Path $path -MaxBytes 0
+    if (!$plan.Rotate) { throw 'Cannot rotate a prior transcript.' }
+    $null=Transcript\Move-EccTranscriptArchive -Path $path -Archive $plan.Archive
+}
+function Close-EccDesktopTranscriptHandles($Session) {
+    if ($Session.Writer) { try {$Session.Writer.Dispose()} catch {} finally {$Session.Writer=$null} }
+    if ($Session.Lease) { try {$Session.Lease.Dispose()} catch {} finally {$Session.Lease=$null} }
+}
+function Write-EccDesktopTranscript($Session,[string]$Event,[int]$Value=0) {
+    if (!$Session -or $Session.Closed) { return }
+    $message=switch ($Event) {
+        'start' {'Launcher opened.'}
+        'stage' {
+            if ($Value -lt 0 -or $Value -gt 100 -or ($Value -eq $Session.LastProgress -and !$Session.Failed)) {return}
+            $Session.LastProgress=$Value
+            if ($Value -le 2) {'Checking desktop package.'}
+            elseif ($Value -le 79) {"Checking and preparing prerequisites ($Value%)."}
+            elseif ($Value -lt 90) {'Preparing local application storage.'}
+            elseif ($Value -lt 100) {'Starting local host and WebView2.'}
+            else {'Desktop ready.'}
+        }
+        'spawn' {"Started desktop process $Value."}
+        'failed' {'Startup attempt failed. Check the startup log and package.'}
+        'retry' {'Retrying startup.'}
+        'recover' {'Checking transcript storage.'}
+        'exit' {"Desktop exited with code $Value."}
+        'close' {'Launcher ended.'}
+        default {return}
+    }
+    try {
+        if (!$Session.Writer) {
+            $folder=LocalPath ([IO.Path]::Combine($Session.Root,'Logs\Desktop\Transcripts'))
+            [void][IO.Directory]::CreateDirectory($folder)
+            $lock=LocalPath ([IO.Path]::Combine($folder,'.console.lock'))
+            $Session.Lease=[IO.File]::Open($lock,'OpenOrCreate','ReadWrite','None')
+            $Session.Path=LocalPath ([IO.Path]::Combine($folder,'console.log'))
+            $prior=[IO.File]::Exists($Session.Path)
+            if ($prior) { Move-EccDesktopTranscript $Session }
+            $stream=[IO.File]::Open($Session.Path,'CreateNew','Write','Read')
+            try {
+                $Session.Writer=[IO.StreamWriter]::new($stream,[Text.UTF8Encoding]::new($false))
+                $Session.Writer.AutoFlush=$true
+            } catch { $stream.Dispose();throw }
+            $Session.Writer.WriteLine(('{0:o} [CONTEXT] Launcher session {1}.' -f [datetime]::UtcNow,$Session.Id))
+            if ($prior) {$Session.Writer.WriteLine('[WARN] Archived a previous transcript without a confirmed close.')}
+            if ($Session.Failed) {
+                $Session.Writer.WriteLine("[WARN] Recovered transcript storage. $($Session.Skipped) entries could not be confirmed.")
+                $Session.Failed=$false
+                $Session.Recovered++
+            }
+        }
+        $level=if ($Event -eq 'failed' -or ($Event -eq 'exit' -and $Value)) {'ERROR'} else {'CONTEXT'}
+        $Session.Writer.WriteLine(('{0:o} [{1}] {2} Elapsed {3} ms.' -f [datetime]::UtcNow,$level,$message,$Session.Clock.ElapsedMilliseconds))
+    } catch {
+        Close-EccDesktopTranscriptHandles $Session
+        $Session.Skipped++
+        if (!$Session.Failed) {[Console]::Error.WriteLine('ECC launcher transcript is unavailable or already owned. Startup can continue.')}
+        $Session.Failed=$true
+    }
+}
+function Stop-EccDesktopTranscript($Session) {
+    if (!$Session -or $Session.Closed) {return}
+    try {
+        Write-EccDesktopTranscript $Session close
+        if ($Session.Writer) {
+            $Session.Writer.Dispose()
+            $Session.Writer=$null
+            Move-EccDesktopTranscript $Session
+        }
+    } catch {
+        [Console]::Error.WriteLine('ECC could not finish archiving the launcher transcript. The next launch will retry.')
+    } finally {
+        $Session.Closed=$true
+        Close-EccDesktopTranscriptHandles $Session
+    }
+}

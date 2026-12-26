@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Etherium Command Center · eccV1.5</title><link rel="stylesheet" href="desktop.css">
+<link rel="stylesheet" href="header.css">
+<link rel="stylesheet" href="dashboard.css"><link rel="stylesheet" href="overview-side.css">
+<script defer src="diagnostics.js"></script>
+<script defer src="overview-side.js"></script><script defer src="dashboard.js"></script>
+<link rel="stylesheet" href="editors.css"><link rel="stylesheet" href="tools.css">
+<script defer src="icons.js"></script><script defer src="header.js"></script>
+<link rel="stylesheet" href="mod-view.css">
+<script defer src="mod-plan.js"></script><script defer src="mod-view.js"></script>
+<script defer src="art.js"></script><script defer src="images.js"></script><script defer src="tools.js"></script><script defer src="editors.js"></script>
+<link rel="stylesheet" href="wizard.css">
+<link rel="stylesheet" href="performance.css">
+<link rel="stylesheet" href="planning.css">
+<script defer src="planning.js"></script>
+<script defer src="history.js"></script>
+<script defer src="maintenance.js"></script>
+<script defer src="performance.js"></script>
+<link rel="stylesheet" href="operations.css">
+<script defer src="operations.js"></script>
+<link rel="stylesheet" href="discord.css">
+<link rel="stylesheet" href="embed-editor.css">
+<link rel="stylesheet" href="reply-library.css">
+<script defer src="reply-library.js"></script>
+<script defer src="embed-editor.js"></script>
+<script defer src="discord.js"></script>
+<link rel="stylesheet" href="agents.css">
+<link rel="stylesheet" href="agent-tools.css">
+<script defer src="agent-tools.js"></script>
+<script defer src="agents.js"></script>
+<script defer src="layout.js"></script>
+<script defer src="window-layout.js"></script>
+<script defer src="customize.js"></script>
+<link rel="stylesheet" href="customize.css">
+<link rel="stylesheet" href="personalize.css">
+<script defer src="windows.js"></script><script defer src="desktop.js"></script>
+<script defer src="detect.js"></script><script defer src="wizard.js"></script><script defer src="browser-preview.js"></script><link rel="stylesheet" href="settings.css">
+<script defer src="settings-preview.js"></script>
+<link rel="stylesheet" href="lan-users.css">
+<script defer src="lan-users.js"></script>
+<script defer src="settings.js"></script>
+<script defer src="settings-runtime.js"></script><script defer src="patch-dialogs.js"></script>
+<link rel="stylesheet" href="patch-dialogs.css">
+<script defer src="context-menus.js"></script>
+<link rel="stylesheet" href="context-menus.css">
+<script defer src="lifetime.js"></script>
+<link rel="stylesheet" href="lifetime.css">
+</head>
+<body>
+<header><img id="shellPatch" alt="Patch"><h1>Etherium Command Center</h1><span>eccV1.5</span><i></i><strong>Desktop preview</strong><span>Simulated server</span></header>
+<main>
+<nav aria-label="ECC"></nav>
+<section id="metrics" aria-label="Host telemetry"></section>
+<section id="dashboard" aria-label="Dashboard">
+  <div class="overview">
+    <div class="overview-title">
+      <h2 data-icon="Profiles">Server overview</h2>
+      <strong id="runningTotal"></strong><strong id="playerTotal"></strong>
+      <i></i>
+      <button id="addProfile" class="primary">＋ Add profile</button>
+      <button id="startAll" data-icon="play">Start all</button>
+      <button id="stopAll" data-icon="stop">Stop all</button>
+    </div>
+    <div class="fleet-list">
+      <table aria-label="Game servers">
+        <thead><tr><th>Server</th><th>Status</th><th>Players</th><th>CPU</th><th>RAM</th><th>Uptime</th><th>Actions</th></tr></thead>
+        <tbody id="fleet"></tbody>
+      </table>
+    </div>
+  </div>
+  <div id="overviewSide"></div>
+</section>
+<section id="desk" aria-label="Game desktop" hidden>
+<div id="wallpaper" aria-hidden="true"><img src="landscape.svg" alt=""></div>
+<div id="gameTitle" aria-hidden="true">Minecraft</div>
+<div id="shortcuts"></div>
+<aside id="control" class="window" data-name="Server Control" aria-label="Server Control">
+<div class="winhead"><b data-icon="Profiles"></b>Server Control<i></i><button data-tip="Maximize or restore" data-icon="maximize"></button><button data-tip="Close" data-icon="close"></button></div>
+<div class="controlBody">
+<div id="identity"><div class="tile"></div><div><h3>Minecraft</h3><span id="profile">Survival [MC]</span><strong id="status" role="status"></strong></div></div>
+<section class="joinInfo" aria-label="Player connection"><button type="button" data-tip="Refresh player connection details" aria-label="Refresh player connection details">↻</button><strong>Player connection</strong><div></div></section>
+<div id="readings"></div>
+</div>
+<div id="actions"><button id="start" data-icon="play">Start</button><button id="stop" data-icon="stop">Stop</button><button id="restart" data-icon="refresh">Restart</button><button id="serverAuth" hidden>Login</button></div>
+</aside>
+</section></main>
+<section id="logs" aria-label="Live logs">
+<div id="logGrip" role="separator" tabindex="0" aria-label="Resize live logs" aria-controls="feed" aria-orientation="horizontal" aria-valuenow="0" data-tip="Drag or use ↑ ↓ to resize Live Logs. Double-click or press Home to reset."></div>
+<div class="toolbar"><h2 data-icon="terminal">Live logs</h2><div id="channels"></div>
+<button type="button" id="serverDevice" class="primary" hidden></button>
+<button type="button" id="openJournal" data-icon="file" data-tip="Open Desktop Journal" aria-label="Open Desktop Journal"><span>Journal</span></button>
+<button id="copy" data-icon="copy">Copy</button><button id="clear" data-icon="trash">Clear</button><button id="collapse" aria-label="Minimize live logs" aria-expanded="true" aria-controls="feed composer" data-tip="Minimize live logs" data-icon="down"></button></div>
+<div id="feed" role="log" aria-live="off" tabindex="0"></div>
+<button id="latestLog" hidden type="button">↓ Jump to latest</button>
+<form id="composer" autocomplete="off">
+  <label for="message" id="recipient"></label>
+  <select id="discordDelivery" aria-label="Discord delivery method" hidden><option value="bot">Bot channel</option><option value="webhook">Webhook</option></select>
+  <select id="discordChannel" aria-label="Discord destination channel" hidden></select>
+  <button type="button" id="discordHistory" aria-pressed="false" data-tip="Show only the selected channel" hidden>Filter</button>
+  <select id="sendMode" aria-label="Send as" hidden><option value="chat">Chat</option><option value="command">Command</option></select>
+  <textarea id="message" rows="1" aria-describedby="delivery" enterkeyhint="send"></textarea>
+  <button type="button" id="discordEmbed" hidden>Embed</button>
+  <span id="delivery" role="status">Simulated chat</span>
+  <button id="send" class="primary" type="submit" data-icon="send" disabled>Send</button>
+</form>
+</section>
+<footer><span id="elapsed"></span><span id="operationStatus"></span><i></i><span id="feedback" role="status"></span><button id="updateBadge" data-tip="Open Global Settings → Updates">Updates</button><span id="recStatus" data-tip="Recording controls are in Global Settings">REC · —</span><strong id="listenerStatus">Local only</strong></footer>
+<dialog><h2></h2><p></p><form method="dialog"><button value="cancel" autofocus>Cancel</button><button id="confirm" value="ok"></button></form></dialog>
+<dialog id="device"><h2>Hytale · Authorize server</h2><p>This first server start requires its own code. Downloader authorization is separate.</p>
+<output></output><p>Simulation only. No Hytale account is contacted.</p>
+<form method="dialog"><button value="cancel" autofocus>Cancel</button><button type="button" id="copyCode">Copy code</button><button class="primary" value="ok">Simulate approval</button></form></dialog>
+</body></html>

@@ -1,0 +1,33 @@
+.p12{display:flex;flex-direction:column;min-height:0;overflow:auto;gap:.72rem;flex:1;font-variant-numeric:tabular-nums}
+.p12 [hidden]{display:none}
+.p12 .p12-row,.p12-row{display:flex;gap:.55rem;align-items:center;flex-wrap:wrap}
+.p12-row .push{margin-left:auto}
+.p12 h3,.p12 p{margin:0}
+.p12 .p12-box,.p12-advice{background:linear-gradient(120deg,color-mix(in srgb,var(--cyan) 5%,var(--panel)),var(--panel));border:1px solid var(--line);border-radius:.82rem;padding:.92rem 1rem;min-width:0}
+.p12 .p12-box{display:flex;flex-direction:column;gap:.6rem}
+.p12 h3{font-size:1.04rem}
+.p12 .p12-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));gap:.6rem}
+.p12 .p12-cards strong{font-size:1.42rem}
+.p12 :is(small,p),.p12-advice small{color:color-mix(in srgb,currentColor 71%,var(--cyan));font-size:.9rem;line-height:1.42}
+.p12 .p12-split{display:grid;grid-template-columns:1.8fr 1fr;gap:.7rem;flex:1}
+.p12 .p12-chart{width:100%;height:100%;min-height:8rem;flex:1;display:block}
+.p12 .p12-entry{display:flex;align-items:center;gap:.7rem;padding:.52rem 0;border-top:1px solid var(--line)}
+.p12 .p12-entry b{flex:1}
+.p12 .p12-entry small{display:block;font-weight:400}
+.p12 strong,.p12-advice strong{color:var(--cyan)}
+.p12 .good{color:var(--green)}
+.p12 .warn,.p12-advice.warn strong{color:#ffd36c}
+.p12 .accent{color:var(--violet)}
+.p12 input[type=checkbox]{accent-color:var(--cyan);width:1rem;height:1rem;vertical-align:middle}
+.p12 label{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}
+.p12 progress{width:100%;height:.7rem;accent-color:var(--cyan)}
+.p12 .p12-bar{border-radius:.4rem;background:var(--line);height:.6rem;display:flex;overflow:hidden}
+.p12 .p12-bar i{display:block;background:var(--cyan)}
+.p12 .p12-bar i+i{background:var(--violet)}
+.p12 button[aria-pressed=true]{border-color:var(--cyan);color:var(--cyan)}
+.p12 select{max-width:100%}
+.p12-advice{margin:.8rem 0;display:grid;gap:.35rem;line-height:1.4}
+.p12-advice.warn{border-color:#ce9a45}
+#fleetPerformance .pf-switch:not(.pf-range){flex-wrap:wrap}
+#fleetPerformance .pf-bar:has(.pf-switch:first-of-type button:nth-child(5)){row-gap:.22rem}
+@container(max-width:54rem){.p12 .p12-split{grid-template-columns:1fr}.p12 .p12-cards{grid-template-columns:repeat(3,1fr)}}

@@ -1,0 +1,1273 @@
+'use strict';
+;globalThis.eccScriptTrace?.('start','editors.js');
+// Native profile settings and game configs persist independently. Protocol setup is available in desktop mode.
+(() => {
+  // Only fixed UI operation names and profile identifiers belong in diagnostics.
+  // Keep file contents, arguments, credential values and exceptions in the editor.
+  function editorTrace(name,p,action){
+    const started=performance.now()
+    const report=(level,text,ms)=>window.eccDiagnostic?.(level,name,'['+p.prefix+'] '+action+' · '+text,ms)
+    report('DEBUG','Started the editor action.')
+    return {
+      fail:()=>report('ERROR','Could not complete the action. Review the editor status before retrying.'),
+      context:text=>report('CONTEXT',text),
+      finish:()=>report('PERF','Editor action including UI updates',performance.now()-started)
+    }
+  }
+  const templates = {
+    custom:['','',27015,'Console',0,'server.ini','MaxPlayers','Port','[Server]','admins.txt','// One player ID per line'],
+    mc:['java.exe','-jar server.jar nogui',25565,'RCON',25575,'server.properties','max-players','server-port','motd=Survival\ndifficulty=normal\ngamemode=survival\npvp=true\nview-distance=10\nenable-rcon=true','whitelist.json','[]'],
+    pz:['StartServer64.bat','-servername servertest',16261,'RCON',27015,'servertest.ini','MaxPlayers','DefaultPort','PublicName=Riverside\nOpen=true\nPVP=false\nPauseEmpty=true\nSaveWorldEveryMinutes=10\nMods=\nWorkshopItems=','servertest_SandboxVars.lua','SandboxVars = {\n    VERSION = 5,\n    Zombies = 4,\n    WaterShut = 3,\n}'],
+    vh:['start_headless_server.bat','-nographics -batchmode -world Meadows -port 2456',2456,'Console',0,'adminlist.txt','','','// One platform user ID per line','permittedlist.txt','// Empty allows unrestricted access'],
+    hy:['start.bat','-jar HytaleServer.jar --assets Assets.zip',5520,'Console',0,'config.json','MaxPlayers','','{"ServerName":"Orbis","MaxViewRadius":12,"Defaults":{"World":"default"}}','permissions.json','{"users":{},"groups":{}}'],
+    pw:['PalServer.exe','-useperfthreads -NoAsyncLoadingThread -UseMultithreadForDS',8211,'RCON',25575,'PalWorldSettings.ini','ServerPlayerMaxNum','PublicPort','[/Script/Pal.PalGameWorldSettings]\nOptionSettings=(ServerName="Palpagos",Difficulty=None,RCONEnabled=True,RCONPort=25575)','Engine.ini','[OnlineSubsystemUtils.IpNetDriver]\nNetServerMaxTickRate=60'],
+    sf:['FactoryServer.exe','-unattended -Port=7777',7777,'HTTPS API',7777,'Game.ini','','','[/Script/Engine.GameSession]\nMaxPlayers=4','Engine.ini','[/Script/OnlineSubsystemUtils.IpNetDriver]\nNetServerMaxTickRate=30'],
+    dz:['startdedicated.bat','-configfile=serverconfig.xml -dedicated',26900,'Telnet',8081,'serverconfig.xml','ServerMaxPlayerCount','ServerPort','<ServerSettings>\n  <property name="ServerName" value="Navezgane"/>\n  <property name="TelnetEnabled" value="true"/>\n</ServerSettings>','serveradmin.xml','<adminTools>\n  <users/>\n</adminTools>'],
+    spt:['SPT.Server.exe','',6969,'HTTPS API',6969,'http.json','','port','{"ip":"127.0.0.1","backendIp":"127.0.0.1"}','fika.json','{"headless":{"enabled":false},"coop":{"friendlyFire":true}}']
+  }
+  const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c])
+  const action=(id,label,primary=false)=>'<button data-action="'+id+'" class="'+(primary?'primary':'')+'">'+esc(label)+'</button>'
+  const tabs=['Overview','Launcher','Connections','Credentials','Files','Monitoring','Automation','Safety','Verify']
+  const protos=['Console','RCON','Telnet','REST','HTTPS API','Disabled']
+  const hasSecret=route=>['RCON','Telnet','REST','HTTPS API'].includes(route)
+  const priorities=['Default','Idle','Below normal','Normal','Above normal','High','Realtime']
+  window.profileOptions={protos,hasSecret,priorities}
+  const verdicts={ready:'Ready',pending:'Pending first launch',optional:'Optional setup',mismatch:'Settings differ',blocked:'Cannot start',untested:'Untested'}
+  const repairs={
+    shutdown:['Review shutdown','Save & shutdown'],commands:['Review commands','Commands'],
+    general:['Edit profile','General'],monitor:['Review monitoring','Monitoring'],
+    safety:['Review safety','Safety'],automation:['Review timers','Automation'],
+    launcher:['Review launcher','Launcher','executable'],java:['Locate Java','Launcher','DesktopJavaPath','java'],
+    config:['Locate config','Files','config'],files:['Review files','Files'],
+    logs:['Locate logs','Logs','ServerLogPath'],credentials:['Configure credentials','Credentials'],
+    connections:['Review connection','Connections'],import:['Review credential import','Credentials']
+  }
+  window.renderProfileChecks=(host,p,result,leave=()=>{})=>{
+    const revision=p.setup?.revision
+    const add=(parent,tag,text)=>{const el=document.createElement(tag);el.textContent=text;parent.append(el);return el}
+    const go=(row,label,fn)=>{
+      const b=add(row,'button',label)
+      b.type='button'
+      b.onclick=()=>{
+        const trace=editorTrace('Profile verification',p,'repair')
+        try{
+          if(p.setup?.revision!==revision||!profiles.includes(p)){b.disabled=true;add(row,'small','Profile changed. Run verification again.');return}
+          trace.context('Opening the selected review step. No files have been changed.')
+          leave()
+          fn()
+        }catch(err){trace.fail();throw err}finally{trace.finish()}
+      }
+    }
+    const list=result.findings?.length?result.findings:[{severity:result.severity||'untested',message:result.message}]
+    for(const item of list){
+      const row=add(host,'div','')
+      row.className='ecc-finding'
+      row.dataset.severity=item.severity
+      add(row,'strong',verdicts[item.severity]||'Review')
+      add(row,'span',item.message)
+      const plan=repairs[item.action]
+      if(!plan)continue
+      let [label,page,key,resource]=plan
+      if(item.action==='logs'&&item.message.includes('ServerLogRoot'))key='ServerLogRoot'
+      const suggestion=key&&result.discovery?.[resource||key]
+      if(suggestion)add(row,'small','Detected · '+suggestion)
+      go(row,label,()=>{
+        const tool=tabs.includes(page)?'Server Manager':'Profile Editor'
+        bringTool(tool)
+        const editor=editorsFor(p).find(el=>el.closest('.window')?.dataset.name===tool)
+        editor?.querySelector('[data-action="page:'+page+'"]')?.click()
+        const field=key?editor?.querySelector('[data-key="'+key+'"]'):editor?.querySelector(item.action==='import'?'[data-action="credentials:rescan"]':item.action==='credentials'?'[data-secret]':'[data-key]')
+        if(!field)return
+        field.scrollIntoView({block:'center'})
+        field.focus()
+        if(suggestion&&!field.disabled&&field.value!==suggestion){
+          const use=document.createElement('button')
+          use.type='button';use.className='edwide'
+          use.textContent='Use detected path · '+suggestion
+          use.onclick=()=>{
+            if(revision!==p.setup?.revision)return
+            field.value=suggestion
+            field.dispatchEvent(new Event('input',{bubbles:true}))
+            use.remove()
+            field.focus()
+          }
+          field.closest('label').before(use)
+        }
+      })
+    }
+  }
+  window.openProfileVerification=p=>{
+    bringTool('Profile Editor')
+    const editor=editorsFor(p).find(el=>el.closest('.window')?.dataset.name==='Profile Editor')
+    editor?.querySelector('[data-action="page:Verify"]')?.click()
+  }
+  function editorsFor(p){
+    // Inactive desktops keep their windows off-DOM during asynchronous writes.
+    const editors=new Set(document.querySelectorAll('.eccEditor'))
+    for(const w of p.windows)for(const editor of w.querySelectorAll('.eccEditor'))editors.add(editor)
+    return [...editors].filter(el=>el.editorProfile===p)
+  }
+  function notifyEditors(body,p){
+    for(const sibling of editorsFor(p)){
+      if(sibling!==body)sibling.dispatchEvent(new CustomEvent('settingsSaved',{detail:p}))
+    }
+  }
+  function defaults(p){
+    const [executable,args,port,protocol,remote]=templates[p.id]??templates.custom
+    return {profile:p.profile,capacity:p.capacity,executable,args,config:'',port,protocol,remote:remote||'',address:'127.0.0.1',directory:nativeProfiles?'':'Servers\\'+p.prefix,
+      priority:'Normal',launch:'Managed copy',DesktopJavaPath:'',minRam:'',ram:['mc','hy'].includes(p.id)?8:'',auto:!!p.auto,boot:false,save:5,restart:360,warning:5,
+      poll:5,cpu:90,memory:90,monitor:true,backup:true,drain:true,idleFirst:0,idleEmpty:0,restartDelay:10,useIntervals:false,retries:3,credential:'',readback:true,waiting:false}
+  }
+  window.previewProfileDefaults=(id,prefix,profile,capacity)=>defaults({id,prefix,profile,capacity,auto:true})
+  // Extended settings are projected from the saved profile by ProfileBridge.
+  // Keep them out of creation defaults and send only fields explicitly edited.
+  const advanced={
+    'REST & startup':[
+      ['RestProtocol','REST protocol',['http','https']],['RestPollOnlyWhenRunning','Poll REST only while running','check'],
+      ['BlockStartIfRamPercentUsed','Block start at RAM used (%)','number'],
+      ['BlockStartIfFreeRamBelowGB','Block start below free RAM (GB)','number'],
+      ['StartupTimeoutSeconds','Startup timeout (sec)','number'],['BackupDir','Backup directory']
+    ],
+    Logs:[
+      ['LogStrategy','Discovery',['SingleFile','NewestFile','PZSessionFolder','SPTSessionFolder','ValheimUserFolder']],
+      ['ServerLogRoot','Log root'],['ServerLogSubDir','Subfolder'],['ServerLogFile','Filename'],
+      ['ServerLogPath','Explicit path'],['ServerLogNote','Discovery note'],
+      ['CaptureOutput','Capture output','check'],['DisableFileTail','Disable file tail','check']
+    ],
+    'Save & shutdown':[
+      ['SaveMethod','Save method',['none','rest','SatisfactoryApi','stdin']],
+      ['SaveWaitSeconds','Wait after save (sec)','number'],
+      ['GracefulStopSeconds','Wait for stdin exit (10–480 sec, no forced stop)','number'],
+      ['StopMethod','Stop method',['processKill','processName','SatisfactoryApi','stdin']],
+      ['StdinSaveCommand','Console save command'],['StdinStopCommand','Console stop command'],
+      ['StdinPreferWindow','Prefer console window','check'],['StdinWindowProcessName','Window process name']
+    ],
+    Commands:[['Commands','Profile commands','json'],['ExtraCommands','Extra commands','json']],
+    'Misc & other':[['Misc','Miscellaneous settings','json'],['Other','Additional fields','json']]
+  }
+  const structured=Object.values(advanced).flat().filter(([, ,type])=>type==='json')
+  function initial(p){
+    const [,,,,,file,maxKey,portKey,base,extra,extraBody]=templates[p.id]??templates.custom
+    const s=defaults(p)
+    if(p.setup){
+      if(nativeProfiles)for(const [key,,type] of Object.values(advanced).flat())
+        s[key]=type==='json'?'{}':type==='check'?false:''
+      for(const key of Object.keys(s)){
+        if(Object.hasOwn(p.setup,key))s[key]=typeof s[key]==='number'&&p.setup[key]!==''?Number(p.setup[key]):p.setup[key]
+      }
+    }else if(hasSecret(s.protocol))s.credential=s.protocol
+    const {executable,args,port}=s
+    const cap=p.id==='sf'?'MaxPlayers':maxKey
+    let text=base
+    if(p.setup){
+      const rcon=s.protocol==='RCON',telnet=s.protocol==='Telnet'
+      if(p.id==='mc')text=text.replace('enable-rcon=true','enable-rcon='+rcon)+(rcon?'\nrcon.port='+s.remote:'')
+      if(p.id==='pz'&&rcon)text+='\nRCONPort='+s.remote
+      if(p.id==='pw')text=text.replace('RCONEnabled=True,RCONPort=25575',rcon?'RCONEnabled=True,RCONPort='+s.remote:'RCONEnabled=False')
+      if(p.id==='dz')text=text.replace('name="TelnetEnabled" value="true"','name="TelnetEnabled" value="'+telnet+'"')
+        .replace('</ServerSettings>',(telnet?'  <property name="TelnetPort" value="'+s.remote+'"/>\n':'')+'</ServerSettings>')
+    }
+    for(const [k,v] of [[cap,p.capacity],[portKey,port]]){
+      if(!k)continue
+      if(p.id==='pw')text=text.slice(0,-1)+','+k+'='+v+')'
+      else if(p.id==='dz')text=text.replace('</ServerSettings>','  <property name="'+k+'" value="'+v+'"/>\n</ServerSettings>')
+      else if(file.endsWith('json'))text=JSON.stringify({...JSON.parse(text),[k]:v},null,2)
+      else if(p.id==='sf') text=text.replace(/MaxPlayers=\d+/,'MaxPlayers='+v)
+      else text+='\n'+k+'='+v
+    }
+    const docs=[{file,text,displayPath:p.setup?.config||file},{file:extra,text:extraBody}]
+    for(const doc of docs)doc.draft=doc.text
+    return {docs,cap,portKey,s,baseline:{args,executable},drafts:{}}
+  }
+  window.initializePreviewEditor=p=>p.editor??=initial(p)
+  // Generated fields replace the original value spans. Preserve comments, ordering and custom keys.
+  function parse(doc){
+    const text=doc.draft,fields=[]
+    const add=(key,value,at,encode=String,section='',kind='')=>fields.push({key,value,at,end:at+value.length,encode,section,kind})
+    if(/\.json$/i.test(doc.file)){
+      const obj=JSON.parse(text)
+      if(!obj||typeof obj!=='object')throw Error('Expected a JSON object or array.')
+      // Walk validated tokens by source position. Never stringify the document
+      // (would reorder integer keys, round large IDs and discard whitespace).
+      const stack=[]
+      for(const m of text.matchAll(/"(?:[^"\\]|\\.)*"|true|false|null|-?\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?|[{}\[\]]/g)){
+        const token=m[0],parent=stack.at(-1)
+        if(token==='}'||token===']'){stack.pop();continue}
+        if(parent&&!parent.array&&parent.key===undefined){parent.key=JSON.parse(token);continue}
+        const key=!parent?'':parent.array?'['+(parent.index++)+']':parent.key
+        if(parent)delete parent.key
+        if(token==='['||token==='{'){
+          if(stack.length>128)throw Error('Deep nesting requires Raw mode.')
+          stack.push({array:token==='[',index:0,path:[parent?.path,key].filter(Boolean).join(' › ')})
+          continue
+        }
+        const kind=token[0]==='"'?'string':token==='null'?'null':/true|false/.test(token)?'bool':'number'
+        add(key,token,m.index,kind==='string'?JSON.stringify:String,parent.path,kind)
+        if(kind==='string')fields.at(-1).value=JSON.parse(token)
+      }
+    }else if(/\.xml$/i.test(doc.file)){
+      if(/<!DOCTYPE/i.test(text))throw Error('XML with a DTD requires an external editor.')
+      const xml=new DOMParser().parseFromString(text,'application/xml')
+      if(xml.querySelector('parsererror'))throw Error('Check XML tags and quoted attributes.')
+      const elements=xml.getElementsByTagName('*')
+      let index=0
+      for(const m of text.matchAll(/<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<[^!/?\s>]+(?:[^"'<>]|"[^"]*"|'[^']*')*>/g)){
+        if(/^<[!?]/.test(m[0]))continue
+        const el=elements[index++]
+        if(!el||!el.hasAttribute('name')||!el.hasAttribute('value'))continue
+        for(const a of m[0].matchAll(/\s+([^\s=]+)\s*=\s*("([^"]*)"|'([^']*)')/g)){
+          if(a[1]!=='value')continue
+          const raw=a[3]??a[4]
+          add(el.getAttribute('name'),raw,m.index+a.index+a[0].length-raw.length-1,esc)
+          fields.at(-1).value=el.getAttribute('value')
+        }
+      }
+    }else if(/\.txt$/i.test(doc.file)){
+      for(const m of text.matchAll(/^([ \t]*)(?![;#]|\/\/)([^\s;#]+)(?=[ \t]*(?:\/\/|[;#]|$))/gm))add('Player ID',m[2],m.index+m[1].length,String,'Access list')
+    }else if(/^PalWorldSettings\.ini$/i.test(doc.file)){
+      const tuple=/^[ \t]*OptionSettings[ \t]*=[ \t]*\(([^\r\n]*)\)[ \t]*(?:[;#].*)?$/im.exec(text)
+      if(!tuple)throw Error('Expected OptionSettings=(…).')
+      const offset=tuple.index+tuple[0].indexOf('(')+1
+      const option=/[ \t]*(\w+)[ \t]*=[ \t]*("(?:\\.|[^"\\])*"|[^,()"\s]*)[ \t]*(?:,|$)/gy
+      while(option.lastIndex<tuple[1].length){
+        const m=option.exec(tuple[1])
+        if(!m)throw Error('Nested Palworld options require Raw mode.')
+        const quoted=m[2].startsWith('"')
+        add(m[1],m[2],offset+m.index+m[0].match(/^[^=]+=[ \t]*/)[0].length,quoted?JSON.stringify:String,'',quoted?'string':'option')
+        if(quoted)fields.at(-1).value=JSON.parse(m[2])
+      }
+    }else if(/\.ya?ml$/i.test(doc.file)){
+      // Only plain mapping scalars. Skip list items, aliases, block text,
+      // multiline strings and flow collections instead of guessing their spans.
+      const parents=[]
+      if(/^[^#\r\n]*:\s*[|>{[&*!'"]/m.test(text))throw Error('Complex YAML requires Raw mode.')
+      for(const m of text.matchAll(/^( *)([\w.-]+) *: *(.*)$/gm)){
+        while(parents.length&&parents.at(-1).indent>=m[1].length)parents.pop()
+        const raw=m[3].replace(/(?:^| +)#.*$/,'').trimEnd()
+        if(!raw){parents.push({key:m[2],indent:m[1].length});continue}
+        if(!/^(?:true|false|-?\d+(?:\.\d+)?)$/i.test(raw))continue
+        add(m[2],raw,m.index+m[0].length-m[3].length,String,parents.map(x=>x.key).join(' › '),/true|false/i.test(raw)?'bool':'number')
+      }
+    }else{
+      let offset=0
+      for(const line of text.split('\n')){
+        const m=line.match(/^(\s*([\w.-]+)\s*=\s*)(.*)$/)
+        if(m&&m[3]!=='{'){
+          const value=doc.file.endsWith('.lua')?m[3].replace(/,\s*$/,''):m[3]
+          add(m[2],value,offset+m[1].length)
+        }else if(!m&&!/^\s*($|[;#[}]|--)/.test(line))throw Error('Expected key=value near '+line.slice(0,30))
+        offset+=line.length+1
+      }
+    }
+    return fields
+  }
+  function verifyDoc(state,p,doc){
+    const fields=parse(doc)
+    const patch={}
+    if(doc===state.docs[0]){
+      for(const [key,name,min,max] of [[state.cap,'capacity',Math.max(1,p.players),9999],[state.portKey,'port',1,65535]]){
+        if(!key)continue
+        const matches=fields.filter(f=>f.key===key)
+        if(matches.length!==1||!/^\d+$/.test(matches[0].value)||+matches[0].value<min||+matches[0].value>max)throw Error(key+' must appear once, between '+min+' and '+max+'.')
+        patch[name]=Number(matches[0].value)
+      }
+    }
+    return patch
+  }
+  function highlight(text,ink){
+    const content=document.createDocumentFragment()
+    const tokens=/(^[ \t]*(?:#|;|\/\/|--).*?$)|("(?:[^"\\\r\n]|\\.)*")|(\b(?:true|false|True|False|null|\d+)\b)|((?<![\w.-])[\w.-]+(?=[ \t]*=))|([<>{}\[\]])/gm
+    let pos=0
+    for(const m of text.matchAll(tokens)){
+      const token=document.createElement('span')
+      token.className='tok'+m.findIndex((v,i)=>i&&v!==undefined)
+      token.textContent=m[0]
+      content.append(text.slice(pos,m.index),token)
+      pos=m.index+m[0].length
+    }
+    content.append(text.slice(pos)+'\n')
+    ink.replaceChildren(content)
+  }
+  function configEditor(body,p,state,log,refresh){
+    let index=0,mode='Raw'
+    body.classList.add('cfg')
+    function paint(){
+      const doc=state.docs[index]
+      body.innerHTML='<div class="edbar"><select aria-label="Config file">'+state.docs.map((d,i)=>'<option value="'+i+'" '+(i===index?'selected':'')+'>'+esc(d.displayPath||d.file)+(d.text===d.draft?'':' •')+'</option>').join('')+'</select>'+action('raw','Raw',mode==='Raw')+action('fields','Generated',mode!=='Raw')+action('reset','Revert')+action('save','Save',true)+'</div><div class="edstage"></div><div class="edstatus"><output></output><span>UTF-8 · LF</span></div>'
+      const stage=body.querySelector('.edstage'),msg=body.querySelector('output'),picker=body.querySelector('select')
+      const report=s=>{msg.textContent=s;msg.dataset.tip=s}
+      const update=()=>{picker.selectedOptions[0].textContent=(doc.displayPath||doc.file)+(doc.draft!==doc.text?' •':'');report(doc.draft===doc.text?'Session file':'Unsaved draft')}
+      picker.onchange=()=>{index=Number(picker.value);mode='Raw';paint()}
+      function save(){
+        try{
+          const patch=verifyDoc(state,p,doc)
+          if(!nativeProfiles){
+            Object.assign(state.s,patch)
+            if(patch.capacity)p.capacity=patch.capacity
+          }
+          doc.previous=doc.text
+          doc.text=doc.draft
+          update();refresh();notifyEditors(body,p);log('Config saved in preview · '+doc.file);report('Saved in session · applies on restart')
+        }catch(err){report(err.message)}
+      }
+      body.onkeydown=e=>{if(e.ctrlKey&&e.key.toLowerCase()==='s'){e.preventDefault();save()}}
+      const on=(a,fn)=>body.querySelector('[data-action="'+a+'"]').onclick=fn
+      on('save',save)
+      on('reset',e=>{
+        if(e.currentTarget.textContent!=='Confirm'){e.currentTarget.textContent='Confirm';report('Revert to '+(doc.draft!==doc.text?'last save':'previous version')+'?');return}
+        doc.draft=doc.draft!==doc.text?doc.text:doc.previous??doc.text;paint()
+      })
+      on('raw',()=>{mode='Raw';paint()})
+      on('fields',()=>{try{doc.previewFields=parse(doc);mode='Generated';paint()}catch(err){report(err.message)}})
+      update()
+      renderDocument(stage,doc,mode,update,report,p)
+    }
+    body.addEventListener('settingsSaved',e=>{
+      if(e.detail===p && index===0 && state.docs[0].draft===state.docs[0].text)paint()
+    })
+    paint()
+  }
+  const fieldViews=new WeakMap()
+  const gameLabels={mc:'Minecraft',hy:'Hytale',pz:'Project Zomboid',vh:'Valheim',pw:'Palworld',sf:'Satisfactory',dz:'7 Days to Die',spt:'SPT'}
+  function settingInfo(f){
+    const title=f.key.replace(/([a-z0-9])([A-Z])/g,'$1 $2').replace(/[_.-]+/g,' ').replace(/^./,c=>c.toUpperCase())
+    const key=title.toLowerCase()
+    const section=f.section&&f.section!=='General'?f.section:
+      /port|address|rcon|telnet|http|network|bind|server ip/.test(key)?'Network':
+      /password|permission|admin|whitelist|access|ban |auth|secret|token/.test(key)?'Access':
+      /spawn|loot|pvp|difficulty|damage|death|zombie|experience|craft|raid|combat/.test(key)?'Gameplay':
+      /world|seed|distance|radius|weather|time|terrain|map /.test(key)?'World':
+      /player|server|motd|public|description|name/.test(key)?'Server':'General'
+    const secret=/password|secret|token|api[ _-]?key/i.test(f.key)
+    const help=secret?'Sensitive value. Keep this private.':
+      /max.*player|player.*max/.test(key)?'Maximum simultaneous players.':
+      /port$/.test(key)?'Listening port. Match the server connection settings.':
+      /view distance|view radius/.test(key)?'Larger distances increase server workload.':
+      /motd|server description/.test(key)?'Message shown to players in the server list.':
+      /^pvp$/.test(key)?'Allow players to damage one another.':
+      /server name|public name/.test(key)?'Name shown to players when browsing servers.':
+      f.kind==='null'||/[\r\n]/.test(f.value)?'Use Raw to edit this value.':''
+    return {title,section,secret,help}
+  }
+  function renderDocument(stage,doc,mode,update,report,p){
+      if(mode==='Generated'){
+        const fields=doc.fields||doc.previewFields||parse(doc)
+        delete doc.previewFields
+        const size=36
+        const view=fieldViews.get(doc)||{query:'',start:0,top:0}
+        fieldViews.set(doc,view)
+        let matches
+        const entries=fields.map(f=>({f,...settingInfo(f)}))
+        const sections=[...new Set(entries.map(e=>e.section))]
+        const badge=typeof icon==='function'?icon(p.id):''
+        stage.innerHTML='<div class="cfgIdentity">'+badge+'<strong>'+esc(gameLabels[p.id]||p.name)+'</strong><span>'+esc(p.prefix)+' · '+esc(doc.file)+'</span></div>'+
+          '<div class="edfind cfgSearch"><input type="search" aria-label="Find setting" placeholder="Search settings"><select aria-label="Settings section"><option value="">All sections</option></select>'+action('previousPage','‹')+'<span></span>'+action('nextPage','›')+'</div><div class="edgrid cfgSettings"></div>'
+        const grid=stage.querySelector('.edgrid'),[prev,next]=stage.querySelectorAll('button'),group=stage.querySelector('select')
+        for(const section of sections)group.add(new Option(section,section))
+        group.value=sections.includes(view.section)?view.section:''
+        prev.setAttribute('aria-label','Previous settings page')
+        next.setAttribute('aria-label','Next settings page')
+        const find=stage.querySelector('input')
+        find.value=view.query
+        grid.onscroll=()=>{if(grid.isConnected)view.top=grid.scrollTop}
+        function page(start,top=0){
+          start=Math.max(0,Math.min(start,Math.floor((matches.length-1)/size)*size))
+          view.start=start
+          prev.disabled=!start
+          next.disabled=start+size>=matches.length
+          prev.onclick=()=>page(start-size)
+          next.onclick=()=>page(start+size)
+          stage.querySelector('.edfind span').textContent=matches.length?(start+1)+'–'+Math.min(matches.length,start+size)+' / '+matches.length:'0 results'
+          const fragment=document.createDocumentFragment()
+          if(!matches.length){
+            const message=document.createElement('p')
+            message.textContent=fields.length?'No matching settings. Try another section or search term.':'No editable settings found. Use Raw to add entries.'
+            fragment.append(message)
+          }
+          let last
+          for(const {f,title,section,help,secret} of matches.slice(start,start+size)){
+            if(last!==section){
+              const heading=document.createElement('h3')
+              heading.textContent=last=section
+              fragment.append(heading)
+            }
+            const label=document.createElement('label'),input=document.createElement('input')
+            const copy=document.createElement('span')
+            copy.innerHTML='<strong>'+esc(title)+'</strong><code>'+esc(f.key)+'</code>'+(help?'<small>'+esc(help)+'</small>':'')
+            label.append(copy,input)
+            fragment.append(label)
+            const original=String(doc.changes?.get(f.id)??f.value)
+            const toggle=!secret&&f.kind!=='string'&&/^(true|false|on|off|yes|no)$/i.test(original)
+            input.setAttribute('aria-label',f.key)
+            if(toggle){
+              input.type='checkbox'
+              input.setAttribute('role','switch')
+              input.checked=/^(true|on|yes)$/i.test(original)
+            }else{
+              if(secret){input.type='password';input.autocomplete='new-password'}
+              input.value=original
+            }
+            input.dataset.tip=help||f.kind||'Setting'
+            if(f.kind==='null'||/[\r\n]/.test(f.value)){input.disabled=true;input.dataset.tip='Edit in Raw mode'}
+            input.oninput=()=>{
+              let value=input.value
+              if(toggle){
+                const pair=/^(on|off)$/i.test(original)?['off','on']:/^(yes|no)$/i.test(original)?['no','yes']:['false','true']
+                value=pair[Number(input.checked)]
+                if(original===original.toUpperCase())value=value.toUpperCase()
+                else if(/^[A-Z]/.test(original))value=value[0].toUpperCase()+value.slice(1)
+              }
+              if(!doc.fields&&((f.kind==='number'&&!/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(value))||
+                 (f.kind==='option'&&/[,()"\s]/.test(value)))){
+                input.setAttribute('aria-invalid','true')
+                input.onblur=()=>{
+                  input.value=f.value
+                  input.removeAttribute('aria-invalid')
+                  report('Invalid value reverted. Use Raw for advanced syntax.')
+                }
+                return report('Enter a valid value before leaving this setting.')
+              }
+              input.onblur=null
+              input.removeAttribute('aria-invalid')
+              if(doc.fields){
+                if(f.value===value)doc.changes.delete(f.id)
+                else doc.changes.set(f.id,value)
+              }else{
+                f.value=value
+                const v=f.encode(value)
+                const delta=v.length-(f.end-f.at)
+                doc.draft=doc.draft.slice(0,f.at)+v+doc.draft.slice(f.end)
+                if(delta)for(const other of fields)if(other.at>f.at){other.at+=delta;other.end+=delta}
+                f.end+=delta
+              }
+              update()
+            }
+          }
+          // A fresh grid already starts at zero. Setting scrollTop forces layout.
+          const replacing=grid.hasChildNodes()
+          grid.replaceChildren(fragment)
+          view.top=top
+          if(replacing||top)grid.scrollTop=top
+        }
+        function filter(){
+          view.query=find.value
+          view.section=group.value
+          const needle=view.query.trim().toLowerCase()
+          matches=entries.filter(e=>(!group.value||e.section===group.value)&&
+            (!needle||[e.section,e.f.key,e.title,e.help].join(' ').toLowerCase().includes(needle)))
+          matches.sort((a,b)=>a.section.localeCompare(b.section))
+        }
+        find.oninput=group.onchange=()=>{filter();page(0)}
+        filter()
+        page(view.start,view.top)
+        return
+      }
+      stage.innerHTML='<div class="edfind"><input type="search" aria-label="Find in file" placeholder="Find in file">'+action('next','Find next')+'<span></span></div><div class="edcode"><pre class="edlines"></pre><pre class="edcolor" aria-hidden="true"></pre><textarea aria-label="Raw file" wrap="off" spellcheck="false"></textarea></div>'
+      const area=stage.querySelector('textarea'),ink=stage.querySelector('.edcolor'),lines=stage.querySelector('.edlines'),find=stage.querySelector('input')
+      // Bound native textarea layout. The tab retains the complete draft across pages.
+      const paged=doc.draft.length>65536&&!doc.fullRaw
+      let begin=0,end=doc.draft.length,firstLine=1,previous,forward
+      function loadRange(at,through=at){
+        const text=doc.draft
+        begin=0;end=text.length;firstLine=1
+        if(paged){
+          let row=1
+          for(let i=text.indexOf('\n');i>=0;i=text.indexOf('\n',i+1)){
+            row++
+            if(row-firstLine>=180||i-begin>12000){
+              if(i>=at&&i+1>=through){end=i+1;break}
+              if(i<at){begin=i+1;firstLine=row}
+            }
+          }
+          previous.disabled=!begin
+          forward.disabled=end===text.length
+          doc.rawOffset=begin
+        }
+        area.value=text.slice(begin,end)
+        area.scrollTop=0
+        color()
+      }
+      if(paged||doc.fullRaw){
+        const bar=document.createElement('div')
+        bar.className='edfind'
+        bar.innerHTML=(paged?action('prior','Previous')+action('forward','Next page'):'')+action('full',paged?'Full file':'Paged view')
+        stage.insertBefore(bar,area.parentElement)
+        if(paged){
+          previous=bar.querySelector('[data-action=prior]')
+          forward=bar.querySelector('[data-action=forward]')
+          previous.onclick=()=>loadRange(Math.max(0,begin-1))
+          forward.onclick=()=>loadRange(end)
+        }
+        bar.querySelector('[data-action=full]').onclick=()=>{
+          doc.fullRaw=!doc.fullRaw
+          renderDocument(stage,doc,mode,update,report,p)
+        }
+      }
+      let starts=[0],lineCount=0
+      function rowAt(at){
+        let lo=0,hi=starts.length
+        while(lo+1<hi){const mid=(lo+hi)>>1;if(starts[mid]<=at)lo=mid;else hi=mid}
+        return lo
+      }
+      function position(){
+        const at=area.selectionStart,row=rowAt(at)
+        stage.querySelector('span').textContent='Ln '+(row+firstLine)+' · Col '+(at-starts[row]+1)
+      }
+      function sync(){ink.scrollLeft=area.scrollLeft;ink.scrollTop=lines.scrollTop=area.scrollTop}
+      function color(){
+        if(!stage.contains(area))return
+        const text=area.value
+        starts=[0]
+        let large=paged||text.length>65536
+        for(let i=text.indexOf('\n');i>=0;i=text.indexOf('\n',i+1)){
+          if(i-starts.at(-1)>2048)large=true
+          starts.push(i+1)
+        }
+        large ||= text.length-starts.at(-1)>2048
+        area.style.color=large?'#dce5f5':''
+        if(large){if(ink.hasChildNodes())ink.replaceChildren()}
+        else highlight(text,ink)
+        if(paged||lineCount!==starts.length){
+          lineCount=starts.length
+          lines.textContent=starts.map((_,i)=>i+firstLine).join('\n')+'\n'
+        }
+        sync();position()
+      }
+      let frame
+      area.oninput=()=>{
+        doc.draft=doc.draft.slice(0,begin)+area.value+doc.draft.slice(end)
+        end=begin+area.value.length
+        update()
+        cancelAnimationFrame(frame)
+        frame=requestAnimationFrame(color)
+      }
+      area.onscroll=sync
+      area.onkeyup=area.onclick=position
+      area.onkeydown=e=>{
+        if(e.ctrlKey&&e.key.toLowerCase()==='f'){e.preventDefault();find.focus();find.select()}
+        if(e.key==='Tab'&&!e.shiftKey){e.preventDefault();area.setRangeText('  ',area.selectionStart,area.selectionEnd,'end');area.oninput()}
+      }
+      function next(){
+        const needle=find.value.toLowerCase(),hay=doc.draft.toLowerCase()
+        if(!needle)return find.focus()
+        let at=hay.indexOf(needle,begin+area.selectionEnd)
+        if(at<0)at=hay.indexOf(needle)
+        if(at<0)return report('No matches')
+        if(at<begin||at+needle.length>end)loadRange(at,at+needle.length)
+        at-=begin
+        area.focus();area.setSelectionRange(at,at+needle.length)
+        area.scrollTop=(rowAt(at)-1)*parseFloat(getComputedStyle(area).lineHeight)
+        position();update()
+      }
+      stage.querySelector('[data-action=next]').onclick=next
+      find.onkeydown=e=>{if(e.key==='Enter')next()}
+      loadRange(Math.min(doc.rawOffset||0,Math.max(0,doc.draft.length-1)))
+  }
+  function nativeConfigEditor(body,p,state,log){
+    const workspace=state.workspace??={tabs:new Map(),files:[],active:null}
+    const {tabs}=workspace
+    body.classList.add('cfg','nativeCfg')
+    body.innerHTML='<div class="cfgExplorer"><div class="cfgHeader">Explorer'+action('scan','Refresh')+'</div><input type="search" aria-label="Filter config files" placeholder="Filter files"><div class="cfgFiles"></div></div>'+
+      '<div class="cfgWork"><div class="cfgTabs"></div><div class="edbar"><span class="cfgPath"></span>'+action('raw','Raw')+action('fields','Generated')+action('history','History')+action('reset','Reload')+action('save','Save',true)+'</div><div class="edstage"></div><div class="edstatus"><output role="status"></output><span></span></div></div>'
+    const q=s=>body.querySelector(s),btn=k=>q('[data-action="'+k+'"]')
+    const list=q('.cfgFiles'),filter=q('.cfgExplorer input'),stage=q('.edstage'),output=q('output')
+    const path=f=>[f.folder,f.name].filter(Boolean).join('\\')
+    const dirty=doc=>doc.draft!==doc.text||!!doc.changes?.size
+    const payload=doc=>({fileId:doc.fileId,revision:doc.revision,text:doc.draft,
+      changes:Array.from(doc.changes||[],([id,value])=>({id,value}))})
+    let confirm=''
+    const report=text=>{output.textContent=output.dataset.tip=text}
+    function empty(parent,message){
+      const line=document.createElement('div')
+      line.className='cfgEmpty'
+      line.textContent=message
+      parent.append(line)
+    }
+    function drawFiles(){
+      const needle=filter.value.toLowerCase()
+      list.replaceChildren()
+      for(const file of workspace.files){
+        if(!path(file).toLowerCase().includes(needle))continue
+        const b=document.createElement('button')
+        b.className='cfgFile'
+        b.dataset.ext=file.name.split('.').pop().toLowerCase()
+        b.dataset.tip=path(file)
+        b.setAttribute('aria-current',String(workspace.active===file.fileId))
+        const title=document.createElement('span'),folder=document.createElement('small')
+        title.textContent=file.name
+        folder.textContent=file.folder
+        b.append(title,folder)
+        b.onclick=()=>open(file)
+        list.append(b)
+      }
+      if(!list.childElementCount)empty(list,workspace.busy?'Working…':needle?'No matches':'No files found')
+    }
+    function drawTabs(){
+      const row=q('.cfgTabs')
+      row.replaceChildren()
+      for(const doc of tabs.values()){
+        const b=document.createElement('button')
+        b.className='cfgTab'
+        b.dataset.ext=doc.name.split('.').pop().toLowerCase()
+        b.dataset.tip=path(doc)
+        b.setAttribute('aria-current',String(workspace.active===doc.fileId))
+        const close=document.createElement('span')
+        close.dataset.close=''
+        close.dataset.tip='Close file'
+        close.setAttribute('aria-label','Close file')
+        close.textContent='×'
+        b.append(doc.name+(dirty(doc)?' • ':''),close)
+        b.onclick=e=>{
+          if(e.target!==close)return open(doc)
+          if(dirty(doc)&&confirm!=='close:'+doc.fileId){
+            confirm='close:'+doc.fileId
+            return report('Close '+doc.name+' again to discard unsaved changes.')
+          }
+          tabs.delete(doc.fileId)
+          if(doc.fileId===workspace.active)workspace.active=tabs.keys().next().value??null
+          paint()
+        }
+        row.append(b)
+      }
+      row.querySelector('[aria-current=true]')?.scrollIntoView({block:'nearest',inline:'nearest'})
+    }
+    function paint(message,preserve=false){
+      confirm=''
+      drawFiles()
+      drawTabs()
+      const doc=tabs.get(workspace.active)
+      if(preserve&&doc&&stage.rendered===doc){
+        btn('save').disabled=!dirty(doc)
+        q('.edstatus span').textContent=[doc.encoding,doc.eol].filter(Boolean).join(' · ')
+        report(message)
+        return
+      }
+      stage.rendered=doc
+      const name=q('.cfgPath')
+      name.dataset.tip=name.textContent=doc?path(doc):p.profile
+      for(const k of ['raw','fields','history','reset','save'])btn(k).disabled=!doc
+      btn('fields').setAttribute('aria-pressed',String(doc?.mode==='Generated'))
+      btn('raw').setAttribute('aria-pressed',String(doc?.mode==='Raw'))
+      stage.replaceChildren()
+      stage.classList.remove('edgrid')
+      q('.edstatus span').textContent=doc?[doc.encoding,doc.eol].filter(Boolean).join(' · '):p.prefix
+      if(!doc){
+        empty(stage,workspace.files.length?'Select a file in Explorer.':'Check your server folder and config path in Server Manager, then refresh.')
+        report(message||'Choose a configuration file')
+        return
+      }
+      const update=()=>{
+        confirm=''
+        if(btn('save').disabled===dirty(doc))drawTabs()
+        btn('save').disabled=!dirty(doc)
+        report(dirty(doc)?'Unsaved changes':'On disk')
+      }
+      renderDocument(stage,doc,doc.mode,update,report,p)
+      update()
+      if(message)report(message)
+    }
+    // Closing a floating window preserves its open drafts and in-flight request.
+    workspace.paint=paint
+    workspace.setBusy=(busy,label)=>{
+      workspace.busy=busy
+      q('.cfgExplorer').inert=q('.cfgTabs').inert=q('.edbar').inert=stage.inert=busy
+      if(label)report(label)
+    }
+    async function perform(label,operation){
+      if(workspace.busy)return
+      const trace=editorTrace('Config Editor',p,label)
+      workspace.setBusy(true,label+'…')
+      let message,preserve=label==='Scan'||(label==='Save'&&tabs.get(workspace.active)?.mode==='Raw')
+      const resume=document.activeElement
+      try{message=await operation();trace.context('Received the configuration result.')}
+      catch(err){trace.fail();trace.context('Retained the current editor view.');message=label+' failed · '+err.message;preserve=true}
+      finally{
+        try{
+          workspace.setBusy(false)
+          workspace.paint(message,preserve)
+          if(stage.contains(resume)&&body.isConnected&&document.activeElement===document.body)resume.focus({preventScroll:true})
+        }catch(error){trace.fail();throw error}
+        finally{trace.finish()}
+      }
+    }
+    function scan(){
+      return perform('Scan',async()=>{
+        const {files}=await window.configRequest('list',p)
+        workspace.files=files
+        return files.length?files.length+' files found · Reload to reread an open file':'No editable files found'
+      })
+    }
+    function open(file,reload=false){
+      const fileId=file.fileId
+      if(tabs.has(fileId)&&!reload){workspace.active=fileId;paint();return}
+      return perform('Read',async()=>{
+        const {document:d}=await window.configRequest('read',p,{fileId})
+        const text=d.text.replace(/\r\n?/g,'\n')
+        tabs.set(fileId,{...d,file:d.name,text,draft:text,mode:'Raw'})
+        workspace.active=fileId
+        return 'Loaded from disk'
+      })
+    }
+    function save(){
+      const doc=tabs.get(workspace.active)
+      if(!doc||!dirty(doc)||workspace.busy)return
+      return perform('Save',async()=>{
+        const {document:d}=await window.configRequest('save',p,payload(doc))
+        const saved=d.text.replace(/\r\n?/g,'\n')
+        if(!doc.changes?.size&&saved!==doc.draft)throw Error('Stored text differs. Draft retained. Reload to check disk.')
+        Object.assign(doc,d,{text:saved,draft:saved,fields:null,changes:null,mode:'Raw'})
+        log('Configuration saved to disk')
+        return d.backup?'Saved to disk · Backup: '+d.backup:'Saved to disk · Changes may require a restart'
+      })
+    }
+    btn('history').onclick=()=>{
+      const doc=tabs.get(workspace.active)
+      if(!doc||workspace.busy)return
+      if(dirty(doc))return report('Save or reload your edits before opening history.')
+      const dialog=document.createElement('dialog')
+      dialog.className='cfgHistory'
+      dialog.setAttribute('aria-label','Configuration history')
+      dialog.innerHTML='<header><strong>Configuration history</strong><span></span></header>'+
+        '<section class="cfgVersions" aria-label="Recovery copies"></section>'+
+        '<section class="cfgReview"><strong>Restore preview</strong><p role="status"></p>'+
+        '<small>Stop the server first. Restoring replaces the whole file, including any saved passwords. ECC keeps a recovery copy of the current file. Separate ECC credentials stay unchanged.</small></section>'+
+        '<footer><button type="button" autofocus>Close</button><button type="button" class="cfgRestore primary" disabled>Restore this version</button></footer>'
+      dialog.querySelector('header span').textContent=p.prefix+' / '+doc.name
+      const versions=dialog.querySelector('.cfgVersions'),result=dialog.querySelector('p')
+      const restore=dialog.querySelector('.cfgRestore'),close=dialog.querySelector('footer button')
+      const ref={fileId:doc.fileId,revision:doc.revision}
+      let selected=null,writing=false
+      body.append(dialog)
+      close.onclick=()=>dialog.close()
+      dialog.oncancel=e=>{if(writing)e.preventDefault()}
+      dialog.onclose=()=>dialog.remove()
+      dialog.showModal()
+      async function review(op,details,receive){
+        if(workspace.busy||!dialog.open)return
+        const trace=editorTrace('Config Editor',p,op)
+        restore.disabled=true
+        result.removeAttribute('data-error')
+        dialog.setAttribute('aria-busy','true')
+        close.disabled=writing=op==='revert'
+        versions.inert=true
+        workspace.setBusy(true)
+        result.textContent=writing?'Restoring the selected version…':'Checking recovery copies…'
+        try{
+          const {document:data}=await window.configRequest(op,p,{...ref,...details})
+          if(writing||dialog.open)receive(data)
+          trace.context(writing?'Restored the selected version and preserved the previous file.':'Checked configuration history without changing the file.')
+        }catch(err){
+          trace.fail()
+          trace.context('Retained the editor view. Check the file before retrying.')
+          result.dataset.error='true'
+          result.textContent=err.message
+          report(err.message)
+        }finally{
+          dialog.removeAttribute('aria-busy')
+          close.disabled=writing=versions.inert=false
+          workspace.setBusy(false)
+          trace.finish()
+        }
+      }
+      restore.onclick=()=>{
+        if(!selected||restore.disabled)return
+        review('revert',{...selected,confirm:true},d=>{
+          const text=d.text.replace(/\r\n?/g,'\n')
+          Object.assign(doc,d,{file:d.name,text,draft:text,fields:null,changes:null,mode:'Raw'})
+          dialog.close()
+          workspace.paint('Restored · Open History to undo this change.')
+          log('Configuration restored from a verified recovery copy.')
+        })
+      }
+      review('history',{},data=>{
+        const dates=new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'medium'})
+        const copies=document.createDocumentFragment()
+        for(const item of data.items){
+          const b=document.createElement('button')
+          b.className='cfgRevision'
+          const title=document.createElement('strong'),summary=document.createElement('small')
+          const stamp=dates.format(new Date(item.utc))
+          title.textContent=stamp+' · Before '+item.reason+' · '+item.actor
+          summary.textContent=item.summary
+          b.append(title,summary)
+          b.onclick=()=>{
+            if(workspace.busy)return
+            versions.querySelector('[aria-pressed=true]')?.setAttribute('aria-pressed','false')
+            b.setAttribute('aria-pressed','true')
+            dialog.querySelector('.cfgReview strong').textContent='Restore preview · '+stamp+' · '+item.actor
+            selected=null
+            review('preview',{historyId:item.id},d=>{
+              result.textContent=d.unchanged?'This version is already on disk.':d.summary+' '+d.validation
+              if(!d.unchanged&&d.target){
+                selected={historyId:item.id,target:d.target}
+                restore.disabled=false
+              }
+            })
+          }
+          copies.append(b)
+        }
+        versions.append(copies)
+        result.textContent=(data.items.length?'Select a version to compare it with the current file.':'No recovery copies yet. ECC adds one when you save a change.')+
+          (data.skipped?' Some recovery copies are unavailable.':'')
+      })
+    }
+    filter.oninput=drawFiles
+    btn('scan').onclick=scan
+    btn('save').onclick=save
+    btn('reset').onclick=()=>{
+      const doc=tabs.get(workspace.active)
+      if(dirty(doc)&&confirm!=='reload'){confirm='reload';return report('Reload again to discard unsaved changes.')}
+      open(doc,true)
+    }
+    btn('raw').onclick=()=>{
+      const doc=tabs.get(workspace.active)
+      if(doc.mode==='Raw')return
+      perform('Switch to Raw',async()=>{
+        if(doc.changes?.size){
+          const {document:d}=await window.configRequest('parse',p,payload(doc))
+          doc.draft=d.text.replace(/\r\n?/g,'\n')
+        }
+        Object.assign(doc,{fields:null,changes:null,mode:'Raw'})
+      })
+    }
+    btn('fields').onclick=()=>{
+      const doc=tabs.get(workspace.active)
+      if(doc.draft.length>65536)return report('Large file · Use Raw mode')
+      if(doc.mode==='Generated')return
+      // Exact source edits use the same revision and validation path as Raw.
+      if(/\.(json|ya?ml)$|^(?:adminlist|permittedlist|bannedlist|admins)\.txt$|^PalWorldSettings\.ini$/i.test(doc.file)||
+         (/\.txt$/i.test(doc.file)&&!/^\s*[^#;\s][^=\n]*[=:]/m.test(doc.draft))||
+         (p.id==='dz'&&/\.xml$/i.test(doc.file))){
+        try{doc.previewFields=parse(doc)}catch{return report('Check syntax or use Raw for complex settings.')}
+        if(doc.previewFields.length||!/\.xml$/i.test(doc.file)){
+          doc.mode='Generated'
+          return paint()
+        }
+      }
+      perform('Generate fields',async()=>{
+        const {document:d}=await window.configRequest('parse',p,payload(doc))
+        Object.assign(doc,{fields:d.fields,changes:new Map(),mode:'Generated'})
+      })
+    }
+    body.onkeydown=e=>{
+      if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='s'){e.preventDefault();save()}
+    }
+    body.addEventListener('settingsSaved',e=>{
+      if(e.detail===p&&workspace.paint===paint)scan()
+    })
+    paint()
+    if(workspace.busy)workspace.setBusy(true,'Working…')
+    else scan()
+  }
+  function settings(body,name,p,state,log,refresh){
+    const manager=name==='Server Manager',s=state.s
+    const pages=manager?tabs:['General','Launcher','Connections','Monitoring','Automation','Safety',...(nativeProfiles?Object.keys(advanced):[]),'Verify']
+    const draft=state.drafts[name]??={}
+    let tab=manager?'Launcher':'General'
+    const val=k=>Object.hasOwn(draft,k)?draft[k]:s[k]
+    function issues(){
+      const problems=[]
+      if(!String(val('profile')).trim())problems.push('Profile name is missing.')
+      if(!String(val('directory')).trim()||!String(val('executable')).trim())problems.push('Set folder and launch file.')
+      const numbers=[['capacity','Player limit',Math.max(1,p.players),9999],['port','Game port',1,65535],['poll','Monitor interval',1,300],['cpu','CPU threshold',1,100],['memory','RAM threshold',1,100],['save','Save interval',1,2147483647],['restart','Restart interval',1,2147483647],['warning','Warning',0,1440],['retries','Retry limit',0,50],['idleFirst','Startup timeout',0,10080],['idleEmpty','Empty timeout',0,10080],['restartDelay','Restart delay',0,300]]
+      if(val('ram')!=='')numbers.push(['ram','Memory',1,512])
+      if(val('minRam')!=='')numbers.push(['minRam','Minimum RAM',1,512])
+      if(val('ram')!==''&&Number(val('minRam'))>Number(val('ram')))problems.push('Minimum RAM exceeds maximum RAM.')
+      if(hasSecret(val('protocol')))numbers.push(['remote','Connection port',1,65535])
+      if(Object.hasOwn(draft,'StartupTimeoutSeconds'))numbers.push(['StartupTimeoutSeconds','Startup timeout',1,2147483647])
+      for(const [key,max] of [['BlockStartIfRamPercentUsed',100],['BlockStartIfFreeRamBelowGB',2147483647]]){
+        if(Object.hasOwn(draft,key)&&!(String(val(key)).trim()&&+val(key)>=0&&+val(key)<=max))problems.push('RAM guard must be 0–'+max+'.')
+      }
+      if(Object.hasOwn(draft,'SaveWaitSeconds'))numbers.push(['SaveWaitSeconds','Save wait',0,600])
+      if(Object.hasOwn(draft,'GracefulStopSeconds'))numbers.push(['GracefulStopSeconds','Graceful stop wait',10,480])
+      for(const [key,label] of structured){
+        if(!Object.hasOwn(draft,key))continue
+        if(draft[key].length>16384){problems.push(label+' exceeds 16,384 characters.');continue}
+        try{
+          const data=JSON.parse(draft[key])
+          if(!data||typeof data!=='object'||Array.isArray(data))problems.push(label+' must be a JSON object.')
+        }catch{problems.push(label+' contains invalid JSON. Check quotes, commas and braces.')}
+      }
+      for(const [key,label,min,max] of numbers){
+        if(!/^\d+$/.test(val(key))||+val(key)<min||+val(key)>max)problems.push(label+' must be '+min+'–'+max+'.')
+      }
+      if(val('auto')&&+val('warning')>=+val('restart'))problems.push('Restart warning must be shorter than the interval.')
+      if(hasSecret(val('protocol'))&&!val('address').trim())problems.push('Set the connection address.')
+      return problems
+    }
+    function checks(){
+      const problems=issues()
+      if(!nativeProfiles&&p.id==='hy'&&!p.downloaded)problems.push('Server files missing. Install them in Hytale Manager.')
+      if(val('waiting'))problems.push('Waiting for first launch. Use Server Control and rescan.')
+      if(!nativeProfiles&&hasSecret(val('protocol'))&&val('credential')!==val('protocol'))problems.push(val('protocol')+' needs a demo credential.')
+      if(!nativeProfiles)for(const doc of state.docs)try{verifyDoc(state,p,doc)}catch(err){problems.push(doc.file+' · '+err.message)}
+      return problems
+    }
+    const field=(k,label,type='text')=>{
+      const value=val(k),attr='data-key="'+k+'"'
+      const html=Array.isArray(type)?'<select '+attr+'>'+type.map(o=>'<option '+(value===o?'selected':'')+'>'+o+'</option>').join('')+'</select>':
+        type==='check'?'<input type="checkbox" '+attr+' '+(value?'checked':'')+'>':'<input '+attr+' type="'+type+'" value="'+esc(value)+'" '+(k==='profile'?'maxlength="28"':'')+'>'
+      return '<label class="'+(type==='check'?'edcheck':'')+'">'+label+html+'</label>'+
+        (nativeProfiles&&k==='directory'?action('browse','Browse folder…'):'')
+    }
+    let maintenanceMessage=''
+    let verification={}
+    function paint(note=''){
+      const nav=body.querySelector('.ednav')
+      const scroll=nav&&[nav.scrollLeft,nav.scrollTop]
+      s.auto=!!p.auto
+      const report=checks(),route=val('protocol'),auth=hasSecret(route),credential=val('credential')===route
+      const link=title=>action('open:'+title,title)
+      let html=''
+      const hint=text=>'<div class="edhint">'+esc(text)+'</div>'
+      const extendedField=([key,label,type])=>{
+        if(p.setup?.protectedFields?.includes(key))return hint(label+' · Protected value retained on disk.')
+        const value=val(key)??''
+        if(type==='json'){
+          return '<label class="edwide">'+esc(label)+' · JSON object'+
+            '<textarea class="edextended" data-key="'+key+'" spellcheck="false" rows="6">'+esc(value)+'</textarea></label>'
+        }
+        if(Array.isArray(type)){
+          const index=type.findIndex(v=>v.toLowerCase()===String(value).toLowerCase())
+          const current=index<0?'<option disabled selected>'+esc(value||'Profile default')+'</option>':''
+          return '<label>'+esc(label)+'<select data-key="'+key+'">'+current+
+            type.map((o,i)=>'<option '+(index===i?'selected':'')+'>'+esc(o)+'</option>').join('')+'</select></label>'
+        }
+        return field(key,label,type)
+      }
+      const authPanel=()=>auth&&nativeProfiles?
+        field('readback','Read server config','check')+hint('Save route edits first. Apply writes to local profile files and supported server configs. Protect these files and backups because they can contain readable secrets. Stop the server before changes. If files are missing, start and stop once, then rescan.')+
+        '<label class="edwide">New password or API token<input type="password" autocomplete="new-password" data-secret></label>'+
+        action('credentials:inspect','Check setup')+action('credentials:rescan','Rescan & import')+action('credentials:apply','Apply credential',true) : auth?
+        hint(credential?'••••••••   ·   '+route+' demo credential configured':'No '+route+' credential set')+
+        field('readback','Read server config','check')+action('credential',credential?'Clear demo credential':'Set demo credential')+
+        hint('Preview only. No real password is stored or sent.')+action('test','Test simulated connection')+action('scan','Rescan after start'):
+        hint(route+' does not use a connection password.')
+      switch(tab){
+        case 'Overview':
+          html=hint(p.name+' · '+p.profile+' ['+p.prefix+'] · '+(nativeProfiles?serverState(p):p.online?'Running':'Stopped')+' · '+(p.players??'—')+' / '+p.capacity+' players')+
+            hint(window.eccLaunchSource({executable:val('executable'),launch:val('launch')})[0]+' · '+val('executable')+' · '+route)+['Profile Editor','Config Editor','Performance','Server Commands'].map(link).join('');break
+        case 'General':
+          html=field('profile','Profile name')+'<label>Profile ID<input readonly value="'+esc(p.prefix)+'"></label>'+
+            field('capacity','Player limit','number')+field('port','Game port','number')+field('directory','Server folder')+
+            field('priority','Process priority',priorities)+field('boot','Start with ECC','check')+(nativeProfiles?field('config','Config path · optional'):'')+link('Server Manager')
+          if(val('priority')==='Realtime')html+=hint('Realtime can starve the operating system. Select a lower priority.')
+          if(nativeProfiles){
+            html+=hint('Save profile sets priority for future launches. Default keeps the Windows launch priority. Applying Default restores tracked baselines.')
+            html+=action('applyPriority','Save and apply priority')
+          }
+          break
+        case 'Launcher':
+          html=field('launch','Launcher preference',['Managed copy','Original','Manual'])+field('executable','Launch file')+
+            (nativeProfiles&&/^(?:java(?:\.exe)?|.+\.jar)$/i.test(val('executable'))?field('DesktopJavaPath','Trusted java.exe · blank uses PATH'):'')+
+            field('directory','Working folder')+(p.id==='mc'?field('minRam','Minimum RAM (GiB)','number'):'')+(['mc','hy'].includes(p.id)?field('ram','Maximum RAM (GiB)','number'):field('boot','Start with ECC','check'))+
+            '<div class="edwide">'+field('args',p.setup?.argsHidden?'Replace saved profile arguments':'Profile arguments')+'</div>'+
+            (nativeProfiles&&val('launch')!=='Original'?action('insertPath','Insert path…'):'')+
+            (p.setup?.argsHidden?hint('Stored arguments are hidden. Leave blank to keep them. Do not enter passwords or tokens.'):'')+
+            '<code class="edhint edcommand"></code>'+(nativeProfiles?
+            action('launcher:inspect','Check launcher')+
+            action('launcher:apply','Apply managed copy',true)+action('launcher:restore','Restore original'):
+            action('original','Restore original')+action('managed','Use managed copy'));break
+        case 'Connections':
+          html=field('protocol','Command route',protos)+field('address','Host')+field('remote','Connection port','number')+field('port','Game port','number')+authPanel();break
+        case 'Credentials':
+          html=field('protocol','Command route',protos)+field('waiting','Await first launch','check')+authPanel();break
+        case 'Files':
+          html=field('directory','Working folder')+field('executable','Launch file')+(nativeProfiles?field('config','Config path · optional')+hint('Open Config Editor to browse and save files on disk.'):state.docs.map(d=>hint((d.displayPath||d.file)+'   ·   '+(d.draft===d.text?'Preview template':'Draft retained'))).join(''))+link('Config Editor')+(nativeProfiles?'':action('scan','Rescan'))+(p.id==='hy'?link('Hytale Manager'):'');break
+        case 'Logs':
+          html=hint('Choose a specific file, the newest file or a game session folder. Check Live Logs for duplicate lines when both output capture and file tailing are enabled.')+
+            advanced[tab].map(extendedField).join('')+link('Log Explorer');break
+        case 'REST & startup':
+          html=hint('Zero disables each RAM guard. Use a local backup path or server subfolder. Project Zomboid requires at least 600 seconds for startup.')+
+            advanced[tab].map(extendedField).join('');break
+        case 'Save & shutdown':
+          html=hint('These settings control the saved shutdown sequence. Check the game’s supported console commands and target process before changing them.')+
+            advanced[tab].map(extendedField).join('');break
+        case 'Commands':
+        case 'Misc & other':
+          html=hint(tab==='Commands'?'Profile command mappings are separate from the game command catalog. Keep passwords and tokens out of command text.':
+            'Additional fields support Custom*, X_*, Metadata, Extensions and Tags. Other existing fields are preserved.')+
+            advanced[tab].map(extendedField).join('');break
+        case 'Monitoring':
+          html=field('monitor','Collect telemetry','check')+field('poll','Interval (seconds)','number')+field('cpu','CPU warning (%)','number')+field('memory','RAM warning (%)','number')+link('Performance')+link('Log Explorer');break
+        case 'Automation':
+          html=field('boot','Start with ECC','check')+field('auto','Automatic restart','check')+field('restartDelay','Restart delay (sec)','number')+field('useIntervals','Override global intervals','check')+field('restart','Restart every (min)','number')+field('save','Save every (min)','number')+field('warning','Warn before restart (min)','number')+field('idleFirst','No joins after start (min)','number')+field('idleEmpty','Empty after last departure (min)','number')+hint('Zero disables each idle timer. Unknown occupancy prevents idle shutdown. Profile automation changes apply on next launch. Enable interval actions in Global Settings.');break
+        case 'Safety':
+          html=field('backup','Back up before changes','check')+field('drain','Wait for players','check')+field('retries','Crash retry limit','number')+field('warning','Shutdown warning (min)','number');break
+        case 'Verify':
+          html=nativeProfiles?
+            hint('Checks use the saved profile. Save or discard pending edits before testing.')+
+            action('check:settings','Check settings',true)+action('check:files','Check local files')+
+            action('check:offline','Reverify profile')+'<div class="edwide" data-results></div>'+
+            hint('Optional · Opens one local TCP connection. No password or command is sent.')+
+            (auth?action('check:connection','Test local connection'):hint('No TCP endpoint for this route.'))+
+            hint(verification.connection?.message||'Connection · Untested')+link('Config Editor')+action('page:Connections','Review connections'):
+            hint('Session checks only · files, fields, config syntax and connection setup')+(report.length?report.map(hint).join(''):hint('✓ No profile issues found.'))+action('verify','Run checks',true)+link('Config Editor');break
+      }
+      if(nativeProfiles&&['Launcher','Connections','Credentials'].includes(tab))
+        html+='<div class="edhint" data-maintenance '+(maintenanceMessage?'':'hidden')+'>'+esc(maintenanceMessage)+'</div>'
+      body.innerHTML='<div class="edheading"><strong>'+esc(p.name)+' · '+esc(p.prefix)+'</strong><span class="'+(report.length?'edwarn':'')+'">'+(report.length?report.length+' checks need attention':nativeProfiles?'Profile fields checked':'✓ Preview healthy')+'</span></div>'+
+        '<div class="edmain"><div class="ednav">'+pages.map(t=>action('page:'+t,t,t===tab)).join('')+'</div><div class="edgrid">'+html+'</div></div>'+
+        '<div class="edfoot"><output role="status"></output>'+action('reset','Discard')+action('save',nativeProfiles?'Save profile':'Save for session',true)+'</div>'
+      if(scroll)body.querySelector('.ednav').scrollTo(...scroll)
+      const results=body.querySelector('[data-results]')
+      if(tab==='Launcher')window.launchReference?.(p.id,body.querySelector('.edgrid'))
+      if(results)for(const mode of ['offline','settings','files']){
+        if(verification[mode])window.renderProfileChecks(results,p,verification[mode])
+      }
+      function status(text){const out=body.querySelector('output');out.textContent=text;out.dataset.tip=text}
+      status(note||(Object.keys(draft).length?'Unsaved draft':nativeProfiles?'Local profile · Server Control uses saved settings':'Simulation · no disk writes'))
+      function preview(){
+        const code=body.querySelector('.edcommand')
+        if(!code)return
+        const target=String(val('executable')||'').trim()
+        const bat=/\.bat$/i.test(target)
+        const managed=bat&&val('launch')==='Managed copy'
+        const jar=/\.jar$/i.test(target)
+        const [kind,label,detail]=window.eccLaunchSource({executable:target,launch:val('launch')})
+        const source=kind+'\n'+detail
+        const field=body.querySelector('[data-key="args"]')
+        field.parentElement.firstChild.textContent=(p.setup?.argsHidden?'Replace · ':'')+label
+        const args=p.setup?.argsHidden&&!val('args')?'Stored privately':String(val('args')||'').trim()?'Configured':'None'
+        code.textContent=source+'\nProfile arguments · '+args
+        for(const button of body.querySelectorAll('[data-action="launcher:apply"],[data-action="launcher:restore"],[data-action="managed"],[data-action="original"]'))button.hidden=!bat
+        for(const input of body.querySelectorAll('[data-key="ram"],[data-key="minRam"]'))input.disabled=(!managed&&!jar)||val('launch')==='Original'
+      }
+      preview()
+      for(const input of body.querySelectorAll('[data-key]')){
+        const k=input.dataset.key
+        if(tab==='Launcher'&&val('launch')==='Original'&&['executable','minRam','ram','args'].includes(k))input.disabled=true
+        input.oninput=()=>{
+          draft[k]=input.type==='checkbox'?input.checked:input.value
+          verification={}
+          maintenanceMessage=''
+          const summary=body.querySelector('[data-maintenance]')
+          if(summary)summary.hidden=true
+          status('Unsaved draft')
+          if(['protocol','priority','launch'].includes(k))paint()
+          else preview()
+        }
+      }
+      for(const button of body.querySelectorAll('button[data-action]')){
+        button.onclick=async()=>{
+          if(state.saving)return
+          const [action,detail]=button.dataset.action.split(':')
+          const trace=editorTrace(name,p,action)
+          trace.context('Handling a request from the active profile editor.')
+          try{await handleAction(action,detail,trace)}
+          catch(error){trace.fail();throw error}
+          finally{trace.finish()}
+        }
+        async function handleAction(action,detail,trace){
+          if(action==='browse')return window.browseProfileFolder(button,body.querySelector('[data-key="directory"]'),status)
+          if(action==='insertPath')return window.insertLaunchPath(button,body.querySelector('[data-key="args"]'),val('directory'),status)
+          if(nativeProfiles&&action==='check'){
+            if(Object.values(state.drafts).some(x=>Object.keys(x).length))return status('Save or discard profile edits first.')
+            if(button.disabled)return
+            const current=verification
+            const revision=p.setup.revision
+            button.disabled=true
+            status('Checking saved profile…')
+            try{
+              const result=await window.profileMaintenance(p,'verify',detail)
+              if(current!==verification||p.setup.revision!==revision)return
+              if(detail==='offline'){delete current.settings;delete current.files}
+              else if(detail!=='connection')delete current.offline
+              current[detail]=result
+              if(tab==='Verify')paint(result.status==='attention'?'Review the findings above.':'Check finished.')
+            }catch(err){
+              trace.fail()
+              if(current===verification&&tab==='Verify'){delete current[detail];paint(err.message)}
+            }finally{button.disabled=false}
+            return
+          }
+          if(action==='page'){maintenanceMessage='';tab=detail;paint();return}
+          if(action==='open'){body.dispatchEvent(new CustomEvent('open-app',{detail}));return}
+          if(action==='reset'){
+            if(Object.keys(draft).length&&button.textContent==='Discard'){button.textContent='Confirm';status('Discard unsaved edits?');return}
+            for(const key of Object.keys(draft))delete draft[key]
+            paint('Draft discarded');return
+          }
+          if(nativeProfiles&&['launcher','credentials'].includes(action)){
+            if(Object.values(state.drafts).some(x=>Object.keys(x).length))return status('Save or discard profile edits first.')
+            const input=body.querySelector('[data-secret]')
+            const secret=detail==='apply'?input?.value:undefined
+            if(input&&detail==='apply'&&!secret)return status('Enter a password or token.')
+            state.saving=true
+            for(const el of editorsFor(p))el.inert=true
+            status('Checking local profile…')
+            try{
+              if(action==='credentials'&&detail==='apply'){
+                const revision=p.setup.revision
+                const plan=await window.profileMaintenance(p,action,'inspect')
+                if(!plan.supported||plan.status==='waiting'||!plan.reviewFields?.length)return status(plan.message)
+                const response=await window.eccPatch.ask({
+                  title:'Review credential changes',tone:'warning',
+                  message:p.profile+' ['+p.prefix+']\n\n'+plan.reviewFields.join('\n')+'\n\n'+
+                    (plan.fileReady?'ECC will back up the changed config and verify the saved fields.':'Only the ECC profile will change. Update the server separately.'),
+                  choices:[{value:'cancel',label:'Cancel'},{value:'apply',label:'Apply credential'}]
+                })
+                if(response!=='apply')return status('Cancelled. No credential was changed.')
+                if(p.setup.revision!==revision||!body.isConnected||input.value!==secret)return status('The target or draft changed. Review it again.')
+              }
+              if(input)input.value=''
+              const result=await window.profileMaintenance(p,action,detail,secret)
+              maintenanceMessage=[result.argumentMessage,result.message].filter(Boolean).join('\n')
+              let redraw=false
+              if(detail!=='inspect'){
+                verification={}
+                for(const key of ['launch','remote','waiting']){
+                  if(Object.hasOwn(p.setup,key)&&s[key]!==p.setup[key]){s[key]=p.setup[key];redraw=true}
+                }
+                notifyEditors(body,p)
+              }
+              const summary=body.querySelector('[data-maintenance]')
+              if(redraw||!summary)paint(result.message)
+              else{summary.hidden=false;summary.textContent=maintenanceMessage;status(result.message)}
+            }catch(err){trace.fail();status(err.message)}
+            finally{state.saving=false;for(const el of editorsFor(p))el.inert=false}
+            return
+          }
+          if(action==='credential'){draft.credential=credential?'':route;paint('Preview credential changed');return}
+          if(action==='original'){Object.assign(draft,state.baseline,{launch:'Original'});paint('Original selected · overrides disabled');return}
+          if(action==='managed'){draft.launch='Managed copy';paint('Managed copy selected');return}
+          if(action==='test'){status(!p.online?'Server offline':checks()[0]||'Simulated connection passed');return}
+          if(action==='scan'){if(!p.online&&val('waiting'))return status('Start with Server Control first');draft.waiting=false;paint('Preview files rescanned');return}
+          if(action==='verify'){paint(checks()[0]||'Checks passed');return}
+          if(action==='save'||action==='applyPriority'){
+            const apply=action==='applyPriority'&&nativeProfiles
+            const pin={pid:p.pid,started:p.started,revision:p.setup?.revision}
+            if(apply&&(!p.online||serverLocked(p)))return status('Wait for a running server with verified ownership, or use Save profile.')
+            let outcome=''
+            const issue=issues()[0]
+            if(issue)return status(issue)
+            const realtime=val('priority')==='Realtime'
+            if(realtime||apply){
+              const generation=window.eccDraftGeneration?.()
+              const decision=await window.eccPatch.ask({title:apply?'Save and apply priority?':'Save Realtime priority?',tone:'warning',
+                message:p.profile+' ['+p.prefix+'] · '+val('priority')+(apply?' · PID '+pin.pid+' and owned processes. All changes in this editor will be saved first.':' for future launches.')+
+                  (realtime?' Realtime can freeze Windows and prevent other applications from responding.':''),
+                choices:[{label:'Cancel',value:'cancel'},{label:apply?'Save and apply':'Save Realtime',value:'confirm',danger:realtime}]})
+              if(decision!=='confirm')return
+              if(!body.isConnected||state.saving||generation!==window.eccDraftGeneration?.()||pin.revision!==p.setup?.revision||
+                 apply&&(serverLocked(p)||!p.online||p.pid!==pin.pid||p.started!==pin.started))
+                return status('The draft or target changed. Review and confirm again.')
+            }
+            const touched=Object.keys(draft)
+            const edits={}
+            if(nativeProfiles){
+              for(const key of touched){
+                if(key==='args'&&p.setup.argsHidden&&!draft.args.trim())continue
+                const number=['capacity','port','poll','cpu','memory','restart','save','warning','retries','idleFirst','idleEmpty','restartDelay','minRam','ram','remote','SaveWaitSeconds','GracefulStopSeconds','StartupTimeoutSeconds','BlockStartIfRamPercentUsed','BlockStartIfFreeRamBelowGB'].includes(key)
+                const value=number&&draft[key]!==''?Number(draft[key]):draft[key]
+                if(value!==s[key])edits[key]=value
+              }
+              if(!Object.keys(edits).length&&!apply){
+                for(const key of touched)delete draft[key]
+                return paint('No changes to save.')
+              }
+              const connection=['protocol','address','remote']
+              if(connection.some(k=>Object.hasOwn(edits,k))){
+                edits.protocol=val('protocol')
+                edits.address=val('address')
+                edits.remote=hasSecret(edits.protocol)?Number(val('remote')):''
+              }
+              for(const [other,values] of Object.entries(state.drafts)){
+                if(other!==name&&Object.keys(edits).some(k=>Object.hasOwn(values,k)))return status('Conflicting draft in '+other+'. Discard one draft before saving.')
+              }
+            }
+            const doc=state.docs[0]
+            let nextText
+            if(!nativeProfiles&&((draft.port!==undefined&&state.portKey)||(draft.capacity!==undefined&&state.cap))){
+              if(doc.draft!==doc.text)return status('Resolve the open config draft first.')
+              try{
+                const changes=parse(doc).filter(f=>f.key===state.cap||f.key===state.portKey).reverse()
+                for(const f of changes)doc.draft=doc.draft.slice(0,f.at)+val(f.key===state.cap?'capacity':'port')+doc.draft.slice(f.end)
+                verifyDoc(state,p,doc);nextText=doc.draft
+              }catch(err){return status(err.message)}
+              finally{doc.draft=doc.text}
+            }
+            if(nativeProfiles){
+              state.saving=true
+              status('Saving profile…')
+              for(const el of editorsFor(p))el.inert=true
+              try{
+                if(Object.keys(edits).length)p.setup=await window.updateStoredProfile(p,edits)
+                for(const key of Object.keys(edits))s[key]=p.setup[key]
+                if(Object.hasOwn(edits,'config'))doc.displayPath=s.config||doc.file
+                if(apply){
+                  try{
+                    if(pin.pid!==p.pid||pin.started!==p.started||!p.online)throw Error('The selected process changed.')
+                    const {result}=await window.serverRequest('priority',p,{mode:p.setup.priority.replaceAll(' ',''),op:realtime?'ConfirmRealtime':'Apply'})
+                    outcome=result.message
+                    if(!result.success)trace.fail()
+                  }catch(error){
+                    trace.fail()
+                    outcome='Profile saved. Priority change unconfirmed. '+error.message
+                  }
+                  log(outcome)
+                }
+              }catch(err){
+                trace.fail()
+                status('Save failed · '+err.message)
+                log(name+' save failed · draft retained')
+                return
+              }finally{
+                state.saving=false
+                for(const el of editorsFor(p))el.inert=false
+              }
+            }
+            if(nextText!==undefined){doc.previous=doc.text;doc.text=doc.draft=nextText}
+            for(const key of touched){
+              if(!nativeProfiles)s[key]=typeof s[key]==='number'?Number(draft[key]):draft[key]
+              delete draft[key]
+            }
+            p.profile=s.profile=s.profile.trim()
+            p.nav.dataset.tip=p.name+' · '+p.profile
+            p.capacity=Number(s.capacity)
+            if(touched.includes('auto'))p.auto=s.auto
+            if(touched.includes('restart')||touched.includes('auto'))p.restart=Date.now()+s.restart*60000
+            if(touched.includes('save'))p.save=Date.now()+s.save*60000
+            verification={}
+            refresh();notifyEditors(body,p);log(name+(nativeProfiles?' · Profile saved locally':' saved in preview'))
+            paint(outcome||(nativeProfiles?'Profile saved locally':p.online?'Saved · launch changes need restart':'Saved for this session'))
+          }
+        }
+      }
+    }
+    body.addEventListener('settingsSaved',e=>{
+      if(e.detail===p){verification={};paint(Object.keys(draft).length?'Changes elsewhere · draft retained':'Settings refreshed')}
+    })
+    paint()
+  }
+  // Keep specialized launchers and the profile's main editor on the same draft.
+  window.stageLaunchOptions=(p,patch)=>{
+    const state=window.initializePreviewEditor(p)
+    if(state.saving)return false
+    const drafts=state.drafts
+    const keys=Object.keys(patch)
+    if(Object.values(drafts).some(d=>keys.some(k=>Object.hasOwn(d,k))))return false
+    Object.assign(drafts['Server Manager']??={},patch)
+    notifyEditors(null,p)
+    return true
+  }
+  window.renderEditor=(body,name,p,log,refresh)=>{
+    const trace=editorTrace(name,p,'Open')
+    try{
+      mountEditor(body,name,p,log,refresh)
+      trace.context('Opened the editor and attached its draft.')
+    }catch(error){trace.fail();throw error}
+    finally{trace.finish()}
+  }
+  function mountEditor(body,name,p,log,refresh){
+    body.classList.add('eccEditor')
+    const state=window.initializePreviewEditor(p)
+    body.editorProfile=p
+    body.inert=!!state.saving
+    if(name==='Config Editor'&&nativeProfiles)nativeConfigEditor(body,p,state,log)
+    else if(name==='Config Editor')configEditor(body,p,state,log,refresh)
+    else settings(body,name,p,state,log,refresh)
+  }
+})()
+
+;globalThis.eccScriptTrace?.('finish','editors.js');
