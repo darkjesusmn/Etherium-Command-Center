@@ -202,6 +202,26 @@ try{
         Assert-Failure {Run-ModFixture $pack $title} 'client pack layout'
         $pack.op='Plan'
         $script:files['41'].isServerPack=$false
+        if($title -eq 'Minecraft'){
+            $instance=Join-Path $gameDir 'minecraftinstance.json'
+            [IO.File]::WriteAllText($instance,'{"installedModpack":{"name":"Demo","addonID":4,"fileID":41,"version":"1.0"}}')
+            Add-Release 4 43 newer.zip 'config/server.properties' 432 4471
+            $script:files['43'].isServerPack=$true
+            $script:files['43'].fileDate='2025-03-01'
+            $compare=@{op='Versions';projectId=4;packs=$true}
+            $report=Run-ModFixture $compare
+            if($report.comparison -notmatch 'Newer stable' -or @($report.versions|Where-Object comparison -eq 'Recorded release').Count -ne 2 -or
+              ($report.versions|Where-Object id -eq '43').comparison -ne 'Newer release'){throw 'Paired release comparison failed.'}
+            $script:files['43'].isAvailable=$false
+            if((Run-ModFixture $compare).comparison -match 'Newer stable'){throw 'Unavailable update was advertised.'}
+            $script:files['43'].isAvailable=$true
+            $script:files['43'].releaseType=2
+            if((Run-ModFixture $compare).comparison -match 'Newer stable'){throw 'Beta advertised as stable.'}
+            [IO.File]::WriteAllText($instance,'{"installedModpack":{"name":"Demo","addonID":99,"fileID":41}}')
+            if((Run-ModFixture $compare).comparison -notmatch 'Different CurseForge project'){throw 'Mismatched project accepted.'}
+            [IO.File]::Delete($instance)
+            $script:files.Remove('43')
+        }
         if($title -eq 'Minecraft' -and (Run-ModFixture @{op='Search';query='https://www.curseforge.com/minecraft/modpacks/server-demo';packs=$true}).items[0].id -ne '4'){throw 'Pack URL lookup failed.'}
         if(!(Run-ModFixture @{op='Versions';projectId=$pidKey;packs=$true} $title).versions.Count){throw 'Pack versions missing.'}
         $review=(Run-ModFixture $pack $title).plan

@@ -15,7 +15,7 @@ internal sealed partial class ServerChannel
         host.Controls.Add(view);
         int result=1;
         host.Shown+=async (_,_)=>{
-            try{await Measure(view,args[0],args[1],resize).WaitAsync(TimeSpan.FromSeconds(75));result=0;}
+            try{await Measure(view,args[0],args[1],resize,args.Length>3&&args[3]=="True").WaitAsync(TimeSpan.FromSeconds(75));result=0;}
             catch(Exception e){Console.Error.WriteLine(e);}
             finally{host.Close();}
         };
@@ -94,7 +94,7 @@ internal sealed partial class ServerChannel
         """);
     }
 
-    static async Task Measure(WebView2 view,string fixture,string runtime,bool resize)
+    static async Task Measure(WebView2 view,string fixture,string runtime,bool resize,bool traceFrames)
     {
         DesktopPreferences.Recording=DesktopTrace.DebugEnabled=true;
         using var trace=new DesktopTrace(fixture,true);
@@ -115,6 +115,14 @@ internal sealed partial class ServerChannel
         double load=Stopwatch.GetElapsedTime(start).TotalMilliseconds;
         var process=Process.GetCurrentProcess();
         var before=process.WorkingSet64;
+        // Offline trace. Only retain numerical timing and work categories.
+        var spans=new List<(string Name,long At,long Duration,int Thread)>();
+        var finished=new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if(traceFrames){
+            core.GetDevToolsProtocolEventReceiver("Tracing.tracingComplete").DevToolsProtocolEventReceived+=(_,e)=>finished.TrySetResult(e.ParameterObjectAsJson);
+            await core.CallDevToolsProtocolMethodAsync("Tracing.start",JsonSerializer.Serialize(new{
+                categories="-*,devtools.timeline,blink.user_timing,v8",transferMode="ReturnAsStream"}));
+        }
         using var stop=new CancellationTokenSource();
         int batches=0;
         var writer=Task.Run(async ()=>{
@@ -129,7 +137,7 @@ internal sealed partial class ServerChannel
         JsonElement data=default;
         try{
             if(resize)await MeasureResize(core);
-            var started=resize?"true":await core.ExecuteScriptAsync("""
+            var started=resize?"true":await core.ExecuteScriptAsync($$$"""
             (()=>{
               if(nativeProfiles||profiles.length!==8)return false
               const intervals=[],latency=[],samples=[],begin=performance.now()
@@ -150,6 +158,7 @@ internal sealed partial class ServerChannel
                   if(now-action>=450){
                     action=now
                     const label=step%2?'Dashboard':profiles[(step/2)%8].prefix
+                    if({{{(traceFrames?"true":"false")}}})performance.mark("ECC_NAV")
                     const at=performance.now()
                     if(step%2)home.click()
                     else profiles[(step/2)%8].nav.click()
@@ -182,6 +191,33 @@ internal sealed partial class ServerChannel
             stop.Cancel();
             await writer;
             await rec.Finish();
+        }
+        if(traceFrames){
+            await core.CallDevToolsProtocolMethodAsync("Tracing.end","{}");
+            using var completed=JsonDocument.Parse(await finished.Task.WaitAsync(TimeSpan.FromSeconds(15)));
+            var handle=completed.RootElement.GetProperty("stream").GetString();
+            var buffer=new System.Text.StringBuilder();
+            try{
+                while(buffer.Length<32000000){
+                    using var part=JsonDocument.Parse(await core.CallDevToolsProtocolMethodAsync("IO.read",JsonSerializer.Serialize(new{handle,size=524288})));
+                    buffer.Append(part.RootElement.GetProperty("data").GetString());
+                    if(part.RootElement.GetProperty("eof").GetBoolean())break;
+                }
+            }finally{await core.CallDevToolsProtocolMethodAsync("IO.close",JsonSerializer.Serialize(new{handle}));}
+            using var traceData=JsonDocument.Parse(buffer.ToString());
+            foreach(var item in traceData.RootElement.GetProperty("traceEvents").EnumerateArray()){
+                var name=item.GetProperty("name").GetString();
+                if(name is not ("ECC_NAV" or "UpdateLayoutTree" or "Layout" or "PrePaint" or "Paint" or
+                    "FunctionCall" or "MajorGC" or "MinorGC" or "RasterTask" or "Commit" or "Layerize"))continue;
+                spans.Add((name,item.GetProperty("ts").GetInt64(),
+                    item.TryGetProperty("dur",out var dur)?dur.GetInt64():0,item.GetProperty("tid").GetInt32()));
+            }
+            if(!data.TryGetProperty("step",out var steps)||spans.Count(s=>s.Name=="ECC_NAV")!=steps.GetInt32())throw new InvalidDataException("Navigation markers missing");
+            var rows=spans.Where(s=>s.Name=="ECC_NAV").OrderBy(s=>s.At).Select(mark=>
+                spans.Where(s=>s.At>=mark.At&&s.At<mark.At+32000&&s.Duration>100&&
+                    (s.Thread==mark.Thread||s.Name=="RasterTask")).OrderBy(s=>s.At)
+                  .Select(s=>new{s.Name,offset=s.At-mark.At,us=s.Duration}));
+            File.WriteAllText(Path.Combine(fixture,"frame-costs.json"),JsonSerializer.Serialize(rows));
         }
         process.Refresh();
         var recording=JsonSerializer.SerializeToElement(rec.Status(false));

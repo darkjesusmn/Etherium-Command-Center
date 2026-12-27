@@ -299,6 +299,14 @@ function Invoke-DesktopDiscordRequest($request){
                 sent=[Collections.Generic.Queue[string]]::new()}
         }
         $page=Read-DiscordPage $candidate.routes[$request.channelId] $null $true
+        if($page.ok -and $request.validateAll -eq $true){
+            foreach($id in $ids){
+                if($id -eq $request.channelId){continue}
+                $history=Read-DiscordPage $candidate.routes[$id] $null $true
+                if(!$history.ok){return $history}
+                $page.messages+=@($history.messages)
+            }
+        }
         if($page.ok){
             $script:session=$candidate
             # Render both Classic greetings once on the isolated worker. The

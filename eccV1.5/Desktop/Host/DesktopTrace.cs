@@ -98,6 +98,16 @@ internal sealed class DesktopTrace : IDisposable
             incidents[key]=new(++incidentId,level,area,profile,reason,now,now,1,0,level=="CONTEXT"?now:0,[]){Request=request};
         }
     }
+    internal static void LaunchPressure(string prefix,string headline){
+        if(prefix.Length is <1 or >32||!prefix.All(c=>char.IsAsciiLetterOrDigit(c)||c is '-' or '_'))return;
+        var reason=headline switch {
+            "Projected memory exceeds host capacity" or "Limited CPU and memory after launch" or
+            "Limited memory after launch" or "High CPU demand after launch"=>headline,
+            _=>"Resource pressure likely after launch"
+        };
+        Volatile.Read(ref current)?.ObserveIncident("WARN","Resource planning · ["+prefix+"]",
+            reason+". Review Performance or start fewer servers. Launch remains available.");
+    }
     internal static object[] Incidents(){
         var trace=Volatile.Read(ref current);
         if(trace==null)return [];
@@ -527,6 +537,7 @@ internal sealed class DesktopTrace : IDisposable
                         "Rendered 30-minute graph and statistics" or "Process tree and disk sample" or
                         "Slowest ten-minute sparkline refresh since the previous report" or
                         "Local AI status check completed" or "Long UI task"=>detail,
+                    "PERF" when area=="Frame timing" && detail.StartsWith("Startup sample.",StringComparison.Ordinal)=>"Longest wait for a frame during interface startup.",
                     "PERF" when area=="Frame timing" && detail.StartsWith("Resize sample.",StringComparison.Ordinal)=>"Longest wait for a frame during resize.",
                     "PERF" when area=="Frame timing" && detail.StartsWith("Interaction sample.",StringComparison.Ordinal)=>"Longest wait for a frame during interaction.",
                     "PERF" when area=="LiveLogs" && detail.StartsWith("Rendered ",StringComparison.Ordinal)=>"Time spent rendering incoming log rows.",
@@ -640,6 +651,9 @@ internal sealed class DesktopTrace : IDisposable
         "Lookup"=>("GameToolsBridge.ps1","Checked the selected game profile"),
         "MinecraftInventory"=>("GameToolsBridge.ps1","Read local Minecraft mod names and enabled states without changing the pack"),
         "Get-MinecraftLayout"=>("MinecraftInventory.ps1","Checked the Minecraft loader, game version and existing pack markers"),
+        "Read-MinecraftMarker"=>("MinecraftInventory.ps1","Read a local pack manifest without running the server"),
+        "Compare-EccPackReleases"=>("ModProvider.ps1","Compared recorded pack identity against CurseForge server releases"),
+        "Set-SptReceiptLinks"=>("SptMods.ps1","Checked SPT installation receipts and mod entry points for Forge matches"),
         "Invoke-EccModStage"=>("ModStaging.ps1","Verified the mod package and staged its files outside the game"),
         "Get-EccModHistory"=>("ModHistory.ps1","Checked mod recovery records for the selected profile"),
         "Invoke-SptMods"=>("SptMods.ps1","Checked the SPT installation and processed the selected mod action"),

@@ -20,11 +20,12 @@
     const name=typeof key==='string'&&Object.hasOwn(paths,key)?key:'mods'
     parent.insertAdjacentHTML('afterbegin',ico(name))
   }
-  function tabs(body,selected,onSelect){
+  function tabs(body,selected,onSelect,available=views){
     const bar=add(body,'div','mv-tabs')
     bar.setAttribute('role','group')
     bar.setAttribute('aria-label','Mod views')
     views.forEach((name,i)=>{
+      if(!available.includes(name))return
       const button=add(bar,'button','',name)
       button.type='button'
       button.dataset.tab=name
@@ -107,39 +108,56 @@
     const art=backdrop(gameId)
     // The SVG landscape can contain thousands of paths. Rasterize once per
     // open catalog, then let object-fit crop the same bitmap on every resize.
-    let scene
+    let scene,prepared=false
+    function prepareScene(){
+      if(prepared||!scene?.isConnected)return
+      const image=scene
+      // desktop.js owns the wallpaper, even when another profile is visible.
+      // Copy its pixels without moving the original canvas into this window.
+      const wallpaper=gameId==='mc'&&typeof originalArt!=='undefined'&&
+        originalArt instanceof HTMLCanvasElement&&originalArt.width>=1440&&originalArt.height>=640?originalArt:null
+      if(!wallpaper&&!image.naturalWidth){
+        if(!image.hasAttribute('src'))image.src=art
+        return
+      }
+      prepared=true
+      const began=performance.now()
+      try{
+        const canvas=document.createElement('canvas')
+        canvas.className='mv-scene'
+        canvas.setAttribute('aria-hidden','true')
+        canvas.width=gameId==='mc'?1440:1400
+        canvas.height=gameId==='mc'?640:600
+        const ctx=canvas.getContext('2d',{willReadFrequently:true})
+        if(!ctx)throw Error('Canvas unavailable')
+        if(wallpaper)ctx.imageSmoothingQuality='high'
+        ctx.drawImage(wallpaper||image,0,0,canvas.width,canvas.height)
+        image.replaceWith(canvas)
+        scene=canvas
+        diagnostics('CONTEXT','Mod selections and window resizes now reuse the rendered banner.')
+      }catch{
+        if(!image.hasAttribute('src'))image.src=art
+        diagnostics('ERROR','Could not cache the mod banner. Keeping the original image.')
+      }finally{
+        diagnostics('PERF','Rendered the mod banner.',performance.now()-began)
+      }
+    }
     function mountScene(banner){
-      if(scene){banner.append(scene);return}
+      if(scene){banner.append(scene);prepareScene();return}
       const image=scene=add(banner,'img','mv-scene')
       image.alt=''
       image.decoding='async'
-      image.onload=()=>{
-        const began=performance.now()
-        try{
-          const canvas=document.createElement('canvas')
-          canvas.className='mv-scene'
-          canvas.setAttribute('aria-hidden','true')
-          canvas.width=gameId==='mc'?1440:1400
-          canvas.height=gameId==='mc'?640:600
-          const ctx=canvas.getContext('2d',{willReadFrequently:true})
-          if(!ctx)throw Error('Canvas unavailable')
-          ctx.drawImage(image,0,0,canvas.width,canvas.height)
-          image.replaceWith(canvas)
-          scene=canvas
-          diagnostics('CONTEXT','Mod selections and window resizes now reuse the rendered banner.')
-        }catch{
-          diagnostics('ERROR','Could not cache the mod banner. Keeping the original image.')
-        }finally{
-          diagnostics('PERF','Rendered the mod banner.',performance.now()-began)
-        }
-      }
-      image.onerror=()=>diagnostics('ERROR','The bundled mod banner could not load.')
+      image.onload=prepareScene
+      image.onerror=()=>{if(image.isConnected)diagnostics('ERROR','The bundled mod banner could not load.')}
       diagnostics('DEBUG','Preparing the local game banner for the mod catalog.')
-      image.src=art
+      prepareScene()
     }
     let visible=rows,index=-1,height=68,frame=0,lastFirst=-1,lastEnd=-1,loading=false
     let lastSize=0,lastSelection=-1
     const mounted=new Map()
+    // Recycle detached rows only when the fallback icon matches. Never
+    // rebind an image node that may still receive load or error events.
+    const spare=[]
     function clearRows(){
       mounted.clear()
       spacer.replaceChildren()
@@ -150,14 +168,20 @@
       // Read geometry before writing the spacer or its rows. When resizing
       // shortens the scroll range, account for the browser's pending clamp.
       const viewport=list.clientHeight
-      const h=Math.round(Math.max(60,Math.min(86,viewport/5)))
+      // Keep the pixel-to-index mapping stable during a drag. Recomputing
+      // the pitch each frame replaced the visible slice at deep scroll offsets.
+      const h=lastSize?height:Math.round(Math.max(68,Math.min(86,viewport/5)))
       const extent=visible.length*h
       const offset=Math.min(list.scrollTop,Math.max(0,extent-viewport))
       const nearEnd=offset>0&&extent-offset-viewport<=h*1.5
       const first=Math.max(0,Math.floor(offset/h)-3)
       const end=Math.min(visible.length,Math.ceil((offset+viewport)/h)+3)
       const resized=height!==h,sizeChanged=lastSize!==visible.length
-      if(!force&&!resized&&!sizeChanged&&first===lastFirst&&end===lastEnd)return nearEnd
+      // Keep the current slice until one row of overscan remains. Small
+      // scroll and resize events can then return without DOM mutations.
+      if(!force&&!resized&&!sizeChanged&&lastFirst>=0&&
+        lastFirst<=Math.max(0,Math.floor(offset/h)-1)&&
+        lastEnd>=Math.min(visible.length,Math.ceil((offset+viewport)/h)+1))return nearEnd
       if(resized||sizeChanged)spacer.style.height=extent+'px'
       height=h
       lastSize=visible.length
@@ -168,6 +192,7 @@
         if(i>=first&&i<end)continue
         node.remove()
         mounted.delete(i)
+        if(node.recycleKey!==undefined&&spare.length<16)spare.push(node)
       }
       let previous=null
       for(let i=first;i<end;i++){
@@ -175,16 +200,27 @@
         let option=mounted.get(i)
         const created=!option
         if(created){
-          option=document.createElement('div')
+          const key=row.thumbnail?undefined:(row.icon||'')
+          const slot=key===undefined?-1:spare.findIndex(n=>n.recycleKey===key)
+          option=slot<0?document.createElement('div'):spare.splice(slot,1)[0]
+          option.recycleKey=key
           option.className='mv-row'
           option.id=prefix+i
           option.dataset.index=i
           option.dataset.id=row.id
           option.setAttribute('role','option')
           option.setAttribute('aria-posinset',i+1)
-          identity(option,row)
-          add(option,'span','mv-meta',text(row.category)||text(row.version))
-          add(option,'span','mv-state',text(row.status)||text(row.version))
+          if(slot>=0){
+            const [,labels,meta,state]=option.children
+            labels.firstChild.textContent=text(row.name)||'Unnamed mod'
+            labels.lastChild.textContent=text(row.author)||'Author unavailable'
+            meta.textContent=text(row.category)||text(row.version)
+            state.textContent=text(row.status)||text(row.version)
+          }else{
+            identity(option,row)
+            add(option,'span','mv-meta',text(row.category)||text(row.version))
+            add(option,'span','mv-state',text(row.status)||text(row.version))
+          }
           mounted.set(i,option)
           spacer.insertBefore(option,previous?previous.nextSibling:spacer.firstChild)
         }
@@ -290,7 +326,14 @@
       })
     }
     // The observer is owned by this list. No global collection retains replaced windows.
-    new ResizeObserver(()=>{if(list.clientHeight)draw()}).observe(list)
+    const observer=new ResizeObserver(()=>{
+      if(!root.isConnected)return
+      prepareScene()
+      if(list.clientHeight)draw()
+    })
+    observer.observe(list)
+    // A narrow reopened window can show only the detail pane.
+    observer.observe(detail)
     function paint(initial){
       clearRows()
       root.classList.remove('mv-open')

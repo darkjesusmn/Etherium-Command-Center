@@ -1,4 +1,4 @@
-﻿$script:eccModuleProbe=[AppDomain]::CurrentDomain.GetData('Ecc.ModuleTiming')
+$script:eccModuleProbe=[AppDomain]::CurrentDomain.GetData('Ecc.ModuleTiming')
 if($script:eccModuleProbe){$script:eccImportClock=[Diagnostics.Stopwatch]::StartNew()}
 Import-Module (Join-Path $PSScriptRoot 'Operations.psm1')
 Import-Module (Join-Path $PSScriptRoot 'Diagnostics.psm1')

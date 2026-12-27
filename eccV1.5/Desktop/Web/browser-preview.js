@@ -47,6 +47,9 @@
   }
   function send({channelId,text,embed},fromLogs=false) {
     if(!discord.connected||!discord.settings.channels.some(r=>r.id===channelId))throw Error('Connect the preview bot and choose a channel first.')
+    text=(text||'').trim().replace(/^(?:\[BOT\]\s*)+/i,'')
+    if(text.length>1994||(!text&&!embed))throw Error('Enter up to 1,994 characters after [BOT].')
+    text=('[BOT] '+text).trim()
     const message={id:id(),channelId,author:'Patch',text,embed,own:true,bot:true,time:Date.now()}
     discord.messages.push(message)
     if(discord.messages.length>200)discord.messages.shift()
@@ -73,7 +76,7 @@
           discord.settings=updated
           break
         }
-        if(discord.connected)throw Error('Disconnect before editing bot settings.')
+        if(discord.connected&&payload.clearToken&&!payload.token)throw Error('Disconnect before clearing the active bot token.')
         discord.settings=payload.settings
         if(payload.clearToken)discord.hasToken=false
         else if(payload.token)discord.hasToken=true

@@ -109,6 +109,30 @@ internal sealed partial class ServerChannel
                 try{
                     var action=payload.GetProperty("action").GetString()!;
                     var value=action=="Save"?payload.GetProperty("value").GetString():null;
+                    if(action=="Test"){
+                        var key=await Task.Run(()=>CurseKey("Read"),shutdown);
+                        string message;
+                        bool accepted=false;
+                        if(key.Length==0)message="Save a protected override first. This test does not use profile or legacy keys.";
+                        else try{
+                            using var http=new System.Net.Http.HttpClient(new System.Net.Http.HttpClientHandler{AllowAutoRedirect=false,UseCookies=false}){Timeout=TimeSpan.FromSeconds(8)};
+                            using var probe=new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get,"https://api.curseforge.com/v1/games/432");
+                            probe.Headers.Add("x-api-key",key);
+                            using var reply=await http.SendAsync(probe,System.Net.Http.HttpCompletionOption.ResponseHeadersRead,shutdown);
+                            accepted=reply.StatusCode==System.Net.HttpStatusCode.OK;
+                            message=(int)reply.StatusCode switch{
+                                200=>"CurseForge accepted the saved key. Individual files may still restrict downloads.",
+                                401 or 403=>"CurseForge refused the key. Check its status and permissions.",
+                                429=>"CurseForge rate limit reached. Try later.",
+                                _=>"CurseForge did not confirm access. Check service availability."};
+                        }catch(Exception ex) when(ex is System.Net.Http.HttpRequestException or OperationCanceledException or FormatException){
+                            message="Unable to reach CurseForge. Check network access and retry.";
+                        }
+                        DesktopTrace.Log("CONTEXT",area,"Checked the saved desktop override only. No settings changed.");
+                        DesktopTrace.Log(accepted?"DEBUG":"ERROR",area,message);
+                        if(generation==page&&!shutdown.IsCancellationRequested)core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId=id,ok=true,configured=key.Length>0,message}));
+                        return;
+                    }
                     var configured=await Task.Run(()=>CurseKey(action,value).Length>0,shutdown);
                     DesktopTrace.Log("CONTEXT",area,configured?"A Windows-protected override is configured.":"The worker will use profile or global credentials.");
                     if(generation==page)core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId=id,ok=true,configured}));

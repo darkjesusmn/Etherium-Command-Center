@@ -64,6 +64,12 @@ function Invoke-DesktopVerification($p,$row,$mode){
             else{'Remote controls may be unavailable.'}
     }
     if($mode -in 'offline','settings'){
+        if($row.id -eq 'pw' -and $p.RestPollOnlyWhenRunning -eq $false){
+            Add-VerificationResult blocked connections 'Offline REST polling is blocked because ECC cannot verify the listener owner. Enable Poll REST only while running.'
+        }
+        if($row.id -eq 'pw' -and $p.RestProtocol -and $p.RestProtocol -notin 'http','https'){
+            Add-VerificationResult blocked connections 'Select HTTP or HTTPS. ECC will not send credentials using an unknown REST protocol.'
+        }
         # Check dormant routes too. Server Control validates all of them before launch.
         foreach($field in 'SatisfactoryApiHost','TelnetHost','RestHost','RconHost'){
             if($p[$field] -and $p[$field] -notin 'localhost','127.0.0.1','::1'){

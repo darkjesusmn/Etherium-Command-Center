@@ -18,6 +18,12 @@
 .wBody aside button[aria-current=true]{color:var(--cyan);background:#033653;border-color:#00dbff}
 #setupForm,.wGames{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.9rem;align-content:start}
 #setupForm{padding:1.4rem;overflow:auto}
+#setupForm .setupGuide{padding:.8rem 1rem;border:1px solid #355987;border-radius:.65rem;background:#0c203e;color:#d7e8ff;line-height:1.45;overflow-wrap:anywhere}
+#setupForm .setupGuide summary{cursor:pointer;color:var(--cyan);font-weight:600}
+#setupForm .setupGuide ol{margin:.7rem 0;padding-left:1.5rem}
+#setupForm .setupGuide li+li,#setupForm .setupGuide label{margin-top:.65rem}
+#setupForm .setupGuide li::marker{color:var(--cyan);font-weight:bold}
+#setupForm .setupGuide input{user-select:text}
 #setupForm :is(.wide,h3,small,.wGames){grid-column:1/-1}
 #setupForm small,#setupForm span{color:#afc4e6;font-size:.94rem;line-height:1.5}
 #setupForm label{display:grid;gap:.36rem;color:#a9caf8}
@@ -89,3 +95,4 @@
  .pl-heading{max-height:5rem;overflow:auto}
  .pl-actions{grid-template-columns:repeat(auto-fit,minmax(9rem,1fr))}
 }
+.setupGuide .guideSteps{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;margin-block:.65rem}.setupGuide .guideSteps strong{color:var(--cyan)}.setupGuide [hidden]{display:none!important}

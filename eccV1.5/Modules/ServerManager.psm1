@@ -7693,7 +7693,13 @@ function Invoke-PalworldRestRequest {
         elseif($Endpoint -eq '/v1/api/server/shutdown'){$Endpoint='/v1/api/shutdown'}
     }
     # --- BUILD URL ---
-    $url = "http://$RestHost`:$Port$Endpoint"
+    $scheme = [string]$Profile.RestProtocol
+    if (!$scheme) { $scheme='http' } # Legacy profiles predate the protocol field.
+    if ($scheme -notin 'http','https' -or [Uri]::CheckHostName($RestHost) -eq 'Unknown' -or
+        $Port -lt 1 -or $Port -gt 65535 -or !$Endpoint.StartsWith('/')) {
+        throw 'Invalid REST destination. Choose HTTP or HTTPS and a valid host and port.'
+    }
+    $url = "${scheme}://$RestHost`:$Port$Endpoint"
     _Log 'REST request destination prepared (endpoint withheld).' -Level DEBUG
 
     $bodySent = $null
@@ -7765,11 +7771,10 @@ function Invoke-PalworldRestRequest {
 
             $bodySent = $bodyJson
             $apiOutcome.Phase='transport';$apiOutcome.Transport='attempted'
-            $webOptions=@{}
-            if($DesktopLocal){$webOptions.MaximumRedirection=0;$webOptions.ErrorAction='Stop'}
+            $webOptions=@{MaximumRedirection=0;ErrorAction='Stop'}
             $resp = Invoke-WebRequest -UseBasicParsing -Uri $url -Method $Method -Headers $headers -Body $bodyJson -ContentType 'application/json' -TimeoutSec 5 @webOptions
             $apiHttpStatus=[int]$resp.StatusCode
-            if($DesktopLocal -and ($apiHttpStatus -lt 200 -or $apiHttpStatus -ge 300)){throw 'Unexpected REST status.'}
+            if($apiHttpStatus -lt 200 -or $apiHttpStatus -ge 300){throw 'Unexpected REST status.'}
             $apiOutcome.Transport='returned';$apiOutcome.Status=$apiHttpStatus;$apiOutcome.Phase='parse'
             $content = $resp.Content
             $parsed = $null
@@ -7789,7 +7794,7 @@ function Invoke-PalworldRestRequest {
         } else {
             if ($Method -eq 'GET') {
                 $apiOutcome.Effective='GET';$apiOutcome.Preparation='no_body';$apiOutcome.Phase='transport';$apiOutcome.Transport='attempted'
-                $resp = Invoke-RestMethod -Uri $url -Method GET -Headers $headers -TimeoutSec 5
+                $resp = Invoke-RestMethod -Uri $url -Method GET -Headers $headers -TimeoutSec 5 -MaximumRedirection 0 -ErrorAction Stop
             }
             else {
                 $apiOutcome.Effective='POST';$apiOutcome.Phase='serialize';$apiOutcome.Preparation='default_body'
@@ -7804,7 +7809,7 @@ function Invoke-PalworldRestRequest {
                     }
                 }
                 $apiOutcome.Phase='transport';$apiOutcome.Transport='attempted'
-                $resp = Invoke-RestMethod -Uri $url -Method POST -Headers $headers -Body $bodyJson -ContentType 'application/json' -TimeoutSec 5
+                $resp = Invoke-RestMethod -Uri $url -Method POST -Headers $headers -Body $bodyJson -ContentType 'application/json' -TimeoutSec 5 -MaximumRedirection 0 -ErrorAction Stop
             }
             $apiOutcome.Transport='returned';$apiOutcome.Response='cmdlet_value';$apiOutcome.Outcome='returned';$apiOutcome.Phase='complete'
             return $resp
@@ -9123,6 +9128,14 @@ function Invoke-SafeShutdown {
     }
 
     $stopEntry=$script:State.RunningServers[$prefix]
+    $ownedHytale=$script:State.DesktopTrackLaunch -and $profile.KnownGame -eq 'Hytale'
+    if($ownedHytale -and (!$script:State.PriorityLaunchJobs -or !$script:State.PriorityLaunchJobs[$prefix+':Server'].Owner)){
+        throw [IO.InvalidDataException]::new('Hytale console ownership was lost. No backup or stop command was sent.')
+    }
+    if($ownedHytale -and ($profile.SaveMethod -ne 'stdin' -or $profile.StopMethod -ne 'stdin' -or
+       [string]::IsNullOrWhiteSpace($profile.StdinStopCommand))){
+        throw [IO.InvalidDataException]::new('Hytale requires owned console backup and stop commands. No shutdown command was sent.')
+    }
     if($script:State.DesktopTrackLaunch){
         if(!(Test-EccDesktopShutdownTarget $prefix $profile $stopEntry)){
             if($Maintenance){throw [IO.InvalidDataException]::new('The maintenance target exited before shutdown.')}
@@ -9183,6 +9196,7 @@ function Invoke-SafeShutdown {
         if ($OperationContext) { $OperationContext.Report('Sending the server save request') }
         $saveResult = _ExecuteSave -Prefix $prefix -Profile $profile -ExpectedPzBinding $ExpectedPzBinding @maintenanceOptions
         if($Maintenance -and !$saveResult){throw [IO.InvalidDataException]::new('The maintenance save request failed. No stop command was sent. Check the game console.')}
+        if($ownedHytale -and !$saveResult){throw [IO.InvalidDataException]::new('The Hytale save request failed. No stop command was sent. Check the game console.')}
         if($ExpectedPzBinding -and -not $saveResult){throw 'PZ save transport did not succeed; expected-instance stop refused.'}
         if ($saveResult) {
             _Log "[$($profile.GameName)] Save command sent successfully. Waiting ${wait}s..."
@@ -9682,7 +9696,9 @@ function _ExecuteSave {
                 if($ExpectedPzBinding -and $saveCmd -cne 'save'){throw 'Expected-instance PZ save requires the authored save command.'}
                 _Log "[$($Profile.GameName)] Sending the configured save command via stdin."
                 if($ExpectedPzBinding){return _SendExpectedPzCommand $Prefix $ExpectedPzBinding $saveCmd}
-                if($Maintenance){return Send-ServerStdin -Prefix $Prefix -Command $saveCmd -OwnedOnly}
+                if($Maintenance -or ($script:State.DesktopTrackLaunch -and $Profile.KnownGame -eq 'Hytale')){
+                    return Send-ServerStdin -Prefix $Prefix -Command $saveCmd -OwnedOnly
+                }
                 return Send-ServerStdin -Prefix $Prefix -Command $saveCmd
             } else {
                 _Log "[$($Profile.GameName)] No StdinSaveCommand configured - skipping stdin save" -Level WARN
@@ -10298,6 +10314,10 @@ function _ExecuteStop {
     $stopMethod = _CoalesceStr $Profile.StopMethod 'processKill'
     if($stopMethod -eq 'ctrlc'){$nativeStopOutcome=New-EccNativeOutcome console_signal;$nativeStopOutcome.Stop='not_attempted'}
     $nativeBinding=if($script:State.PriorityLaunchJobs){$script:State.PriorityLaunchJobs[$prefix+':Server']}else{$null}
+    $ownedHytale=$script:State.DesktopTrackLaunch -and $Profile.KnownGame -eq 'Hytale'
+    if($ownedHytale -and (!$nativeBinding.Owner -or $stopMethod -ne 'stdin' -or [string]::IsNullOrWhiteSpace($Profile.StdinStopCommand))){
+        throw [IO.InvalidDataException]::new('Hytale requires an owned console stop. No process termination attempted.')
+    }
     if($Maintenance){
         if(!$nativeBinding -or !$script:State.DesktopTrackLaunch -or !$script:State.RunningServers[$prefix]){
             throw [IO.InvalidDataException]::new('The maintenance target was lost before shutdown.')
@@ -10406,7 +10426,7 @@ function _ExecuteStop {
             }
             try {
                 if($ExpectedPzBinding){$stdinSent=[bool](_SendExpectedPzCommand $prefix $ExpectedPzBinding $Profile.StdinStopCommand)}
-                elseif($Maintenance){$stdinSent=[bool](Send-ServerStdin -Prefix $prefix -Command $Profile.StdinStopCommand -OwnedOnly)}
+                elseif($Maintenance -or $ownedHytale){$stdinSent=[bool](Send-ServerStdin -Prefix $prefix -Command $Profile.StdinStopCommand -OwnedOnly)}
                 else{$stdinSent = [bool](Send-ServerStdin -Prefix $prefix -Command $Profile.StdinStopCommand)}
             } catch {
                 if($ExpectedPzBinding){throw}

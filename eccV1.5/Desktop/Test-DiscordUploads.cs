@@ -8,6 +8,14 @@ internal sealed partial class DiscordChannel
     private sealed class Offline:HttpMessageHandler {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken token)=>throw new Exception("Unexpected network call");
     }
+    private sealed class WebhookCapture:HttpMessageHandler {
+        public readonly List<string> Posts=[];
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken token){
+            using var body=JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+            Posts.Add(body.RootElement.GetProperty("content").GetString()!);
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK){Content=new StringContent("{\"id\":\"200000000000000003\"}")};
+        }
+    }
     public static async Task Main(string[] args){
         string path=args.Single();
         const string channel="200000000000000002",token="SYNTHETIC-UPLOAD-FIXTURE",draft="private fixture draft";
@@ -108,9 +116,45 @@ internal sealed partial class DiscordChannel
             await Try(Card("patch","upload"),new {image=png},"patchy.png,image.png|attachment://patchy.png|attachment://image.png");
             await Try(Card("upload","upload"),new {thumbnail=MaxJpeg(1),image=MaxJpeg(2)},"thumbnail.jpg,image.jpg|attachment://thumbnail.jpg|attachment://image.jpg");
             Console.WriteLine("PASS - single deliveries, no media, both slots, Patch, mixed, deduplication, multipart bytes");
+            var marked=JsonSerializer.SerializeToElement(new {text=" [BOT] [bot] "+new string('x',1994)});
+            Require(ManualText(marked,false)=="[BOT] "+new string('x',1994),"Marker or limit");
+            try{ManualText(JsonSerializer.SerializeToElement(new {text=new string('x',1995)}),false);throw new Exception("Too long");}catch(Notice){}
+            var sink=new WebhookCapture();
+            using(var client=new HttpClient(sink)){
+                worker.account=worker.account with {webhook="https://discord.com/api/webhooks/200000000000000002/SYNTHETIC-HOOK-ONLY"};
+                await worker.SendWebhook(ManualText(marked,false),client);
+                await worker.SendWebhook("automatic",client);
+                Require(sink.Posts.SequenceEqual(new[]{"[BOT] "+new string('x',1994),"automatic"}),"Duplicate or unmarked webhook");
+                worker.account=worker.account with {webhook=""};
+            }
+            var old=worker.process;
+            var revision=worker.settingsRevision;
+            async Task Change(string tokenValue,string nextId){
+                var settings=worker.account.settings with {channelId=nextId};
+                await worker.Handle("Save",JsonSerializer.SerializeToElement(new {settings,token=tokenValue,revisions=new {}}),4,0);
+            }
+            const string targetId="200000000000000003";
+            await Change("SYNTHETIC-REJECTED-TOKEN",targetId);
+            Require(worker.connected&&worker.process==old&&worker.settingsRevision==revision&&reply.Contains("previous connection"),"Failed replacement lost session "+JsonDocument.Parse(reply).RootElement.GetProperty("error"));
+            worker.retryAt=0;
+            await Try(Card(),null,"||",text:"[BOT] [BOT] once");
             await Try(Card("upload"),new {thumbnail=png},null,"did not confirm the artwork",text:"stripped");
             await Try(Card("upload"),new {thumbnail=png},null,"Attach Files",text:"deny");
             Require(worker.connected,"Upload rejection interrupted text chat");
+            worker.retryAt=0;
+            worker.QueueDelivery(channel,"pending");
+            await Change(token,targetId);
+            Require(worker.process==old&&reply.Contains("pending")&&worker.outbox.Count==1,"Lost pending bot notification");
+            worker.outbox.Dequeue();
+            worker.QueueDelivery("webhook","pending");
+            var generation=worker.session;
+            await Change(token,targetId);
+            Require(worker.connected&&worker.process!=old&&worker.session==generation+1&&worker.account.settings.channelId==targetId&&worker.outbox.Count==1,"Bad reload "+JsonDocument.Parse(reply).RootElement.GetProperty("error"));
+            await Change(token,targetId);
+            Require(worker.session==generation+1,"Duplicate reload");
+            worker.outbox.Dequeue();
+            await Change(token,channel);
+            Console.WriteLine("PASS - bot and webhook marker, limit, failed candidate, preserved queue, single connection switch");
             var a=new Rule(Guid.NewGuid().ToString(),true,"one","exact",draft,15);
             var b=new Rule(Guid.NewGuid().ToString(),false,"two","contains","second",60,channel,false,Card("patch"),"tips",[channel]);
             worker.account=worker.account with {

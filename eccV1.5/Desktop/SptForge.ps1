@@ -84,8 +84,12 @@ function Get-SptForgeListing($mod){
     if(!$description){$description=$summary}
     if(!$summary){$summary=ConvertFrom-SptForgeText $description 600}
     $thumbnail=if([string]$mod.thumbnail -cmatch '\Ahttps://files\.sp-mod\.com/mods/[A-Za-z0-9_-]{1,128}\.(?:png|jpe?g|webp)\z'){$mod.thumbnail}else{''}
+    $link=''
+    if([string]$mod.id -cmatch '\A[1-9][0-9]{0,9}\z' -and [string]$mod.slug -cmatch '\A[A-Za-z0-9_-]{1,160}\z'){
+        $link="https://sp-mod.com/mod/$($mod.id)/$($mod.slug)"
+    }
     @{id=$mod.id;name=(ConvertFrom-SptForgeText $mod.name 256);summary=$summary;description=$description
-      url="https://sp-mod.com/mod/$($mod.id)/"+[uri]::EscapeDataString([string]$mod.slug)
+      url=$link
       author=(ConvertFrom-SptForgeText $mod.owner.name 128);category=(ConvertFrom-SptForgeText $mod.category.title 128)
       downloads=$mod.downloads;thumbnail=$thumbnail}
 }

@@ -53,7 +53,8 @@ $verify=@'
                 if($part[1] -cne ([Text.Encoding]::GetEncoding(28591).GetString($files[$j].bytes)+"`r`n")){throw 'Bad binary part'}
             }
         }elseif($wire -cne [Text.Encoding]::GetEncoding(28591).GetString([Text.Encoding]::UTF8.GetBytes($Body))){throw 'Expected plain JSON'}
-        if($posted.content -ceq 'deny'){
+        if($posted.content -cnotmatch '^\[BOT\](?: (?!\[BOT\])|$)'){throw 'Wrong manual sender marker'}
+        if($posted.content -ceq '[BOT] deny'){
             $PollOutcome.outcome='http_failure'
             $PollOutcome.statusCode=403
             return
@@ -61,7 +62,7 @@ $verify=@'
         # Carry layout through the fake author name for host-side assertions.
         $bot.username=($posted.attachments.filename -join ',')+'|'+$rich.thumbnail.url+'|'+$rich.image.url
         $sent=@{author=$bot;id=[string]$script:sequence;channel_id='200000000000000002';timestamp=[datetime]::UtcNow.ToString('o');content=$posted.content;embeds=$posted.embeds;attachments=$posted.attachments}
-        if($posted.content -ceq 'stripped'){$sent.embeds=@()}
+        if($posted.content -ceq '[BOT] stripped'){$sent.embeds=@()}
         return (ConvertTo-Json -InputObject $sent -Depth 8 -Compress)
 '@
 $source=$source.Insert($end,$verify+"`n").Replace('$req = [System.Net.HttpWebRequest]::Create($url)',$fake)

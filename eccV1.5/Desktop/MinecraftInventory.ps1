@@ -1,12 +1,48 @@
 # Local metadata only. No scripts or JARs are executed during discovery.
-function Read-MinecraftMarker($Path){
+function Read-MinecraftMarker($Path,[switch]$PlainText){
     $file=[IO.File]::OpenRead((LocalPath $Path))
     try{
         [Ecc.ModStageIO]::EnsureRegular($file)
         if($file.Length -gt 2MB){Refuse 'The pack marker is too large. Check the Minecraft server folder.'}
         $reader=[IO.StreamReader]::new($file)
-        try{return ($reader.ReadToEnd()|ConvertFrom-Json -ErrorAction Stop)}finally{$reader.Dispose()}
+        try{
+            $text=$reader.ReadToEnd()
+            if($PlainText){return $text}
+            if($text -notmatch '^\s*\{'){return}
+            return ($text|ConvertFrom-Json -ErrorAction Stop)
+        }finally{$reader.Dispose()}
     }finally{$file.Dispose()}
+}
+function Test-MinecraftPackId($Value){
+    return (($Value -is [int] -or $Value -is [long] -or $Value -is [string]) -and
+        "$Value" -match '\A[1-9][0-9]{0,9}\z' -and [long]$Value -le [int]::MaxValue)
+}
+function Get-MinecraftPackLabel([string]$Label,[string[]]$ExcludedVersions=@()){
+    # Keep a pack's publisher label separate from game and loader versions.
+    $label=$Label -replace '(?i)\.zip$','' -replace '^server[-_ ]+pack[-_ ]+',''
+    $version=''
+    if($label -match '^(.+?)[-_ ]+v?(\d+(?:\.\d+){1,4}[a-z]?\d*)$'){
+        $label=$Matches[1]
+        $version=$Matches[2]
+        if($ExcludedVersions -contains $version -or $label -match '(?:^|[-_ ])(?:mc|minecraft|forge|neoforge|fabric|quilt|loader|java)$'){
+            $version=''
+            $label=$label -replace '[-_ ]+(?:mc|minecraft|forge|neoforge|fabric|quilt|loader|java)$',''
+        }
+    }
+    return @{name=($label -replace '[-_ ]+',' ').Trim();version=$version}
+}
+function Read-MinecraftVariables($Path){
+    # Do not evaluate batch/shell syntax or return arbitrary variables to the UI.
+    $values=@{}
+    $text=Read-MinecraftMarker $Path -PlainText
+    foreach($line in $text.Split([char]10)){
+        if($line -match '^\s*(MINECRAFT_VERSION|MODLOADER|MODLOADER_VERSION)\s*=\s*"?([a-z0-9._+-]{1,64})"?\s*$'){
+            $key=$Matches[1];$value=$Matches[2]
+            if($values.ContainsKey($key) -and $values[$key] -ne $value){return @{}}
+            $values[$key]=$value
+        }
+    }
+    return $values
 }
 function Read-MinecraftJar($Path,[switch]$Launcher){
     $file=$zip=$null
@@ -57,16 +93,52 @@ function Get-MinecraftLayout($Folder){
     $failed=$true
     try{
         Add-Type -AssemblyName System.IO.Compression
-        $loaders=@{};$versions=@{};$vanilla=$false
-        $result=@{loader='Unknown';version='';packName='';protectedPack=$false}
+        $loaders=@{};$versions=@{};$loaderVersions=@{};$vanilla=$false
+        $result=@{loader='Unknown';version='';loaderVersion='';packName='';packNameSource='';packVersion='';packVersionSource=''
+            packProjectId='';packFileId='';protectedPack=$false}
+        $leaf=[IO.DirectoryInfo]::new($Folder).Name
+        $vars=@{}
+        $variables=LocalPath "$Folder\variables.txt"
+        if([IO.File]::Exists($variables)){$vars=Read-MinecraftVariables $variables}
+        $launch=[IO.File]::Exists((LocalPath "$Folder\run.bat")) -or [IO.File]::Exists((LocalPath "$Folder\start.bat"))
+        $namedPack=$leaf -match '^server[-_ ]+pack[-_ ]+\S'
+        $result.protectedPack=[bool]($namedPack -or ($launch -and $vars.MODLOADER -and $vars.MINECRAFT_VERSION))
+        if($vars.MINECRAFT_VERSION -match '^1\.\d+(?:\.\d+)?$'){$versions[$vars.MINECRAFT_VERSION]=$true}
         foreach($marker in 'manifest.json','minecraftinstance.json','modrinth.index.json','pack.toml','server-setup-config.yaml'){
             $path=LocalPath "$Folder\$marker"
             if(![IO.File]::Exists($path)){continue}
             $result.protectedPack=$true
-            if(!$result.packName){$result.packName=$marker}
             if($marker -notmatch '\.json$'){continue}
-            try{$data=Read-MinecraftMarker $path}catch{continue}
-            if($data.name -is [string] -and $data.name -match '^[^\x00-\x1f]{1,128}$'){$result.packName=$data.name}
+            $markerClock=[Diagnostics.Stopwatch]::StartNew()
+            $markerFailed=$true
+            try{
+                $data=Read-MinecraftMarker $path
+                if($data -isnot [pscustomobject]){continue}
+                $markerFailed=$false
+            }catch{continue}finally{if($script:eccWork){Complete-EccSpan 'Read-MinecraftMarker' $markerClock $markerFailed}}
+            $name=$data.name
+            $packVersion=$data.version
+            if($marker -eq 'minecraftinstance.json'){
+                $installed=$data.installedModpack
+                $packVersion=$installed.version
+                if($installed.name){$name=$installed.name}
+                # Never take IDs from individual mods or assemble a pair across markers.
+                if($installed -is [pscustomobject] -and (Test-MinecraftPackId $installed.addonID) -and (Test-MinecraftPackId $installed.fileID)){
+                    $result.packProjectId=[string]$installed.addonID
+                    $result.packFileId=[string]$installed.fileID
+                    $result.packConflict=[bool](($result.packVersion -and $installed.version -and $result.packVersion -ne $installed.version) -or
+                        ($result.packName -and $installed.name -and $result.packName -ne $installed.name))
+                }
+            }elseif($marker -eq 'modrinth.index.json'){$packVersion=$data.versionId}
+            # First valid field wins in marker priority order, with folder hints last.
+            if(!$result.packName -and $name -is [string] -and $name -match '\A[^\x00-\x1f]{1,128}\z' -and $name.Trim()){
+                $result.packName=$name.Trim()
+                $result.packNameSource=$marker
+            }
+            if(!$result.packVersion -and $packVersion -is [string] -and $packVersion -match '\A[a-z0-9._+-]{1,64}\z'){
+                $result.packVersion=$packVersion
+                $result.packVersionSource=$marker
+            }
             foreach($v in $data.minecraft.version,$data.dependencies.minecraft,$data.gameVersion){
                 if($v -is [string] -and $v -match '^\d+\.\d+(\.\d+)?$'){$versions[$v]=$true}
             }
@@ -79,10 +151,18 @@ function Get-MinecraftLayout($Folder){
             $count=0
             foreach($sub in [IO.DirectoryInfo]::new($dir).EnumerateDirectories()){
                 if(++$count -gt 128){Refuse 'Too many Minecraft loader versions. Review the server folder.'}
-                if(![IO.File]::Exists((LocalPath "$($sub.FullName)\win_args.txt"))){continue}
+                $argsPath=LocalPath "$($sub.FullName)\win_args.txt"
+                $declared=$launch -and $vars.MODLOADER -eq $loader -and $vars.MODLOADER_VERSION -match '^\d+(?:\.\d+){1,4}$' -and
+                    $vars.MINECRAFT_VERSION -match '^1\.\d+(?:\.\d+)?$' -and $sub.Name -eq "$($vars.MINECRAFT_VERSION)-$($vars.MODLOADER_VERSION)"
+                if(![IO.File]::Exists($argsPath) -and !$declared){continue}
                 $loaders[$loader]=$true
-                if($sub.Name -match '^(1\.\d+(?:\.\d+)?)-'){$versions[$Matches[1]]=$true}
-                elseif($loader -eq 'NeoForge' -and $sub.Name -match '^(2[01])\.(\d+)\.'){
+                if($sub.Name -match '^(1\.\d+(?:\.\d+)?)-(.+)$'){
+                    $versions[$Matches[1]]=$true
+                    $build=$Matches[2]
+                    if($build -match '^\d+(?:\.\d+){1,4}$'){$loaderVersions[$build]=$true}
+                }
+                elseif($loader -eq 'NeoForge' -and $sub.Name -match '^(2[01])\.(\d{1,3})\.\d+(?:-beta)?$'){
+                    $loaderVersions[$sub.Name]=$true
                     $v='1.'+$Matches[1];if([int]$Matches[2]){$v+='.'+$Matches[2]};$versions[$v]=$true
                 }
             }
@@ -98,10 +178,21 @@ function Get-MinecraftLayout($Folder){
             if($jar.version){$versions[$jar.version]=$true}
             if($item.Name -match '^(fabric|quilt)-server-(?:mc\.)?(1\.\d+(?:\.\d+)?)(?:-|\.jar$)' -and $jar.loader){$versions[$Matches[2]]=$true}
         }
-        if($loaders.Count -gt 1 -or $versions.Count -gt 1){$result.loader='Mixed'}
+        if($loaderVersions.Count -eq 1){$result.loaderVersion=@($loaderVersions.Keys)[0]}
+        if($loaders.Count -gt 1 -or $versions.Count -gt 1 -or $loaderVersions.Count -gt 1 -or ($loaders.Count -and $vars.MODLOADER -and !$loaders.ContainsKey($vars.MODLOADER))){
+            $result.loader='Mixed';$result.loaderVersion=''
+        }
         elseif($loaders.Count){$result.loader=@($loaders.Keys)[0]}
         elseif($vanilla){$result.loader='Vanilla'}
         if($versions.Count -eq 1){$result.version=@($versions.Keys)[0]}
+        if($result.protectedPack){
+            $label=Get-MinecraftPackLabel $leaf -ExcludedVersions (@($versions.Keys)+@($loaderVersions.Keys)+@($vars.MODLOADER_VERSION))
+            if(!$result.packName){$result.packName=$label.name;$result.packNameSource='folder'}
+            if(!$result.packVersion -and $namedPack -and $label.version){
+                $result.packVersion=$label.version
+                $result.packVersionSource='folder'
+            }
+        }
         $failed=$false
         return $result
     }finally{if($script:eccWork){Complete-EccSpan 'Get-MinecraftLayout' $timer $failed}}

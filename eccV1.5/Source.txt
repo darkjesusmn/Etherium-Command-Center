@@ -369,3 +369,16 @@ Desktop/Web/lan-users.css
 Desktop/Test-LanSettings.cjs
 Desktop/Test-LanEndpoint.cs
 Desktop/Test-LanEndpoint.ps1
+Desktop/Test-ArchiveSearch.ps1
+Desktop/Test-ArchiveViews.cjs
+Desktop/Test-ClientLaunchers.ps1
+Desktop/Test-PalworldProtocol.ps1
+Desktop/Test-ProfileWalkthrough.cjs
+Desktop/Host/AgentRecording.cs
+Tools/Test-DesktopProfileBridge.ps1
+Tools/DiscordFixture.ps1
+Tools/TestDiskCapture.ps1
+Tools/DiskCaptureFixture.cs
+Tools/Prepare-EccRelease.ps1
+Tools/Sign-EccManifest.ps1
+Tools/Test-EccSigning.ps1

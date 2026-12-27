@@ -29,6 +29,13 @@ $folder=[IO.Directory]::CreateDirectory((Join-Path $base ('ECC-F02-'+[guid]::New
 try {
     Copy-Item -LiteralPath "$PSScriptRoot/Host/AgentDelegation.cs" -Destination $folder
     Copy-Item -LiteralPath "$PSScriptRoot/Host/AgentTools.cs" -Destination $folder
+    # Compile the actual server dispatcher without the WebView desktop class.
+    $channel=Get-Content -Raw -LiteralPath "$PSScriptRoot/Host/AgentChannel.cs"
+    $channel.Substring(0,$channel.IndexOf('internal sealed partial class DesktopWindow')).Replace('using Microsoft.Web.WebView2.Core;','') |
+        Set-Content -LiteralPath "$folder/AgentChannel.cs" -Encoding utf8
+    Copy-Item -LiteralPath "$PSScriptRoot/Host/AgentObservation.cs" -Destination $folder
+    Copy-Item -LiteralPath "$PSScriptRoot/Host/AgentRecording.cs" -Destination $folder
+    Copy-Item -LiteralPath "$PSScriptRoot/Host/DiagnosticExports.cs" -Destination $folder
     Copy-Item -LiteralPath "$PSScriptRoot/Host/AgentUpdate.cs" -Destination $folder
     Copy-Item -LiteralPath "$PSScriptRoot/Test-Phase13Policy.cs" -Destination $folder
     @"

@@ -54,6 +54,17 @@ Check(recent.GetArrayLength()==10 && recent[0].GetProperty("time").GetInt64()==n
     recent[9].GetProperty("status").GetString()=="Interrupted","Bounded scoped history");
 Check(detailed.GetProperty("profile").GetRawText()=="""{"knownGame":"Minecraft","autoRestart":true}""","Profile flags");
 Check(detailed.GetProperty("recording").GetProperty("outcome").GetString()=="Recording","Recorder state");
+var recordings=new {history=Enumerable.Range(0,12).Select(i=>new {startedUtc=DateTime.UtcNow,written=i,outcome="Stopped",destination=secret})};
+JsonElement Page(int n)=>JsonSerializer.SerializeToElement(AgentObservation.Activity(args[0],"MC_1",n,recordings,true,false,true));
+var first=Page(1);
+var second=Page(2);
+Check(!first.ToString().Contains(secret)&&!second.ToString().Contains(secret),"Redacted activity");
+Check(first.GetProperty("manual").GetBoolean()&&!first.GetProperty("editing").GetBoolean()&&first.GetProperty("staged").GetBoolean(),"Reservation state");
+Check(first.GetProperty("moreSessions").GetBoolean()&&second.GetProperty("sessions").GetArrayLength()==2&&
+    second.GetProperty("sessions")[0].GetProperty("written").GetInt32()==10,"Recorder pagination");
+Check(first.GetProperty("queue").GetProperty("more").GetBoolean()&&second.GetProperty("queue").GetProperty("history").GetArrayLength()==4&&
+    second.GetProperty("queue").GetProperty("history")[0].GetProperty("time").GetInt64()==now-11,"Scoped pagination");
+foreach(int n in new[]{0,53})try{Page(n);throw new Exception("Invalid page accepted");}catch(InvalidDataException){checks++;}
 Check(detailed.GetProperty("logReview").GetArrayLength()==10 &&
     detailed.GetProperty("logReview")[9].GetProperty("level").GetString()=="ERROR","Recent scoped logs");
 var invalid=Read(new {packet.ok,servers=new[]{new {row.prefix,knownGame=secret,autoRestart=secret}},logs},

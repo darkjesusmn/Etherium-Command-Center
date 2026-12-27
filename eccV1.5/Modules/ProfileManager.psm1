@@ -138,7 +138,7 @@ $script:KnownGames = @{
     # -------------------------------------------------------------------------
     'Hytale' = @{
         Prefix          = 'HY'
-        StopMethod      = 'processKill'
+        StopMethod      = 'stdin'
         ProcessName     = 'java'
 
         # stdin control
@@ -1280,6 +1280,74 @@ function _NormalizeProfileSchema {
     if (-not ($Profile.Keys -contains 'ShutdownIfEmptyAfterLastPlayerLeavesMinutes')) {
         $Profile['ShutdownIfEmptyAfterLastPlayerLeavesMinutes'] = 0
     }
+}
+
+function Assert-EccDesktopServerFiles {
+    param([string]$Folder,[string]$Executable,[string]$KnownGame,[scriptblock]$LocalPath)
+    # Check the selected launch target even for Custom. A server installed
+    # alongside a player client remains usable when its own launcher is chosen.
+    $games=@(
+        @{Name='Valheim';Folder='Valheim';Clients='valheim.exe';Servers='valheim_server.exe','start_headless_server.bat'}
+        @{Name='7 Days to Die';Folder='7 Days To Die';Clients='7DaysToDie.exe','7DaysToDie_EAC.exe','7dLauncher.exe';Servers='7DaysToDieServer.exe','startdedicated.bat'}
+        @{Name='Palworld';Folder='Palworld';Clients='Palworld.exe','Palworld-Win64-Shipping.exe';Servers='PalServer.exe','PalServer-Win64-Shipping.exe'}
+        @{Name='Satisfactory';Folder='Satisfactory';Clients='FactoryGame.exe','FactoryGame-Win64-Shipping.exe','FactoryGameSteam.exe';Servers='FactoryServer.exe','FactoryServer-Win64-Shipping.exe'}
+        @{Name='Project Zomboid';Folder='ProjectZomboid';Clients='ProjectZomboid64.exe','ProjectZomboid32.exe','ProjectZomboid.exe';Servers='StartServer64.bat','StartServer32.bat'}
+        @{Name='Minecraft';Clients='MinecraftLauncher.exe','Minecraft.exe','Minecraft.Windows.exe','MinecraftLauncherBeta.exe';Servers='server.jar','bedrock_server.exe','run.bat','start.bat'}
+        @{Name='Hytale';Clients='HytaleClient.exe','HytaleLauncher.exe','Hytale-Launcher.exe';Servers='HytaleServer.jar','Server\HytaleServer.jar'}
+        @{Name='SPT';Clients='SPT.Launcher.exe','Aki.Launcher.exe','EscapeFromTarkov.exe','BsgLauncher.exe';Servers='SPT.Server.exe','SPT_Runtime\SPT.Server.exe','Aki.Server.exe','SPT.Server.Core.dll'}
+        @{Name='Terraria';Clients='Terraria.exe';Servers='TerrariaServer.exe','TerrariaServer.bat'}
+        @{Name='Rust';Clients='RustClient.exe','Rust.exe';Servers='RustDedicated.exe'}
+        @{Name='ARK';Clients='ShooterGame.exe','ArkAscended.exe','ArkAscended_BE.exe','ShooterGame_BE.exe';Servers='ShooterGameServer.exe','ArkAscendedServer.exe','ShooterGame\Binaries\Win64\ShooterGameServer.exe','ShooterGame\Binaries\Win64\ArkAscendedServer.exe'}
+    )
+    $file=[IO.Path]::GetFileName($Executable.Trim().Trim('"').TrimEnd(' ','.'))
+    $root=$Folder.TrimEnd('\','/')
+    $batch=''
+    if($file -like '*.bat' -and $root -and $LocalPath){
+        $path=& $LocalPath ([IO.Path]::Combine($root,$Executable))
+        if(!$path.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase)){throw [IO.InvalidDataException]::new('Choose a server launcher inside the selected server folder.')}
+        if([IO.File]::Exists($path)){
+            if(([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) -or [IO.FileInfo]::new($path).Length -gt 1MB){
+                throw [IO.InvalidDataException]::new('Choose a local server BAT file under 1 MB without links.')
+            }
+            # Inspect literal launch commands only. Never run a script or echo its arguments.
+            $batch=([Ecc.ConfigFiles]::Read($path,$null).Text -split '\r?\n' | Where-Object {
+                $_ -match '^\s*@?\s*(?:start\s|call\s|"?[^\s"]+\.exe\b|"[^"]+\.exe")' -and $_ -notmatch '^\s*@?\s*(?:rem\b|::|echo\b)'
+            }) -join "`n"
+        }
+    }
+    foreach($game in $games){
+        $suggestion=if($game.Folder){"Open Steam Library > Tools, install $($game.Name) Dedicated Server and choose $($game.Servers[0]) from its server folder."}
+                    else{"Follow the $($game.Name) setup guide and choose the dedicated server launcher, such as $($game.Servers[0])."}
+        foreach($client in $game.Clients){
+            if($file -eq $client -or ($batch -and $batch -match ('(?im)(?:^@?|[\s"\\/]|%~dp0)'+[regex]::Escape($client)+'(?=$|[\s"&|])'))){
+                throw [IO.InvalidDataException]::new("$client starts the player client. $suggestion")
+            }
+        }
+        if(!$root -or ($KnownGame -eq 'SPT' -and $game.Name -ne 'SPT')){continue}
+        $clientFolder=$game.Folder -and [IO.Path]::GetFileName($root) -eq $game.Folder
+        foreach($client in $game.Clients){if([IO.File]::Exists([IO.Path]::Combine($root,$client))){$clientFolder=$true;break}}
+        if(!$clientFolder){continue}
+        $hasServer=$false
+        foreach($server in $game.Servers){if([IO.File]::Exists([IO.Path]::Combine($root,$server))){$hasServer=$true;break}}
+        if(!$hasServer -and $game.Name -eq 'Minecraft' -and [IO.Directory]::Exists($root) -and
+            @([IO.Directory]::EnumerateFiles($root,'*.jar')|Select-Object -First 1).Count){$hasServer=$true}
+        if(!$hasServer){throw [IO.InvalidDataException]::new("This looks like the $($game.Name) player client folder. $suggestion")}
+    }
+}
+
+function Initialize-EccDesktopShutdown {
+    param([System.Collections.IDictionary]$Profile)
+    # Older Hytale templates paired a console backup with a Java process kill.
+    # Preserve the operator's backup command, save delay and graceful wait.
+    if($Profile.KnownGame -ne 'Hytale'){return}
+    $Profile.StopMethod='stdin'
+    $Profile.SaveMethod='stdin'
+    if([string]::IsNullOrWhiteSpace($Profile.StdinSaveCommand)){
+        $Profile.StdinSaveCommand=if([string]::IsNullOrWhiteSpace($Profile.StdinSave)){'backup'}else{$Profile.StdinSave}
+    }
+    if([string]::IsNullOrWhiteSpace([string]$Profile.SaveWaitSeconds)){$Profile.SaveWaitSeconds=60}
+    $Profile.StdinPreferWindow=$false
+    if([string]::IsNullOrWhiteSpace($Profile.StdinStopCommand)){$Profile.StdinStopCommand='stop'}
 }
 
 function Initialize-EccProfileSchema {
@@ -2972,7 +3040,7 @@ function Get-KnownGameKeys {
 
 Export-ModuleMember -Function `
     Get-EccFikaInstallation, Update-EccFikaAutoEnable, Set-EccFikaManualChoice, `
-    ConvertTo-EccPzHeapLauncher, Get-EccProfileMemoryPlan, New-GameProfile, Save-GameProfile, Get-AllProfiles, Initialize-EccProfileSchema, `
+    ConvertTo-EccPzHeapLauncher, Get-EccProfileMemoryPlan, New-GameProfile, Save-GameProfile, Get-AllProfiles, Initialize-EccProfileSchema, Initialize-EccDesktopShutdown, Assert-EccDesktopServerFiles, `
     Test-ProfileSafety, Test-CommandSafety, `
     Get-AutoPrefix, Find-ServerExecutable, `
     Resolve-KnownGame, Resolve-KnownGameFromFolder, ConvertTo-Hashtable, Get-KnownGameKeys, `

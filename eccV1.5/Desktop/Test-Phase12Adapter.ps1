@@ -248,7 +248,7 @@ try{
         if($Command -eq 'backup'){$script:saveCount++;return $saveOk}
         if($Command -ne 'stop'){throw 'Unexpected stdin command'}
         $script:stopCount++
-        return $true
+        return !$rejectStop
     }
     function Wait-EccGracefulExit {
         if($timeout){throw 'Shutdown still pending after fixture timeout'}
@@ -301,8 +301,27 @@ try{
     ExpectRefusal {_ExecuteStop -Prefix A -Profile $sample -Maintenance} '*API shutdown not confirmed*'
     $timeout=$false
     $sample.KnownGame='Hytale'
-    $sample.StopMethod=$sample.SaveMethod='stdin'
-    if(!(Stop-GameServer -Prefix A -Maintenance) -or $script:saveCount -ne 2 -or $script:stopCount -ne 1){throw 'Expected one save and one stop'}
+    $sample.SaveMethod='stdin'
+    $sample.StopMethod='processKill'
+    ExpectRefusal {_ExecuteStop -Prefix A -Profile $sample} '*requires an owned console stop*'
+    $sample.StopMethod='stdin'
+    $sample.SaveMethod='none'
+    ExpectRefusal {Stop-GameServer -Prefix A} '*requires owned console backup*'
+    $sample.SaveMethod='stdin'
+    $saveOk=$false
+    ExpectRefusal {Stop-GameServer -Prefix A} '*Hytale save request failed*'
+    if($script:saveCount -ne 2 -or $script:stopCount){throw 'Hytale continued after failed backup'}
+    $saveOk=$true
+    $timeout=$true
+    ExpectRefusal {Stop-GameServer -Prefix A} '*fixture timeout*'
+    if($script:saveCount -ne 3 -or $script:stopCount -ne 1 -or !$script:State.RunningServers.A){throw 'Hytale stop repeated or ownership lost on timeout'}
+    $timeout=$false
+    $rejectStop=$true
+    ExpectRefusal {_ExecuteStop -Prefix A -Profile $sample} '*Stop delivery was not confirmed*'
+    if($script:stopCount -ne 2 -or !$script:State.RunningServers.A){throw 'Hytale stop retried or ownership lost on failed delivery'}
+    $rejectStop=$false
+    'PASS Hytale manual stop uses owned backup and stop, with no force fallback on timeout or failed save'
+    if(!(Stop-GameServer -Prefix A -Maintenance) -or $script:saveCount -ne 4 -or $script:stopCount -ne 3){throw 'Expected one save and one stop'}
     'PASS H04 isolated adapter, stale identity, safe shutdown, REST rejection/timeout, Satisfactory API, 8 readiness signals, Hytale receipt, ZIP CRC, traversal, cancellation and synthetic restore'
 }finally{
     if((Split-Path $fixture -Leaf) -match '^ecc-h04-[a-f0-9]{32}$' -and (Split-Path $fixture) -eq $work){

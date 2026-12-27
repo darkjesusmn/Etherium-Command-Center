@@ -83,6 +83,38 @@ try{
         Assert-ProfileTest ($row.id -ceq $id -and $row.prefix -ceq $draft.prefix -and $row.directory -eq $folder -and $row.executable -ceq $games[$id] -and $row.revision) "$id folder import"
         $current[$id]=$row
     }
+    $hyFile=Join-Path $profiles 'Fixture_hy.json'
+    $hy=[IO.File]::ReadAllText($hyFile)|ConvertFrom-Json
+    Assert-ProfileTest ($hy.StopMethod -eq 'stdin' -and $hy.StdinStopCommand -eq 'stop' -and $hy.StdinSaveCommand -eq 'backup') 'Hytale default console shutdown'
+    $hy.StopMethod='processKill'
+    $hy.StdinPreferWindow=$true
+    $hy.SaveWaitSeconds=10
+    [IO.File]::WriteAllText($hyFile,($hy|ConvertTo-Json -Depth 32))
+    $before=(Get-FileHash -LiteralPath $hyFile).Hash
+    $current.hy=@(Get-ProfileLibrary 8).Where({$_.id -eq 'hy'})[0]
+    Assert-ProfileTest ($current.hy.StopMethod -eq 'stdin' -and !$current.hy.StdinPreferWindow -and $current.hy.SaveWaitSeconds -eq 10 -and
+        $current.hy.StdinSaveCommand -eq 'backup' -and $current.hy.StdinStopCommand -eq 'stop' -and
+        (Get-FileHash -LiteralPath $hyFile).Hash -eq $before) 'Legacy Hytale graceful shutdown projection changed the saved file or backup settings'
+    'PASS Hytale default and legacy shutdown projection, backup preservation and unchanged source'
+    $clientDir=Join-Path $root 'Valheim'
+    Write-InertFile (Join-Path $clientDir 'valheim.exe')
+    $client=$drafts.vh.Clone()
+    $client.prefix='BAD'
+    $client.profile='Client'
+    $client.directory=$clientDir
+    $null=Invoke-ProfileWorker Create $client 'player client folder.*valheim_server.exe'
+    $client.directory=$drafts.vh.directory
+    $client.executable='valheim.exe'
+    $null=Invoke-ProfileWorker Create $client 'player client.*valheim_server.exe'
+    $patch=Get-ProfileRequest $current.vh
+    $patch.changes=@{directory=$clientDir}
+    $null=Invoke-ProfileWorker Update $patch 'player client folder'
+    $patch.changes=@{executable='wrong.bat'}
+    [IO.File]::WriteAllText((Join-Path $client.directory 'wrong.bat'),'@start "" "%~dp0valheim.exe" -fixture-private')
+    $null=Invoke-ProfileWorker Update $patch 'player client.*valheim_server.exe'
+    $patch.changes=@{executable='VALHEIM.EXE'}
+    $null=Invoke-ProfileWorker Update $patch 'player client.*valheim_server.exe'
+    'PASS Steam client folder, launch file and BAT refused on creation or edit'
     # Simulate importing a legacy JSON profile with privately held settings.
     $legacyFile=Join-Path $profiles 'Imported.json'
     $legacy=[IO.File]::ReadAllText((Join-Path $profiles 'Fixture_mc.json'))|ConvertFrom-Json

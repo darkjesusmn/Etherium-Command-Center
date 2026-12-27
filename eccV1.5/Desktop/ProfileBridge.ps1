@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('List','Refresh','Defaults','Create','Update','Launcher','Credentials','Verify','Join','Remove','Rename','Recoveries','Restore')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('List','Refresh','Defaults','CheckLauncher','Create','Update','Launcher','Credentials','Verify','Join','Remove','Rename','Recoveries','Restore')][string]$Action,
     [Parameter(Mandatory)][string]$Root
 )
 # One local request per process. Keep module output, console diagnostics and secret fields off the wire.
@@ -162,6 +162,7 @@ function Set-AdvancedField($p,$row,$key,$value){
     $p[$key]=$value
 }
 function Project($p,[switch]$Defaults){
+    Initialize-EccDesktopShutdown -Profile $p
     $key=$p.KnownGame
     if(!$key){$key=& $manager {param($profile) _GetKnownGameFromProfile $profile} $p}
     $id='custom'
@@ -407,6 +408,7 @@ function CreateProfile($d){
     if($d.auto -and $d.warning -ge $d.restart){Fail 'Warning must be shorter than the restart interval.'}
     $folder=LocalPath $d.directory
     if(![IO.Directory]::Exists($folder) -or $folder -match '%|^[A-Z]:\\$'){Fail 'Choose a specific existing local server folder.'}
+    Assert-EccDesktopServerFiles $folder $d.executable $games[$d.id] {param($path) LocalPath $path}
     if($d.config){
         $config=LocalPath ([IO.Path]::Combine($folder,$d.config))
         $configRoot=[IO.Path]::GetDirectoryName($config)
@@ -442,6 +444,7 @@ function CreateProfile($d){
         # The shipped SPT template uses the display name "Single Player Tarkov", not its lookup key.
         if($d.id -eq 'spt'){& $manager {param($p,$defaults) _ApplyDefaultProfileValues $p $defaults} $p $templates.spt}
         $p.Executable=if($explicitExe -or $detected -eq 'server.exe'){$d.executable}else{$detected}
+        if($p.Executable -ne $d.executable){Assert-EccDesktopServerFiles $folder $p.Executable $key {param($path) LocalPath $path}}
         if($explicitArgs -and $p.LaunchArgs -cne $d.args){
             $p.LaunchArgs=$d.args
             $p.LaunchArgState=Build-LaunchArgState -GameName $key -LaunchArgs $d.args
@@ -461,17 +464,27 @@ function CreateProfile($d){
         CommitProfile $p
     }finally{$lock.Dispose()}
 }
+function Assert-DesktopRestPolicy($p){
+    if($p.RestPollOnlyWhenRunning -ne $false -and (!$p.RestProtocol -or $p.RestProtocol -in 'http','https')){return}
+    $game=$p.KnownGame
+    if(!$game){$game=& $manager {param($profile) _GetKnownGameFromProfile $profile} $p}
+    if($game -ne 'Palworld'){return}
+    if($p.RestProtocol -and $p.RestProtocol -notin 'http','https'){Fail 'Select HTTP or HTTPS before saving Palworld credentials.'}
+    Fail 'Enable Poll REST only while running. Offline listeners cannot be verified as owned by ECC, so no credentials or commands can be sent.'
+}
 function CommitProfile($p,$Source){
     $eccSpan=[Diagnostics.Stopwatch]::StartNew()
     $eccFailed=$false
     try {
 
+    Assert-DesktopRestPolicy $p
     # The same serializer, validation, source filename and compare-before-replace
     # contract as ProfileStore, without its server-side Fika discovery.
     $stage=Join-Path $dir ('.ecc-profile-stage-'+[guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($stage)
     $file=$null
     try{
+        Initialize-EccDesktopShutdown -Profile $p
         $file=Save-GameProfile -Profile $p -ProfilesDir $stage
         $text=[IO.File]::ReadAllText($file)
         $result=Project $p
@@ -651,6 +664,7 @@ function UpdateProfile($request){
         if(!$p.ContainsKey('EccDesktop')){$p.EccDesktop=@{}}
         if($p.EccDesktop -isnot [Collections.IDictionary]){Fail 'Invalid desktop metadata.'}
         if($Action -in 'Launcher','Credentials'){
+            if($Action -ne 'Credentials' -or $request.mode -ne 'inspect'){Assert-DesktopRestPolicy $p}
             . "$PSScriptRoot\LocalGuards.ps1"
             if($Action -eq 'Launcher'){
                 if($request.mode -cnotin 'inspect','apply','restore'){Fail 'Unknown launcher operation.'}
@@ -725,6 +739,9 @@ function UpdateProfile($request){
             if(!$patch.executable.Trim()){Fail 'Enter a launch file.'}
             $p.Executable=$patch.executable
         }
+        if($patch.ContainsKey('executable') -or $patch.ContainsKey('directory')){
+            Assert-EccDesktopServerFiles (LocalPath $p.FolderPath) $p.Executable $p.KnownGame {param($path) LocalPath $path}
+        }
         if($patch.ContainsKey('args')){
             $p.LaunchArgs=$patch.args
             $p.LaunchArgState=Build-LaunchArgState -GameName $games[$row.id] -LaunchArgs $patch.args
@@ -749,6 +766,11 @@ function UpdateProfile($request){
         $state=$p.EccDesktop
         if($p.EnableAutoRestart -and $null -ne $state.restart -and $state.warning -ge $state.restart){Fail 'Warning must be shorter than the restart interval.'}
         if($patch.ContainsKey('protocol') -or $patch.ContainsKey('address') -or $patch.ContainsKey('remote')){
+            # Classic imports have no desktop metadata. Keep the displayed endpoint on partial edits.
+            foreach($field in 'protocol','address','remote'){
+                if(!$state.Contains($field) -and $row.Contains($field)){$state[$field]=$row[$field]}
+            }
+            if(!$state.protocol){Fail 'Select a command protocol before changing the connection.'}
             $route=@{'RCON'='Rcon';'Telnet'='Telnet';'HTTPS API'='SatisfactoryApi';'REST'='Rest'}[$state.protocol]
             if($route){
                 if(!$state.remote -or !([string]$state.address).Trim() -or $state.address -match '[@/?#\\]'){Fail 'Enter a host or IP address and port without a URL or credentials.'}
@@ -790,6 +812,14 @@ try{
             if($Action -eq 'List'){$reply.defaults=@(ReadDefaults)}
         }
         Defaults {$reply=@{ok=$true;profiles=@(ReadDefaults)}}
+        CheckLauncher {
+            $d=ConvertTo-Hashtable -Object ([Console]::In.ReadToEnd()|ConvertFrom-Json)
+            if($d.id -isnot [string] -or !$games.Contains($d.id) -or $d.executable -isnot [string] -or $d.directory -isnot [string]){Fail 'Check the game, server folder and launch file.'}
+            $folder=LocalPath $d.directory
+            if(![IO.Directory]::Exists($folder) -or $folder.Length -le 3){Fail 'Choose an existing local server folder.'}
+            Assert-EccDesktopServerFiles $folder $d.executable $games[$d.id] {param($path) LocalPath $path}
+            $reply=@{ok=$true}
+        }
         Recoveries {$reply=Invoke-Recovery $null}
         Restore {
             $d=ConvertTo-Hashtable -Object ([Console]::In.ReadToEnd()|ConvertFrom-Json)

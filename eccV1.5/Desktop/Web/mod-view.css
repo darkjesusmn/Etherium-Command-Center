@@ -27,7 +27,7 @@
    resizable catalog produced much longer stalls in the two-client probe. */
 .mv-list{overflow:auto;flex:1;min-height:0;overscroll-behavior:contain;overflow-anchor:none;contain:layout paint;will-change:transform}
 .mv-spacer{position:relative}
-.mv-row{position:absolute;left:0;right:0;display:grid;grid-template-columns:auto minmax(0,1fr) 18% 23%;align-items:center;gap:.66em;padding:0 .86em;border-left:3px solid transparent;border-bottom:1px solid #253552;cursor:pointer}
+.mv-row{contain:layout paint;position:absolute;left:0;right:0;display:grid;grid-template-columns:auto minmax(0,1fr) 18% 23%;align-items:center;gap:.66em;padding:0 .86em;border-left:3px solid transparent;border-bottom:1px solid #253552;cursor:pointer}
 .mv-row:hover{background:#101f3d}
 .mv-row[aria-selected=true]{background:linear-gradient(90deg,#093354,#102143);border-left-color:var(--cyan)}
 .mv-identity{min-width:0}

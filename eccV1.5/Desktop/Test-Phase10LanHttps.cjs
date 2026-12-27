@@ -86,11 +86,20 @@ async function run({root,url,password,profiles}){
       const page=await context.newPage()
       page.setDefaultTimeout(15000)
       page.on('pageerror',e=>errors.push(e.name))
+      page.on('console',message=>{
+        if(message.type()==='error'&&/content security policy/i.test(message.text()))errors.push('CSP')
+      })
       await page.goto(url+'/ecc')
+      assert.equal(await page.locator('#dashboard,#logs,#desk').count(),0)
       await page.fill('#username',username)
       await page.fill('#secret',password)
       await page.click('#connect')
-      await page.waitForSelector('#desktop')
+      await page.waitForURL(url+'/desktop')
+      await page.waitForSelector('main nav .game')
+      const scripts=await page.locator('script[src]').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('src')))
+      assert.equal(scripts[0],'lan-session.js')
+      assert(scripts.includes('desktop.js')&&!scripts.some(s=>s.endsWith('-preview.js')))
+      assert.doesNotMatch(await page.locator('#feed').innerText(),/layout storage unavailable/i)
       const cookies=await context.cookies()
       assert(cookies.length===1&&cookies[0].secure&&cookies[0].httpOnly&&cookies[0].sameSite==='Strict')
       const state=await page.evaluate(()=>fetch('/api/status',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}).then(r=>r.json()))
@@ -135,19 +144,32 @@ async function run({root,url,password,profiles}){
     const page=owner.page
     await other.page.context().close()
     await page.bringToFront()
+    stage='session layout'
+    await page.evaluate(async()=>{
+      const profile={id:'mc',prefix:'MC'}
+      window.eccLayout.get(profile).wallpaper='aurora'
+      await window.eccLayout.save(profile)
+    })
+    await page.reload()
+    await page.waitForSelector('main nav .game')
+    assert(await page.evaluate(()=>window.eccLayout.get({id:'mc',prefix:'MC'}).wallpaper==='aurora'&&
+      window.eccLayout.get({id:'mc',prefix:'MC2'}).wallpaper===undefined&&
+      Object.keys(localStorage).every(key=>!key.startsWith('ecc.lan.layout.'))))
     const pathFor=(prefix,file)=>path.join(root,'Games',prefix,file)
     const file=(prefix,leaf)=>fs.readFileSync(pathFor(prefix,leaf),'utf8')
     const original=file('PZ2','cache/Server/game.ini')
     assert.equal(file('PZ','cache/Server/game.ini'),original)
     for(const prefix of ['MC','MC2','SPT','PZ','HY']){
       stage='browser list '+prefix
-      await page.click('#home')
-      await page.click('.desk:not([hidden]) .appIcon[data-app=server][data-prefix='+prefix+']')
-      const desk=page.locator('.desk:not([hidden])[data-prefix='+prefix+']')
-      await desk.locator('.appIcon[data-app=mods]').click()
-      const win=desk.locator('.appWindow[data-app=mods]')
+      await page.locator('main nav .game').filter({hasText:new RegExp('^'+prefix+'$')}).click()
+      assert.equal(await page.locator('#control .joinInfo button').count(),0)
+      assert.match(await page.locator('#control .joinInfo').innerText(),/server PC/)
+      const name={mc:'Minecraft Mods',spt:'SPT Mods',pz:'Mods & Workshop',hy:'Hytale Mods'}[profiles[prefix]]
+      await page.locator('#shortcuts button').getByText(name,{exact:true}).click()
+      const win=page.locator('#desk .window[data-name="'+name+'"]:visible .gt.gt-native')
       const button=action=>win.locator('[data-mod-action='+action+']')
-      await win.getByText('Installed and configured',{exact:false}).or(win.getByText(/^Installed · /)).first().waitFor()
+      await win.locator('.mv-catalog .mv-row').first().waitFor()
+      assert(await win.locator('.mv-tabs [data-tab=Installed]').isVisible())
       if(prefix.startsWith('MC')){
         assert((await win.textContent()).includes(prefix+'.jar'))
         assert.equal(await button('disable').count(),0)
@@ -156,6 +178,11 @@ async function run({root,url,password,profiles}){
       }
       if(prefix==='SPT'){
         assert((await win.textContent()).includes('Client · Same'))
+        await win.locator('.mv-row').filter({hasText:'Client · Same'}).click()
+        assert.equal(await button('disable').count(),0)
+        const back=win.locator('.mv-back')
+        if(await back.isVisible())await back.click()
+        await win.locator('.mv-row').filter({hasText:'Server · Same'}).click()
         assert.equal(await button('install').count(),0)
       }
       const verify=enabled=>{
@@ -189,7 +216,9 @@ async function run({root,url,password,profiles}){
     stage='logout'
     assert.equal(file('MC','mods/MC.jar'),'inert fixture')
     assert.equal(file('MC2','mods/MC2.jar'),'inert fixture')
-    await page.click('#leave')
+    await page.click('#accountMenu summary')
+    await page.click('#disconnect')
+    await page.waitForURL(url+'/ecc')
     await page.waitForSelector('#login')
     assert.equal((await task(owner,'MC','list')).status,401)
     assert.deepEqual(errors,[])

@@ -204,7 +204,7 @@ window.eccHistoryView=function(container,profiles){
     for(const b of bar.querySelectorAll('[data-range]'))b.setAttribute('aria-pressed',String(b.dataset.range===range))
     intervals.textContent=ranges[range]+' intervals · Local time'
     try{
-      const data=await window.planningRequest('History',{prefix,range})
+      const data=await (window.eccLan?.performanceRead||window.planningRequest)('History',{prefix,range})
       if(!bar.isConnected||changed)return
       if(data?.prefix!==prefix||data.range!==requested||!Array.isArray(data.points)||!data.points.length||
         data.points.length>168||!Number.isFinite(data.stepMs)||data.stepMs<=0)throw new Error('Invalid history')

@@ -48,3 +48,17 @@ ctx.applyDiscordLabels({channelNames:{'123':'server-news'},webhookChannelId:'123
 assert.equal(ctx.discordChannelLabel('webhook'),'#server-news · 123')
 assert.equal(pending.at(-1).text,'[#server-news · 123] <Patch> ready')
 console.log('PASS webhook fallback and async bot channel label on queued Discord messages')
+let composerUpdates=0,historyUpdates=0,filtered=false
+ctx.selectDiscordTarget=()=>composerUpdates++
+ctx.filteredDiscord=()=>filtered
+ctx.renderDiscordHistory=()=>historyUpdates++
+const fresh={connected:true,status:'Connected',messages:[],settings:{channelId:'123'}}
+ctx.acceptDiscord(fresh)
+ctx.acceptDiscord(fresh,[],true)
+filtered=true
+ctx.acceptDiscord(fresh,[],true)
+assert.equal(composerUpdates,1)
+assert.equal(historyUpdates,1)
+ctx.acceptDiscord({...fresh,connected:false},[],true)
+assert.equal(composerUpdates,2)
+console.log('PASS message deltas preserve the composer, refresh filtered history and handle disconnect')

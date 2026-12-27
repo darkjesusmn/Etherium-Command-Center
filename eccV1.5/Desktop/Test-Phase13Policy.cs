@@ -154,6 +154,63 @@ foreach(var role in new[]{"Observer","Assistant","Operator","Autonomous","Admini
     policy.Grant(limited);
     Verify(policy.Propose(limited,pin,"StopWhenEmpty",Key()),false,"denied");
 }
+foreach(bool revoke in new[]{false,true}){
+    ServerChannel? scoped=null;
+    scoped=new ServerChannel(clock){AgentRecordingStatus=()=>{
+        if(revoke)scoped!.DisableTools();else clock.Advance(901);
+        return null;
+    }};
+    scoped.GrantTools("local","PZ","Observer",false);
+    if(scoped.HasReview)throw new Exception("Prior review survived a new grant");
+    try{
+        await scoped.AgentTool("local","PZ","InspectActivity","",(_,_)=>throw new Exception("Unexpected provider request"));
+        throw new Exception("Released history after scope changed");
+    }catch(InvalidDataException){count++;}
+    if(scoped.Stops!=0||scoped.Installs!=0)throw new Exception("Inspection mutated state");
+}
+{
+    var inspect=new ServerChannel(clock);
+    var folder=Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory,"Logs","Desktop","Recordings")).FullName;
+    var lease=Path.Combine(folder,".ecc-recording.lock");
+    File.WriteAllText(lease,"");
+    var segment=Path.Combine(folder,"Performance-20250101-000000000-"+Guid.NewGuid().ToString("N")+".jsonl");
+    File.WriteAllLines(segment,Enumerable.Range(0,12).Select(i=>JsonSerializer.Serialize(new Dictionary<string,object>{
+        ["utc"]=DateTime.UnixEpoch.AddSeconds(i),["cpu"]=i,["ram"]=2,["profile.PZ.Valid"]=1,["profile.PZ.read"]=3.25,
+        ["profile.PZ2.write"]=999,["journal.events"]="secret",["password"]="secret",["disk.C.read"]=997
+    })));
+    async Task<JsonElement> Inspect(string ticket="",bool deny=false){
+        try{
+            var page=JsonSerializer.SerializeToElement(await inspect.AgentTool("local","PZ","InspectRecording",ticket,
+                (_,_)=>throw new Exception("Unexpected provider call")));
+            if(deny||page.ToString().Contains("secret")||page.ToString().Contains("Performance-"))throw new Exception("Unsafe replay");
+            count++;
+            return page;
+        }catch(InvalidDataException)when(deny){count++;return default;}
+    }
+    inspect.GrantTools("local","PZ","Observer",false);
+    await Inspect(deny:true);
+    try{inspect.GrantTools("local","PZ","Operator",true,allowRecording:true);throw new Exception("Action grant accepted");}
+    catch(InvalidDataException){count++;}
+    inspect.GrantTools("local","PZ","Observer",false,allowRecording:true);
+    using(var held=File.Open(lease,FileMode.Open,FileAccess.ReadWrite,FileShare.None))await Inspect(deny:true);
+    var firstPage=await Inspect();
+    var frames=firstPage.GetProperty("frames");
+    var firstFrame=frames[0];
+    if(frames.GetArrayLength()!=10||firstFrame.EnumerateObject().Count()!=5||firstFrame.GetProperty("cpu").GetInt32()!=11||
+        firstFrame.GetProperty("read").GetDouble()!=3.25||firstFrame.GetProperty("write").ValueKind!=JsonValueKind.Null)
+        throw new Exception("Cross-profile recording or page limit");
+    string cursor=firstPage.GetProperty("next").GetString()!;
+    var lastPage=await Inspect(cursor);
+    if(lastPage.GetProperty("frames").GetArrayLength()!=2||lastPage.GetProperty("next").ValueKind!=JsonValueKind.Null)
+        throw new Exception("Recording page gap");
+    await Inspect(cursor,true);
+    cursor=(await Inspect()).GetProperty("next").GetString()!;
+    File.AppendAllText(segment,"partial");
+    await Inspect(cursor,true);
+    await Inspect(deny:true);
+    inspect.DisableTools();
+    await Inspect(deny:true);
+}
 var channel=new ServerChannel(clock);
 Verify(policy.Grant(owner with {Agent="chatgpt"}),true,"granted");
 channel.GrantTools("local","PZ","Operator",true);
@@ -164,6 +221,14 @@ async Task<JsonElement> Run(string op,string request,string expected){
     if(reply.GetProperty("status").GetString()!=expected)throw new Exception($"Unexpected {op} response {reply}");
     count++;
     return reply;
+}
+var activity=(await Run("InspectActivity","","observed")).GetProperty("activity");
+if(!activity.GetProperty("manual").GetBoolean()||activity.GetProperty("editing").GetBoolean())throw new Exception("Activity scope");
+foreach(var (profile,page) in new[]{("HY",1),("PZ",53)}){
+    try{
+        await channel.AgentTool("local",profile,"InspectActivity","",(_,_)=>throw new Exception("Unexpected provider request"),page);
+        throw new Exception("Invalid activity accepted");
+    }catch(InvalidDataException){count++;}
 }
 var refresh=await Run("RefreshPlayers","","observed");
 if(refresh.GetProperty("players").GetInt32()!=1)throw new Exception("Roster count");
@@ -232,6 +297,38 @@ ticket=await Update("PreviewUpdate",Key(),"pending");
 channel.DuringInstall=()=>Update("CancelUpdate",ticket,"cancelling").GetAwaiter().GetResult();
 await Update("ApproveUpdate",ticket,"denied");
 if(!channel.CancellationObserved)throw new Exception("Cancellation did not reach installer");
+foreach(var (game,action) in new[]{("Minecraft","Flight"),("Minecraft","Nether"),("Hytale","HytaleMod"),("SPT","SptMod"),("ProjectZomboid","Mod")}){
+    var files=new ServerChannel(clock){Stops=1,ExpectedGame=game};
+    files.GrantTools("local","OFF","Administrator",false,allowFiles:true);
+    var destination=Guid.NewGuid().ToString();
+    async Task<string> Request(string op,string kind,string id,string expected){
+        try{
+            var result=JsonSerializer.SerializeToElement(await files.AdminTask("local","OFF",op,kind,id,destination,(text,ct)=>{
+                if(!text.Contains(game)||text.Contains(destination)||text.Contains(pin.Revision))throw new Exception("Unexpected offline prompt");
+                return Task.FromResult("PROPOSE");
+            },pin.Revision));
+            if(!result.GetProperty("status").ValueEquals(expected))throw new Exception("Unexpected offline decision");
+            if(expected=="authorized"&&(!result.GetProperty("destination").ValueEquals(destination)||!result.GetProperty("id").ValueEquals(id)))throw new Exception("Changed target");
+            count++;
+            return result.TryGetProperty("id",out var value)?value.GetString()!:"";
+        }catch(InvalidDataException)when(expected=="denied"){count++;return "";}
+    }
+    await Request("ReviewTask","WriteFile","","denied");
+    var review=await Request("ReviewTask","Enable"+action,"","pending");
+    await Request("ApproveTask","",review,"authorized");
+    await Request("ApproveTask","",review,"denied");
+    review=await Request("ReviewTask","Disable"+action,"","pending");
+    await Request("DismissTask","",review,"cancelled");
+    await Request("ApproveTask","",review,"denied");
+    review=await Request("ReviewTask","Enable"+action,"","pending");
+    files.Stops=0;
+    await Request("ApproveTask","",review,"denied");
+    files.Stops=1;
+    await Request("ApproveTask","",review,"denied");
+    review=await Request("ReviewTask","Disable"+action,"","pending");
+    clock.Advance(901);
+    await Request("ApproveTask","",review,"denied");
+}
 if(DesktopTrace.Secret||!DesktopTrace.Levels.SetEquals(["DEBUG","CONTEXT","ERROR","PERF"]))throw new Exception("Trace contract");
 Console.WriteLine($"PASS {count} policy assertions, single concurrent dispatch and trace contract");
 sealed class FakeClock:TimeProvider
@@ -273,9 +370,14 @@ namespace Ecc.Desktop
         private const bool Exiting=false,PausedForRecovery=false,UpdateClosing=false,LostWorker=false,
             planningClosed=false,MaintenanceHeld=false,Working=false;
         private readonly string[] running=["PZ"],recoveryKeys=[];
-        private readonly List<string> stagedUpdates=[];
+        private readonly Dictionary<string,(string Prefix,EventWaitHandle Ready)> stagedUpdates=[];
+        private readonly HashSet<string> manualTargets=["PZ"],updating=["HY"];
+        internal string ExpectedGame="Hytale";
+        private sealed record MaintenanceTarget(string Prefix,string Revision,int Pid,long Started);
+        private Task<MaintenanceTarget[]> MaintenanceTargets(CancellationToken token,string prefix)=>throw new Exception("Unexpected online lookup");
+        internal bool HasReview=>taskReview!=null;
         private readonly CancellationToken shutdown=default;
-        private const string dataRoot="";
+        private readonly string dataRoot=AppContext.BaseDirectory;
         private int pending;
         internal int Players=1,Stops;
         internal bool Pending,Trusted=true;
@@ -291,7 +393,7 @@ namespace Ecc.Desktop
                 switch(command.GetProperty("action").GetString()){
                     case "Preflight":
                         DuringPreflight?.Invoke();
-                        if(!command.GetProperty("requiredGame").ValueEquals("Hytale")||
+                        if(!command.GetProperty("requiredGame").ValueEquals(ExpectedGame)||
                             !command.GetProperty("profileRevision").ValueEquals(new string('A',64))||FailPreflight)
                             throw new InvalidOperationException("secret");
                         break;
@@ -308,9 +410,6 @@ namespace Ecc.Desktop
                     playersObserved=now,playersUntil=now+30000,rosterComplete=Trusted}}));
             }finally{pending--;}
         }
-    }
-    internal static class AgentObservation{
-        internal static object Project(JsonElement packet,string prefix,string? path=null,object? status=null)=>throw new Exception("Unexpected projection");
     }
     internal static class DesktopTrace
     {

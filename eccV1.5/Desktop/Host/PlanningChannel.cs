@@ -100,6 +100,9 @@ internal sealed partial class ServerChannel
                 try{
                     response=await Task.Run(()=>{
                         var result=ResourcePlanning.Read(history,op,input,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                        if(result is ResourcePlanning.Estimate {warning:true} estimate)
+                            foreach(var target in input.GetProperty("targets").EnumerateArray())
+                                DesktopTrace.LaunchPressure(target.GetProperty("prefix").GetString()!,estimate.headline);
                         return JsonSerializer.Serialize(new {requestId=id,ok=true,result});
                     },shutdown);
                 }finally{historyRequests--;}

@@ -140,6 +140,34 @@ function Get-ModReleases($Context,$Project){
         if(!$page.data -or $offset -ge 500){break}
     }while($offset -lt $page.pagination.totalCount)
 }
+function Compare-EccPackReleases($Layout,$Project,$Releases,$Rows){
+    # Only compare publication dates within the publisher's recorded project.
+    # A client release and its paired server ZIP represent the same release.
+    if(!$Layout.packProjectId -or !$Layout.packFileId){return 'No saved CurseForge release ID. Compare project and version labels manually.'}
+    if($Layout.packConflict){return 'The pack manifest and saved CurseForge instance disagree. Confirm the installed release manually.'}
+    if("$($Project.id)" -ne $Layout.packProjectId){return 'Different CurseForge project. This list cannot establish an update.'}
+    $installed=@($Releases | Where-Object {"$($_.id)" -eq $Layout.packFileId})
+    if($installed.Count -ne 1){return 'Recorded release missing or ambiguous in the returned files. Check the publisher listing.'}
+    $known=$installed[0]
+    $baseline=[DateTimeOffset]::MinValue
+    $dated=[DateTimeOffset]::TryParse([string]$known.fileDate,[ref]$baseline)
+    $archive=if($known.isServerPack){"$($known.id)"}else{"$($known.serverPackFileId)"}
+    $newer=$false
+    for($i=0;$i -lt $Releases.Count;$i++){
+        $release=$Releases[$i]
+        $row=$Rows[$i]
+        $target=if($release.isServerPack){"$($release.id)"}else{"$($release.serverPackFileId)"}
+        if($target -eq $archive){$row.comparison='Recorded release';continue}
+        $stamp=[DateTimeOffset]::MinValue
+        if(!$dated -or ![DateTimeOffset]::TryParse([string]$release.fileDate,[ref]$stamp)){continue}
+        if($stamp -gt $baseline -and $release.releaseType -eq 1 -and $row.available){
+            $row.comparison='Newer release'
+            $newer=$true
+        }
+    }
+    if($newer){return 'Newer stable release listed. Verify the server archive, game version and loader before installation.'}
+    return 'Recorded file found. No newer downloadable stable release confirmed in these results.'
+}
 function Test-ModManualJar($Context,$Project,$File){
     if($Context.Packs -or $Project.allowModDistribution -ne $false -or $File.isAvailable -ne $true -or
        $File.isEarlyAccessContent -or $File.isServerPack -or $File.fileName -notmatch '^[^\\/]+\.jar\z' -or
@@ -645,7 +673,9 @@ function Invoke-EccModProvider($InputData,$Policy,[string]$Game,[string]$Folder,
                 Search {$reply=Find-ModProjects $ctx $InputData}
                 Versions {
                     $project=Get-ModProject $ctx $InputData.projectId
-                    $versions=@(foreach($release in (Get-ModReleases $ctx $project)){
+                    $localPack=if($packs -and $Game -eq 'Minecraft'){Get-MinecraftLayout $Folder}
+                    $releases=@(Get-ModReleases $ctx $project)
+                    $versions=@(foreach($release in $releases){
                         $side=Get-ModSide $release.gameVersions
                         $refs=@{required=$null;optional=$null;conflicts=$null}
                         if($null -ne $release.dependencies){
@@ -656,14 +686,32 @@ function Invoke-EccModProvider($InputData,$Policy,[string]$Game,[string]$Folder,
                                 })
                             }
                         }
-                        @{id=(Get-ModNumber $release.id);name=(Get-ModText $release.displayName)
+                        $row=@{id=(Get-ModNumber $release.id);name=(Get-ModText $release.displayName)
                           required=$refs.required;optional=$refs.optional;conflicts=$refs.conflicts
                           loaders=@(Get-ModLoaders $release.gameVersions);side=$side
                           manual=(Test-ModManualJar $ctx $project $release)
                           versions=@($release.gameVersions|Select-Object -First 36|ForEach-Object {Get-ModText $_ 90})
                           available=(($packs -or $side -ne 'Client') -and $release.isAvailable -eq $true -and !$release.isEarlyAccessContent -and $project.allowModDistribution -ne $false)}
+                        if($localPack -and $localPack.protectedPack){
+                            $fileLabel=Get-ModText $release.fileName
+                            $exclude=@($release.gameVersions)+@($localPack.version,$localPack.loaderVersion)
+                            $label=Get-MinecraftPackLabel $fileLabel -ExcludedVersions $exclude
+                            if(!$label.version){$label=Get-MinecraftPackLabel $row.name -ExcludedVersions $exclude}
+                            $kind=if($release.isServerPack){'Server archive'}else{'Release with paired server archive'}
+                            $comparison=if(!$label.version -or !$localPack.packVersion){'Compare publisher labels manually'}
+                                elseif($label.version -eq $localPack.packVersion){'Same version label'}
+                                else{'Different version label'}
+                            $row.description="$kind - $fileLabel - $comparison. Verify the project and release before installing."
+                            $row.packVersion=$label.version
+                        }
+                        $row
                     })
                     $reply=@{versions=$versions;name=(Get-ModText $project.name);message='Read publisher releases.'}
+                    if($localPack -and $localPack.protectedPack){
+                        $comparisonClock=[Diagnostics.Stopwatch]::StartNew()
+                        try{$reply.comparison=Compare-EccPackReleases $localPack $project $releases $versions}
+                        finally{if($script:eccWork){Complete-EccSpan 'Compare-EccPackReleases' $comparisonClock (!$reply.comparison)}}
+                    }
                 }
                 {$_ -in 'Plan','Apply'} {
                     try{$plan=New-ModPlan $ctx $InputData}

@@ -1,11 +1,28 @@
 'use strict'
 ;globalThis.eccScriptTrace?.('start','settings.js');
+// Never navigate to a pasted origin. Convert its label into a private alias.
+function eccLanNames(value){
+  const names=[]
+  for(const input of value.split(',').map(s=>s.trim()).filter(Boolean)){
+    const raw=input.replace(/^https?:\/\//i,'').split(/[/?#]/)[0].replace(/:\d+$/,'').replace(/\.+$/,'')
+    if(/[@:\\]/.test(raw))throw Error('Enter just a name without credentials, for example My Game Room.')
+    const name=raw.toLowerCase().replace(/(?:\.home\.arpa|\.local|\.lan)$/,'')
+      .normalize('NFKD').replace(/[\u0300-\u036f]/g,'').split('.').map(part=>part.replace(/[^a-z0-9-]+/g,'-').replace(/^-+|-+$/g,'')).filter(Boolean).join('.')
+    if(!name||name.length>110||name.split('.').some(part=>part.length>63))throw Error('Use a shorter name with letters or numbers, for example Game Room.')
+    names.push(name+'.home.arpa')
+  }
+  const unique=[...new Set(names)]
+  if(unique.length>6)throw Error('Choose up to six different names.')
+  return unique
+}
 // Keep drafts local to this editor. Temporary LAN access never enters the
 // settings draft. Profile desktop preferences have their own save queue.
 window.eccSettings=(()=>{
+  const lan=window.eccLan
   const pages={
     general:['General & startup','settings'],
     appearance:['Appearance & desktop','Dashboard'],
+    curseforge:['CurseForge','mods'],
     images:['Game images','wrench'],
     servers:['Server defaults','Profiles'],
     automation:['Automations','clock'],
@@ -17,7 +34,7 @@ window.eccSettings=(()=>{
     updates:['Updates & files','refresh'],
     about:['About ECC','user']
   }
-  const {palettes,legacy}=window.eccThemeCatalog
+  const {palettes,legacy}=lan?{palettes:lan.themeNames,legacy:[]}:window.eccThemeCatalog
   const startPages=['Dashboard','Performance','Profiles','Operations','Discord','AI Agents','Settings']
   const priorities=['Default','Normal','Idle','Below normal','Above normal','High']
   let root,body,status,current='general',saved,draft,defaults,revision,session=0,busy=false
@@ -44,11 +61,11 @@ window.eccSettings=(()=>{
   }
   function refresh(){
     const changed=!!dirty()
-    if(nativeProfiles && root.dataset.pending!==String(changed||busy)){
+    if(!lan&&nativeProfiles && root.dataset.pending!==String(changed||busy)){
       root.dataset.pending=String(changed||busy)
       window.chrome.webview.postMessage({type:'settings.draft',pending:changed||busy})
     }
-    root.querySelector('.gs-state').textContent=busy?'Saving…':changed?'Unsaved changes':nativeProfiles?'Desktop':'Browser preview'
+    root.querySelector('.gs-state').textContent=busy?'Saving…':changed?'Unsaved changes':lan?'My account':nativeProfiles?'Desktop':'Browser preview'
     root.querySelector('.gs-state').classList.toggle('pending',changed)
     for(const b of root.querySelectorAll('.gs-save,.gs-discard'))b.disabled=!changed||busy
     root.querySelector('.gs-reset').disabled=busy
@@ -71,6 +88,7 @@ window.eccSettings=(()=>{
     })
   }
   function validate(){
+    if(lan)return palettes.includes(draft.Theme)&&typeof draft.Compact==='boolean'
     const ranges=[
       ['PollIntervalSeconds','performance',1,2147483647,'Enter a polling interval from 1 to 2147483647 seconds.'],
       ['AutoSaveIntervalMinutes','automation',1,2147483647,'Enter an auto-save interval from 1 to 2147483647 minutes.'],
@@ -109,11 +127,11 @@ window.eccSettings=(()=>{
     notice('Saving preferences…')
     log('DEBUG','Sending the current draft and its saved revision for validation.')
     try{
-      const result=await window.settingsRequest('Save',{values:Object.fromEntries(Object.entries(draft).filter(([key,value])=>saved[key]!==value)),revision})
+      const result=lan?await lan.preferences(draft,saved):await window.settingsRequest('Save',{values:Object.fromEntries(Object.entries(draft).filter(([key,value])=>saved[key]!==value)),revision})
       if(token!==session)return false
       accept(result)
       render(current)
-      notice(nativeProfiles?'Settings saved.':'Saved in the browser preview.','ok')
+      notice(lan?'Saved to your browser account.':nativeProfiles?'Settings saved.':'Saved in the browser preview.','ok')
       log('CONTEXT','Settings saved and read back.')
       return true
     }catch(e){
@@ -143,7 +161,7 @@ window.eccSettings=(()=>{
     log('CONTEXT','Restored the last saved preferences.')
   }
   async function reset(){
-    if(await question('Restore global defaults?','This replaces the current draft with ECC defaults. Review the changes and save to apply them. Server profiles, desktop layouts and credentials stay intact.',[['cancel','Cancel'],['ok','Restore defaults']])!=='ok')return
+    if(await question(lan?'Restore my appearance defaults?':'Restore global defaults?','This replaces the current draft with ECC defaults. Review the changes and save to apply them. Server profiles, desktop layouts and credentials stay intact.',[['cancel','Cancel'],['ok','Restore defaults']])!=='ok')return
     draft={...draft,...defaults}
     window.eccPreviewTheme(draft.Theme)
     render(current)
@@ -154,7 +172,7 @@ window.eccSettings=(()=>{
   async function leave(fn){
     if(busy)return
     if(dirty()){
-      const answer=await question('Keep your changes?','You have unsaved global settings. Desktop layouts are saved separately.',[['cancel','Cancel'],['discard','Discard'],['ok','Save']])
+      const answer=await question('Keep your changes?',lan?'You have unsaved account preferences. Local drafts stay in this tab.':'You have unsaved global settings. Desktop layouts are saved separately.',[['cancel','Cancel'],['discard','Discard'],['ok','Save']])
       if(answer==='discard')discard()
       else if(answer!=='ok'||!await save())return
     }
@@ -386,14 +404,22 @@ window.eccSettings=(()=>{
         for(const address of result.addresses)picker.add(new Option(address,address))
         const port=input(tools,'HTTPS port','number',result.port||58443)
         Object.assign(port,{min:1024,max:65535,required:true})
-        const aliases=input(tools,'Local DNS names (optional, comma-separated)','text',(result.aliases||[]).join(', '))
-        aliases.placeholder='ecc.home.arpa'
+        const aliases=input(tools,'Browser name (optional, up to six separated by commas)','text',(result.aliases||[]).join(', '))
+        aliases.placeholder='My Game Room'
         const auto=input(tools,'Start automatically when ECC opens','checkbox',result.autoStart)
         const preview=node(tools,'span','gs-lan-wide gs-url')
-        const names=()=>aliases.value.split(',').map(s=>s.trim().toLowerCase()).filter(Boolean)
+        const hint=node(tools,'span','gs-lan-wide gs-hint')
+        preview.setAttribute('aria-live','polite')
+        let ready=[]
+        const names=()=>ready
         function update(){
-          aliases.setCustomValidity(names().every(s=>/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+home\.arpa$/.test(s))?'':'Use local names such as ecc.home.arpa.')
-          preview.textContent=[picker.value,...names()].map(s=>'https://'+s+':'+port.value+'/').join(' · ')
+          ready=[]
+          aliases.setCustomValidity('')
+          try{ready=eccLanNames(aliases.value)}catch(error){aliases.setCustomValidity(error.message)}
+          preview.textContent=[...ready,picker.value].map(s=>'https://'+s+':'+port.value+'/').join(' · ')
+          hint.textContent=aliases.validationMessage||(ready.length?
+            'ECC adds .home.arpa. In local DNS on your router, point '+ready.join(', ')+' to '+picker.value+'. Without that mapping, use the numeric link.':
+            'Try My Game Room → my-game-room.home.arpa. Leave blank to connect by IP without setting up a name.')
         }
         for(const control of [picker,port,aliases])control.oninput=update
         update()
@@ -463,7 +489,7 @@ window.eccSettings=(()=>{
     input.setAttribute('aria-label',label)
     if(opts.options){
       for(const option of opts.options)input.add(new Option(option,option))
-      if(key==='Theme'){
+      if(key==='Theme'&&!lan){
         const group=node(input,'optgroup')
         group.label='Legacy palettes'
         for(const name of legacy)group.append(new Option(name,name))
@@ -710,7 +736,7 @@ window.eccSettings=(()=>{
     }catch{latestWriter=null;const el=document.getElementById('journal-health');if(el)el.textContent='Journal health unavailable. Retrying…'}
     finally{checking=false}
   }
-  if(window.diagnosticsRequest){
+  if(!lan&&window.diagnosticsRequest){
     window.chrome.webview.addEventListener('message',({data})=>{
       if(data?.type!=='performance.sample')return
       latestRecording=data.recording
@@ -724,6 +750,14 @@ window.eccSettings=(()=>{
     const controls=node(section,'div','diag-actions')
     const hint=node(section,'p','gs-hint','Stop recording and save settings before replay or export. Only reviewed history cleanup removes archived originals.')
     const replay=node(section,'div','')
+    const cancel=action(section,'Cancel export',null,async()=>{
+      cancel.disabled=true
+      hint.textContent='Cancelling export…'
+      try{await window.diagnosticsRequest('CancelJob',{job})}
+      catch(e){hint.textContent=e.message;cancel.disabled=false}
+    })
+    cancel.hidden=true
+    let job
     hint.setAttribute('role','status')
     async function run(op){
       for(const b of controls.children)b.disabled=true
@@ -736,7 +770,13 @@ window.eccSettings=(()=>{
           if(choice!=='yes')return
         }
         hint.textContent='Working in the background…'
-        let result=await window.diagnosticsRequest(op)
+        if(op==='Private'||op==='Sanitized'){
+          job=crypto.randomUUID()
+          cancel.hidden=cancel.disabled=false
+        }
+        let result=await window.diagnosticsRequest(op,job?{job}:{},({done,total,bytes})=>{
+          if(!cancel.disabled)hint.textContent=done+' of '+total+' segments processed · '+mib(bytes)+' read'+(done===total?' · Finishing…':'')
+        })
         if(op==='Replay'){
           replay.replaceChildren()
           if(result.ok&&result.frames?.length){
@@ -776,7 +816,7 @@ window.eccSettings=(()=>{
         }
         hint.textContent=result.message+(result.path?' · '+result.path:'')
       }catch(e){hint.textContent=e.message}
-      finally{for(const b of controls.children)b.disabled=false}
+      finally{job=null;cancel.hidden=true;for(const b of controls.children)b.disabled=false}
     }
     for(const [op,label] of [['Replay','Replay recent samples'],['Private','Private ZIP'],['Sanitized','Sanitized report'],['HistoryPreview','Review history'],['Preview','Clean failed exports'],['RetryRecording','Retry recording']])
       action(controls,label,null,()=>run(op)).dataset.diag=op
@@ -818,11 +858,38 @@ window.eccSettings=(()=>{
     const [heading,symbol]=pages[page]
     glyph(node(body,'h2','gs-heading',heading),symbol)
     let section
+    if(lan&&!['general','appearance','about'].includes(page)){
+      section=card(heading,symbol,'Manage host settings on the server PC. Browser sessions keep personal preferences separate and cannot change system permissions or read stored credentials.')
+      if(page==='browser'&&lan.state?.canManage)link(section,'Users & permissions','people',lan.users)
+      if(page==='discord'||page==='agents'){
+        if(lan.state?.role!=='Owner')node(section,'p','gs-hint','Browser access to this integration requires the Owner account.')
+        else if(page==='discord')link(section,'Discord','Discord',showDiscord)
+        else link(section,'AI Agents','AI Agents',showAgents)
+      }
+      if(page==='automation')link(section,'Operations','Operations',showOperations)
+      if(page==='performance'){
+        node(section,'p','gs-hint',[
+          lan.state?.metrics?'Host and assigned server readings are available.':'Only assigned server readings are available.',
+          lan.performanceRead?'AI Metrics shares aggregate readings only.':'AI Metrics, History and Resource planning require the Owner account.',
+          'Sensor configuration stays on the server PC.'
+        ].join(' '))
+        link(section,'Performance','Performance',()=>showPerformance())
+      }
+      log('CONTEXT','Opened account-scoped settings information.')
+      return
+    }
     switch(page){
       case 'browser':
         browserAccess()
         break
       case 'general':
+        if(lan){
+          section=card('My account','user',lan.state.username+' · '+lan.state.role)
+          link(section,'Account & remembered devices','user',lan.account)
+          if(lan.state.canManage)link(section,'Users & permissions','people',lan.users)
+          lan.draftPanel(card('Local drafts','editor','Private to this tab. Text stays on this device.'))
+          break
+        }
         section=card('When ECC opens','play')
         field(section,'DesktopStartup','Startup page','Choose where to land after file verification.',{options:startPages})
         field(section,'DesktopMaximized','Start maximized','Use the full desktop window on the next launch.')
@@ -832,8 +899,9 @@ window.eccSettings=(()=>{
         break
       case 'appearance':{
         section=card('Interface','Dashboard')
-        field(section,'Theme','Color theme',nativeProfiles?'Preview instantly. Save for this Windows account.':'Preview instantly. Save for this browser profile.',{options:palettes})
-        field(section,'DesktopReduceMotion','Reduce motion','Limit animations and transitions.')
+        field(section,'Theme','Color theme',lan?'Save for this account.':nativeProfiles?'Preview instantly. Save for this Windows account.':'Preview instantly. Save for this browser profile.',{options:palettes})
+        if(lan)field(section,'Compact','Compact server rows','Save the layout preference for your account.')
+        else field(section,'DesktopReduceMotion','Reduce motion','Limit animations and transitions.')
         const motion=node(section,'div','gs-row')
         const preview=action(motion,'Preview navigation motion',null,()=>{
           window.eccNavigation?.toggle()
@@ -845,6 +913,14 @@ window.eccSettings=(()=>{
         const panel=node(body,'div')
         panel.id='personalize'
         window.eccLayout.personalize(panel)
+        break
+      }
+      case 'curseforge': {
+        section=card('CurseForge','mods','Connect Minecraft and Hytale search, server packs and updates. The saved key stays on the host.')
+        if(nativeProfiles&&window.eccCurseForgeKey){
+          window.eccCurseForgeKey(section)
+          section.querySelector('details').open=true
+        }else node(section,'p','gs-hint','Open desktop ECC on the server PC to manage the key.')
         break
       }
       case 'images': {
@@ -931,7 +1007,7 @@ window.eccSettings=(()=>{
         patch.src=document.querySelector('header img').src
         const creator=node(mark,'div')
         node(creator,'strong','','Created by Darkjesusmn')
-        node(creator,'p','gs-hint','eccV1.5 · Desktop preview')
+        node(creator,'p','gs-hint',lan?'eccV1.5 · LAN':'eccV1.5 · Desktop preview')
         node(section,'p','gs-story','ECC started with a practical problem. Running several game servers meant moving between consoles, configuration files and Discord to keep players informed. ECC brings those tasks into one place, with a separate desktop for each server and shared logs for the whole fleet.')
         const connections=card('Creator links','user')
         for(const [label,url] of [
@@ -975,7 +1051,7 @@ window.eccSettings=(()=>{
     body=root.querySelector('.gs-body')
     notice('Loading settings…')
     try{
-      const response=await window.settingsRequest('Get')
+      const response=lan?await lan.preferences():await window.settingsRequest('Get')
       if(token!==session)return
       accept(response)
       for(const [key,[label,symbol]] of Object.entries(pages)){
@@ -985,7 +1061,7 @@ window.eccSettings=(()=>{
       action(buttons,'Restore defaults','refresh',reset,'gs-reset')
       action(buttons,'Discard',null,discard,'gs-discard')
       action(buttons,'Save changes','save',save,'gs-save primary')
-      notice(nativeProfiles?'Global changes apply after saving.':'Preview only. Changes stay in this browser.')
+      notice(lan?'Changes apply to your browser account only.':nativeProfiles?'Global changes apply after saving.':'Preview only. Changes stay in this browser.')
       refresh()
       render(page)
     }catch{
@@ -996,8 +1072,8 @@ window.eccSettings=(()=>{
       log('ERROR','Global settings could not be loaded. No defaults were written.')
     }finally{log('PERF','Loaded the settings editor',performance.now()-start)}
   }
-  if(!nativeProfiles)window.addEventListener('beforeunload',event=>{
-    if(dirty()||busy){event.preventDefault();event.returnValue=''}
+  if(lan||!nativeProfiles)window.addEventListener('beforeunload',event=>{
+    if(!lan?.ending&&(dirty()||busy)){event.preventDefault();event.returnValue=''}
   })
   return {mount,leave,openLogging:()=>mount(settingsPage,'logging'),hasDraft:()=>busy||!!dirty()}
 })()

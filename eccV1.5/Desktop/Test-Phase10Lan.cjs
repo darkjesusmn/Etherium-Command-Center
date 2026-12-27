@@ -25,7 +25,8 @@ const code=[
   'var grant=new LanGrant("u",role,new[]{"MC"},"dev"){Actions=LanGrant.Preset(role).Concat(LanGrant.Optional(role)).ToArray(),CanManage=true};',
   'var body=JsonSerializer.SerializeToElement(new {family="mods",op=operation,prefix=target,device=browser,id=Guid.NewGuid(),args=new {}});',
   'var count=body.EnumerateObject().Count();string Read(string key)=>body.GetProperty(key).GetString()!;string prefix="";',
-  'try{',device+'return false;',guards,authorized,
+  'var q=new {ContentLength=body.GetRawText().Length};',
+  'try{',device+'return false;',guards.replace('r.StatusCode=413;return;', 'return false;'),authorized,
   'return Authorized(grant)&&Authorized(grant with {Role=current});}catch(JsonException){return false;}}',
   'public static void Run(){',
   'foreach(var op in new[]{"list","search","details","download","install","enable","disable","check","link","update"}){',
@@ -54,8 +55,13 @@ const window={eccDiagnostic(){},async toolRequest(tool,p,payload){
   calls.push({p,payload:structuredClone(payload)})
   const result={profileRevision:p.setup.revision}
   if(p.id==='mc')result.minecraft={mods:[{name:p.prefix+'.jar',size:42,enabled:true,folder:'private-folder',projectId:1,managed:true}]}
+  if(p.id==='mc'&&payload.op==='Search')Object.assign(result,{items:[{id:'123',name:'Sample',source:'private-source',thumbnail:'private-image',summary:'token=private-secret',loaders:['Forge'],gameVersions:['1.20'],side:'Both'}],more:true})
+  if(p.id==='mc')Object.assign(result.minecraft,{protectedPack:true,packProjectId:'18',packFileId:'19',
+    packName:p===mc?'Test pack':'C:\\private-folder',packVersion:'1.2',packVersionSource:'folder'})
   if(p.id==='spt'){
     result.inventory={installed:['Server','Client','Headless',null].map(scope=>({scope,folder:'Same',enabled:true,canToggle:true,target:'private-folder'}))}
+    Object.assign(result.inventory.installed[0],{projectId:'42',receiptVerified:true})
+    Object.assign(result.inventory.installed[1],{projectId:'43',receiptVerified:false})
     result.inventory.installed.push({scope:'Server',folder:'Protected',enabled:true,warning:'protected',canToggle:false},
       {scope:'Server',folder:'Off',enabled:false,canToggle:true})
     result.downloads=[{modId:'9',versionId:'7',name:'One',version:'2',hash:'private-hash'}]
@@ -65,7 +71,8 @@ const window={eccDiagnostic(){},async toolRequest(tool,p,payload){
     result.pz={configHash:'private-hash',mods:[
       {id:'A',name:'Active',enabled:true,installed:true,workshopId:'11',subscribed:true},
       {id:'B',name:'Off',enabled:false,installed:true,workshopId:'12'},
-      {id:'C',name:'Uncertain',enabled:false,installed:true,ambiguous:true}]}
+      {id:'C',name:'Uncertain',enabled:false,installed:true,ambiguous:true},
+      {id:'D',name:'Pending',enabled:false,installed:false,subscribed:true,workshopId:'15'}]}
     result.market={items:[{workshopId:'21',name:'New'}]}
     result.item={name:'New',workshopId:payload.workshopId,mods:[{id:'New'}],dependencies:[payload.workshopId==='22'?'99':'11'],warnings:[]}
   }
@@ -74,6 +81,13 @@ const window={eccDiagnostic(){},async toolRequest(tool,p,payload){
       {kind:'mod',name:'Other.jar',fileId:'private-off',enabled:false,projectId:2,current:true}]
     result.projects=[{projectId:101,name:'Project'}]
     result.failedChecks=2
+  }
+  if(payload.op==='History'){
+    const Kind={mc:'Minecraft',hy:'Hytale',spt:'SptServer'}[p.id]
+    const entry={Kind,Status:'Installed',CreatedUtc:'2026-01-01T00:00:00Z',Files:2,
+      Id:'private-id',ReceiptHash:'private-hash',CanRestore:true,Packages:[
+        {ProjectId:'12',FileId:'13',Name:'A',Path:'private-path'},{ProjectId:'14',State:'Disabled'}]}
+    result.history=[entry,{...entry,Packages:[{ProjectId:'14',Name:'Old'}]},...Array(19).fill(entry)]
   }
   if(hook)hook(result)
   return {result}
@@ -106,10 +120,29 @@ async function denied(...args){
 }
 const selected=(v,i=0)=>({version:v.version,key:v.items[i].key,confirmed:true,scope:'Client',folder:'other',prefix:'MC2',fileId:'other',projectId:3})
 async function run(){
+  for(const p of [mc,hy,spt]){
+    const {version}=await allowed(p,'list')
+    const args={version,section:'Downloads',transactionId:'ignored',op:'Restore'}
+    await denied(p,'details',args,'other')
+    const journal=await allowed(p,'details',args,{operation:'Mod',op:'History'})
+    assert.equal(journal.items.length,20)
+    assert(journal.more&&!journal.items[0].CanRestore)
+    assert.deepEqual(journal.items[0].Packages,[{Name:'A'}])
+    assert.equal((await allowed(p,'details',{...args,page:2})).items.length,1)
+    if(p!==spt)assert.deepEqual((await allowed(p,'details',{version,section:'Updates'})).items,
+      [{id:'12',name:'A',fileId:13}])
+  }
   for(const p of [mc,mc2]){
     const v=await allowed(p,'list',{},{operation:'Inspect'})
     assert.equal(v.items[0].name,p.prefix+'.jar')
+    assert.equal(v.pack.name,p===mc?'Test pack':'')
+    assert(v.pack.inferred&&v.pack.projectId===18&&v.pack.fileId===19)
     assert(!v.editable&&!v.items[0].canToggle)
+    const search={version:v.version,query:'Sample',page:2,operation:'Apply',folder:'private-folder'}
+    const market=await allowed(p,'search',search,{operation:'Mod',op:'Search',query:'Sample',page:2,packs:false})
+    assert(market.more&&market.items[0].id==='123'&&market.items[0].loader==='Forge')
+    await denied(p,'search',search,'other')
+    await denied(p,'search',{...search,page:201})
     for(const op of ['search','details','download','install','enable','disable','check','link','update','manage','restore','apply','uninstall']){
       await denied(p,op,selected(v))
     }
@@ -120,9 +153,15 @@ async function run(){
   await denied(mc,'list')
   profiles.pop()
   const s=await allowed(spt,'list',{},{operation:'SptMod',op:'List'})
+  assert.equal(s.items[0].forgeId,'42')
+  assert.equal(s.items[1].forgeId,undefined)
   assert.deepEqual(s.items.map(m=>m.scope),['Server','Client','Headless','Unknown','Server','Server'])
   assert.deepEqual(s.items.map(m=>m.canToggle),[true,false,false,false,false,true])
   assert(!s.downloads[0].key)
+  await denied(spt,'details',{version:s.version,listing:'42'})
+  await denied(spt,'details',{version:s.version,listing:s.items[1].key})
+  for(const [listing,modId] of [[s.items[0].key,'42'],[s.downloads[0].listing,'9']])
+    await allowed(spt,'details',{version:s.version,listing,modId:'999'},{operation:'SptMod',op:'Versions',modId})
   for(const i of [1,2,3,4])await denied(spt,'disable',selected(await allowed(spt,'list'),i))
   await denied(spt,'install',{version:s.version,key:s.items[0].key,confirmed:true})
   const view=await allowed(spt,'list'),chosen=selected(view)
@@ -199,19 +238,60 @@ async function run(){
   hook=null
   // Run the actual remote renderer with a tiny offline DOM. A cached SPT
   // release must be visible for review without exposing an Install button.
-  const nodes=[]
-  const add=(tag,parent,text='')=>{
-    const n={tag,parent,text,dataset:{},style:{},replaceChildren(){},setAttribute(){}}
+  const nodes=[],catalogs=[]
+  const createElement=tag=>{
+    const n={tag,dataset:{},textContent:'',classList:{add(){},toggle(){}},isConnected:true,
+      append(){},replaceChildren(){},setAttribute(){},scrollIntoView(){},insertAdjacentHTML(){},
+      closest:()=>({dataset:{name:current.prefix+' Mods'}})}
     nodes.push(n)
     return n
   }
-  const app={add,text:(el,text)=>{el.text=text},browserTask:async()=>s}
-  vm.runInNewContext(between(read('Web/remote.js'),'function modsApp(','function launchApp(')+';modsApp({},"mods","SPT")',app)
-  await new Promise(resolve=>setImmediate(resolve))
-  assert(nodes.some(n=>n.text.includes('Preview and install')))
+  let choose,current
+  const app={profiles,ownerDevice:'one',isOwner:true,granted:()=>true,ico:()=>'',record(){},
+    body:createElement('section'),document:{createElement},queueMicrotask,performance,
+    window:{eccModView:{
+      tabs(body,selected,change,views){choose=change;assert(views.includes(selected))},
+      catalog(body,options){
+        catalogs.push(options)
+        for(const row of options.rows)options.actions?.(row)
+      }
+    }},
+    browserTask:async(family,op,prefix,args)=>{
+      assert.deepEqual([family,prefix],['mods',current.prefix])
+      return allowed(current,op,args)
+    }}
+  const remote=read('Web/remote.js')
+  const settle=()=>new Promise(resolve=>setImmediate(()=>setImmediate(resolve)))
+  async function mount(p){
+    current=p
+    current.observedAt=now
+    nodes.length=catalogs.length=0
+    vm.runInNewContext(read('Web/tools.js')+'\n'+between(remote,'function gameApp(','\n  }')+'\n}\n'+
+      between(remote,'function modsApp(','function launchApp(')+';modsApp(body,"mods",prefix)',{...app,prefix:p.prefix})
+    await settle()
+  }
+  await mount(spt)
+  assert(catalogs.at(-1).rows.some(n=>n.name==='Client · Same'))
+  choose('Downloads')
+  await settle()
+  assert(nodes.some(n=>n.textContent==='A'))
+  assert(catalogs.at(-1).rows.some(n=>n.name==='One'&&n.guidance.includes('Preview and install')))
   assert(!nodes.some(n=>n.dataset.modAction==='install'))
   assert.equal(nodes.filter(n=>n.dataset.modAction==='disable').length,1)
-  assert(nodes.some(n=>n.text.includes('Client · Same')))
+  choose('Updates')
+  assert(catalogs.at(-1).rows.some(m=>m.status==='Downloaded'&&m.name==='One'))
+  assert.equal(nodes.filter(n=>n.textContent==='Check releases').length,2)
+  for(const p of [mc,hy,pz]){
+    await mount(p)
+    choose('Downloads')
+    await settle()
+    if(p===pz)assert(catalogs.at(-1).rows.some(m=>m.id==='15'&&m.status==='Pending download'))
+    else assert(nodes.some(n=>n.textContent==='A')&&!nodes.some(n=>n.textContent==='Restore backup'))
+    choose('Updates')
+    await settle()
+    assert(catalogs.at(-1).rows.some(m=>p===pz?m.id==='11':m.managedId==='12'))
+    assert.equal(nodes.some(n=>n.dataset.modAction==='check'),p===hy)
+  }
   console.log('PASS four LAN mod adapters, host-resolved IDs, isolated SPT server toggles, local installation handoff, '+checks+' pre-worker refusals. Synthetic native replies only.')
 }
 run().catch(error=>{console.error(error);process.exitCode=1})

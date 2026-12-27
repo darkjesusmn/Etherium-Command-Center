@@ -1,5 +1,5 @@
 ﻿[CmdletBinding()]
-param([Parameter(Mandatory)][string]$Root)
+param([Parameter(Mandatory)][string]$Root,[switch]$ArchiveSearch)
 # One process per native desktop session. Keep stdin handles, job objects and
 # process identity in this runspace, never accept executable paths from the UI.
 $ErrorActionPreference='Stop'
@@ -56,8 +56,11 @@ function LoadProfile($key,$revision,[switch]$RevisionOnly){
     if(![IO.Directory]::Exists($folder) -or $folder.Length -le 3){Refuse 'Server folder is missing.'}
     $found.FolderPath=$folder
     [void](Initialize-EccProfileSchema -Profile $found)
+    Initialize-EccDesktopShutdown -Profile $found
     [void](Test-ProfileSafety -Profile $found)
+    if(!$ArchiveSearch){
     $exe=[string]$found.Executable
+    Assert-EccDesktopServerFiles $folder $exe $found.KnownGame {param($path) LocalPath $path}
     if(($exe -in 'java','java.exe' -or $exe -match '\.jar$') -and $found.DesktopJavaPath){
         $java=LocalPath $found.DesktopJavaPath
         if([IO.Path]::GetFileName($java) -ine 'java.exe' -or ![IO.File]::Exists($java)){Refuse 'Check the Java path in Server Manager before starting.'}
@@ -71,7 +74,8 @@ function LoadProfile($key,$revision,[switch]$RevisionOnly){
             $shell=New-Object -ComObject WScript.Shell
             try{
                 $shortcut=$shell.CreateShortcut($path)
-                [void](LocalPath ([Environment]::ExpandEnvironmentVariables($shortcut.TargetPath)))
+                $target=LocalPath ([Environment]::ExpandEnvironmentVariables($shortcut.TargetPath))
+                Assert-EccDesktopServerFiles ([IO.Path]::GetDirectoryName($target)) ([IO.Path]::GetFileName($target)) $found.KnownGame {param($path) LocalPath $path}
                 if($shortcut.WorkingDirectory){[void](LocalPath ([Environment]::ExpandEnvironmentVariables($shortcut.WorkingDirectory)))}
                 if($shortcut.Arguments -match '\\\\'){Refuse 'Network paths are not supported.'}
             }finally{
@@ -87,6 +91,7 @@ function LoadProfile($key,$revision,[switch]$RevisionOnly){
         $script:launcherChecks.Add(@{prefix=$key;level=$level;text=("Managed launcher check took {0} ms. {1}" -f $check.durationMs,$check.message)})
         if($check.state -ne 'Ready'){Refuse $check.message}
         $found.Executable=$check.managedFile
+    }
     }
     if($found.ServerLogPath -match '[*?]' -and $found.LogStrategy -eq 'NewestFile'){
         $found.ServerLogRoot=[IO.Path]::GetDirectoryName($found.ServerLogPath)
@@ -110,6 +115,7 @@ function LoadProfile($key,$revision,[switch]$RevisionOnly){
             $found[$setting]=LocalPath ([IO.Path]::Combine($folder,[Environment]::ExpandEnvironmentVariables([string]$found[$setting])))
         }
     }
+    if($ArchiveSearch){return $found}
     if($found.StopMethod -notin '','stdin','processKill','processName','SatisfactoryApi' -or
        $found.SaveMethod -notin '','none','stdin','rest','SatisfactoryApi'){
         Refuse 'This profile uses a shutdown transport not supported by local Server Control.'
@@ -760,6 +766,106 @@ $compiled=Join-Path $PSScriptRoot 'Host\bin\Portable\Ecc.ProfileTypes.dll'
 [void][Reflection.Assembly]::Load([IO.File]::ReadAllBytes($compiled))
 if(!('Ecc.BoundedLogReader' -as [type])){Add-Type -LiteralPath (Join-Path $modules BoundedLogReader.cs)}
 Import-Module (Join-Path $modules ProfileManager.psm1) -DisableNameChecking
+if($ArchiveSearch){
+    # Isolated worker. No server initialization, ownership changes or launch actions.
+    $q=ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd())
+    if($q.prefix -cnotmatch '^[A-Z0-9_-]{1,32}$' -or $q.revision -notmatch '^[a-f0-9]{64}$'){throw 'Invalid profile.'}
+    $from=[datetime]::ParseExact($q.from,'yyyy-MM-dd',[cultureinfo]::InvariantCulture)
+    $through=[datetime]::ParseExact($q.through,'yyyy-MM-dd',[cultureinfo]::InvariantCulture)
+    if($through -lt $from -or ($through-$from).Days -gt 30){throw 'Invalid range.'}
+    $p=LoadProfile $q.prefix $q.revision
+    $patterns=@()
+    $folders=@()
+    $capture=$p.DisableFileTail -or (!$p.ServerLogPath -and $p.LogStrategy -notin 'NewestFile','PZSessionFolder','SPTSessionFolder')
+    if($capture){
+        $folders+=LocalPath ([IO.Path]::Combine($Root,'Logs','ServerControl'))
+        $patterns+=($q.prefix+'-*.log')
+    }elseif($p.ServerLogPath -and $p.ServerLogPath -notmatch '\$LOGFILE'){
+        $folders+=[IO.Path]::GetDirectoryName($p.ServerLogPath)
+        $patterns+=[IO.Path]::GetFileName($p.ServerLogPath)
+    }elseif($p.ServerLogRoot){
+        $folders+=$p.ServerLogRoot
+        if($p.LogStrategy -eq 'PZSessionFolder'){
+            $patterns+=@($p.ServerLogFileDebug,$p.ServerLogFileUser,$p.ServerLogFileChat,'DebugLog-server.txt','*_DebugLog-server.txt','*_user.txt','*_chat.txt')
+        }elseif($p.ServerLogFile -and $p.ServerLogFile -ne '$LOGFILE'){$patterns+=$p.ServerLogFile}
+        else{$patterns+='*.log'}
+    }
+    $limited=$false
+    $seen=0
+    $files=[Collections.Generic.List[object]]::new()
+    for($i=0;$i -lt $folders.Count;$i++){
+        $dir=[IO.DirectoryInfo]::new((LocalPath $folders[$i]))
+        if(!$dir.Exists){continue}
+        foreach($entry in $dir.EnumerateFileSystemInfos()){
+            if(++$seen -gt 4096){$limited=$true;break}
+            if($entry.Attributes -band [IO.FileAttributes]::ReparsePoint){continue}
+            if($entry -is [IO.DirectoryInfo]){
+                if(!$i -and $p.LogStrategy -in 'PZSessionFolder','SPTSessionFolder'){$folders+=$entry.FullName}
+                continue
+            }
+            $base=$entry.Name -replace '\.\d{1,5}$',''
+            if($capture -and $base -notmatch ('^'+[regex]::Escape($q.prefix)+'-[a-f0-9]{32}\.log$')){continue}
+            foreach($pattern in $patterns){
+                if($pattern -match '^[^/\\:\[\]]+\.(log|txt)$' -and $base -like $pattern){
+                    $files.Add($entry);break
+                }
+            }
+        }
+        if($limited){break}
+    }
+    $rows=[Collections.Generic.List[object]]::new()
+    $bytes=0
+    $scanned=0
+    $chars=0
+    $fallback=0
+    if($files.Count -gt 64){$limited=$true}
+    :scan foreach($entry in ($files | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 64)){
+        $stream=[IO.File]::Open((LocalPath $entry.FullName),'Open','Read','ReadWrite, Delete')
+        try{
+            $probe=[IO.StreamReader]::new($stream,[Text.Encoding]::UTF8,$true,1024,$true)
+            try{[void]$probe.Peek();$enc=$probe.CurrentEncoding}finally{$probe.Dispose()}
+            $end=$stream.Length
+            $start=[math]::Max([long]0,$end-2MB)
+            $start-=$start%4
+            if($start){$limited=$true}
+            if(($bytes+$end-$start) -gt 8MB){$limited=$true;break scan}
+            $stream.Position=$start
+            $buffer=[byte[]]::new($end-$start)
+            for($n=0;$n -lt $buffer.Length;$n+=$read){
+                $read=$stream.Read($buffer,$n,$buffer.Length-$n)
+                if(!$read){throw 'Log changed.'}
+            }
+            $bytes+=$buffer.Length
+        }finally{$stream.Dispose()}
+        # Walk backwards without materializing an array for newline-heavy logs.
+        $chunk=$enc.GetString($buffer).TrimStart([char]0xfeff)
+        $match=[regex]::Match($chunk,'[^\r\n]+',[Text.RegularExpressions.RegexOptions]::RightToLeft)
+        for(;$match.Success;$match=$match.NextMatch()){
+            if($start -and !$match.Index){break}
+            if(++$scanned -gt 25000 -or $rows.Count -ge 500){$limited=$true;break scan}
+            if($match.Length -gt 32768){$limited=$true;continue}
+            $raw=$match.Value
+            $stamp=$entry.LastWriteTime
+            $parsed=$false
+            if($raw -match '^\s*\[?(\d{4}-\d\d-\d\d)(?:[ T](\d\d:\d\d:\d\d))?'){
+                $date=$Matches[1]+' '+$(if($Matches[2]){$Matches[2]}else{'00:00:00'})
+                $candidate=[datetime]::MinValue
+                $parsed=[datetime]::TryParseExact($date,'yyyy-MM-dd HH:mm:ss',[cultureinfo]::InvariantCulture,'None',[ref]$candidate)
+                if($parsed){$stamp=$candidate}
+            }
+            if($stamp.Date -lt $from -or $stamp.Date -gt $through){continue}
+            $line=Invoke-DesktopLogBatch $q.prefix $p $null @($raw)
+            if(!$line -or $line.text.IndexOf([string]$q.query,[StringComparison]::OrdinalIgnoreCase) -lt 0){continue}
+            $chars+=$line.text.Length
+            if($chars -gt 512KB){$limited=$true;break scan}
+            if(!$parsed){$fallback++}
+            $rows.Add(@{time=$stamp.ToString('yyyy-MM-dd HH:mm:ss',[cultureinfo]::InvariantCulture);level=$line.level;message=$line.text;fileDate=!$parsed})
+        }
+    }
+    $rows.Reverse()
+    [Console]::WriteLine((ConvertTo-Json -InputObject @{rows=$rows;limited=$limited;fallback=$fallback;bytes=$bytes} -Depth 5 -Compress))
+    return
+}
 $manager=Import-Module (Join-Path $modules ServerManager.psm1) -DisableNameChecking -PassThru
 Import-Module (Join-Path $modules ProcessPriority.psm1) -DisableNameChecking
 Import-Module (Join-Path $modules PriorityDescendants.psm1) -DisableNameChecking

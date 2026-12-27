@@ -98,7 +98,70 @@ function Test-SptClientLifecycle($metadata){
     if($selected.Count -ne 1 -or !$selected[0].enabled -or $selected[0].scope -ne 'Client' -or ![IO.File]::Exists($target)){throw 'Installed client inventory mismatch.'}
     $history=@(Get-EccModHistory -EccRoot $fixture -GameRoot $game -Prefix SPT -Revision $policy.Revision -Kind SptClient)
     if($history.Count -ne 1 -or !$history[0].CanRestore -or $history[0].Packages[0].ProjectId -ne '1343'){throw 'Missing trusted receipt.'}
+    if(!$selected[0].receiptVerified -or $selected[0].projectId -cne '1343' -or $selected[0].source){throw 'Unlinked installed client receipt.'}
+    if(!$PublicForge){
+        $original=[IO.File]::ReadAllBytes($target)
+        try{
+            [IO.File]::WriteAllBytes($target,[byte[]]::new($original.Length))
+            $changed=(Invoke-SptMods @{op='List'} $profile $fixture $policy).installed|Where-Object folder -eq 'Terkoiz.Skipper'
+            if(!$changed -or $changed.receiptVerified -or $changed.projectId){throw 'Changed DLL inherited a receipt.'}
+        }finally{[IO.File]::WriteAllBytes($target,$original)}
+        $receiptPath="$(Get-EccModStore $fixture SPT $policy.Revision)\$($history[0].Id)\receipt.json"
+        $original=[IO.File]::ReadAllBytes($receiptPath)
+        try{
+            [IO.File]::AppendAllText($receiptPath,' ')
+            $changed=(Invoke-SptMods @{op='List'} $profile $fixture $policy).installed|Where-Object folder -eq 'Terkoiz.Skipper'
+            if(!$changed -or $changed.receiptVerified -or $changed.projectId){throw 'Changed receipt trusted.'}
+        }finally{[IO.File]::WriteAllBytes($receiptPath,$original)}
+    }
     'Install: cancellation before write, synthetic client publication, re-opened ECC inventory and receipt passed.'
+    # Local inventory only. Synthetic version resources are never loaded as plugins.
+    $mods="$game\SPT_Runtime\user\mods"
+    foreach($dir in "$mods\Solarint-SAIN-ServerMod","$mods\fika-server","$plugins\SAIN","$plugins\DrakiaXYZ-Waypoints","$plugins\Fika","$plugins\Shared"){
+        [void][IO.Directory]::CreateDirectory($dir)
+    }
+    foreach($dll in "$mods\Solarint-SAIN-ServerMod\SAIN-ServerMod.dll","$mods\fika-server\Fika.Server.dll",
+            "$plugins\SAIN\SAIN.dll","$plugins\DrakiaXYZ-Waypoints\DrakiaXYZ-Waypoints.dll",
+            "$plugins\DrakiaXYZ-BigBrain.dll","$plugins\Fika\Fika.Core.dll","$plugins\Shared\First.dll"){
+        [IO.File]::Copy("$game\SPT_Runtime\SPT.Server.dll",$dll)
+    }
+    [IO.File]::WriteAllText("$plugins\Shared\Second.dll",'not a plugin')
+    [IO.File]::WriteAllText("$plugins\Shared\package.json",'{"homepage":"https://sp-mod.com.evil.invalid/mod/123/example"}')
+    [IO.File]::WriteAllText("$mods\Solarint-SAIN-ServerMod\package.json",'{"version":"5.2.1","author":"Solarint","homepage":"https://sp-mod.com/mod/791/sain"}')
+    $manual=(Invoke-SptMods @{op='List'} $profile $fixture $policy).installed
+    $sain=$manual|Where-Object folder -eq Solarint-SAIN-ServerMod
+    if($sain.version -ne '5.2.1' -or $sain.projectId -ne '791' -or $sain.author -ne 'Solarint' -or $sain.components[0].version -notin '4.1.6','4.1.6.0'){throw 'Package and binary versions not distinguished.'}
+    $shared=$manual|Where-Object folder -eq Shared
+    if($shared.components.Count -ne 2 -or $shared.version -or $shared.canToggle -or $shared.source){throw 'Ambiguous component identity or unsafe source.'}
+    foreach($query in 'SAIN','Waypoints','BigBrain'){
+        $found=@($manual|Where-Object {$_.scope -eq 'Client' -and $_.searchName -eq $query})
+        if($found.Count -ne 1 -or $found[0].version -notin '4.1.6','4.1.6.0' -or $found[0].projectId){throw "Invalid $query identity."}
+    }
+    if(@($manual|Where-Object {$_.protected -and !$_.canToggle}).Count -lt 3){throw 'Missing SPT and Fika protection.'}
+    'PASS manual server and client DLLs, separate versions, Forge source filtering, protected and shared components.'
+    if(!$PublicForge){
+        $bundle=[IO.Directory]::CreateDirectory("$mods\ManualBundle")
+        [IO.File]::Copy("$game\SPT_Runtime\SPT.Server.dll","$($bundle.FullName)\Example.dll")
+        $manifest="$($bundle.FullName)\package.json"
+        [IO.File]::WriteAllText($manifest,'{"name":"Example Mod","version":"unknown","homepage":"https://sp-mod.com/mod/791/sain","repository":"https://sp-mod.com/mod/902/bigbrain"}')
+        $unit=Get-SptUnitMetadata $bundle
+        if($unit.source -or $unit.projectId -or $unit.version -or !$unit.components[0].version -or $unit.searchName -ne 'Example Mod' -or $unit.review -notlike '*Conflicting*'){throw 'Ambiguous package was linked or compared.'}
+        [IO.File]::WriteAllText($manifest,'[{"version":"1.0","url":"https://sp-mod.com/mod/791/sain"}]')
+        $unit=Get-SptUnitMetadata $bundle
+        if($unit.projectId -or $unit.version -or !$unit.review){throw 'Non-object package metadata was trusted.'}
+        [IO.File]::WriteAllText($manifest,'{"version":"2.1.0","repository":"https://sp-mod.com/mod/902/bigbrain"}')
+        $unit=Get-SptUnitMetadata $bundle
+        if($unit.projectId -ne '902' -or $unit.version -ne '2.1.0'){throw 'Explicit project link or version missing.'}
+        foreach($i in 1..32){[IO.File]::WriteAllText("$($bundle.FullName)\$i.dll",'fixture')}
+        $unit=Get-SptUnitMetadata $bundle
+        if(!$unit.partial -or $unit.projectId){throw 'Partial bundle linked.'}
+        try{$null=Invoke-SptMods @{op='Disable';scope='Server';folder='ManualBundle'} $profile $fixture $policy;throw 'Partial toggle allowed.'}
+        catch [IO.InvalidDataException]{if($_.Exception.Message -notlike '*Incomplete inspection*'){throw}}
+        [IO.File]::WriteAllText("$($bundle.FullName)\FikaHeadlessManager.exe",'fixture')
+        try{$null=Invoke-SptMods @{op='Disable';scope='Server';folder='ManualBundle'} $profile $fixture $policy;throw 'Protected toggle allowed.'}
+        catch [IO.InvalidDataException]{if($_.Exception.Message -notlike '*protected*'){throw}}
+        'PASS manual package identity, invalid versions, conflicting links, bounded bundle and nested Fika protection.'
+    }
     $null=Invoke-EccModTransaction -EccRoot $fixture -GameRoot $game -Prefix SPT -Revision $policy.Revision -Kind SptClient -CanApply $policy.CanApply -RestoreId $history[0].Id
     $reloaded=Invoke-SptMods @{op='List'} $profile $fixture $policy
     if([IO.Directory]::Exists("$plugins\Terkoiz.Skipper") -or 'Terkoiz.Skipper' -in $reloaded.installed.folder -or
@@ -174,6 +237,16 @@ function Test-SptMixedDependencies {
     $inventory=Invoke-SptMods @{op='List'} $profile $fixture $policy
     $active=@($inventory.installed|Where-Object {$_.enabled -and $_.folder -in 'Library','Assets','Consumer'})
     if($active.Count -ne 4 -or @($active|Where-Object scope -eq 'Server').Count -ne 3){throw 'Mixed inventory incomplete.'}
+    foreach($unit in $active){
+        $expected=@{Library='9001';Assets='9002';Consumer='9003'}[$unit.folder]
+        if(!$unit.receiptVerified -or $unit.projectId -cne $expected){throw "Incorrect $($unit.scope) receipt for $($unit.folder)."}
+    }
+    [IO.File]::WriteAllText("$mods\Consumer\package.json",'{"url":"https://sp-mod.com/mod/791/sain"}')
+    try{
+        $conflict=(Invoke-SptMods @{op='List'} $profile $fixture $policy).installed|Where-Object folder -eq Consumer
+        if(!$conflict.review -or $conflict.source -or $conflict.projectId -or $conflict.receiptVerified){throw 'Conflicting project trusted.'}
+    }finally{[IO.File]::Delete("$mods\Consumer\package.json")}
+    'PASS receipt links for server and client, modified DLL, altered receipt and conflicting package.'
     if([IO.File]::ReadAllText("$plugins\Library\data\assets.bin") -ne 'fixture BepInEx/plugins/Library/data/assets.bin'){throw 'Client assets changed.'}
     $history=(Invoke-ModHistoryAction @{op='History'} $policy SPT $game $profile).history
     $installed=@($history|Where-Object Status -eq 'Installed')

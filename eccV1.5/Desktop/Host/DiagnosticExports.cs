@@ -21,7 +21,7 @@ internal sealed class DiagnosticExports(string root)
     private static readonly Regex DriveMetric=new(@"^disk\.[A-Z]\.(read|write|busy|free|total|missing|ecc)\z");
     private sealed record Preview(string Ticket,DateTime Expires,Dictionary<string,Identity> Targets);
     private Preview? pending;
-    internal async Task<object> RunAsync(string op,string? ticket,CancellationToken token)
+    internal async Task<object> RunAsync(string op,string? ticket,CancellationToken token,Action<long,int,int>? progress=null)
     {
         if(!await gate.WaitAsync(0))return Reply(false,"A diagnostics operation is already running.");
         var sw=Stopwatch.StartNew();
@@ -31,7 +31,7 @@ internal sealed class DiagnosticExports(string root)
         try{
             DesktopTrace.Log("DEBUG",label,"Checking desktop storage and file ownership on a background worker.");
             return await Task.Run(()=>op switch{
-                "Private" or "Sanitized"=>Export(op=="Private",token),
+                "Private" or "Sanitized"=>Export(op=="Private",token,progress),
                 "Replay"=>Replay(token),
                 "Preview"=>Inspect(token),
                 "Cleanup"=>Clean(ticket,token),
@@ -110,14 +110,17 @@ internal sealed class DiagnosticExports(string root)
         return new {ok=true,message="Recorded samples from the newest segment. Drive and profile rates in MiB/s. Missing readings are unknown.",frames};
     }
 
-    private object Export(bool original,CancellationToken token)
+    private object Export(bool original,CancellationToken token,Action<long,int,int>? progress)
     {
         Check(source);
         if(!Directory.Exists(source))return Reply(false,"No desktop recordings found.");
         string lockPath=Path.Combine(source,".ecc-recording.lock");
         Check(lockPath);
         using var lease=new FileStream(lockPath,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
-        var segments=Directory.EnumerateFiles(source).Where(file=>Segment.IsMatch(Path.GetFileName(file))).Order().ToArray();
+        var segments=Directory.EnumerateFiles(source).Where(file=>{
+            token.ThrowIfCancellationRequested();
+            return Segment.IsMatch(Path.GetFileName(file));
+        }).Order().ToArray();
         if(segments.Length==0)return Reply(false,"No desktop recordings found.");
         Check(destination);
         Directory.CreateDirectory(destination);
@@ -127,10 +130,22 @@ internal sealed class DiagnosticExports(string root)
         var final=Path.Combine(destination,(original?"Private-REC-":"Summary-REC-")+id+(original?".zip":".json"));
         var summary=new Summary();
         long bytes;
-        // A cancelled or failed write stays private. Only completed output is published.
+        bool staged=false;
+        long consumed=0;
+        int done=0;
+        var cadence=Stopwatch.StartNew();
+        bool first=true;
+        void Report(long position){
+            if(progress==null||(!first&&cadence.ElapsedMilliseconds<150))return;
+            first=false;
+            progress(consumed+position,done,segments.Length);
+            cadence.Restart();
+        }
+        try{
+        progress?.Invoke(0,0,segments.Length);
         using(var output=new FileStream(stage,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
+            staged=true;
             using(var archive=original?new ZipArchive(output,ZipArchiveMode.Create,true):null){
-                int done=0;
                 foreach(string file in segments){
                     token.ThrowIfCancellationRequested();
                     Check(file);
@@ -140,12 +155,15 @@ internal sealed class DiagnosticExports(string root)
                         using var entry=archive.CreateEntry(Path.GetFileName(file),CompressionLevel.Fastest).Open();
                         var buffer=new byte[81920];
                         int n;
-                        while((n=input.Read(buffer))!=0){token.ThrowIfCancellationRequested();entry.Write(buffer,0,n);}
-                    }else summary.Read(input,token);
+                        while((n=input.Read(buffer))!=0){token.ThrowIfCancellationRequested();entry.Write(buffer,0,n);Report(input.Position);}
+                    }else summary.Read(input,token,Report);
                     if(identity!=Verify(input.SafeFileHandle,file))throw new IOException();
+                    consumed+=input.Position;
                     if(++done%16==0)DesktopTrace.Log("CONTEXT","Desktop diagnostics",$"Processed {done} of {segments.Length} recording segments.");
                 }
             }
+            progress?.Invoke(consumed,done,segments.Length);
+            token.ThrowIfCancellationRequested();
             if(!original)summary.Save(output,segments.Length);
             output.Flush(true);
             bytes=output.Length;
@@ -153,6 +171,13 @@ internal sealed class DiagnosticExports(string root)
         token.ThrowIfCancellationRequested();
         Check(stage);
         File.Move(stage,final);
+        staged=false;
+        }finally{
+            if(staged){
+                try{Check(stage);File.Delete(stage);}
+                catch(Exception ex){DesktopTrace.Log("ERROR","Desktop diagnostics",$"Staging cleanup failed ({ex.GetType().Name}). Use Clean failed exports.");}
+            }
+        }
         return Reply(true,original?"Private archive saved. Contains original bytes. Keep private.":
             "Numeric summary saved. Names, timestamps, paths, text and unrecognized metrics omitted. Review before sharing.",segments.Length,bytes,final);
     }
@@ -161,11 +186,28 @@ internal sealed class DiagnosticExports(string root)
     {
         private readonly Dictionary<string,(long count,double sum)> stats=new();
         private long samples;
-        internal void Read(Stream input,CancellationToken token)
+        internal void Read(Stream input,CancellationToken token,Action<long> report)
         {
             using var reader=new StreamReader(input,new UTF8Encoding(false,true),leaveOpen:true);
-            while(reader.ReadLine() is string row){
+            var buffer=new char[8192];
+            var line=new StringBuilder();
+            int n;
+            while((n=reader.Read(buffer,0,buffer.Length))!=0){
                 token.ThrowIfCancellationRequested();
+                report(input.Position);
+                int start=0;
+                for(int i=0;i<n;i++){
+                    if(buffer[i]!='\n')continue;
+                    line.Append(buffer,start,i-start);
+                    Parse(line.ToString().TrimEnd('\r'));
+                    line.Clear();
+                    start=i+1;
+                }
+                line.Append(buffer,start,n-start);
+                if(line.Length>1048576)throw new InvalidDataException();
+            }
+            if(line.Length>0)Parse(line.ToString());
+            void Parse(string row){
                 if(row.Length>1048576)throw new InvalidDataException();
                 using var document=JsonDocument.Parse(row);
                 var obj=document.RootElement;

@@ -329,6 +329,7 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
                     "config.parse" => "Parse", "profiles.launcher" => "Launcher", "profiles.credentials" => "Credentials",
                     "config.list" => "List", "config.read" => "Read", "config.save" => "Save",
                     "config.history"=>"History","config.preview"=>"Preview","config.revert"=>"Revert",
+                    "profiles.checklauncher"=>"CheckLauncher",
                     "profiles.create" => "Create", "profiles.update" => "Update", "profiles.list" => "List",
                     "profiles.remove"=>"Remove","profiles.restore"=>"Restore","profiles.rename"=>"Rename",
                     "profiles.recoveries"=>"Recoveries","profiles.verify"=>"Verify","profiles.join"=>"Join",
@@ -336,7 +337,7 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
                 };
                 bool maintenance=action is "Launcher" or "Credentials";
                 bool identity=action is "Rename" or "Remove" or "Restore";
-                bool hasBody=config || maintenance || identity || action is "Create" or "Update" or "Verify" or "Join" or "Recoveries";
+                bool hasBody=config || maintenance || identity || action is "Create" or "Update" or "Verify" or "Join" or "Recoveries" or "CheckLauncher";
                 var payload=hasBody?body.GetProperty("profile"):default;
                 area=DesktopTrace.Context((config?"Config Editor":"Profiles")+" · "+action,requestId,payload);
                 DesktopTrace.Log("DEBUG",area,"Request received. Waiting for access to local files.");
@@ -544,6 +545,7 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
                 return action == "List"
                     ? JsonSerializer.Serialize(new { requestId, ok=true, files=reply.GetProperty("files") })
                     : JsonSerializer.Serialize(new { requestId, ok=true, document=reply.GetProperty("document") });
+            if(action=="CheckLauncher")return JsonSerializer.Serialize(new {requestId,ok=true});
             if(action=="Recoveries")return JsonSerializer.Serialize(new {requestId,ok=true,copies=reply.GetProperty("copies"),skipped=reply.GetProperty("skipped")});
             if(action=="Remove")return JsonSerializer.Serialize(new {requestId,ok=true,removed=reply.GetProperty("removed")});
             if(action is "Launcher" or "Credentials" or "Verify" or "Join"){
