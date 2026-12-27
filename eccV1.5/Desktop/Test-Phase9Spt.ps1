@@ -64,6 +64,10 @@ try{
     $after=Install-SptFixture 1 $preview.token
     $plugin=$after.installed|Where-Object folder -eq 'Plugin.dll'
     if(!$plugin.enabled -or !$plugin.canToggle -or $plugin.scope -ne 'Headless'){throw 'Missing installed headless DLL'}
+    $manager=$after.installed|Where-Object folder -eq 'FikaHeadlessManager.exe'
+    if(!$manager.protected -or $manager.canToggle -or $manager.scope -ne 'Headless' -or $manager.components[0].file -ne 'FikaHeadlessManager.exe'){
+        throw 'Headless manager was missing or not protected.'
+    }
     foreach($action in 'Disable','Enable'){
         $result=Invoke-SptMods @{op=$action;scope='Headless';folder='Plugin.dll'} $profile $fixture $policy
         if(($result.installed|Where-Object folder -eq 'Plugin.dll').enabled -ne ($action -eq 'Enable')){throw 'Client toggle'}

@@ -13,12 +13,17 @@ internal sealed partial class ServerChannel
     internal Func<object?>? AgentRecordingStatus {get;init;}
     private Scope? delegated;
     private Scope? fileGrant;
+    private Scope? recordingGrant;
+    private AgentRecording.Cursor? recordingCursor;
     private bool analyzing;
     private CancellationTokenSource? providerCall;
     internal Decision DisableTools(){
         if(delegated==null)return new(true,"revoked");
         RevokeUpdate();
+        taskReview=null;
         fileGrant=null;
+        recordingGrant=null;
+        recordingCursor=null;
         delegated=null;
         providerCall?.Cancel();
         return delegation.Revoke();
@@ -26,7 +31,9 @@ internal sealed partial class ServerChannel
     private static void Require(Decision result){
         if(!result.Allowed)throw new InvalidDataException("Agent request refused ("+result.Status+"). Review the session and current server.");
     }
-    internal object GrantTools(string agent,string prefix,string role,bool allowStop,bool allowUpdate=false,bool allowFiles=false){
+    internal object GrantTools(string agent,string prefix,string role,bool allowStop,bool allowUpdate=false,bool allowFiles=false,bool allowRecording=false){
+        if(allowRecording&&(role!="Observer"||allowStop||allowUpdate||allowFiles))
+            throw new InvalidDataException("Choose Observer with no action permissions for host recording inspection.");
         bool canUpdate=role=="Administrator"&&allowUpdate;
         if(role is not ("Observer" or "Assistant" or "Operator" or "Autonomous" or "Administrator")||
             !running.Contains(prefix)&&!canUpdate&&!allowFiles||updateCall!=null||
@@ -34,15 +41,19 @@ internal sealed partial class ServerChannel
             throw new InvalidDataException("Choose a running server or grant Administrator access to update offline Hytale.");
         var scope=new Scope("DesktopOwner",agent,prefix,role,true,role!="Observer"&&allowStop);
         Require(delegation.Grant(scope));
+        taskReview=null;
         RevokeUpdate();
         updateGrant=canUpdate?scope:null;
         fileGrant=allowFiles?scope:null;
+        recordingGrant=allowRecording?scope:null;
+        recordingCursor=null;
+        if(allowRecording)DesktopTrace.Log("CONTEXT","Agent delegation",$"DesktopOwner/{agent}/Observer [{prefix}] allowed local host REC inspection.");
         providerCall?.Cancel();
         delegated=scope;
-        return new{status="granted",prefix,role,canPropose=scope.CanAct,canUpdate,canEditFiles=allowFiles,minutes=15};
+        return new{status="granted",prefix,role,canPropose=scope.CanAct,canUpdate,canEditFiles=allowFiles,canReadRecording=allowRecording,minutes=15};
     }
     internal async Task<object> AgentTool(string agent,string prefix,string op,string id,
-        Func<string,CancellationToken,Task<string>> ask)
+        Func<string,CancellationToken,Task<string>> ask,int page=1)
     {
         var scope=delegated;
         if(scope==null||fileGrant!=null||agent!=scope.Agent||prefix!=scope.Profile)
@@ -58,6 +69,38 @@ internal sealed partial class ServerChannel
             Require(delegation.Read(scope));
         }
         Check();
+        if(op=="InspectRecording"){
+            if(!ReferenceEquals(scope,recordingGrant)||analyzing||id!=""&&recordingCursor?.Ticket!=id)
+                throw new InvalidDataException("Grant Observer host recording access and use the latest page.");
+            var area=$"DesktopOwner/{scope.Agent}/{scope.Role} [{prefix}]";
+            var cursor=id==""?null:recordingCursor;
+            recordingCursor=null;
+            DesktopTrace.Log("DEBUG",area,"Checking the local recording lease and segment identity.");
+            try{
+                var (frames,next)=await Task.Run(()=>AgentRecording.Read(dataRoot,prefix,cursor,shutdown),shutdown);
+                Check();
+                recordingCursor=next;
+                DesktopTrace.Log("CONTEXT",area,$"Inspected {frames.Length} local recording samples. No provider request.");
+                return new{status="observed",frames,next=next?.Ticket};
+            }catch(Exception ex)when(ex is IOException or UnauthorizedAccessException or JsonException){
+                DesktopTrace.Log("ERROR",area,"Recording inspection unavailable ("+ex.GetType().Name+").");
+                throw new InvalidDataException("Close recording or export and retry from the newest sample. Check file integrity and permissions.");
+            }
+        }
+        if(op=="InspectActivity"){
+            if(analyzing||updateGrant!=null||page is <1 or >52)
+                throw new InvalidDataException("Choose a valid activity page under a running profile grant.");
+            var area=$"DesktopOwner/{scope.Agent}/{scope.Role} [{prefix}]";
+            DesktopTrace.Log("DEBUG",area,"Inspecting local reservations and history.");
+            // Snapshot profile reservations on the dispatcher before any disk I/O.
+            bool manual=manualTargets.Contains(prefix),editing=updating.Contains(prefix),
+                staged=stagedUpdates.Values.Any(x=>x.Prefix==prefix);
+            var status=AgentRecordingStatus?.Invoke();
+            var activity=await Task.Run(()=>AgentObservation.Activity(dataRoot,prefix,page,status,manual,editing,staged),shutdown);
+            Check();
+            DesktopTrace.Log("CONTEXT",area,$"Read local activity page {page}. No provider request.");
+            return new{status="observed",activity};
+        }
         bool stop=op is "ReviewStop" or "ApproveStop" or "StopWhenEmpty" or "CheckStop";
         bool blocked()=>MaintenanceHeld||recoveryKeys.Length>0||stagedUpdates.Count>0;
         if(analyzing||!stop&&op is not ("Inspect" or "Analyze" or "RefreshPlayers")||

@@ -19,7 +19,8 @@ function buildOverviewSide(element,profiles,openProfile){
   const heading=issues.parentElement.querySelector('h2')
   const warningHeading=heading.innerHTML
   const timeline=element.querySelector('.ovTimeline')
-  let lastIssues, lastSchedule, visible=[]
+  let lastIssues, lastSchedule, visible=[], timelineTop=0
+  timeline.addEventListener('scroll',()=>{timelineTop=timeline.scrollTop},{passive:true})
   function showIssues(){
     const missing=profiles.filter(p=>nativeProfiles?!!p.serverError:p.id==='hy'&&!p.downloaded&&!p.online)
     const key=JSON.stringify([serverStatusError,missing.map(p=>[p.prefix,p.profile,p.serverError])])
@@ -59,7 +60,7 @@ function buildOverviewSide(element,profiles,openProfile){
     const key=JSON.stringify(events.map(({p,label,time})=>[p.prefix,p.profile,label,time]))
     if(lastSchedule===key)return
     lastSchedule=key
-    const previous=timeline.scrollTop
+    const previous=timelineTop
     const focus=timeline.contains(document.activeElement)?document.activeElement.dataset.event:null
     const fragment=document.createDocumentFragment()
     visible=events.map(({p,label,time})=>{
@@ -79,7 +80,7 @@ function buildOverviewSide(element,profiles,openProfile){
     timeline.replaceChildren(fragment)
     if(!events.length)timeline.textContent='No events scheduled.'
     if(focus)visible.find(item=>item.row.dataset.event===focus)?.row.focus({preventScroll:true})
-    timeline.scrollTop=previous
+    if(previous)timeline.scrollTop=previous
   }
   function update(nowMs=Date.now()){
     showIssues()

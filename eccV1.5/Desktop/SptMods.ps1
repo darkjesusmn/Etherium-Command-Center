@@ -5,12 +5,6 @@ function Assert-SptName([string]$name){
     }
     $null=Resolve-EccModRelativePath $name
 }
-function Assert-SptTree([string]$path){
-    foreach($item in [IO.DirectoryInfo]::new($path).EnumerateFileSystemInfos()){
-        if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){Refuse 'Mod folders cannot contain links or junctions.'}
-        if($item -is [IO.DirectoryInfo]){Assert-SptTree $item.FullName}
-    }
-}
 function Get-EccSptRoots($profile){
     $base=Local $profile.FolderPath
     $servers=@(foreach($candidate in $base,"$base\SPT_Runtime","$base\SPT"){
@@ -95,7 +89,116 @@ function Get-SptVersionWarning([string]$detected,[string]$constraint){
     return ''
 }
 function Test-SptProtected([string]$name){
-    $name -match '^(?:spt|spt_runtime|aki|bepinex|user|core|patchers|config|plugins)$|^(?:spt-core|spt-prepatch|fika)(?:$|[._-])'
+    $name -match '^(?:spt|spt_runtime|aki|bepinex|user|core|patchers|config|plugins)$|^(?:spt-core|spt-prepatch|spt\.server|fika|fikaheadlessmanager)(?:$|[._-])|^(?:spt|aki|bepinex|core)\.dll$'
+}
+function Get-SptComponent($file){
+    # Read resource tables and the assembly name only. Never import game code.
+    $version=$author=$product=$origin=''
+    try{
+        $path=Local $file.FullName
+        if($path -ne $file.FullName){return}
+        $info=[Diagnostics.FileVersionInfo]::GetVersionInfo($path)
+        foreach($field in 'ProductVersion','FileVersion'){
+            if($info.$field -match '^\s*v?(\d+(?:\.\d+){1,3}(?:-[A-Za-z0-9.-]+)?)(?:\+[\w.-]+)?\s*$' -and $Matches[1].Length -le 80){
+                $version=$Matches[1];$origin=$field;break
+            }
+        }
+        foreach($field in 'ProductName','CompanyName'){
+            $value=([string]$info.$field).Trim()
+            if($value.Length -le 128 -and $value -notmatch '[\x00-\x1f]'){
+                if($field -eq 'ProductName'){$product=$value}else{$author=$value}
+            }
+        }
+        if(!$version -and $file.Extension -eq '.dll'){
+            $version=[Reflection.AssemblyName]::GetAssemblyName($path).Version.ToString()
+            $origin='AssemblyVersion'
+        }
+    }catch{Write-Verbose 'SPT file has no readable version metadata.'}
+    if($version -match '^0(?:\.0)+$'){$version=$origin=''}
+    @{file=$file.Name;product=$product;author=$author;version=$version;origin=$origin}
+}
+function Get-SptUnitMetadata($item){
+    $components=[Collections.Generic.List[object]]::new()
+    $package=$null
+    $projectConflict=$false
+    $review=''
+    $partial=$false
+    $protected=Test-SptProtected $item.Name
+    if($item -is [IO.DirectoryInfo]){
+        $queue=[Collections.Generic.Queue[IO.DirectoryInfo]]::new()
+        $queue.Enqueue($item)
+        $visited=0
+        try{
+            while($queue.Count -and $visited -lt 2048){
+                foreach($entry in $queue.Dequeue().EnumerateFileSystemInfos()){
+                    if(++$visited -ge 2048){$partial=$true;break}
+                    if($entry.Attributes -band [IO.FileAttributes]::ReparsePoint){$partial=$true;continue}
+                    if($entry -is [IO.DirectoryInfo]){$queue.Enqueue($entry);continue}
+                    if($entry.Extension -in '.dll','.exe' -and (Test-SptProtected $entry.Name)){$protected=$true}
+                    if($entry.Extension -eq '.dll'){
+                        if($components.Count -ge 32){$partial=$true;continue}
+                        $component=Get-SptComponent $entry
+                        if($component){
+                            $component.file=$entry.FullName.Substring($item.FullName.Length+1)
+                            $components.Add($component)
+                        }else{$partial=$true}
+                    }elseif($entry.DirectoryName -eq $item.FullName -and $entry.Name -eq 'package.json'){
+                        try{
+                            $bytes=Read-EccModBytes $entry.FullName 256KB
+                            $json=[Text.UTF8Encoding]::new($false,$true).GetString($bytes).TrimStart([char]0xfeff).Trim()
+                            if(!$json.StartsWith('{')){throw 'Expected a package object.'}
+                            $package=ConvertFrom-Json -InputObject $json -ErrorAction Stop
+                        }catch{
+                            $review='Unreadable package.json. Verify the project and version manually.'
+                            Write-Verbose "SPT package metadata unavailable for $($item.Name) ($($_.Exception.GetType().Name))."
+                        }
+                    }
+                }
+            }
+        }catch{$partial=$true}
+    }else{
+        $component=Get-SptComponent $item
+        if($component){$components.Add($component)}else{$partial=$true}
+    }
+    $version=$author=$source=$origin=$project=''
+    if($components.Count -eq 1){
+        $version=$components[0].version
+        $author=$components[0].author
+        $origin=$components[0].origin
+    }
+    if($package.version -is [string] -and $package.version -cmatch '\Av?\d+(?:\.\d+){1,3}(?:[-+][\w.+-]{1,48})?\z' -and $package.version.Length -le 80){
+        $version=$package.version
+        $origin='package.json'
+    }elseif($review -or ($null -ne $package -and $package.PSObject.Properties['version'])){
+        $version=$origin=''
+        if(!$review){$review='Invalid package version. Compare manually using the component details.'}
+    }elseif($components.Count -gt 1){
+        $review='Multiple DLLs without a package version. Compare components manually.'
+    }
+    if($package.author -is [string] -and $package.author -match '\A[^<>\x00-\x1f]{1,96}\z'){$author=$package.author}
+    foreach($link in $package.homepage,$package.url,$package.repository,$package.repository.url){
+        if($link -is [string] -and $link -cmatch '\Ahttps://sp-mod\.com/mod/([1-9][0-9]{0,9})/[a-zA-Z0-9_-]{1,160}/?\z'){
+            if($project -and $project -ne $Matches[1]){
+                $project=$source=''
+                $projectConflict=$true
+                $review=($review+' Conflicting Forge project links. Confirm the author and project manually.').Trim()
+                break
+            }
+            $source=$link;$project=$Matches[1]
+        }
+    }
+    # These are search terms, never package identities or permission to overwrite files.
+    $query=''
+    if(!$protected -and !$partial){
+        $files=@($components | ForEach-Object {$_.file})
+        if($item.Name -in 'SAIN','Solarint-SAIN-ServerMod' -and $files -match '^(?:SAIN|SAIN[-.]ServerMod|Solarint[-.]SAIN(?:[-.]ServerMod)?)\.dll$'){$query='SAIN'}
+        elseif($item.Name -in 'DrakiaXYZ-Waypoints','DrakiaXYZ-Waypoints.dll' -and $files -match '^DrakiaXYZ[.-]Waypoints\.dll$'){$query='Waypoints'}
+        elseif($item.Name -in 'DrakiaXYZ-BigBrain','DrakiaXYZ-BigBrain.dll' -and $files -match '^DrakiaXYZ[.-]BigBrain\.dll$'){$query='BigBrain'}
+        elseif($package.name -is [string] -and $package.name -match '\A[\p{L}\p{N}][\p{L}\p{N} ._-]{1,99}\z'){$query=$package.name.Trim()}
+    }
+    if($partial -or $protected){$project=$source=''}
+    @{components=$components.ToArray();version=$version;versionSource=$origin;author=$author;searchName=$query
+      source=$source;projectId=$project;projectConflict=$projectConflict;receiptVerified=$false;partial=$partial;protected=$protected;review=$review}
 }
 function Get-SptArchivePlan($stage,$roots,$policy,$id,$version){
     $parts=@{}
@@ -116,7 +219,7 @@ function Get-SptArchivePlan($stage,$roots,$policy,$id,$version){
         if($null -eq $wrapper){$wrapper=$prefix}
         if($wrapper -cne $prefix){Refuse 'The ZIP contains multiple install roots. Review it manually.'}
         $top=$relative.Split('\')[0]
-        if((Test-SptProtected $top) -or $relative -match '\.(?:exe|cmd|bat|ps1|vbs|msi|scr)$'){
+        if((Test-SptProtected $top) -or ($relative -match '\.dll$' -and (Test-SptProtected ([IO.Path]::GetFileName($relative)))) -or $relative -match '\.(?:exe|cmd|bat|ps1|vbs|msi|scr)$'){
             Refuse 'This package includes protected components or a separate installer. Follow the publisher instructions.'
         }
         if(!$parts[$kind]){
@@ -238,6 +341,85 @@ function Assert-SptCanDisable($roots,$policy,$scope,$folder){
         }
     }
 }
+function Set-SptReceiptLinks($installed,$roots,$policy){
+    if(!$policy.EccRoot -or !$installed.Count){return}
+    $lock=$sha=$null
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    $failed=$false
+    try{
+        $store=Get-EccModStore $policy.EccRoot $policy.Prefix $policy.Revision
+        if(![IO.File]::Exists("$store\history.dat")){return}
+        $failed=$true
+        $lock=[IO.File]::Open((LocalPath "$store\.lock"),'Open','Read','None')
+        [Ecc.ModStageIO]::EnsureRegular($lock)
+        $history=Read-EccModIndex $store
+        $scopes=@{SptServer=Get-EccModScope $policy.EccRoot $roots.ServerRoot}
+        if($roots.ClientRoot){$scopes.SptClient=Get-EccModScope $policy.EccRoot $roots.ClientRoot}
+        $sha=[Security.Cryptography.SHA256]::Create()
+        $claims=@{}
+        $remaining=16MB
+        foreach($entry in $history.Rows){
+            if($entry.Status -eq 'Interrupted'){return}
+            if($entry.Status -ne 'Installed' -or !$scopes.ContainsKey($entry.Kind) -or $entry.Scope -ne $scopes[$entry.Kind]){continue}
+            if($entry.Id -cnotmatch '\A[a-f0-9]{32}\z'){return}
+            $data=Read-EccModBytes "$store\$($entry.Id)\receipt.json" $remaining
+            $remaining-=$data.Length
+            if([BitConverter]::ToString($sha.ComputeHash($data)).Replace('-','') -ne $entry.ReceiptHash){return}
+            $record=ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString($data)) -ErrorAction Stop
+            if($record.Id -cne $entry.Id -or $record.Prefix -ne $policy.Prefix -or $record.Kind -ne $entry.Kind -or
+               $record.Scope -ne $entry.Scope -or $record.Revision -ne $entry.Revision -or
+               !$record.Files.Count -or $record.Files.Count -ne $entry.Files){return}
+            if($record.Packages.Count -ne 1 -or $entry.Packages.Count -ne 1){continue}
+            $id=[string]$record.Packages[0].ProjectId
+            if($id -cnotmatch '\A[1-9][0-9]{0,9}\z' -or $id -cne [string]$entry.Packages[0].ProjectId){continue}
+            $folder=$record.Files[0].Path.Split('\')[0]
+            $key="$($entry.Kind)/$folder"
+            if($claims.ContainsKey($key)){$claims[$key]=$null;continue}
+            $hashes=@{}
+            foreach($file in $record.Files){
+                if($file.Path.Split('\')[0] -ne $folder){return}
+                if($file.Path -match '\.dll\z' -or $file.Path -eq "$folder\package.json"){$hashes.Add($file.Path,$file.After)}
+            }
+            $claims[$key]=@{Id=$id;Hashes=$hashes}
+        }
+        # Verify only entry points discovered by the local scan. Never open a game
+        # path supplied by a receipt, or repeatedly hash bulk assets on refresh.
+        $remaining=32MB
+        foreach($unit in $installed){
+            if(!$unit.enabled -or $unit.protected -or $unit.partial -or $unit.projectConflict){continue}
+            $kind=if($unit.scope -eq 'Server'){'SptServer'}else{'SptClient'}
+            $claim=$claims["$kind/$($unit.folder)"]
+            if(!$claim){continue}
+            if($unit.projectId -and $unit.projectId -ne $claim.Id){
+                $unit.source=$unit.projectId=''
+                $unit.projectConflict=$true
+                $unit.review=($unit.review+' Conflicting Forge links in package and receipt. Verify the project manually.').Trim()
+                continue
+            }
+            $files=@{}
+            if([IO.Directory]::Exists($unit.target)){
+                foreach($component in $unit.components){$files["$($unit.folder)\$($component.file)"]="$($unit.target)\$($component.file)"}
+                if([IO.File]::Exists("$($unit.target)\package.json")){$files["$($unit.folder)\package.json"]="$($unit.target)\package.json"}
+            }else{$files[$unit.folder]=$unit.target}
+            if(!$files.Count -or $files.Count -ne $claim.Hashes.Count){continue}
+            $verified=$true
+            foreach($path in $files.Keys){
+                $length=[IO.FileInfo]::new((LocalPath $files[$path])).Length
+                if(!$claim.Hashes[$path] -or $length -gt $remaining){$verified=$false;break}
+                $remaining-=$length
+                if((Get-EccModHash $files[$path]) -ne $claim.Hashes[$path]){$verified=$false;break}
+            }
+            if($verified){$unit.projectId=$claim.Id;$unit.receiptVerified=$true}
+            else{$unit.review=($unit.review+' Entry points changed or exceeded the scan budget. Verify the installed release manually.').Trim()}
+        }
+        $failed=$false
+    }catch{Write-Verbose "SPT receipt comparison unavailable ($($_.Exception.GetType().Name))."}
+    finally{
+        if($lock){$lock.Dispose()}
+        if($sha){$sha.Dispose()}
+        if($script:eccWork){Complete-EccSpan 'Set-SptReceiptLinks' $timer $failed}
+    }
+}
 function Invoke-SptMods($request,$profile,$cacheRoot,$Policy){
     $roots=Get-EccSptRoots $profile
     $sets=@{Server=@{Active=$roots.ServerTarget;Disabled=(Local "$($roots.ServerRoot)\user\ECC-disabled-mods")}}
@@ -262,7 +444,11 @@ function Invoke-SptMods($request,$profile,$cacheRoot,$Policy){
             $target=Local "$to\$folder"
             if([IO.Directory]::Exists($target) -or [IO.File]::Exists($target)){Refuse 'Destination already exists.'}
             $dir=[IO.Directory]::Exists($source)
-            if($dir){Assert-SptTree $source}
+            if($dir){
+                $inspection=Get-SptUnitMetadata ([IO.DirectoryInfo]::new($source))
+                if($inspection.protected){Refuse 'SPT and Fika components are protected.'}
+                if($inspection.partial){Refuse 'Incomplete inspection. Review the files manually.'}
+            }
             if($scope -eq 'Server'){
                 if(!$dir){Refuse 'Mod folder unavailable. Refresh the list.'}
             }elseif(!(Test-SptPluginUnit $source $dir)){Refuse 'Select one plugin DLL or a dedicated single-plugin folder.'}
@@ -284,15 +470,27 @@ function Invoke-SptMods($request,$profile,$cacheRoot,$Policy){
                 if(($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
                    (!$dir -and ($scope -eq 'Server' -or $item.Extension -ne '.dll'))){continue}
                 $warning=''
-                if(Test-SptProtected $item.Name){$warning='Protected SPT or Fika component.'}
-                elseif($scope -ne 'Server' -and !(Test-SptPluginUnit $item.FullName $dir)){
+                $metadata=Get-SptUnitMetadata $item
+                if($metadata.protected){$warning='Protected SPT or Fika component.'}
+                elseif($metadata.partial){$warning='Incomplete inspection. Review the files manually.'}
+                elseif($scope -ne 'Server' -and $dir -and ($metadata.components.Count -ne 1 -or $metadata.components[0].file -match '[\\/]')){
                     $warning='Review this plugin folder manually. It may contain shared files.'
                 }
-                @{folder=$item.Name;enabled=($base -eq $sets[$scope].Active);scope=$scope
+                $metadata + @{folder=$item.Name;enabled=($base -eq $sets[$scope].Active);scope=$scope
                     target=$item.FullName;warning=$warning;canToggle=(!$warning)}
             }
         }
     })
+    if($roots.ClientRole -eq 'Headless'){
+        $manager=Local "$($roots.ClientRoot)\FikaHeadlessManager.exe"
+        if([IO.File]::Exists($manager)){
+            $installed+=@( (Get-SptUnitMetadata ([IO.FileInfo]::new($manager))) + @{
+                scope='Headless';folder='FikaHeadlessManager.exe';target=$manager;enabled=$true;canToggle=$false
+                warning='Protected Fika headless manager. Presence does not indicate a running process.'
+            } )
+        }
+    }
+    Set-SptReceiptLinks $installed $roots $Policy
     @{installed=$installed;message=$message;preview=$preview;serverTarget=$roots.ServerTarget
         clientTarget=$roots.ClientTarget;clientRole=$roots.ClientRole;serverVersion=$roots.ServerVersion}
 }

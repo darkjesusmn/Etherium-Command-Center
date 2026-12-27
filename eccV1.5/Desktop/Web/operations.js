@@ -24,6 +24,7 @@ window.eccOperations=(()=>{
   let root,profiles=[],snapshot,loading,scheduled=false,writing=false,epoch=0,tab=0,page=0,signature
   let filters,filter,search,scroller,table,count,message,create,prev,next,timer,tabsBar
   let running,banner,maintenance
+  let lanQueue
   let planBar,planTitle,planDetail,checkingPlan=false
   async function refreshPlan(){
     if(!planBar||checkingPlan||tab===3||!visible())return
@@ -187,6 +188,7 @@ window.eccOperations=(()=>{
     if(visible()&&tab!==1)paint()
   }
   function progress(item){
+    if(lanQueue)return
     if(!item&&!running&&banner?.hidden)return
     running=item
     if(!banner)return
@@ -247,6 +249,7 @@ window.eccOperations=(()=>{
   }
   function refresh(){
     if(!visible())return
+    if(lanQueue)return lanQueue.refresh()
     if(tab===3)return maintenance.open()
     refreshPlan()
     refreshUpdates()
@@ -278,7 +281,7 @@ window.eccOperations=(()=>{
     const before=performance.now()
     const names=new Map(profiles.map(p=>[p.prefix,profileLabel(p)]))
     if(tab===2&&(updates.length||recordings.length))names.set(':desktop','ECC desktop')
-    for(const s of [...schedules,...events,...hyActive.values(),...hyRecent,...jobs.values(),...localHistory])if(!names.has(s.prefix))names.set(s.prefix,s.prefix+' · Missing profile')
+    if(!lanQueue)for(const s of [...schedules,...events,...hyActive.values(),...hyRecent,...jobs.values(),...localHistory])if(!names.has(s.prefix))names.set(s.prefix,s.prefix+' · Missing profile')
     const current=filter.value,choices=JSON.stringify([...names])
     if(filters!==choices){
       filters=choices
@@ -286,17 +289,17 @@ window.eccOperations=(()=>{
       for(const [id,label] of names)filter.add(new Option(label,id))
       if(names.has(current))filter.value=current
     }
-    create.disabled=!profiles.length
+    if(create)create.disabled=!profiles.length||!!lanQueue&&!lanQueue.revisions.size
     const query=search.value.trim().toLowerCase()
     const history=tab===2
-    const source=history?[...localHistory,...hyRecent,...events,...updates,...recordings]:tab===0?[...jobs.values(),...hyActive.values(),...schedules]:schedules
+    const source=lanQueue?schedules:history?[...localHistory,...hyRecent,...events,...updates,...recordings]:tab===0?[...jobs.values(),...hyActive.values(),...schedules]:schedules
     const rows=source.filter(s=>{
-      if(!tab&&!s.enabled||filter.value&&s.prefix!==filter.value)return false
+      if(!lanQueue&&!tab&&!s.enabled||filter.value&&s.prefix!==filter.value)return false
       return !query||[names.get(s.prefix),s.kind,s.status,s.message,s.repeat].join(' ').toLowerCase().includes(query)
     }).sort((a,b)=>history?b.time-a.time:Number(!!b.manager)-Number(!!a.manager)||a.due-b.due)
     page=Math.min(page,Math.max(0,Math.ceil(rows.length/pageSize)-1))
     const start=page*pageSize,slice=rows.slice(start,start+pageSize)
-    const key=JSON.stringify([choices,tab,page,rows.length,slice,!!query,filter.value,running?.id,!!reviewRecovery])
+    const key=JSON.stringify([choices,tab,page,rows.length,slice,!!query,filter.value,running?.id,!!reviewRecovery,lanQueue?.available])
     if(signature===key)return
     signature=key
     const focus=document.activeElement
@@ -307,29 +310,35 @@ window.eccOperations=(()=>{
     table.replaceChildren()
     table.dataset.tab=tab
     const head=table.createTHead().insertRow()
-    for(const h of history?['Recorded','Server','Operation','Result','Details']:[tab===0?'Start · local':'Scheduled · local','Server','Operation','Repeat','Status','Actions'])node(head,'th','',h)
+    const headers=lanQueue&&!tab?['Start · local','Server','Operation','Status']:
+      history?['Recorded','Server','Operation','Result','Details']:[tab===0?'Start · local':'Scheduled · local','Server','Operation','Repeat','Status','Actions']
+    for(const h of headers)node(head,'th','',h)
     const body=table.createTBody()
     if(!rows.length){
       const empty=node(body.insertRow(),'td','eo-empty')
       empty.colSpan=head.cells.length
-      empty.textContent=query||filter.value?'No matching operations.':history?'No recorded operations yet.':!tab&&reviewRecovery?'No scheduled tasks. Recovery still needs your review above.':!profiles.length?'Add a server profile to schedule operations.':!tab?'No upcoming actions. Schedule an operation or resume a paused schedule.':'No schedules yet.'
+      if(lanQueue&&!lanQueue.available)empty.textContent='Operation status unavailable.'
+      else if(query||filter.value)empty.textContent='No matching operations.'
+      else if(lanQueue)empty.textContent='No operations to show.'
+      else empty.textContent=history?'No recorded operations yet.':!tab&&reviewRecovery?'No scheduled tasks. Recovery still needs your review above.':!profiles.length?'Add a server profile to schedule operations.':!tab?'No upcoming actions. Schedule an operation or resume a paused schedule.':'No schedules yet.'
     }
     for(const s of slice){
       const row=body.insertRow()
       row.className='eo-row'
       if(s.id)row.dataset.id=s.id
-      node(row,'td','',date.format(history?s.time:s.due))
+      node(row,'td','',lanQueue&&!s.due?'—':date.format(history?s.time:s.due))
       const server=node(row,'td','eo-server',names.get(s.prefix))
       server.dataset.tip=server.textContent
       const p=profile(s.prefix)
       if(p)server.insertAdjacentHTML('afterbegin',icon(p.id))
       const kind=node(row,'td','eo-kind',s.kind)
       kind.insertAdjacentHTML('afterbegin',ico(s.manager?'clock':({Start:'play',Restart:'refresh',Stop:'stop'})[s.kind]))
-      if(!history)node(row,'td','',cadence(s))
+      if(!history&&(!lanQueue||tab))node(row,'td','',cadence(s))
       const executing=s.manager||running&&s.id===running.id
-      const state=history||s.manual?s.status:executing?'Running':s.enabled?'Scheduled':'Inactive'
+      const state=lanQueue&&!tab||history||s.manual?s.status:executing?'Running':s.enabled?'Scheduled':'Inactive'
       const badge=node(row,'td','eo-state',state)
       badge.dataset.status=state
+      if(lanQueue&&!tab)continue
       if(history){
         const detail=node(row,'td','eo-detail')
         node(detail,'span','',s.message)
@@ -353,7 +362,7 @@ window.eccOperations=(()=>{
       if(s.manager){actions.textContent=actions.dataset.tip=s.message;continue}
       if(executing){actions.textContent='In progress';continue}
       const active=s.enabled
-      button(actions,'Edit',()=>edit(s))
+      button(actions,'Edit',()=>edit(s)).disabled=!!lanQueue&&!p?.setup?.revision
       button(actions,active?'Pause':'Resume',()=>review(active?'Pause':'Resume',s)).disabled=!active&&!p
       if(tab===0)button(actions,'Run now',()=>review('Run',s)).disabled=!p
       else button(actions,'Delete',()=>review('Delete',s),'eo-delete')
@@ -399,7 +408,7 @@ window.eccOperations=(()=>{
     minutes.min=1;minutes.max=525600;minutes.step=1
     repeat.onchange=()=>{minutes.disabled=minutes.parentElement.hidden=repeat.value!=='Interval'}
     repeat.onchange()
-    node(form,'p','eo-help','Daily and weekly runs follow local time. Intervals use elapsed minutes. Keep ECC open. Runs over two minutes late are skipped.')
+    node(form,'p','eo-help','Daily and weekly runs follow the ECC host clock. First run uses the clock on this device. Intervals use elapsed minutes. Keep ECC open. Runs over two minutes late are skipped.')
     if(s)node(form,'p','eo-help','Saving approves the selected profile’s current settings and enables this schedule.')
     const error=node(form,'output')
     const actions=node(form,'div','eo-controls')
@@ -452,8 +461,17 @@ window.eccOperations=(()=>{
       error.textContent='Waiting for ECC…'
       log('CONTEXT','Confirmed schedule action '+op)
       try{
-        const result=await window.operationRequest(op,op==='Save'?s:{id:s.id,version:s.version})
-        accept(result)
+        const args=op==='Save'?s:{id:s.id,version:s.version}
+        let result
+        if(lanQueue){
+          if(!lanQueue.manage||!['Save','Pause','Resume','Delete'].includes(op))throw Error('Schedule changes require owner access.')
+          const {enabled,...payload}=args
+          result=await lanQueue.manage(op.toLowerCase(),payload)
+          acceptSchedules(result)
+        }else{
+          result=await window.operationRequest(op,args)
+          accept(result)
+        }
         d.close()
         if(op==='Run'){
           const last=result.history[0]
@@ -462,7 +480,7 @@ window.eccOperations=(()=>{
         }else report(label+' confirmed.')
         if(op==='Save'){
           if(filter.value)filter.value=s.prefix
-          search.value='';selectTab(0)
+          search.value='';selectTab(lanQueue?1:0)
         }
       }catch(err){
         error.textContent=err.message||'ECC could not confirm the operation. Refresh before retrying.'
@@ -480,6 +498,15 @@ window.eccOperations=(()=>{
   function selectTab(index){
     log('DEBUG','Switching operations lists.')
     tab=index
+    if(lanQueue){
+      for(const [i,b] of [...tabsBar.children].entries())b.setAttribute('aria-pressed',String(i===tab))
+      snapshot=tab?lanQueue.detail:lanQueue.summary
+      report('')
+      reset()
+      if(tab)lanQueue.fetchSchedules()
+      else lanQueue.refresh()
+      return
+    }
     refreshUpdates()
     for(const [i,b] of [...tabsBar.children].entries())b.setAttribute('aria-pressed',String(i===tab))
     log('CONTEXT','Opened '+tabs[tab])
@@ -489,6 +516,93 @@ window.eccOperations=(()=>{
     maintenance?.close()
     refreshPlan()
     reset()
+  }
+  function buildQueue(onRefresh){
+    const tools=node(root,'div','eo-tools')
+    filter=node(tools,'select')
+    filter.setAttribute('aria-label','Filter by server')
+    filter.onchange=reset
+    search=node(tools,'input')
+    search.type='search';search.placeholder='Search operations';search.setAttribute('aria-label',search.placeholder)
+    search.oninput=reset
+    count=node(tools,'span','eo-count')
+    node(tools,'i')
+    prev=button(tools,'‹',()=>{page--;scroller.scrollTop=0;paint()})
+    next=button(tools,'›',()=>{page++;scroller.scrollTop=0;paint()})
+    prev.disabled=next.disabled=true
+    prev.setAttribute('aria-label','Previous page');next.setAttribute('aria-label','Next page')
+    button(tools,'Refresh',onRefresh,'','refresh')
+    banner=node(root,'div','eo-running')
+    banner.setAttribute('role','status')
+    scroller=node(root,'div','eo-scroll')
+    table=node(scroller,'table')
+    table.setAttribute('aria-label','Server operations')
+    const bottom=node(root,'div','eo-bottom')
+    message=node(bottom,'output')
+    return bottom
+  }
+  // Keep schedule identity and revision out of the read-only queue.
+  function acceptSchedules(data){
+    if(!Array.isArray(data?.profiles)||!Array.isArray(data?.schedules))throw Error('Invalid schedule data.')
+    const permitted=new Set(profiles.map(p=>p.prefix))
+    lanQueue.revisions=new Map(data.profiles.filter(p=>permitted.has(p.prefix)).map(p=>[p.prefix,p.revision]))
+    for(const p of profiles)p.setup={revision:lanQueue.revisions.get(p.prefix)}
+    lanQueue.detail={schedules:data.schedules.filter(s=>permitted.has(s.prefix)),history:[]}
+    if(tab===1)snapshot=lanQueue.detail
+    paint()
+  }
+  function acceptLan(data){
+    if(!lanQueue||!data||!root.isConnected)return
+    profiles=(data.servers||[]).map(s=>({prefix:s.prefix,profile:s.name||s.game||s.prefix,id:s.gameId||'custom',
+      setup:{revision:lanQueue.revisions.get(s.prefix)}}))
+    const permitted=new Set(profiles.map(p=>p.prefix))
+    lanQueue.available=Array.isArray(data.operations)
+    lanQueue.summary={schedules:lanQueue.available?data.operations.filter(s=>permitted.has(s.prefix)).map(s=>({
+      prefix:s.prefix,kind:s.action,status:s.state,due:Number.isFinite(s.next)&&s.next>0&&s.next<=8640000000000000?s.next:0
+    })):[],history:[]}
+    if(tab===0)snapshot=lanQueue.summary
+    if(visible())paint()
+  }
+  function mountLan(container,data,manage,read){
+    if(!lanQueue||root!==container||!container.contains(table)){
+      root=container
+      root.replaceChildren()
+      root.classList.add('ecc-ops')
+      page=tab=0
+      filters=signature=undefined
+      lanQueue={manage,revisions:new Map(),detail:{schedules:[],history:[]},fetchSchedules:async()=>{
+        if(!manage||writing||lanQueue.reading)return
+        const queue=lanQueue
+        queue.reading=true
+        const id=++epoch
+        try{
+          const result=await manage('schedules',{})
+          if(id===epoch){acceptSchedules(result);report('')}
+        }catch{if(id===epoch)report('Could not load schedules. Refresh to retry.',true)}
+        finally{queue.reading=false}
+      },refresh:async()=>{
+        if(tab===1)return lanQueue.fetchSchedules()
+        try{
+          const result=await read()
+          if(!result)throw Error()
+          acceptLan(result)
+        }catch{report('Refresh failed. Displayed operations may be outdated.',true,true)}
+      }}
+      const bar=node(root,'div','eo-bar')
+      node(bar,'h2','','Operations').insertAdjacentHTML('afterbegin',ico('Operations'))
+      tabsBar=node(bar,'div','eo-tabs')
+      button(tabsBar,tabs[0],()=>selectTab(0)).setAttribute('aria-pressed','true')
+      if(manage){
+        button(tabsBar,tabs[1],()=>selectTab(1)).setAttribute('aria-pressed','false')
+        node(bar,'i')
+        create=button(bar,'Schedule Operation',()=>edit(),'primary eo-create','plus')
+        create.disabled=true
+      }
+      buildQueue(refresh)
+      banner.hidden=true
+    }
+    acceptLan(data)
+    if(manage)lanQueue.fetchSchedules()
   }
   function mount(container,list){
     root=container;profiles=list
@@ -513,27 +627,7 @@ window.eccOperations=(()=>{
       node(recoveryBar,'strong','','Recovery · Actions paused')
       node(recoveryBar,'span','','Check for servers still running outside ECC. Resuming enables new starts and may run overdue tasks.')
       button(recoveryBar,'Resume actions',()=>reviewRecovery?.(),'primary')
-      const tools=node(root,'div','eo-tools')
-      filter=node(tools,'select')
-      filter.setAttribute('aria-label','Filter by server')
-      filter.onchange=reset
-      search=node(tools,'input')
-      search.type='search';search.placeholder='Search operations';search.setAttribute('aria-label',search.placeholder)
-      search.oninput=reset
-      count=node(tools,'span','eo-count')
-      node(tools,'i')
-      prev=button(tools,'‹',()=>{page--;scroller.scrollTop=0;paint()})
-      next=button(tools,'›',()=>{page++;scroller.scrollTop=0;paint()})
-      prev.disabled=next.disabled=true
-      prev.setAttribute('aria-label','Previous page');next.setAttribute('aria-label','Next page')
-      button(tools,'Refresh',refresh,'','refresh')
-      banner=node(root,'div','eo-running')
-      banner.setAttribute('role','status')
-      scroller=node(root,'div','eo-scroll')
-      table=node(scroller,'table')
-      table.setAttribute('aria-label','Server operations')
-      const bottom=node(root,'div','eo-bottom')
-      message=node(bottom,'output')
+      const bottom=buildQueue(refresh)
       node(bottom,'span','','Keep ECC open · Runs over 2 min late are skipped')
       maintenance=window.eccMaintenanceTab?.({root,node,button,modal,date,local,profileLabel,profiles:()=>profiles,
         visible:()=>visible()&&tab===3,blocked:()=>serverLost||!!reviewRecovery})
@@ -557,7 +651,7 @@ window.eccOperations=(()=>{
     timer=setInterval(()=>{if(!visible()){clearInterval(timer);return}if(tab!==3)refresh()},6000)
     return refresh()
   }
-  document.addEventListener('visibilitychange',()=>{if(visible())mount(root,profiles)})
+  document.addEventListener('visibilitychange',()=>{if(visible()){if(lanQueue)paint();else mount(root,profiles)}})
   const idleForUpdate=()=>!writing&&!running&&!jobs.size&&!hyActive.size&&!reviewRecovery&&!maintenance?.writing()
   let lanRefresh=0,lanReading=false,lanRows
   function browserSnapshot(){
@@ -577,7 +671,7 @@ window.eccOperations=(()=>{
     }))
     return lanRows||active.length?[...active,...(lanRows||[])]:null
   }
-  return {mount,refresh,progress,recording,hytale,lifecycleJob,trackMod,setRecovery,idleForUpdate,browserSnapshot}
+  return {mount,mountLan,acceptLan,refresh,progress,recording,hytale,lifecycleJob,trackMod,setRecovery,idleForUpdate,browserSnapshot}
 })()
 
 ;globalThis.eccScriptTrace?.('finish','operations.js');

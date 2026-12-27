@@ -99,8 +99,11 @@ function metricDetails(strip){
   return update
 }
 
-function connectPerformanceHeader(strip,detail){
-  strip.children[0].ondblclick=()=>window.eccPerformance.sensors()
+function connectPerformanceHeader(strip,detail,lan=null){
+  return attachMetricSource(strip,detail,lan,lan?.series??series,lan?.outbound??outboundSeries,lan?.paint??paintPlots)
+}
+function attachMetricSource(strip,detail,lan,series,outboundSeries,paintPlots){
+  if(!lan)strip.children[0].ondblclick=()=>window.eccPerformance.sensors()
   const picker=strip.querySelector('#disk-picker'),menu=strip.querySelector('#disk-menu')
   const labels=[...strip.children].map(el=>el.querySelectorAll('span'))
   const fmt=(n,suffix='',digits=0)=>Number.isFinite(n)?n.toFixed(digits)+suffix:'—'
@@ -122,7 +125,7 @@ function connectPerformanceHeader(strip,detail){
   function disks({host,eccDrive}){
     const drives=host.disks||[]
     const counts=new Map()
-    for(const p of profiles){
+    for(const p of (lan?[]:profiles)){
       const drive=p.setup?.directory?.slice(0,2).toUpperCase()
       if(drive)counts.set(drive,1+(counts.get(drive)||0))
     }
@@ -146,7 +149,7 @@ function connectPerformanceHeader(strip,detail){
       for(const d of [null,...drives]){
         const btn=document.createElement('button')
         const id=d?.drive||''
-        btn.textContent=d?id+(d===ecc?' · ECC':'')+' · '+(counts.get(id)||0)+' profiles':'Automatic · ECC and most profiles'
+        btn.textContent=lan?id||'Automatic':d?id+(d===ecc?' · ECC':'')+' · '+(counts.get(id)||0)+' profiles':'Automatic · ECC and most profiles'
         btn.setAttribute('aria-pressed',String(id===selected))
         btn.onclick=()=>{selected=id;toggle(false);disks(latest);paintPlots();picker.focus()}
         menu.append(btn)
@@ -160,7 +163,21 @@ function connectPerformanceHeader(strip,detail){
     toggle(false)
     disks(latest)
   }}
-  window.chrome.webview.addEventListener('message',({data})=>{
+  function resetStrip(){
+    clearTimeout(staleTimer)
+    latest=automatic=previousGpu=undefined
+    selected=menuKey=''
+    toggle(false)
+    picker.disabled=true
+    menu.replaceChildren()
+    driveHistory.clear()
+    for(const list of series.slice(0,6))list.length=0
+    outboundSeries.length=0
+    for(let i=0;i<7;i++){pair(i,'—','Unavailable');detail(i,'No recent sample')}
+    delete strip.dataset.sample
+    paintPlots()
+  }
+  function receive(data){
     if(data?.type!=='performance.sample')return
     if(Date.now()-data.time>=6000)return
     picker.disabled=false
@@ -189,10 +206,11 @@ function connectPerformanceHeader(strip,detail){
     const rate=n=>n>=1024?fmt(n/1024,' GiB/s',1):fmt(n,' MiB/s',n>=100?0:1)
     pair(3,'↓ '+rate(h.networkIn),'↑ '+rate(h.networkOut))
     detail(3,'↓ In · Received '+fmt(h.networkIn,' MiB/s',2)+'\n↑ Out · Sent '+fmt(h.networkOut,' MiB/s',2)+'\nExcludes loopback and tunnels')
-    const now=Date.now(),players=headerPlayerSummary(profiles,serverStatusError,now)
+    const now=Date.now(),players=lan?{total:data.players??'—',title:'Confirmed host player total'}:headerPlayerSummary(profiles,serverStatusError,now)
     pair(5,String(players.total),players.total==='—'?'Incomplete':'Confirmed')
     detail(5,players.title)
-    pair(6,discordState?.connected?(discordState.status==='Connected'?'Bot online':'Bot retrying'):'Bot offline',ai?.ollama?ai.models.length+' loaded models':ai?.hermes?'Hermes session':'AI —')
+    if(lan)pair(6,data.bot?'Bot '+data.bot:'—',data.localAi?'AI '+data.localAi:'AI —')
+    else pair(6,discordState?.connected?(discordState.status==='Connected'?'Bot online':'Bot retrying'):'Bot offline',ai?.ollama?ai.models.length+' loaded models':ai?.hermes?'Hermes session':'AI —')
     detail(6,labels[6][0].textContent+' · '+labels[6][1].textContent)
     const values=[h.cpu,used,h.gpu,h.networkIn]
     window.eccGraphs.push(outboundSeries,h.networkOut,data.time)
@@ -208,7 +226,7 @@ function connectPerformanceHeader(strip,detail){
       detail(4,'No recent sample')
       toggle(false)
       picker.disabled=true
-      const currentPlayers=headerPlayerSummary(profiles,serverStatusError,Date.now())
+      const currentPlayers=lan?{total:'—',title:'No recent sample'}:headerPlayerSummary(profiles,serverStatusError,Date.now())
       pair(5,String(currentPlayers.total),currentPlayers.total==='—'?'Incomplete':'Confirmed')
       detail(5,currentPlayers.title)
       for(const arr of series.slice(0,6))arr.length=0
@@ -217,6 +235,7 @@ function connectPerformanceHeader(strip,detail){
       paintPlots()
       window.eccDiagnostic('WARN','Performance','No host telemetry received for six seconds')
     },6000)
+    if(lan){strip.dataset.sample=String(data.time);return}
     window.eccPerformance.sample({...data,disk,players:Number.isFinite(players.total)?players.total:null,
       bot:discordState?.connected?(discordState.status==='Connected'?'online':'retrying'):'offline',
       localAi:ai?.ollama?'local':ai?.hermes?'hermes':null,servers:profiles.map(p=>{
@@ -227,7 +246,9 @@ function connectPerformanceHeader(strip,detail){
         ...tree,cpu:tree?.cpu??null,ram:tree?.ram??null,players:known?confirmedPlayerCount(p,now):null}
     })})
     strip.dataset.sample=String(data.time)
-  })
+  }
+  if(lan)return {receive,reset:resetStrip}
+  window.chrome.webview.addEventListener('message',({data})=>receive(data))
 }
 
 function attachShellCaption(bar,mode,host){
@@ -272,21 +293,11 @@ function attachShellCaption(bar,mode,host){
 }
 
 // Browser-only fixtures and the native feed use the same header layout.
-function buildHeader(){
-  const bar=document.querySelector('header')
-  const strip=document.querySelector('#metrics')
-  const [version,simulation]=bar.querySelectorAll('span')
-  if(nativeProfiles)simulation.textContent='Local processes'
-  bar.classList.toggle('native-host',nativeProfiles)
-  const title=bar.querySelector('h1')
-  const brand=document.createElement('div')
-  brand.className='brand'
-  brand.append(bar.querySelector('img'),title,version)
-  const mode=document.createElement('div')
-  mode.className='preview-mode'
-  mode.append(bar.querySelector('strong'),simulation)
-  bar.replaceChildren(brand,strip,mode)
-  attachShellCaption(bar,mode,window.chrome?.webview)
+function plot(i){
+  const color=['#16ecff','#d57cff','#32fba5','#df8cff','#10e9ff','#46ecff','#22efff','#ec79ff'][i]
+  return '<svg class="plot" data-series="'+i+'" viewBox="0 0 159 100" preserveAspectRatio="none" aria-hidden="true"><polygon fill="'+color+'" opacity=".13"/><polyline fill="none" stroke="'+color+'" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg>'
+}
+function renderMetricStrip(strip,nativeProfiles,plot){
   const metrics=[
     ['cpu','CPU','24%','54 °C'],
     ['ram','RAM','42 / 64 GB','66% used'],
@@ -302,7 +313,108 @@ function buildHeader(){
     const content=picker?'<button id="'+picker+'-picker" aria-expanded="false" aria-controls="'+picker+'-menu">'+info+'</button><div class="meter-menu" id="'+picker+'-menu" hidden></div>':info
     return '<div class="metric'+(glyph==='net'?' network-meter':'')+'">'+content+(i<6?plot(i):'')+'</div>'
   }).join('')
+}
+function connectLanDesktop(strip,detail,mode,lan){
+  document.documentElement.classList.add('lanDesktop')
+  const menu=document.createElement('details'),summary=document.createElement('summary')
+  const label=document.createElement('strong'),actions=document.createElement('div')
+  menu.id='accountMenu'
+  actions.id='sessionBar'
+  summary.setAttribute('aria-label','LAN account')
+  menu.append(summary,actions)
+  mode.replaceChildren(label,menu)
+  const buttons={}
+  for(const [id,name,method] of [
+    ['personal','My account','account'],['manage','Users & permissions','users'],
+    ['overview','Dashboard','overview'],['fullscreen','Fullscreen','fullscreen'],
+    ['exitReview','Close ECC…','closeHost'],['disconnect','Sign out','disconnect']
+  ]){
+    const button=buttons[id]=document.createElement('button')
+    button.id=id
+    button.textContent=name
+    button.hidden=true
+    button.onclick=()=>{menu.open=false;lan[method]()}
+    actions.append(button)
+  }
+  menu.hidden=true
+  document.addEventListener('pointerdown',e=>{if(!menu.contains(e.target))menu.open=false})
+  document.addEventListener('keydown',e=>{
+    if(menu.open&&e.key==='Escape'){e.stopImmediatePropagation();menu.open=false;summary.focus()}
+  },true)
+  document.addEventListener('fullscreenchange',()=>buttons.fullscreen.textContent=document.fullscreenElement?'Exit fullscreen':'Fullscreen')
+  const meter=connectPerformanceHeader(strip,detail,{series,outbound:outboundSeries,paint:paintPlots})
+  const avatars={user:'👤',fox:'🦊',owl:'🦉',wolf:'🐺',star:'⭐',moon:'🌙'}
+  let skew,lastTime=0,scope
+  const update=(node,value)=>{if(node.textContent!==value)node.textContent=value}
+  lan.onMetrics=data=>{
+    if(!data)return
+    const {username,role,canManage,metrics,servers=[],uptimeSec,avatar}=data
+    update(label,username+' · '+role)
+    update(summary,(Object.hasOwn(avatars,avatar)?avatars[avatar]:(avatar||username).slice(0,2).toUpperCase())+' Account')
+    menu.hidden=false
+    buttons.personal.hidden=buttons.overview.hidden=buttons.disconnect.hidden=false
+    buttons.manage.hidden=!canManage
+    buttons.exitReview.hidden=role!=='Owner'
+    buttons.fullscreen.hidden=!document.fullscreenEnabled
+    update(document.getElementById('listenerStatus'),'LAN · '+role)
+    update(document.getElementById('elapsed'),Number.isFinite(uptimeSec)?'ECC uptime   '+duration(uptimeSec):'')
+    document.body.classList.toggle('compact',!!data.compact)
+    lan.applyTheme?.(data.theme)
+    const key=JSON.stringify([username,role,!!metrics,servers.map(s=>s.prefix).sort()])
+    const now=Date.now(),offset=Number.isFinite(metrics?.sampledAt)?now-metrics.sampledAt:null
+    if(scope!==key||offset!=null&&skew!=null&&Math.abs(offset-skew)>6000){
+      if(scope!==undefined){
+        meter.reset()
+        window.eccPerformance.resetBrowser()
+        if(!perfPage.hidden)window.eccPerformance.mount(perfPage)
+      }
+      scope=key
+      lastTime=0
+      skew=undefined
+    }
+    for(const [i,card] of [...strip.children].entries())card.hidden=!metrics||(i>=5&&role!=='Owner')
+    if(offset!=null)skew??=offset
+    const samples=metrics?.samples||[]
+    const rows=servers.map(({prefix,name,online,players,cpu,ram})=>({prefix,name,online,players,cpu,ram}))
+    if(!samples.length||skew==null){
+      if(strip.dataset.sample)meter.reset()
+      if(metrics)for(const [i,k] of ['cpu','ram','gpu'].entries()){
+        update(strip.children[i].querySelector('span'),Number.isFinite(metrics[k])?Math.round(metrics[k])+'%':'—')
+      }
+      window.eccPerformance.sample({time:now,servers:rows,host:{}})
+      return
+    }
+    for(const point of samples){
+      if(!Number.isFinite(point.time)||point.time<=lastTime)continue
+      lastTime=point.time
+      const sample={...point,time:point.time+skew,bot:metrics.bot,localAi:metrics.localAi}
+      if(role!=='Owner')sample.players=null
+      if(point.host)meter.receive({...sample,type:'performance.sample',eccDrive:point.disk?.drive})
+      // Profile readings belong to this poll, never replay them as earlier history.
+      if(point===samples.at(-1))sample.servers=rows
+      window.eccPerformance.sample(sample)
+    }
+  }
+  lan.ready.then(data=>{if(scope===undefined)lan.onMetrics(lan.state||data)},()=>{menu.hidden=true})
+}
+function buildHeader(){
+  const bar=document.querySelector('header')
+  const strip=document.querySelector('#metrics')
+  const [version,simulation]=bar.querySelectorAll('span')
+  if(nativeProfiles)simulation.textContent='Local processes'
+  bar.classList.toggle('native-host',nativeProfiles)
+  const title=bar.querySelector('h1')
+  const brand=document.createElement('div')
+  brand.className='brand'
+  brand.append(bar.querySelector('img'),title,version)
+  const mode=document.createElement('div')
+  mode.className='preview-mode'
+  mode.append(bar.querySelector('strong'),simulation)
+  bar.replaceChildren(brand,strip,mode)
+  if(!window.eccLan)attachShellCaption(bar,mode,window.chrome?.webview)
+  renderMetricStrip(strip,nativeProfiles,plot)
   const detail=metricDetails(strip)
+  if(window.eccLan)return connectLanDesktop(strip,detail,mode,window.eccLan)
   if(nativeProfiles)return connectPerformanceHeader(strip,detail)
 
   const disks=[

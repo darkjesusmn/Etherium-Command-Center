@@ -65,13 +65,20 @@ const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
           if(args.op==='Search')return {result:{market:{page:1,total:0,more:false,items:[]}}}
         }
         if(args.operation==='SptMod'){
-          if(args.op==='List')return {result:{inventory:{installed:[],serverVersion:'4.0'},downloads:[]}}
+          if(args.op==='List')return {result:{inventory:{installed:[
+            {folder:'Example',scope:'Server',version:'1.0.0',receiptVerified:true,projectId:'5',enabled:true,canToggle:true,
+              components:[{file:'Example.dll',version:'1.0.0',origin:'ProductVersion'}]},
+            {folder:'DrakiaXYZ-BigBrain.dll',scope:'Headless',version:'1.0.0',searchName:'BigBrain',review:'Confirm the author manually.',enabled:true},
+            {folder:'Fika',scope:'Headless',protected:true,enabled:true,canToggle:false}
+          ],serverVersion:'4.0'},downloads:[]}}
           if(args.op==='Search')return {result:{forge:{items:[sp],more:false}}}
           if(args.op==='Versions')return {result:{forge:{...sp,description:'Forge full description',versions:[
-            {id:6,version:'2',spt:'4.x',fika:'incompatible',required:[{id:3,name:'Toolkit'}],description:'Release details',restricted:true,reason:'Publisher blocked the file.'}
+            {id:6,version:'2',spt:'4.x',fika:'incompatible',required:[{id:3,name:'Toolkit'}],description:'Release details',restricted:true,reason:'Publisher blocked the file.'},
+            {id:7,version:'1.2.0',spt:'4.x'}
           ]}}}
         }
         if(args.operation==='Mod'){
+          if(args.op==='Search'&&profile.noKey)return {result:{items:[],needsKey:true}}
           if(args.op==='Manage'){
             if(profile.failToggle)throw Error('Dependent mod still enabled.')
             profile.disabled=args.action==='Disable'
@@ -87,7 +94,7 @@ const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
           ]}}
           if(args.op==='Search')return {result:{categories:[{id:21,name:'Maps'}],more:args.page<5,
             items:Array.from({length:25},(_,n)=>listing((args.page-1)*25+n+1,id==='hy'?'hytale':'minecraft'))}}
-          if(args.op==='Versions')return {result:{name:'Trail 1',versions}}
+          if(args.op==='Versions')return {result:{name:'Trail 1',versions,comparison:args.packs?'Newer stable release listed.':''}}
           if(args.manual){
             manualJobs.push({op:args.op,id,fileCount:files?.length||0,fileObject:files?.[0] instanceof File,
               keys:Object.keys(args).sort(),target:args.targets[0],optional:args.optional,token:args.token})
@@ -108,7 +115,8 @@ const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
       }
       window.show=(id,loader='Fabric',protectedPack=false)=>{
         const p=window.currentProfile={...profiles.find(profile=>profile.id===id),tools:{},online:false,checked:true,unknown:false,
-          mc:{version:loader==='Unknown'?'':'1.2',loader,protectedPack,packName:protectedPack?'Demo Pack':''}}
+          mc:{version:loader==='Unknown'?'':'1.2',loader,protectedPack,packName:protectedPack?'Demo Pack':'',
+            packProjectId:protectedPack?'1':'',packFileId:protectedPack?'20':''}}
         renderGameTool(host,{mc:'Minecraft Mods',hy:'Hytale Mods',pz:'Mods & Workshop',spt:'SPT Mods'}[id],p,()=>{})
       }
     })
@@ -133,6 +141,20 @@ const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
     assert.match(await details.innerText(),/Steam manages/)
     await banner('pz')
     await show('spt')
+    await details.getByText(/Example\.dll/).waitFor()
+    assert.match(await details.innerText(),/Receipt and entry points verified/)
+    assert.equal(await page.evaluate(()=>jobs.some(j=>j.operation==='SptMod'&&j.op!=='List')),false)
+    await click('Updates')
+    assert.doesNotMatch(await list.innerText(),/Fika/)
+    await click('Check releases')
+    await list.getByText('Newer version').waitFor()
+    assert.equal((await last('Versions')).modId,'5')
+    await click('Back')
+    await list.getByText('DrakiaXYZ-BigBrain.dll').click()
+    assert.match(await details.innerText(),/Confirm the author manually/)
+    await click('Find on Forge')
+    await details.getByText(/Forge teaser/).waitFor()
+    assert.equal((await last('Search')).query,'BigBrain')
     await click('Discover')
     await image()
     assert.match(await details.innerText(),/Forge author/)
@@ -362,6 +384,17 @@ const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
     await click('Back')
     await list.press('End')
     assert.equal(await host.getByText('Choose local JAR').count(),0)
+    await show('mc','Fabric',true)
+    await page.evaluate(()=>{currentProfile.noKey=true})
+    await click('Compare server releases')
+    await host.locator('details.gt-images[open]').waitFor()
+    await page.evaluate(()=>{currentProfile.noKey=false})
+    await click('Retry search')
+    await host.getByText('Newer stable release listed.').waitFor()
+    assert.equal((await last('Search')).query,'1')
+    assert.equal((await last('Search')).packs,true)
+    assert.equal((await last('Versions')).projectId,'1')
+    assert.equal((await last('Versions')).packs,true)
     await show('mc','Unknown')
     await click('Discover')
     await click('Releases')

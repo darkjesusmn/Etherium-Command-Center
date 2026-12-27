@@ -116,14 +116,22 @@ body.ecc-shutting-down[data-exit-progress]::after{content:attr(data-exit-progres
 #automatic[aria-checked=true]:before{transform:translateX(1.37rem)}
 #actions{padding:.72rem 0;gap:.5rem}#actions button{flex:1;padding:.5rem 0;gap:.3rem;border-color:#a6bfe3}
 #actions #stop{border-color:var(--red);background:linear-gradient(#421329,#200c1c)}#stop .icon{fill:var(--red);color:var(--red)}#start .icon{fill:var(--green);color:var(--green)}
-body{--chat-extra:0px;--logs-height:min(50dvh,calc(var(--chat-extra) + clamp(10rem,var(--drawer-size,max(16rem,24dvh)),max(10rem,50dvh - var(--chat-extra)))))}
+/* Select a grid track directly. Changing an inherited chat variable on body
+   used to invalidate the style of every log row and dashboard descendant. */
+body{
+  --log-base:max(10rem,var(--drawer-size,max(16rem,24dvh)));
+  --logs-height:min(50dvh,var(--log-base));
+  --logs-chat:min(50dvh,calc(var(--log-base) + 3.25rem));
+  --logs-multiline:min(50dvh,calc(var(--log-base) + 6rem))
+}
 body.collapsed{--logs-height:auto}
 #logGrip{height:9px;flex:none;cursor:ns-resize;touch-action:none;display:grid;place-items:center}
 #logGrip:before{content:"";width:4rem;height:3px;background:#4785aa;border-radius:4px}
 #logGrip:hover:before,#logGrip:focus-visible:before,#logGrip:active:before{background:var(--cyan);box-shadow:0 0 8px var(--cyan)}
 .collapsed #logGrip{display:none}
 .collapsed #feed,.collapsed #composer,#composer[hidden]{display:none}
-body:not(.collapsed):has(#composer:not([hidden])){--chat-extra:3.25rem}
+body:not(.collapsed):has(#composer:not([hidden])){grid-template-rows:var(--header-height,90px) minmax(0,1fr) var(--logs-chat) 2rem}
+body:not(.collapsed):has(#composer:not([hidden])) dialog[data-patch-tone][open]{--logs-height:var(--logs-chat)}
 #composer{border-top:1px solid var(--line);padding:.43rem .85rem;background:#071028;gap:.85rem;font-size:.92rem}
 #recipient{color:var(--cyan);font-weight:600;max-width:30%;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
 #sendMode{color:var(--cyan);border-color:#197893;cursor:pointer;font-weight:600}
@@ -142,7 +150,8 @@ body:not(.collapsed):has(#composer:not([hidden])){--chat-extra:3.25rem}
 #discordHistory[aria-pressed=true],#discordEmbed{border-color:#965eef;color:#ebccff;background:#281747}
 #composer.discord button{padding:.4rem .68rem}
 #composer.discord:has(#message[rows="3"]){align-items:center}
-body:not(.collapsed):has(#composer.discord:not([hidden]) #message[rows="3"]){--chat-extra:6rem}
+body:not(.collapsed):has(#composer.discord:not([hidden]) #message[rows="3"]){grid-template-rows:var(--header-height,90px) minmax(0,1fr) var(--logs-multiline) 2rem}
+body:not(.collapsed):has(#composer.discord:not([hidden]) #message[rows="3"]) dialog[data-patch-tone][open]{--logs-height:var(--logs-multiline)}
 @media(max-width:940px){#composer.discord{gap:.3rem;padding-inline:.45rem}#composer.discord #delivery{max-width:10%}#composer.discord button{padding-inline:.4rem}}
 #message:focus{outline:1px solid var(--cyan);outline-offset:-1px;box-shadow:0 0 10px #1eeeff22}
 #delivery{font-size:.84rem;color:#c9b3eb}
@@ -170,6 +179,9 @@ body:not(.collapsed):has(#composer.discord:not([hidden]) #message[rows="3"]){--c
 .collapsed #latestLog,#latestLog[hidden]{display:none}
 #feed>.log-lines{flex:none;min-height:100%}
 .log-block{content-visibility:auto;contain-intrinsic-block-size:auto 24lh}
+/* The live tail can have just one row. Its real height must be available
+   on the first layout of the bottom-anchored drawer, even on tab changes. */
+.log-block:last-child{content-visibility:visible;contain:layout paint style}
 /* Avoid remeasuring every glyph at every fractional pixel during resize. */
 @supports (font-size:round(nearest,1vw,1px)){
   :root{font-size:clamp(13px,round(nearest,1.04vw,1px),18px)}
@@ -199,6 +211,68 @@ dialog{width:min(410px,95%);color:white;padding:1.5rem}dialog[open]{animation:ap
 @media(max-width:1150px){nav button{gap:.45rem}.metric{padding:.38rem;font-size:.78rem;gap:.32rem}.metric .icon{width:1.4em}#metrics{gap:.23rem}.toolbar button{padding:.3rem .5rem}#control{font-size:.9rem}}
 @media(max-width:930px){main{grid-template-columns:52px 1fr}nav button{font-size:0;justify-content:center}nav .block{width:22px;height:22px}.metric .icon{display:none}header span{display:none}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+/* Authenticated browser desktops share the host layout. The session menu
+   takes the place of the native window caption buttons. */
+.lanDesktop header .preview-mode{display:block;max-width:none;position:relative;margin-left:auto}
+.lanDesktop .window [hidden],.lanDesktop body>[hidden],.lanDesktop .lanDialog [hidden]{display:none!important}
+.lanDesktop header .preview-mode strong{max-width:11rem;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.lanDesktop #accountMenu summary{display:list-item;cursor:pointer;padding:.3rem .52rem;border:1px solid var(--line);border-radius:.48rem;white-space:nowrap}
+.lanDesktop #accountMenu[open] summary,.lanDesktop #accountMenu summary:hover{border-color:var(--cyan)}
+.lanDesktop #sessionBar{position:absolute;right:0;top:calc(100% + .45rem);z-index:5;padding:.4rem;min-width:14rem;max-height:calc(100dvh - var(--header-height) - .7rem);overflow:auto;border-radius:.65rem;border:1px solid var(--cyan);background:var(--panel);box-shadow:0 .8rem 2rem #000a}
+.lanDesktop #sessionBar button{width:100%;justify-content:flex-start;background:none;border-color:transparent}
+.lanDesktop #sessionBar button:hover{border-color:var(--cyan)}
+.lanDesktop #sessionBar :is(#exitReview,#disconnect){color:var(--red)}
+.lanDialog{width:min(38rem,94vw);max-height:88dvh;overflow:auto;color:inherit;overflow-wrap:anywhere}
+.lanDialog:has(#administration){width:min(82rem,96vw)}
+.lanDialog :is(.title,.actions){display:flex;align-items:center;gap:.55rem;flex-wrap:wrap;margin:.5rem 0}
+.lanDialog .title h2{margin-right:auto}
+.lanDialog #preferences{display:grid;grid-template-columns:1fr 1fr;align-items:center;gap:.65rem;margin:1rem 0;padding:0;border:0;background:none}
+.lanDialog #devices>div{display:flex;justify-content:space-between;align-items:center;gap:.6rem;padding:.65rem 0;border-top:1px solid var(--line)}
+.lanDialog :is(#toolImpact,output){display:block;white-space:pre-wrap;user-select:text;margin:.6rem 0}
+.lanNotice:not([hidden]){position:fixed;z-index:2147483646;right:.8rem;bottom:2.6rem;max-width:min(36rem,94vw);padding:.8rem;border:1px solid var(--cyan);border-radius:.7rem;background:var(--panel);box-shadow:0 .8rem 2rem #0009}
+.lanNotice.error{color:var(--red);border-color:currentColor}
+@media(max-width:540px){.lanDialog #preferences{grid-template-columns:1fr}}
+.lanDesktop :is(#sessionBar button,#accountMenu,#metrics .metric,nav button,#logs,#composer)[hidden],
+.lanDesktop :is(#updateBadge,#recStatus,#openJournal){display:none!important}
+.lanDesktop body:has(#logs[hidden]){--logs-height:0px;--logs-chat:0px;--logs-multiline:0px}
+.lanDesktop body.compact nav button{height:2.1rem}
+.lanDesktop body.compact #feed{line-height:1.3}
+.lanDesktop body.lanLight{color-scheme:light;--cyan:#005984;--violet:#632d9d;--line:#aec1d5;--panel:#f2f7ff;--palette-base:#e4eef8;--palette-text:#112a42;--palette-muted:#3b536c;--palette-raised:#fff;--green:#007451;--red:#a01832;color:var(--palette-text)}
+.lanDesktop .lanLight :is(header,nav,footer,.fleet-list,#sessionBar,#logs,#feed,button,#metrics .metric){color:#112a42;background:#fff}
+.lanDesktop .lanLight :is(#metrics .metric span,header span,header strong){color:#143355}
+@media(max-width:970px){
+  .lanDesktop main{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
+  .lanDesktop main>nav{display:flex;scrollbar-width:thin;border:0;border-bottom:1px solid var(--line);padding:.22rem}
+  .lanDesktop main>nav button{flex:none;width:auto;font-size:.88rem;gap:.38rem;padding:.25rem .55rem}
+  .lanDesktop main>nav button.game{padding-right:1.3rem;max-width:16rem}
+  .lanDesktop main>nav button.game[data-state]::after{right:.4rem;bottom:calc(50% - 4px)}
+  .lanDesktop main>nav hr{border:0;border-right:1px solid var(--line);margin:.22rem}
+  .lanDesktop header .preview-mode strong{max-width:8rem}
+  .lanDesktop header .brand span:after{content:none}
+  .lanDesktop header #metrics{overflow:auto;grid-auto-flow:column;grid-auto-columns:minmax(8rem,1fr);grid-template-columns:none;scrollbar-width:thin}
+  .lanDesktop header #metrics .metric{min-width:8rem}
+  .lanDesktop header .meter-menu{position:fixed;top:var(--header-height);right:.55rem;max-height:60dvh;overflow:auto;z-index:2}
+  .lanDesktop #dashboard{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(14rem,1fr) auto;overflow:auto}
+  .lanDesktop #dashboard .fleet-list{overflow:auto}
+  .lanDesktop #dashboard .fleet-list table{min-width:44rem}
+  .lanDesktop #gameTitle{display:none}
+}
+@media(max-width:660px),(max-height:550px){
+  .lanDesktop body:not(.pf-active){--header-height:76px}
+  .lanDesktop body:not(.collapsed):not(:has(#logs[hidden])){--logs-height:min(40dvh,var(--drawer-size,24dvh));--logs-chat:min(40dvh,calc(3.25rem + var(--drawer-size,24dvh)));--logs-multiline:min(40dvh,calc(6rem + var(--drawer-size,24dvh)))}
+  .lanDesktop #logs .toolbar{flex-wrap:wrap;gap:.24rem;padding:.2rem .4rem}
+  .lanDesktop #channels{flex-basis:100%;order:2}
+  .lanDesktop #logs button{padding:.3rem .45rem}
+  .lanDesktop #composer{gap:.28rem;padding:.28rem}
+  .lanDesktop #composer #recipient{display:none}
+  .lanDesktop #shortcuts{max-width:99%}
+  .lanDesktop #control{max-width:100%}
+  .lanDesktop #fleetPerformance{overflow:auto}
+  .lanDesktop footer{overflow:hidden;gap:.25rem}
+  .lanDesktop header .brand img{max-width:2.3rem}
+  .lanDesktop .pf-active header .preview-mode strong{display:none}
+  .lanDesktop #metrics .metric>.plot{display:none}
+}
 .window .content.logStudio{display:flex;flex-direction:column;gap:.55rem;position:relative;padding:.8rem;overflow:auto;background:radial-gradient(ellipse at top right,#181542,transparent 68%),#060d21}
 .logStudio header,.lxTabs{display:flex;align-items:center;gap:.35rem;flex-wrap:wrap}
 .logStudio header strong{color:var(--cyan)}

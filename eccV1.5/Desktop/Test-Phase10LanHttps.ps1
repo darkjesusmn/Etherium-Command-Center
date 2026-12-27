@@ -17,8 +17,13 @@ try{
         $original[$name]=[Environment]::GetEnvironmentVariable($name)
         [Environment]::SetEnvironmentVariable($name,$envs[$name])
     }
-    foreach($file in 'remote.html','remote.js','remote.css','lan-users.css','lan-users.js','performance.js','performance.css','personalize.css','icons.js','art.js','images.js','landscape.svg','embed-editor.css','embed-editor.js','reply-library.css','reply-library.js'){
-        Copy-Item -LiteralPath "$PSScriptRoot\Web\$file" -Destination $web
+    Get-ChildItem -LiteralPath "$PSScriptRoot/Web" -File | Copy-Item -Destination $web
+    foreach($name in 'patchy.png','official-ecc-logo.png'){
+        $art=Join-Path (Split-Path $PSScriptRoot) "Config/Branding/$name"
+        if(Test-Path -LiteralPath $art){
+            $null=[IO.Directory]::CreateDirectory("$test/data/Config/Branding")
+            Copy-Item -LiteralPath $art -Destination "$test/data/Config/Branding/$name"
+        }
     }
     foreach($file in 'LanEndpoint','LanAccounts'){
         Copy-Item -LiteralPath "$PSScriptRoot\Host\$file.cs" -Destination $test

@@ -123,6 +123,16 @@ public static class JournalMatrix {
         Parallel.For(0,500,i=>DesktopTrace.Log("ERROR","Discord · Send · request "+i,"CANARY"));
         if(Rows().Single(r=>r.GetProperty("area").GetString()=="Discord · Send").GetProperty("count").GetInt32()!=501)
             throw new Exception("Concurrent incident counters");
+        void Pressure()=>DesktopTrace.LaunchPressure("PZ","Limited memory after launch");
+        JsonElement Notice()=>Rows().Single(r=>r.GetProperty("profile").GetString()=="PZ");
+        Pressure();Pressure();
+        long notice=Notice().GetProperty("id").GetInt64();
+        if(!Notice().GetProperty("detail").GetString()!.Contains("start fewer")||
+           !DesktopTrace.ChangeIncident(notice,"acknowledge")||!DesktopTrace.ChangeIncident(notice,"resolve"))
+           throw new Exception("Launch pressure acknowledgement");
+        Pressure();
+        if(Notice().GetProperty("count").GetInt32()!=3||Notice().GetProperty("resolved").GetBoolean()||
+            Notice().GetProperty("acknowledged").GetBoolean())throw new Exception("Launch pressure recurrence");
         for(int i=0;i<150;i++)DesktopTrace.Log("WARN","Server Control · Stop for [P"+i+"]","CANARY");
         if(Rows().Length!=128||DesktopTrace.ChangeIncident(id,"resolve"))throw new Exception("Incident retention or stale ID");
         return rows.Length;

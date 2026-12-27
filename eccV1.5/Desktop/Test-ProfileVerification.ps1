@@ -79,6 +79,11 @@ try {
     $profile.RconPassword='fixture-private-old'
     Write-Fixture 'Pal\Saved\Config\WindowsServer\PalWorldSettings.ini' 'OptionSettings=(AdminPassword="fixture-private-new",RCONPort=25575,RCONEnabled=True)'
     Test-Fixture mismatch import
+    $profile.RestPollOnlyWhenRunning=$false
+    Test-Fixture blocked connections
+    $profile.RestPollOnlyWhenRunning=$true
+    $profile.RestProtocol='ftp'
+    Test-Fixture blocked connections
 
     New-Fixture pz ProjectZomboid StartServer64.bat RCON 27015
     $profile.ConfigRoot=$profile.FolderPath

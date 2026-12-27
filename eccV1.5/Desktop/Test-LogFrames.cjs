@@ -22,3 +22,35 @@ assert.ok(events.some(e=>e[0]==='PERF'&&e[2].includes('DOM append 2.0 ms, filter
 ui.appendServerLogs([{prefix:'A',text:'after'}]);drain()
 assert.equal(rendered.at(-1),'Alpha')
 console.log('PASS synthetic queue cap, two sources, bot and Program destinations, overload, DOM/filter timing, recovery')
+
+// A foreground launch can stall before the first user interaction. Sampling
+// should report that gap once, stop when idle and cancel when hidden.
+const callbacks=new Map(),listeners={},samples=[]
+let stamp=0,ticket=0
+const target={addEventListener:(type,fn)=>{listeners[type]=fn},hidden:false,
+  eccDiagnostic:(...args)=>samples.push(args)}
+const start=file.indexOf('let sample=null'),end=file.indexOf('\n}',start)
+assert(start>0&&end>start)
+vm.runInNewContext(file.slice(start,end),{window:target,document:target,performance:{now:()=>stamp},
+  requestAnimationFrame:fn=>{callbacks.set(++ticket,fn);return ticket},
+  cancelAnimationFrame:id=>callbacks.delete(id)})
+function tick(delta){
+  assert.equal(callbacks.size,1)
+  const [id,fn]=callbacks.entries().next().value
+  callbacks.delete(id)
+  fn(stamp+=delta)
+}
+tick(9)
+tick(230)
+for(let i=0;callbacks.size&&i<120;i++)tick(10)
+assert.equal(callbacks.size,0)
+assert.equal(samples.length,1)
+assert.equal(samples[0][0],'PERF')
+assert.match(samples[0][2],/^Startup sample\./)
+assert.equal(samples[0][3],230)
+listeners.click({type:'click'})
+target.hidden=true
+listeners.visibilitychange()
+assert.equal(callbacks.size,0)
+assert.equal(samples.length,1)
+console.log('PASS bounded startup frame timing, slow interval and background cancellation')

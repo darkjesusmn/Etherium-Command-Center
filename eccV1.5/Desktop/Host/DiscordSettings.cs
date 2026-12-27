@@ -272,7 +272,7 @@ internal sealed partial class DiscordChannel
         AccountStorage(true,()=>WriteAccount(next,keepChat:true));
         return catalog;
     }
-    private void Save(JsonElement input){
+    private Account PrepareSettings(JsonElement input){
         var settings=input.GetProperty("settings").Deserialize<Settings>()??throw new JsonException();
         string token=input.TryGetProperty("clearToken",out var clear)&&clear.ValueKind==JsonValueKind.True?"":account.token;
         if(input.TryGetProperty("token",out var value)&&value.GetString() is {Length:>0} supplied)token=supplied.Trim();
@@ -291,7 +291,8 @@ internal sealed partial class DiscordChannel
         var next=new Account(settings with {available=null,aliases=null,webhookName=hook.Length==0?"":settings.webhookName,
             connectOnStartup=settings.connectOnStartup&&token.Length>0,
             webhookFallback=settings.webhookFallback&&!broadcast&&hook.Length>0&&token.Length>0},token,revisions,hook,broadcast);
-        Persist(next);
+        Validate(next);
+        return next;
     }
     internal async Task<string> ChangeIdentity(string key,string? next,string action,int requestId,Func<Task<string>> execute){
         string Refuse(string error){
@@ -330,6 +331,17 @@ internal sealed partial class DiscordChannel
     }
     private void Persist(Account next)=>AccountStorage(true,()=>WriteAccount(next));
     private void WriteAccount(Account next,bool createOnly=false,bool keepChat=false){
+        var (temp,path)=StageAccount(next);
+        try{CommitAccount(next,temp,path,createOnly,keepChat);}
+        finally{if(File.Exists(temp))File.Delete(temp);}
+    }
+    private void CommitAccount(Account next,string temp,string path,bool createOnly=false,bool keepChat=false){
+        File.Move(temp,path,!createOnly);
+        account=next;
+        settingsRevision=Guid.NewGuid().ToString("N");
+        if(!keepChat)messages.Clear();
+    }
+    private (string temp,string path) StageAccount(Account next){
         Validate(next);
         var path=ConfigFile();
         var temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
@@ -343,13 +355,10 @@ internal sealed partial class DiscordChannel
             try{
                 if(!CryptographicOperations.FixedTimeEquals(plain,verify))throw new IOException();
             }finally{CryptographicOperations.ZeroMemory(verify);}
-            File.Move(temp,path,!createOnly);
-            account=next;
-            settingsRevision=Guid.NewGuid().ToString("N");
-            if(!keepChat)messages.Clear();
-        }finally{
-            CryptographicOperations.ZeroMemory(plain);
+            return (temp,path);
+        }catch{
             if(File.Exists(temp))File.Delete(temp);
-        }
+            throw;
+        }finally{CryptographicOperations.ZeroMemory(plain);}
     }
 }

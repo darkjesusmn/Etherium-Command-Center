@@ -7,7 +7,7 @@ const p={prefix:'MC',profile:'Test',name:'Minecraft',players:1,capacity:8,pid:12
   checked:true,observedAt:Date.now(),online:true,setup:{revision:'private-revision',directory:'private-path'}}
 let receive,out,calls=[],modal=false
 const host={postMessage:m=>{out=structuredClone(m)},addEventListener:(type,fn)=>{receive=fn}}
-const context={host,performance,profiles:[p],sim:null,nativeProfiles:true,queuedRows:[],schedulePendingLogs(){},
+const context={host,performance,profiles:[p],sim:null,nativeProfiles:true,origin:Date.now(),logs:[],queuedRows:[],schedulePendingLogs(){},
   crypto:require('node:crypto').webcrypto,serverBatch:0,serverStatusError:'',serverLost:false,
   window:{serverRequest:true,eccPerformance:{hostSummary:()=>({cpu:3})},eccDiagnostic(){}},
   document:{querySelector:()=>modal},logServer(){},duration:()=> '00:00:01',
@@ -47,6 +47,15 @@ const details=send().logs
 assert(details.some(e=>e.text==='A player joined the game.'))
 assert(details.some(e=>e.text==='Players reported online · 1'))
 assert(!JSON.stringify(details).includes('private-'))
+context.logs.push({serial:1,source:'Program',level:'WARN',message:'private-diagnostic'},
+  {serial:2,source:'Discord',level:'CHAT',message:'private-chat'},
+  {serial:3,source:'Program',level:'ERROR',message:'private-token'})
+const summaries=send().logs.filter(l=>l.system)
+assert.equal(summaries.length,2)
+assert.equal(summaries.find(l=>l.source==='Program').total,2)
+assert.equal(summaries.find(l=>l.source==='Discord').total,1)
+assert(!JSON.stringify(summaries).includes('private-'))
+assert.deepEqual(send().logs.filter(l=>l.system),summaries)
 context.sim=p
 context.series=[...Array(6),Array.from({length:65},(_,i)=>({time:t+i,value:i})),[]]
 assert.equal(send().servers[0].history.length,60)
@@ -97,7 +106,28 @@ async function testWorkspace(){
     assert(!JSON.stringify(out).includes('private-'))
     return out.result
   }
+  const previous={...p}
+  p.setup={revision:'a'.repeat(64)}
+  context.window.planningRequest=async(op,args)=>({op,count:args.targets?.length,prefix:args.prefix})
+  assert.equal((await task('performance','History',{range:'week',prefix:'MC'})).view.prefix,'MC')
+  assert.equal((await task('performance','History',{range:'week',prefix:'UNKNOWN'})).ok,false)
+  assert.equal((await task('performance','Schedule')).ok,false)
+  p.online=false
+  assert.equal((await task('performance','Capacity',{targets:[{prefix:'MC'}]})).view.count,1)
+  Object.assign(p,previous)
   const {version}= (await task('game','overview',{},'MC')).view
+  let reviews=0
+  context.window.profileMaintenance=async(server,tool,mode)=>{
+    assert.equal(server,p)
+    assert.equal(tool,'verify')
+    assert.equal(mode,'offline')
+    return {severity:++reviews===1?'blocked':'private-secret',discovery:{java:'private-path'},
+      findings:[{message:'C:/private-path'},{message:'token=private-secret'}]}
+  }
+  assert.equal((await task('game','verify',{version:'stale'},'MC')).ok,false)
+  assert.equal((await task('game','verify',{version},'MC')).view.severity,'blocked')
+  assert.equal((await task('game','verify',{version},'MC')).view.severity,'untested')
+  assert.equal(reviews,2)
   assert.deepEqual((await task('game','players',{version},'MC')).view.players,['Example'])
   assert.equal((await task('game','catalog',{version,tab:'Commands'},'MC')).view.entries.length,1)
   for(const args of [{version,text:'list'},{version:'stale',confirmed:true,text:'list'},{version,confirmed:true,text:'a\nb'}])

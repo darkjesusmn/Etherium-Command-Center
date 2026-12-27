@@ -64,7 +64,7 @@
   "Hytale": {
     "GameName": "Hytale",
     "Prefix": "HY",
-    "StopMethod": "processKill",
+    "StopMethod": "stdin",
     "SaveMethod": "stdin",
     "StdinStopCommand": "stop",
     "StdinSaveCommand": "backup",

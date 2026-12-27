@@ -283,7 +283,7 @@ window.eccPerformance=(()=>{
   ]
   let detail=null,sensorPanel
   function sensors(){
-    if(sensorPanel)return
+    if(sensorPanel||window.eccLan)return
     const dialog=make(document.body,'dialog','pf-sensors')
     dialog.setAttribute('aria-label','CPU sensor diagnostics')
     make(dialog,'h2','','CPU sensor diagnostics')
@@ -373,7 +373,7 @@ window.eccPerformance=(()=>{
       card.setAttribute('aria-haspopup','dialog')
       card.dataset.tip='Open 30-minute '+title+' history'
       card.onclick=()=>openDetail(def)
-      if(key==='cpu'&&tab==='Host'&&!hostOnly()){
+      if(key==='cpu'&&tab==='Host'&&!hostOnly()&&!window.eccLan){
         card.dataset.tip+=' · Double-click for sensor setup'
         card.onclick=()=>{
           if(card.pending){clearTimeout(card.pending);card.pending=null;sensors();return}
@@ -626,6 +626,7 @@ window.eccPerformance=(()=>{
   // Keep an hour of server counters without duplicating the larger host and AI snapshots.
   const sessions=new Map()
   function collectProfiles(point){
+    if(!point.servers)return
     for(const key of sessions.keys())if(!point.servers?.some(s=>s.prefix===key))sessions.delete(key)
     for(const s of point.servers||[]){
       let list=sessions.get(s.prefix)
@@ -723,6 +724,7 @@ window.eccPerformance=(()=>{
     const rows=[]
     for(let i=index;i<source.length;i++){
       const point=source[i]
+      if(tab==='Servers'&&!point.servers)continue
       let row=projected.get(point)
       if(!row){
         if(tab==='Servers')row=serverRow(point)
@@ -766,8 +768,8 @@ window.eccPerformance=(()=>{
       describe(['Ollama  '+(a?.configured===false?'Not configured':source(a?.ollama)),'Patch  '+source(a?.patch),'Hermes session  '+source(a?.hermes),
         'Runners  '+fmt(a?.runnerCount),'Runner memory  '+fmt(a?.runnerGiB,' GiB'),a?.phase].filter(Boolean))
       const models=(a?.models||[]).map(m=>[m.name,fmt(m.sizeGiB,' GiB'),fmt(m.vramGiB,' GiB'),fmt(m.context)])
-      table(['Loaded model','Size','Model VRAM','Context'],models,'No local model readings.')
-      text(footer,a?.note||'Waiting for local AI telemetry.')
+      table(['Loaded model','Size','Model VRAM','Context'],models,window.eccLan?'Model identities stay on the server PC. Only aggregate AI readings are shared.':'No local model readings.')
+      text(footer,window.eccLan&&a?'Aggregate readings from the server PC.':a?.note||'Waiting for local AI telemetry.')
     }else if(tab==='Servers'){
       const servers=s?.servers||[]
       const selected=servers.find(p=>p.prefix===prefix)
@@ -786,7 +788,7 @@ window.eccPerformance=(()=>{
       const rows=servers.map(p=>[p.name+' ['+p.prefix+']',status(p),fmt(p.cpu,'%'),fmt(p.ram,' GiB'),fmt(p.players)])
       table(['Server','Status','CPU','RAM','Players'],rows,'No profiles are available.',row=>selectServer(servers[rows.indexOf(row)].prefix))
       const active=prefix?selected:servers.find(p=>p.online)
-      text(footer,active?.online?[active.health||'Waiting for process tree and disk capture',active.quality,
+      text(footer,window.eccLan?'Account-visible server readings. Missing counters are unavailable over LAN.':active?.online?[active.health||'Waiting for process tree and disk capture',active.quality,
         prefix&&valid(active.owned)?active.owned+' owned processes':null].filter(Boolean).join(' · '):'No active capture for this selection.')
     }else{
       text(playersButton,'Players '+fmt(s?.players))
@@ -888,14 +890,20 @@ window.eccPerformance=(()=>{
     const bar=make(root,'div','pf-bar'),title=make(bar,'h2','','Performance')
     title.insertAdjacentHTML('afterbegin',ico('Performance'))
     const nav=hostOnly()?null:make(bar,'div','pf-switch')
-    const views=['Host','Servers','AI Metrics']
-    if(window.planningRequest&&window.eccPlanning&&window.eccHistoryView)views.push('History','Resource planning')
+    if(nav){
+      nav.setAttribute('role','group')
+      nav.setAttribute('aria-label','Performance views')
+    }
+    const views=window.eccLan?(window.eccLan.state?.metrics?['Host','Servers']:['Servers']):['Host','Servers','AI Metrics']
+    if(window.eccLan?.performanceRead)views.push('AI Metrics')
+    if((window.eccLan?window.eccLan.performanceRead:window.planningRequest)&&window.eccPlanning&&window.eccHistoryView)views.push('History','Resource planning')
     for(const name of hostOnly()?[]:views){
       const b=button(nav,name,()=>{
         if(name===tab)return
         tab=name
         log('CONTEXT','Opened '+name+' tab')
         build()
+        root.querySelector('.pf-switch button[aria-pressed=true]')?.focus({preventScroll:true})
       })
       b.setAttribute('aria-pressed',String(tab===name))
     }
@@ -911,7 +919,7 @@ window.eccPerformance=(()=>{
     }
     if(tab==='Host'){
       button(bar,'Temperature',()=>openDetail(['Temperatures','cpu',gold,'cpuTemp',' °C',null,r=>[r.cpuTempSource||'CPU',r.cpuTempStatus].filter(Boolean).join(' · '),['gpuTemp',blue,'CPU','GPU']]))
-      if(!hostOnly())button(bar,'Sensors',sensors)
+      if(!hostOnly()&&!window.eccLan)button(bar,'Sensors',sensors)
       playersButton=button(bar,'Players —',()=>openDetail(['Players','people',mint,'players','',null,()=>'Confirmed total across the fleet']))
       const disk=make(bar,'label','pf-drive','Disk ')
       drivePicker=make(disk,'select')
@@ -1037,10 +1045,14 @@ window.eccPerformance=(()=>{
   }
   // Keep the browser feed independent of server identities, AI state,
   // temperature driver diagnostics and other desktop-only fields.
-  function sharedSample({time,players,host,disk}){
+  function sharedSample({time,players,host,disk,ai}){
     const {cpu,cpuTemp,cpuName,ram,ramTotal,ramSpeedMts,gpu,gpuTemp,gpuName,gpuClockMhz,
       vram,vramTotal,vramClockMhz,networkIn,networkOut,disks}=host||{}
-    return {time,players:valid(players)?players:null,disk:sharedDisk(disk),host:{
+    const summary=ai?{configured:ai.configured,ollama:ai.ollama,patch:ai.patch,hermes:ai.hermes,
+      runnerCount:ai.runnerCount,runnerGiB:ai.runnerGiB,requestMs:ai.requestMs,firstTextMs:ai.firstTextMs,
+      promptTokens:ai.promptTokens,outputTokens:ai.outputTokens,cacheReadTokens:ai.cacheReadTokens,
+      cacheWriteTokens:ai.cacheWriteTokens,apiCalls:ai.apiCalls}:undefined
+    return {time,ai:summary,players:valid(players)?players:null,disk:sharedDisk(disk),host:{
       cpu,cpuTemp,cpuName,ram,ramTotal,ramSpeedMts,gpu,gpuTemp,gpuName,gpuClockMhz,
       vram,vramTotal,vramClockMhz,networkIn,networkOut,disks:(disks||[]).map(sharedDisk)}}
   }
@@ -1076,7 +1088,8 @@ window.eccPerformance=(()=>{
         document.body.classList.add('pf-active')
         window.eccGraphs.restartPlots()
       }
-      if(root===container&&!initialPrefix&&tab==='Host'&&live?.isConnected){
+      const serversOnly=window.eccLan&&!window.eccLan.state?.metrics
+      if(!serversOnly&&root===container&&!initialPrefix&&tab==='Host'&&live?.isConnected){
         log('CONTEXT','Opened Host metrics')
         // Hidden samples invalidate the cache even for same-time corrections.
         // A stale trace must advance to the current time when reopened.
@@ -1090,7 +1103,7 @@ window.eccPerformance=(()=>{
       }
       root=container
       prefix=initialPrefix||''
-      tab=prefix?'Servers':'Host'
+      tab=prefix||serversOnly?'Servers':'Host'
       log('CONTEXT','Opened '+tab+' metrics')
       build()
     },

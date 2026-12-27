@@ -13,7 +13,8 @@
   }
   const send=(level,area,description,durationMs=0)=>{
     try{
-      if(window.eccProfileStore)window.chrome.webview.postMessage({type:'desktop.diagnostic',level,area,description,durationMs})
+      if(window.eccLan)window.eccLan.diagnostic(level,area,description,durationMs)
+      else if(window.eccProfileStore)window.chrome.webview.postMessage({type:'desktop.diagnostic',level,area,description,durationMs})
       else console.debug('[ECC]',level,area,description,durationMs)
     }catch{}
   }

@@ -1,4 +1,4 @@
-﻿# One isolated catalog worker per request. The renderer never supplies an image path.
+# One isolated catalog worker per request. The renderer never supplies an image path.
 $script:desktopImages=@{maps=@{}}
 function Get-DesktopSpawnerModule {
     if(!$script:desktopImages.catalog){

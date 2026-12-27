@@ -3,10 +3,10 @@
 param(
     [string]$OutputDirectory,
     [ValidateSet('Stable','Beta','Auto')][string]$Channel='Auto',
-    [switch]$Sign,
     [string]$SdkArchive
 )
 $ErrorActionPreference='Stop'
+if (Test-Path -LiteralPath Env:ECC_UPDATE_SIGNING_KEY_PEM) { throw 'Unsigned build requires a clean environment without a signing key.' }
 $root=Split-Path $PSScriptRoot
 $build=Join-Path $root ('Desktop/Host/obj/update-'+[guid]::NewGuid().ToString('N'))
 if (!$OutputDirectory) { $OutputDirectory="$root/Desktop/Host/obj/updates" }
@@ -22,22 +22,7 @@ if ($version.Length -gt 64 -or $version -cnotmatch '^(?:0|[1-9][0-9]*)(?:\.(?:0|
 $name="ECC-$version-win-x64"
 $clock=[Diagnostics.Stopwatch]::StartNew()
 Write-Verbose "[DEBUG] Building $Channel candidate for $version."
-$private=$public=$null
 try {
-    if ($Sign) {
-        $private=[Security.Cryptography.RSA]::Create()
-        $public=[Security.Cryptography.RSA]::Create()
-        try {
-            $private.ImportFromPem($env:ECC_UPDATE_SIGNING_KEY_PEM)
-        } catch { throw 'Missing or invalid update signing key.' }
-        finally { Remove-Item Env:ECC_UPDATE_SIGNING_KEY_PEM -ErrorAction SilentlyContinue }
-        $pin=Get-Content "$root/Desktop/Host/Ecc.UpdatePublicKey.pem" -Raw
-        if ($pin.Contains('PRIVATE KEY') -or $pin -notmatch '^-----BEGIN PUBLIC KEY-----') { throw 'Expected a public SPKI pin.' }
-        $public.ImportFromPem($pin)
-        if ($public.KeySize -lt 2048 -or $private.ExportSubjectPublicKeyInfoPem() -cne $public.ExportSubjectPublicKeyInfoPem()) {
-            throw 'Signing key does not match an approved publisher key.'
-        }
-    }
     & "$PSScriptRoot/Test-EccSourceCheckout.ps1" -HostOutputDirectory $build -SdkArchive $SdkArchive
     $list="$root/Source.txt"
     if (!(Test-Path $list)) { $list="$root/Docs/Phase1-Git/Source.txt" }
@@ -77,23 +62,13 @@ try {
     }
     $bytes=[Text.Encoding]::UTF8.GetBytes(($manifest | ConvertTo-Json -Compress))
     [IO.File]::WriteAllBytes("$out/$name.json",$bytes)
-    if ($Sign) {
-        $hash=[Security.Cryptography.HashAlgorithmName]::SHA256
-        $padding=[Security.Cryptography.RSASignaturePadding]::Pkcs1
-        $signature=$private.SignData($bytes,$hash,$padding)
-        if (!$public.VerifyData($bytes,$signature,$hash,$padding)) { throw 'Signature verification failed.' }
-        [IO.File]::WriteAllBytes("$out/$name.json.sig",$signature)
-    }
-    if ($Sign) { & "$PSScriptRoot/Test-EccUpdatePackage.ps1" -Zip $zip -Version $version -Channel $Channel }
     $revision=if ($env:GITHUB_SHA -cmatch "^[a-f0-9]{40}$") {$env:GITHUB_SHA} else {"local"}
-    [ordered]@{revision=$revision;version=$version;sha256=$manifest.sha256;signed=[bool]$Sign;files=@($paths.Keys)} |
+    [ordered]@{revision=$revision;version=$version;sha256=$manifest.sha256;signed=$false;files=@($paths.Keys)} |
         ConvertTo-Json | Set-Content "$out/ECC-build-receipt.json"
-    Write-Host "[CONTEXT] Built $name ($Channel), signed=$Sign, files=$($paths.Count), SHA256=$($manifest.sha256) in $out"
+    Write-Host "[CONTEXT] Built $name ($Channel), signed=false, files=$($paths.Count), SHA256=$($manifest.sha256) in $out"
 } catch {
     Write-Warning "[ERROR] Candidate build failed. Do not distribute this output."
     throw
 } finally {
     Write-Host "[PERF] Candidate build elapsed $($clock.ElapsedMilliseconds) ms"
-    if ($private) { $private.Dispose() }
-    if ($public) { $public.Dispose() }
 }

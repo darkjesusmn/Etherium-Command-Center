@@ -54,6 +54,19 @@ async Task Reject<T>(string name, HttpStatusCode? status, string payload) where 
 }
 
 var newer=$"{next}.0.0";
+if (args.Contains("--stable-fixture"))
+{
+    if (current != "1.5.0") throw new Exception("Expected 1.5.0 fixture assembly");
+    var beta = new {
+        tag_name="v1.5.1-beta.1", prerelease=true, draft=false, body="Notes",
+        assets=new[]{".json",".json.sig",".zip"}.Select(ext=>new {name="ECC-1.5.1-beta.1-win-x64"+ext}).ToArray()
+    };
+    await Check("stable ignores beta package", false, "", false, beta);
+    await Check("opt-in selects complete beta package", true, beta.tag_name, true, beta, Row("v1.5.2"));
+    foreach (var missing in beta.assets)
+        await Check("incomplete beta missing " + missing.name, true, "v1.5.2", true,
+            beta with { assets=beta.assets.Except(new[]{missing}).ToArray() }, Row("v1.5.2"));
+}
 var assets=new[]{".json",".json.sig",".zip"}.Select(ext=>new {name=$"ECC-{newer}-win-x64{ext}"}).ToArray();
 var packaged=new {tag_name="v"+newer, prerelease=false, draft=false, body="Notes", assets};
 await Check("package beats announcement", false,"v"+newer,true,Row($"v{next}.2.0"),packaged);
@@ -103,3 +116,5 @@ sealed class FeedHandler(string version, HttpStatusCode? status, string payload)
 $options=if($CheckGitHub){'--github'}else{'--offline'}
 dotnet run --project "$test/Test.csproj" -- $options
 if($LASTEXITCODE){throw 'Release feed fixtures failed'}
+dotnet run --project "$test/Test.csproj" --property:Version=1.5.0 -- --stable-fixture
+if($LASTEXITCODE){throw 'Stable client release feed fixtures failed'}

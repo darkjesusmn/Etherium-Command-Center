@@ -1,5 +1,6 @@
-param([switch]$Maintenance)
+param([switch]$Maintenance,[switch]$Hytale)
 $ErrorActionPreference='Stop'
+if($Maintenance -and $Hytale){throw 'Choose one fixture.'}
 $root=Split-Path $PSScriptRoot
 $test=Join-Path $PSScriptRoot ("Host\obj\queue-"+[guid]::NewGuid().ToString("N"))
 $hostPath=Join-Path $test 'Desktop\Host'
@@ -31,6 +32,18 @@ $p.SaveMethod='stdin'
 $p.StdinStopCommand='stop'
 $p.StdinSaveCommand='save'
 $p.SaveWaitSeconds=2
+if($Hytale){
+    Copy-Item "$game/EccFixture.exe" "$game/java.exe"
+    Set-Content "$game/HytaleServer.jar" 'Synthetic fixture'
+    $p.DesktopJavaPath="$game\java.exe"
+    $p.Executable='HytaleServer.jar'
+    $p.KnownGame='Hytale'
+    $p.StopMethod='processKill'
+    $p.StdinPreferWindow=$true
+    $p.StdinStopCommand=''
+    $p.SaveMethod='none'
+    $p.StdinSaveCommand=''
+}
 if($Maintenance){
     # Exercise the production game identity check with a recognized image name.
     Copy-Item "$game/EccFixture.exe" "$game/minecraft_server.exe"

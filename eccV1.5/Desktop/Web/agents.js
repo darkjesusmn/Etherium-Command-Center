@@ -15,6 +15,7 @@
   }));
   let current = agents[0], root, ready = false, pending = '', settings = false;
   let mode='api';
+  let lanRequest;
   const websites={chatgpt:'chatgpt.com',codex:'chatgpt.com/codex',claude:'claude.ai',grok:'grok.com'};
   const find = selector => root.querySelector(selector);
   const diagnostic = (level,label,duration=0) => window.eccDiagnostic?.(level,'AI Agents',label,duration);
@@ -72,7 +73,7 @@
       add(body,'h3','2 · Save and verify')
       const check=add(body,'ol','')
       add(check,'li','Open Connection, fill in the fields above and choose Save connection. A blank key retains the saved one. To replace it, enter the new key. Changing a local address requires replacing or clearing its saved key.')
-      add(check,'li','Choose Test connection. A model list confirms that the API responds. An empty list means you still need an available model. This test does not check the selected model.')
+      add(check,'li',lanRequest?'Use Test connection on the server PC to check model availability.':'Choose Test connection. A model list confirms that the API responds. An empty list means you still need an available model. This test does not check the selected model.')
       add(check,'li','Send “Reply with ECC ready and nothing else.” Check for a text reply. Each message is independent. For a practical test, paste a short log excerpt with private details removed and ask for a diagnosis.')
       const issue=add(body,'details','')
       add(issue,'summary','Connection failed or chat did not answer?')
@@ -107,7 +108,7 @@
   function paintProvider() {
     const a = current, c = a.config;
     const canTest = a.local ? !!c.endpoint : !!c.hasKey;
-    const chatReady = !!c.model && canTest;
+    const chatReady = lanRequest ? c.chatReady===true : !!c.model && canTest;
     const locked = !!pending || !ready;
     root.innerHTML = '<div class="ea-title">'+ico('AI Agents')+'AI Agents<small>No ECC server access</small><button class="ea-help">API setup guide</button></div>'+
       '<div class="ea-grid"><div class="ea-list"></div><div class="ea-pane">'+
@@ -119,6 +120,7 @@
     find('.ea-help').onclick=()=>setupGuide(a)
     find('.ea-help').disabled=!!pending
     for(const [id,label,icon] of [['app','Installed app','Dashboard'],['web','Website','net'],['api','API chat','terminal'],...(window.eccAgentTools&&nativeProfiles?[['tools','ECC tools','settings']]:[])]){
+      if(lanRequest&&id!=='api')continue
       const button=document.createElement('button')
       button.innerHTML=ico(icon)+label
       button.dataset.mode=id
@@ -128,6 +130,7 @@
       find('.ea-modes').append(button)
     }
     for (const item of agents) {
+      if(lanRequest&&ready&&!item.config.provider)continue
       const btn = document.createElement('button');
       btn.className='ea-provider';
       btn.dataset.id=item.provider;
@@ -155,12 +158,12 @@
     title.textContent=a.name+(mode==='api'&&c.model?' · '+c.model:'');
     title.dataset.tip=title.textContent;
     find('.ea-test').disabled=locked || !canTest;
-    find('.ea-test').hidden=settings||mode!=='api';
+    find('.ea-test').hidden=!!lanRequest||settings||mode!=='api';
     find('.ea-test').onclick=()=>request('Test');
     find('.ea-open').hidden=mode!=='web'||!a.local;
     find('.ea-open').disabled=locked || !c.webUrl;
     find('.ea-open').onclick=()=>request('Open');
-    find('.ea-config').disabled=locked;
+    find('.ea-config').disabled=locked||!!lanRequest&&!c.revision;
     find('.ea-config').hidden=mode!=='api';
     find('.ea-config').onclick=()=>{settings=!settings; a.notice=''; render();};
     const note=find('.ea-note');
@@ -234,6 +237,10 @@
       '<small class="ea-rekey">Changing the API address requires a new key or removal of the saved key.</small></div>'+
       '<div class="ea-actions"><button type="button">Cancel</button><button class="primary" type="submit">Save connection</button></div></form>';
     const form=find('.ea-settings'), f=form.elements;
+    if(lanRequest){
+      f.key.maxLength=4096;
+      if(f.endpoint)f.endpoint.maxLength=128;
+    }
     for (const k of ['model','endpoint','webUrl']) if (f[k]) f[k].value=c[k]||'';
     find('.ea-clear').hidden=!c.hasKey;
     find('.ea-rekey').hidden=!a.local || !c.hasKey;
@@ -256,7 +263,7 @@
       log.innerHTML='<div class="ea-empty">'+ico(a.icon)+'<strong></strong><small></small></div>';
       find('.ea-empty strong').textContent=chatReady?'Message '+a.name:'Connect '+a.name;
       find('.ea-empty small').textContent=chatReady?'Each message is sent independently. Only your typed text is shared.':
-        a.local?'Open Connection to set an API address and model for chat. Use Website for a dashboard.':'Open Connection to add your model and API key.';
+        a.local?'Open Connection to set an API address and model for chat.'+(lanRequest?'':' Use Website for a dashboard.'):'Open Connection to add your model and API key.';
     } else {
       for (const [role,text] of a.messages) {
         const bubble=document.createElement('div');
@@ -328,9 +335,13 @@
     } else render();
     diagnostic('CONTEXT','Started AI operation '+op+'.');
     try {
-      const result=await window.agentRequest(op,op==='Get'?{}:{provider:a.provider,...data});
+      const result=await (lanRequest||window.agentRequest)(op,op==='Get'?{}:{provider:a.provider,...data});
       if (op==='Get' && !Array.isArray(result.providers)) throw Error('Could not load provider settings.');
+      if(lanRequest&&result.providers){
+        for(const item of agents)item.config={};
+      }
       applyConnections(result.providers,op==='Test' || op==='Chat' ? a.provider : null);
+      if(lanRequest&&op==='Get'&&!a.config.chatReady)current=agents.find(item=>item.config.chatReady)||agents.find(item=>item.config.provider)||a;
       if(['PickApp','LaunchApp','UnlinkApp','Website'].includes(op)&&!result.cancelled){
         if(op!=='Website')a.config.appName=result.appName||''
         a.notice=!nativeProfiles?'Simulated action only.':({PickApp:'App linked.',LaunchApp:'Launch requested.',UnlinkApp:'App unlinked.',Website:'Website requested in your default browser.'})[op]
@@ -350,7 +361,7 @@
       a.failed=true;
       a.notice=error.message || 'Could not complete this request.';
       if (op==='Test' || op==='Chat') {
-        try { applyConnections((await window.agentRequest('Get')).providers); }
+        try { applyConnections((await (lanRequest||window.agentRequest)('Get')).providers); }
         catch { diagnostic('ERROR','Failed to refresh provider status.'); }
       }
     } finally {
@@ -369,7 +380,12 @@
     }
   }
 
-  window.eccAgents={hasDraft:()=>!!pending||agents.some(a=>a.draft.trim()),mount(container){
+  window.eccAgents={hasDraft:()=>!!pending||agents.some(a=>a.draft.trim()),mountLan(container,transport){
+    if(root===container&&lanRequest&&container.firstChild)return
+    lanRequest=transport
+    mode='api'
+    this.mount(container)
+  },mount(container){
     root=container;
     root.classList.add('ecc-agents');
     settings=false;

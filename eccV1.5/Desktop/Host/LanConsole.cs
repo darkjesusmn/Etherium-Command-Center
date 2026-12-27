@@ -30,9 +30,49 @@ internal sealed class LanConsole(string root, LanAccounts accounts, LanEndpoint 
     private CancellationToken lifetime;
     private readonly CancellationTokenSource stop=new();
     private readonly FixedWindowRateLimiter requests=Limit(80,10), actions=Limit(8,60);
-    // Allow ten simultaneous page loads, including the shared charts and palette.
-    // Authentication, edits and commands keep their separate limits.
-    private readonly FixedWindowRateLimiter assets=Limit(160,10);
+    // Keep ten complete desktop loads independent of the signed-out page,
+    // login, status polling and write budgets.
+    private readonly FixedWindowRateLimiter assets=Limit(320,10);
+    private readonly FixedWindowRateLimiter desktopAssets=Limit(640,10);
+    // Keep the signed-out shell independent of the desktop-only allowlist.
+    private static readonly HashSet<string> WebAssets=new(StringComparer.Ordinal){
+        "remote.css","remote.js","desktop.css","header.css","header.js",
+        "dashboard.css","dashboard.js","tools.css","editors.css","settings.css",
+        "operations.css","discord.css","agents.css","performance.js","performance.css",
+        "personalize.css","icons.js","embed-editor.js","embed-editor.css",
+        "reply-library.js","reply-library.css","landscape.svg","art.js","images.js"
+    };
+    private static readonly HashSet<string> DesktopAssets=new(StringComparer.Ordinal){
+        "overview-side.css","diagnostics.js","overview-side.js","mod-view.css","mod-plan.js",
+        "mod-view.js","tools.js","editors.js","wizard.css","planning.css","planning.js",
+        "history.js","maintenance.js","operations.js","discord.js","agent-tools.css",
+        "agent-tools.js","agents.js","layout.js","window-layout.js","customize.js",
+        "customize.css","windows.js","desktop.js","detect.js","wizard.js","settings.js",
+        "settings-runtime.js","patch-dialogs.js","patch-dialogs.css","context-menus.js",
+        "context-menus.css","lifetime.js","lifetime.css"
+    };
+    private string desktopDocument="";
+    private const string Policy="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+    // Only the fixed tile-picker stylesheet built by windows.js may run inline.
+    private const string WindowStyle=" 'sha256-9UpT8gQOYhXkGpt/mcC/cM8Dnh9IBWzAxN1MLG+IlNg='";
+    private string BuildDesktopDocument()
+    {
+        var html=File.ReadAllText(Path.Combine(web,"index.html"));
+        var login=File.ReadAllText(Path.Combine(web,"remote.html"));
+        const string diagnostics="<script defer src=\"diagnostics.js\"></script>";
+        var start=login.IndexOf("<body>",StringComparison.Ordinal);
+        var end=login.LastIndexOf("</body>",StringComparison.Ordinal);
+        if(start<0||end<start+6||!html.Contains(diagnostics)||!html.Contains("</body>"))
+            throw new InvalidDataException("Unexpected desktop or login document.");
+        var controls=login[(start+6)..end];
+        if(controls.Contains("<script",StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Unexpected script in login controls.");
+        html=html.Replace("<script defer src=\"browser-preview.js\"></script>","")
+                 .Replace("<script defer src=\"settings-preview.js\"></script>","");
+        if(html.Contains("-preview.js"))throw new InvalidDataException("Unexpected desktop preview script.");
+        return html.Replace(diagnostics,"<script defer src=\"lan-session.js\"></script>"+diagnostics)
+                   .Replace("</body>","<template id=\"lanControls\">"+controls+"</template></body>");
+    }
     // Ten foreground host boards at two polls per second plus refreshes.
     // Keep read traffic from consuming the budget for controls and sign-out.
     private readonly FixedWindowRateLimiter statusReads=Limit(240,10);
@@ -84,8 +124,9 @@ internal sealed class LanConsole(string root, LanAccounts accounts, LanEndpoint 
             adapterId=selected.Id;
             if(endpoint.Adapter!=""&&adapterId!=endpoint.Adapter)throw new InvalidOperationException();
             subnet=new System.Net.IPNetwork(nic.Address,nic.PrefixLength);
-            foreach(var file in new[]{"remote.html","remote.js","remote.css","performance.js","performance.css","personalize.css","icons.js"})
+            foreach(var file in WebAssets.Concat(DesktopAssets).Append("remote.html").Append("index.html"))
                 if(!File.Exists(Path.Combine(web,file)))throw new FileNotFoundException("Remote console assets missing.");
+            desktopDocument=BuildDesktopDocument();
             Url=endpoint.Urls[0];
             lifetime=token;
             certificate=endpoint.Certificate(root,nic.Address,out var commitCertificate);
@@ -127,31 +168,47 @@ internal sealed class LanConsole(string root, LanAccounts accounts, LanEndpoint 
         var r=c.Response;
         var peer=c.Connection.RemoteIpAddress;
         r.Headers.CacheControl="no-store";
-        r.Headers.ContentSecurityPolicy="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+        r.Headers.ContentSecurityPolicy=Policy;
         r.Headers.XContentTypeOptions="nosniff";
         r.Headers["Referrer-Policy"]="no-referrer";
         if(disposed!=0||lifetime.IsCancellationRequested||!q.IsHttps||!IsPrivate(peer)||!subnet.Contains(peer!)||
            !endpoint.Urls.Contains("https://"+q.Host.Value,StringComparer.OrdinalIgnoreCase)||q.QueryString.HasValue){r.StatusCode=403;return;}
         var path=q.Path.Value;
-        using var lease=(q.Method=="GET"?assets:q.Method=="POST"&&path=="/api/status"?statusReads:requests).AttemptAcquire();
+        var access=q.Method=="GET"&&q.Cookies[Cookie] is {Length:64} session?accounts.Resolve(session):null;
+        using var lease=(q.Method=="GET"?(access?.Ecc==true?desktopAssets:assets):q.Method=="POST"&&path=="/api/status"?statusReads:requests).AttemptAcquire();
         if(!lease.IsAcquired){r.StatusCode=429;return;}
         if(!StillLocal(c.Connection.LocalIpAddress)){r.StatusCode=403;return;}
         if(q.Method=="GET"){
             if(await PanelAsset(c))return;
-            if(path=="/patch.png"){
-                var patch=Path.GetFullPath(Path.Combine(web,"..","..","Config","Branding","patchy.png"));
-                if(!File.Exists(patch)){r.StatusCode=404;return;}
+            if(path is "/patch.png" or "/branding/patch.png" or "/branding/logo.png"){
+                var image=Path.Combine(root,"Config","Branding",path=="/branding/logo.png"?"official-ecc-logo.png":"patchy.png");
+                if(!File.Exists(image)){r.StatusCode=404;return;}
                 r.ContentType="image/png";
-                await r.SendFileAsync(patch,c.RequestAborted);
+                await r.SendFileAsync(image,c.RequestAborted);
                 return;
             }
-            var file=path switch{"/" or "/ecc"=>"remote.html","/remote.js"=>"remote.js","/remote.css"=>"remote.css",
-                "/performance.js"=>"performance.js","/performance.css"=>"performance.css","/personalize.css"=>"personalize.css","/icons.js"=>"icons.js",
-                "/embed-editor.js"=>"embed-editor.js","/embed-editor.css"=>"embed-editor.css",
-                "/reply-library.js"=>"reply-library.js","/reply-library.css"=>"reply-library.css",
-                "/landscape.svg"=>"landscape.svg","/art.js"=>"art.js","/images.js"=>"images.js",_=>null};
-            if(file==null){r.StatusCode=404;return;}
-            r.ContentType=path switch{"/" or "/ecc"=>"text/html; charset=utf-8","/remote.js" or "/art.js" or "/images.js" or "/performance.js" or "/icons.js" or "/embed-editor.js" or "/reply-library.js"=>"text/javascript; charset=utf-8","/landscape.svg"=>"image/svg+xml",_=>"text/css; charset=utf-8"};
+            string file;
+            if(path is "/" or "/ecc")file="remote.html";
+            else if(path is {Length:>1} && path[0]=='/' && WebAssets.Contains(path[1..]))file=path[1..];
+            else if(path is "/desktop" or "/lan-session.js" || path is {Length:>1} && path[0]=='/' && DesktopAssets.Contains(path[1..])){
+                if(access==null){
+                    if(path=="/desktop")r.Redirect("/ecc");
+                    else r.StatusCode=401;
+                    return;
+                }
+                if(!access.Ecc){r.StatusCode=403;return;}
+                if(path=="/desktop"){
+                    r.Headers.ContentSecurityPolicy=Policy.Replace("style-src 'self'","style-src 'self'"+WindowStyle);
+                    r.ContentType="text/html; charset=utf-8";
+                    await r.WriteAsync(desktopDocument,c.RequestAborted);
+                    return;
+                }
+                file=path=="/lan-session.js"?"remote.js":path[1..];
+            }
+            else {r.StatusCode=404;return;}
+            r.ContentType=Path.GetExtension(file) switch{
+                ".html"=>"text/html; charset=utf-8",".js"=>"text/javascript; charset=utf-8",
+                ".svg"=>"image/svg+xml",_=>"text/css; charset=utf-8"};
             await r.SendFileAsync(Path.Combine(web,file),c.RequestAborted);
             return;
         }
@@ -244,6 +301,7 @@ internal sealed class LanConsole(string root, LanAccounts accounts, LanEndpoint 
                     ("launcher","inspect" or "update" or "apply" or "restore")=>true,
                     ("mods","list" or "search" or "details" or "download" or "install" or "enable" or "disable" or "check" or "link" or "update")=>true,
                     ("integration","embeds" or "embed-send" or "replies" or "reply-save" or "reply-delete" or "reply-batch" or "providers" or "provider-save")=>false,
+                    ("performance","History" or "Capacity")=>false,
                     ("manage","schedules" or "save" or "pause" or "resume" or "delete")=>false,
                     ("social","discord-list" or "discord-send" or "discord-connect" or "discord-disconnect" or "agents-list" or "agents-chat")=>false,
                     _=>throw new JsonException()
@@ -519,7 +577,16 @@ internal sealed class LanConsole(string root, LanAccounts accounts, LanEndpoint 
                 var disk=point.TryGetProperty("disk",out var selected)&&selected.ValueKind==JsonValueKind.Object?Disk(selected):null;
                 int? players=fleet&&point.TryGetProperty("players",out var count)&&count.ValueKind==JsonValueKind.Number&&
                     count.TryGetInt32(out var n)&&n>=0?n:null;
-                samples.Add(new{time,host,disk,players});
+                if(fleet&&point.TryGetProperty("ai",out var usage)&&usage.ValueKind==JsonValueKind.Object){
+                    var summary=new Dictionary<string,JsonElement>();
+                    foreach(var key in new[]{"configured","ollama","patch","hermes"})
+                        if(usage.TryGetProperty(key,out var flag)&&flag.ValueKind is JsonValueKind.True or JsonValueKind.False)summary[key]=flag;
+                    foreach(var key in new[]{"runnerCount","runnerGiB","requestMs","firstTextMs","promptTokens",
+                        "outputTokens","cacheReadTokens","cacheWriteTokens","apiCalls"})
+                        if(usage.TryGetProperty(key,out var reading)&&reading.ValueKind==JsonValueKind.Number&&
+                           reading.TryGetDouble(out var value)&&value is >=0 and <=1e9)summary[key]=reading;
+                    samples.Add(new{time,host,disk,players,ai=summary});
+                }else samples.Add(new{time,host,disk,players});
             }
         }
         result["samples"]=JsonSerializer.SerializeToElement(samples);
@@ -535,6 +602,9 @@ internal sealed class LanConsole(string root, LanAccounts accounts, LanEndpoint 
             if(grant.Allows("logs",prefix))allowed.Add(prefix);
             if(!grant.Allows("status",prefix))continue;
             var row=Pick(item,"prefix","game","gameId","name","online","players","capacity","cpu","ram","uptime","status");
+            foreach(var key in new[]{"playersObserved","playersUntil","started"})
+                if(item.TryGetProperty(key,out var observed)&&observed.ValueKind==JsonValueKind.Number&&
+                    observed.TryGetInt64(out var ms)&&ms>0)row[key]=observed;
             if(item.TryGetProperty("history",out var history)&&history.ValueKind==JsonValueKind.Array)
                 row["history"]=JsonSerializer.SerializeToElement(history.EnumerateArray().TakeLast(60).Where(h=>
                     h.ValueKind==JsonValueKind.Array&&h.GetArrayLength()==3&&h.EnumerateArray().All(v=>v.ValueKind is JsonValueKind.Number or JsonValueKind.Null)));
@@ -546,7 +616,7 @@ internal sealed class LanConsole(string root, LanAccounts accounts, LanEndpoint 
             var actions=new[]{"start","stop","restart"}.Where(a=>grant.Allows(a,prefix)).ToArray();
             row["canControl"]=JsonSerializer.SerializeToElement(actions.Length>0);
             row["allowed"]=JsonSerializer.SerializeToElement(actions);
-            if(actions.Length>0||tools.Contains("chat")){
+            if(actions.Length>0||tools.Contains("chat")||tools.Contains("verify")){
                 row["revision"]=item.GetProperty("revision");
                 foreach(var a in actions){
                     var key="can"+char.ToUpperInvariant(a[0])+a[1..];
@@ -555,9 +625,21 @@ internal sealed class LanConsole(string root, LanAccounts accounts, LanEndpoint 
             }
             rows.Add(row);
         }
-        var logs=!grant.Ecc?[]:snapshot.GetProperty("logs").EnumerateArray()
-            .Where(line=>allowed.Contains(line.GetProperty("source").GetString()!))
-            .Select(line=>Pick(line,"source","level","time","text")).ToArray();
+        var logs=new List<object>();
+        var systemLogs=grant.Role=="Owner"&&grant.Actions.Contains("logs");
+        if(grant.Ecc)foreach(var line in snapshot.GetProperty("logs").EnumerateArray()){
+            var source=line.GetProperty("source").GetString();
+            if(line.TryGetProperty("system",out _)){
+                // Rebuild summaries from counts. Never relay diagnostic or chat text.
+                if(!systemLogs||source is not ("Program" or "Discord"))continue;
+                var total=line.GetProperty("total").GetInt32();
+                var warnings=line.GetProperty("warnings").GetInt32();
+                var errors=line.GetProperty("errors").GetInt32();
+                var time=DateTimeOffset.FromUnixTimeSeconds(line.GetProperty("slot").GetInt64()*10).LocalDateTime.ToLongTimeString();
+                logs.Add(new{source,time,level=errors>0?"ERROR":warnings>0?"WARN":"INFO",
+                    text=$"{source} activity · Lines {total} · Warnings {warnings} · Errors {errors}"});
+            }else if(source!=null&&allowed.Contains(source))logs.Add(Pick(line,"source","level","time","text"));
+        }
         var metrics=grant.Ecc&&grant.Role is ("Owner" or "Administrator")?HostBoard(snapshot.GetProperty("metrics"),grant.Role=="Owner"):null;
         var permitted=rows.Select(row=>row["prefix"].GetString()).ToHashSet();
         var operations=grant.Ecc&&snapshot.TryGetProperty("operations",out var ops)&&ops.ValueKind==JsonValueKind.Array?
@@ -567,9 +649,11 @@ internal sealed class LanConsole(string root, LanAccounts accounts, LanEndpoint 
                     "Start"=>"Start","Stop"=>"Stop","Restart"=>"Restart","Save"=>"Save","Backup"=>"Backup",_=>"Maintenance"},
                 state=o.GetProperty("state").GetString() switch{"Running"=>"Running","Paused"=>"Paused",_=>"Scheduled"},
                 next=o.TryGetProperty("next",out var n)&&n.ValueKind==JsonValueKind.Number?n.GetDouble():0}).ToArray():null;
-        return new {ok=true,username=grant.Username,role=grant.Role,servers=rows,logs,metrics,operations,
+        long? uptimeSec=metrics!=null&&snapshot.TryGetProperty("uptimeSec",out var uptime)&&
+            uptime.ValueKind==JsonValueKind.Number&&uptime.TryGetInt64(out var seconds)&&seconds>=0?seconds:null;
+        return new {ok=true,sampledAt=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),username=grant.Username,role=grant.Role,servers=rows,logs,metrics,operations,uptimeSec,
             workspaceDevice=grant.Role=="Owner"||grant.Actions.Any(LanGrant.Optional("Operator").Contains)?grant.Device:null,
-            ecc=grant.Ecc,canManage=grant.CanManage,avatar=grant.Avatar,theme=grant.Theme,compact=grant.Compact,showLogs=allowed.Count>0};
+            ecc=grant.Ecc,canManage=grant.CanManage,avatar=grant.Avatar,theme=grant.Theme,compact=grant.Compact,showLogs=systemLogs||allowed.Count>0};
     }
     public async ValueTask DisposeAsync()
     {
@@ -584,7 +668,7 @@ internal sealed class LanConsole(string root, LanAccounts accounts, LanEndpoint 
             }
         }finally{
             certificate?.Dispose();
-            statusReads.Dispose();assets.Dispose();edits.Dispose();logins.Dispose();requests.Dispose();actions.Dispose();stop.Dispose();
+            statusReads.Dispose();assets.Dispose();desktopAssets.Dispose();edits.Dispose();logins.Dispose();requests.Dispose();actions.Dispose();stop.Dispose();
             DesktopTrace.Log("CONTEXT",Area,"Browser control stopped. Shared sessions ended. Remembered devices retain their grants.");
         }
     }

@@ -20,6 +20,7 @@ Change(new{op="Create",username="scoped",role="Operator",profiles=new[]{"MC","PZ
 var pending=new LanTickets();
 string revision=Guid.NewGuid().ToString("N");
 int actions=0;
+var fixtureStarted=DateTimeOffset.UtcNow.AddSeconds(-750);
 Task<string> Dispatch(string action,string prefix,string version,LanGrant grant,Func<bool> check){
     if(action=="workspace"){
         using var request=JsonDocument.Parse(version);
@@ -49,7 +50,14 @@ Task<string> Dispatch(string action,string prefix,string version,LanGrant grant,
             "catalog"=>new{total=1,entries=new[]{new{label="Example",command="list"}}},
             "schedules"=>new{schedules=Array.Empty<object>(),profiles=new[]{new{prefix="MC",revision=new string('A',64)}}},
             "profile"=>new{revision=new string('A',64),settings=new{auto=true,retries=3}},
-            "discord-list"=>new{connected=false,targets=new[]{new{id="123456789012345678",name="fixture-channel"}},messages=Array.Empty<object>()},
+            "discord-list"=>new{connected=true,targets=new[]{new{id="123456789012345678",name="fixture-channel"}},
+                messages=new[]{new{id="123456789012345678",time=1796126400000L,author="Fixture",text="Fixture incoming"}}},
+            "discord-send" when family=="social"&&grant.Role=="Owner"&&
+                request.RootElement.GetProperty("args").GetProperty("id").GetString()=="123456789012345678"&&
+                request.RootElement.GetProperty("args").GetProperty("text").GetString()=="Fixture Discord message"=>new{sent=true},
+            "agents-chat" when family=="social"&&grant.Role=="Owner"&&
+                request.RootElement.GetProperty("args").GetProperty("id").GetString()=="local"&&
+                request.RootElement.GetProperty("args").GetProperty("text").GetString()=="Fixture AI prompt"=>new{text="Fixture AI response"},
             "agents-list"=>new{targets=new[]{new{id="local",name="Fixture LLM"}}},
             _=>throw new InvalidOperationException("Unexpected task in read-only fixture")
         };
@@ -59,17 +67,20 @@ Task<string> Dispatch(string action,string prefix,string version,LanGrant grant,
         Check(grant.Role=="Owner"&&check(),"authorized review");
         return Task.FromResult("{\"ok\":true}");
     }
-    if(action=="status")return Task.FromResult(JsonSerializer.Serialize(new{ok=true,
+    if(action=="status")return Task.FromResult(JsonSerializer.Serialize(new{ok=true,uptimeSec=321,
         servers=new[]{"MC","PZ","HY"}.Select(p=>new{prefix=p,name=p,gameId=p.ToLowerInvariant(),revision,configRevision=new string('A',64),online=p=="MC",canStart=true,joinPassword="CANARY",
-            game=p=="MC"?"Minecraft":p=="HY"?"Hytale":"Project Zomboid",status=p=="MC"?"Online":"Offline",players=p=="MC"?2:0,capacity=16,uptime=p=="MC"?"00:12:30":"—",
+            game=p=="MC"?"Minecraft":p=="HY"?"Hytale":"Project Zomboid",status=p=="MC"?"Online":"Offline",players=p=="MC"?2:0,capacity=16,uptime=p=="MC"?"00:12:30":"—",started=p=="MC"?fixtureStarted.ToUnixTimeMilliseconds():0L,
+            playersObserved=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),playersUntil=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()+30000,
             history=new object[]{new[]{1000,2,3},new[]{2000,4,7},new[]{"CANARY"}}}),
-        logs=new[]{new{source="MC",text="mc-start"},new{source="PZ",text="pz-stop"}},
+        logs=new object[]{new{source="MC",text="mc-start",time=fixtureStarted.LocalDateTime.ToString("yyyy-MM-dd HH:mm:ss")},new{source="PZ",text="pz-stop"},
+            new{system=true,source="Program",text="CANARY",total=3,warnings=1,errors=0,slot=100},
+            new{system=true,source="Discord",text="CANARY",total=2,warnings=0,errors=1,slot=100}},
         operations=new[]{"MC","PZ"}.Select(prefix=>new{prefix,action="Restart",state="Scheduled",next=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),command="CANARY"}),
         metrics=new{cpu=10,ram=40,gpu=22,token="CANARY",bot="online",localAi="local",
             samples=Enumerable.Range(0,10).Select(i=>{
                 var disks=new[]{new{drive="C:",read=i,write=1,busy=18,free=91,mediaType="SSD",busType="NVMe",path="CANARY"},
                     new{drive="D:",read=i,write=9,busy=52,free=700,mediaType="HDD",busType="SATA",path="CANARY"}};
-                return new{time=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()/500*500-(9-i)*500,players=5,disks,
+                return new{time=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()/500*500-(9-i)*500,players=5,disks,ai=new{runnerCount=3,runnerGiB=1.5,requestMs=121,promptTokens=654,outputTokens=7,firstTextMs="CANARY",configured=true,ollama="CANARY",models="CANARY"},
                     host=new{cpu=i+10,cpuName="Fixture CPU",ram=16,ramTotal=32,ramSpeedMts=5600,cpuTemp=42,
                     gpu=23,gpuName="Fixture GPU",gpuClockMhz=2100,gpuTemp=44,vram=3,vramTotal=8,vramClockMhz=1250,
                     networkIn=i,networkOut=i,disks,cpuDetail="CANARY"},disk=disks[0]};
@@ -86,7 +97,7 @@ Check(LanEndpoint.Load(root).Urls.Length==2,"endpoint");
 try{(endpoint with {Aliases=["external.example"]}).Validate();throw new Exception("alias");}catch(InvalidDataException){}
 var cookies=new CookieContainer();
 HttpClient Client(LanConsole app,CookieContainer jar){
-    var handler=new HttpClientHandler{CookieContainer=jar,UseProxy=false,
+    var handler=new HttpClientHandler{CookieContainer=jar,UseProxy=false,AllowAutoRedirect=false,
         ServerCertificateCustomValidationCallback=(_,cert,_,_)=>cert?.GetCertHashString(HashAlgorithmName.SHA256)==app.Fingerprint};
     var client=new HttpClient(handler){BaseAddress=new Uri(app.Url)};
     client.DefaultRequestHeaders.Add("Origin",app.Url);
@@ -148,11 +159,71 @@ await using(var app=new LanConsole(root,accounts,endpoint,Dispatch)){
     }
     using var one=Client(app,cookies);
     using var two=Client(app,new());
+    var html=await one.GetStringAsync("/ecc");
+    string[] Linked(string source)=>System.Text.RegularExpressions.Regex.Matches(source,"(?:src|href)=\"([^\"]+\\.(?:js|css|svg))\"")
+        .Select(m=>m.Groups[1].Value.TrimStart('/')).Distinct().ToArray();
+    var linked=Linked(html);
+    Check(linked.Contains("remote.js")&&!linked.Contains("desktop.js"),"LAN login entry point");
+    foreach(var name in linked){
+        using var response=await one.GetAsync("/"+name);
+        var mime=Path.GetExtension(name) switch{".js"=>"text/javascript",".svg"=>"image/svg+xml",_=>"text/css"};
+        Check(response.IsSuccessStatusCode&&response.Content.Headers.ContentType?.MediaType==mime&&
+            (await response.Content.ReadAsByteArrayAsync()).SequenceEqual(File.ReadAllBytes(Path.Combine(root,"Desktop","Web",name))),name);
+    }
+    foreach(var (url,name) in new[]{("/patch.png","patchy.png"),("/branding/patch.png","patchy.png"),("/branding/logo.png","official-ecc-logo.png")}){
+        var file=Path.Combine(root,"Config","Branding",name);
+        using var response=await one.GetAsync(url);
+        Check(File.Exists(file)?response.Content.Headers.ContentType?.MediaType=="image/png"&&
+            (await response.Content.ReadAsByteArrayAsync()).SequenceEqual(File.ReadAllBytes(file)):response.StatusCode==HttpStatusCode.NotFound,url);
+    }
+    var blockedAssets=new[]{"/index.html","/remote.html","/browser-preview.js","/settings-preview.js","/Config/Branding/patchy.png","/branding/ECC.ico","/Config/LanAccounts.json","/Host/LanConsole.cs"};
+    foreach(var url in blockedAssets)
+        Check((await one.GetAsync(url)).StatusCode==HttpStatusCode.NotFound,"private asset "+url);
+    async Task CheckSignedOut(){
+        using var redirect=await one.GetAsync("/desktop");
+        Check(redirect.StatusCode==HttpStatusCode.Found&&redirect.Headers.Location?.OriginalString=="/ecc","login required");
+        foreach(var url in new[]{"/desktop.js","/lan-session.js","/tools.js"})
+            Check((await one.GetAsync(url)).StatusCode==HttpStatusCode.Unauthorized,"session required for "+url);
+    }
+    await CheckSignedOut();
+    Console.WriteLine($"PASS {linked.Length} LAN web assets, branding routes and private asset denials.");
     Check((int)(await one.PostAsJsonAsync("/api/status",new{})).StatusCode==401,"anonymous");
     await Login(one,"one",true);
     await Login(two,"two",false);
     using var owner=Client(app,new());
     await Login(owner,"local",false);
+    using var viewer=Client(app,new());
+    await Login(viewer,"media",false);
+    foreach(var url in new[]{"/desktop","/lan-session.js","/desktop.js"})
+        Check((await viewer.GetAsync(url)).StatusCode==HttpStatusCode.Forbidden,"non-ECC role denied "+url);
+    using var desktop=await one.GetAsync("/desktop");
+    var document=await desktop.Content.ReadAsStringAsync();
+    var web=Path.Combine(root,"Desktop","Web");
+    var index=File.ReadAllText(Path.Combine(web,"index.html"));
+    var controls=html[(html.IndexOf("<body>",StringComparison.Ordinal)+6)..html.LastIndexOf("</body>",StringComparison.Ordinal)];
+    var original=document.Replace("<template id=\"lanControls\">"+controls+"</template>","")
+        .Replace("<script defer src=\"lan-session.js\"></script>","");
+    Check(desktop.IsSuccessStatusCode&&desktop.Content.Headers.ContentType?.MediaType=="text/html"&&desktop.Headers.CacheControl?.NoStore==true&&
+        document.Contains("<template id=\"lanControls\">"+controls+"</template>")&&
+        original==index.Replace("<script defer src=\"browser-preview.js\"></script>","").Replace("<script defer src=\"settings-preview.js\"></script>","")&&
+        Linked(document).First(n=>n.EndsWith(".js"))=="lan-session.js","desktop document and controls");
+    var csp=desktop.Headers.GetValues("Content-Security-Policy").Single();
+    var windows=File.ReadAllText(Path.Combine(web,"windows.js")).ReplaceLineEndings("\n");
+    var css=System.Text.RegularExpressions.Regex.Match(windows,"style\\.textContent = `([^`]+)`").Groups[1].Value;
+    var hash=Convert.ToBase64String(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(css)));
+    Check(css.Length>0&&csp.Contains("'sha256-"+hash+"'")&&!csp.Contains("unsafe-")&&csp.Contains("script-src 'self';")&&
+        csp.Contains("frame-ancestors 'none';")&&csp.Contains("connect-src 'self';"),"restricted desktop CSP");
+    foreach(var file in Linked(document)){
+        using var response=await one.GetAsync("/"+file);
+        var source=file=="lan-session.js"?"remote.js":file;
+        var mime=Path.GetExtension(file) switch{".js"=>"text/javascript",".svg"=>"image/svg+xml",_=>"text/css"};
+        Check(response.IsSuccessStatusCode&&response.Content.Headers.ContentType?.MediaType==mime&&
+            (await response.Content.ReadAsByteArrayAsync()).SequenceEqual(File.ReadAllBytes(Path.Combine(web,source))),"desktop asset "+file);
+    }
+    foreach(var url in blockedAssets)
+        Check((await owner.GetAsync(url)).StatusCode==HttpStatusCode.NotFound,"private asset blocked for owner "+url);
+    Check((await owner.GetAsync("/desktop?session=denied")).StatusCode==HttpStatusCode.Forbidden,"no token in URL");
+    Console.WriteLine($"PASS authenticated desktop, {Linked(document).Length} verified assets, preview exclusion, restricted CSP and access boundaries.");
     Check((int)(await owner.PostAsJsonAsync("/api/timing",new{frames=300,slow=1,elapsed=5000,inputCount=4,inputP95=32})).StatusCode==204,"browser timing");
     var timing=new{frames=300,slow=1,elapsed=5000,inputCount=4,inputP95=32,missed=5,peak=34.5,counts=new[]{1,2,3,4,1,2,3,4,1,2,3,4}};
     Check((int)(await owner.PostAsJsonAsync("/api/timing",timing)).StatusCode==204,"extended browser timing");
@@ -186,6 +257,8 @@ await using(var app=new LanConsole(root,accounts,endpoint,Dispatch)){
     var scopedDevice=scopedStatus.RootElement.GetProperty("workspaceDevice").GetString();
     Check(!string.IsNullOrEmpty(scopedDevice),"optional action grants device binding");
     var scopedRows=scopedStatus.RootElement.GetProperty("servers").EnumerateArray().ToDictionary(x=>x.GetProperty("prefix").GetString()!);
+    Check(scopedStatus.RootElement.GetProperty("sampledAt").GetInt64()>0&&scopedRows["MC"].GetProperty("started").GetInt64()==fixtureStarted.ToUnixTimeMilliseconds()&&
+        !scopedRows["PZ"].TryGetProperty("started",out _),"session clock and profile start time");
     Check(scopedRows["MC"].TryGetProperty("configRevision",out _)&&!scopedRows["PZ"].TryGetProperty("configRevision",out _),"config revision scope");
     async Task<int> Tool(string family,string op,string prefix)=>(int)(await scoped.PostAsJsonAsync("/api/workspace",
         new{family,op,prefix,device=scopedDevice,id=Guid.NewGuid(),args=new{}})).StatusCode;
@@ -195,9 +268,26 @@ await using(var app=new LanConsole(root,accounts,endpoint,Dispatch)){
     Check((await scoped.PostAsJsonAsync("/api/workspace",new{family="game",op="chat",prefix="PZ",device=scopedDevice,
         id=Guid.NewGuid(),args=new{version=revision,text="Fixture message",confirmed=true}})).IsSuccessStatusCode&&
         await Tool("game","command","PZ")==403,"chat without console access");
+    Check(await Tool("performance","Capacity","")==403&&await Tool("performance","History","")==403,"private owner performance");
     Check(await Tool("launcher","inspect","MC")==403&&await Tool("mods","list","MC")==403&&await Tool("integration","providers","")==403,"owner-only tools");
     Check((await Config(scoped,"list")).IsSuccessStatusCode&&(int)(await Config(scoped,"list",prefix:"PZ")).StatusCode==403,"explicit config grant");
     using var statusOwner=JsonDocument.Parse(await Status(owner));
+    var ownerBoard=statusOwner.RootElement;
+    Check(ownerBoard.GetRawText().Contains("Program activity")&&ownerBoard.GetRawText().Contains("Discord activity")&&
+        snapshots.All(s=>!s.Contains("Program activity")&&!s.Contains("Discord activity")),"owner activity summaries");
+    Check(ownerBoard.GetProperty("metrics").GetProperty("samples")[0].GetProperty("ai").GetProperty("runnerCount").GetInt32()==3,"owner AI projection");
+    var usage=ownerBoard.GetProperty("metrics").GetProperty("samples")[0].GetProperty("ai");
+    Check(usage.GetProperty("requestMs").GetInt32()==121&&usage.GetProperty("promptTokens").GetInt32()==654&&
+        usage.GetProperty("outputTokens").GetInt32()==7&&!usage.TryGetProperty("firstTextMs",out _),"bounded AI charts");
+    var host=ownerBoard.GetProperty("metrics").GetProperty("samples")[0].GetProperty("host");
+    Check(!ownerBoard.GetRawText().Contains("CANARY")&&ownerBoard.GetProperty("uptimeSec").GetInt64()==321&&
+        host.GetProperty("disks").GetArrayLength()==2&&host.GetProperty("cpuTemp").GetInt32()==42&&
+        host.GetProperty("gpuName").ValueEquals("Fixture GPU")&&host.GetProperty("ramTotal").GetInt32()==32,"owner hardware");
+    using var restrictedBoard=JsonDocument.Parse(snapshots[0]);
+    var row=restrictedBoard.RootElement.GetProperty("servers")[0];
+    Check(restrictedBoard.RootElement.GetProperty("metrics").ValueKind==JsonValueKind.Null&&
+        restrictedBoard.RootElement.GetProperty("uptimeSec").ValueKind==JsonValueKind.Null&&
+        row.GetProperty("playersUntil").GetInt64()>row.GetProperty("playersObserved").GetInt64(),"operator telemetry scope");
     var device=statusOwner.RootElement.GetProperty("workspaceDevice").GetString();
     var task=new{family="game",op="overview",prefix="MC",device,id=Guid.NewGuid(),args=new{}};
     Check((int)(await one.PostAsJsonAsync("/api/workspace",task)).StatusCode==403,"operator denied workspace mutation");
@@ -239,6 +329,7 @@ await using(var app=new LanConsole(root,accounts,endpoint,Dispatch)){
     Change(new{op="Revoke",username="one"});
     Check(pending.Check("job","Start","MC")==null,"revoked queued action");
     Check((int)(await one.PostAsJsonAsync("/api/status",new{})).StatusCode==401,"revoked status");
+    await CheckSignedOut();
     await Login(one,"one",true);
     Check(await Start(one,"MC")==200&&pending.Check("job","Start","MC")!=null&&pending.Check("job","Start","MC")==null,"one use");
     foreach(var path in new[]{"/frame","/input","/api/export","/api/settings","/api/command","/api/agent","/api/files","/api/jobs"})

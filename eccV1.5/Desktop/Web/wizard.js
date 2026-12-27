@@ -48,6 +48,7 @@
  const pendingChanges=new Set()
  window.eccChangesPending=()=>pendingChanges.size>0
  function request(type,profile,onProgress,files){
+   if(window.eccLan)return window.eccLan.request(type,profile)
    const server=type.startsWith('server.')&&type!=='server.planning'
    if(server&&serverLost)return Promise.reject(Object.assign(Error(serverStatusError),{serverLost:true}))
    const game=type==='tools.game'||type==='tools.catalog'&&profile.imageAction==='repair'
@@ -111,24 +112,40 @@
    })
  }
  if(nativeProfiles){
-   window.eccCurseForgeKey=container=>{
+   window.eccCurseForgeKey=(container,retrySearch)=>{
      const panel=document.createElement('details')
      panel.className='gt-images'
      panel.innerHTML='<summary>CurseForge API key</summary><p class="gt-talk">Optional override for Minecraft and Hytale on this Windows account. If you move ECC to another computer, save the key again or clear the override to use profile or global settings.</p><div class="gt-row"><input type="password" autocomplete="off" maxlength="512" aria-label="CurseForge API key" placeholder="New API key"><button type="button" class="primary">Save key</button><button type="button">Clear override</button></div><output class="gt-status" role="status"></output>'
      const input=panel.querySelector('input'),message=panel.querySelector('output')
      const [save,clear]=panel.querySelectorAll('button')
+     const test=document.createElement('button')
+     test.type='button'
+     test.textContent='Test saved key'
+     clear.after(test)
+     if(retrySearch){
+       const retry=document.createElement('button')
+       retry.type='button'
+       retry.textContent='Retry search'
+       retry.onclick=()=>{if(!save.disabled)retrySearch()}
+       test.after(retry)
+     }
+     const help=document.createElement('p')
+     help.className='gt-talk'
+     help.textContent='Open https://docs.curseforge.com/rest-api/ and follow the third-party modding service link to apply. Paste your key here, save and test. One override covers Minecraft and Hytale. Installed files remain available offline.'
+     input.parentElement.before(help)
+     test.onclick=()=>update('Test')
      async function update(action){
        if(save.disabled)return
        const value=action==='Save'?input.value.trim():undefined
        if(action==='Save'&&!value){message.textContent='Enter a key to save.';return}
-       input.value=''
-       clear.disabled=save.disabled=input.disabled=true
+       if(action!=='Test')input.value=''
+       test.disabled=clear.disabled=save.disabled=input.disabled=true
        message.textContent='Checking protected storage…'
        try{
          const result=await request('tools.key',{action,value})
-         message.textContent=result.configured?'Protected override saved. API access has not been tested.':'No override. ECC will use profile or global settings.'
+         message.textContent=result.message||(result.configured?'Protected override saved. API access has not been tested.':'No override. ECC will use profile or global settings.')+(retrySearch&&action!=='Read'?' Use Retry search to refresh the catalog.':'')
        }catch(e){message.textContent=e.message}
-       finally{clear.disabled=save.disabled=input.disabled=false}
+       finally{test.disabled=clear.disabled=save.disabled=input.disabled=false}
      }
      panel.ontoggle=()=>{if(panel.open)update('Read');else input.value=''}
      save.onclick=()=>update('Save')
@@ -166,13 +183,13 @@
      }catch(err){if(input.isConnected)showError(err.message)}
      finally{button.disabled=false}
    }
-   window.chrome.webview.addEventListener('message',({data})=>{
+   window.chrome?.webview?.addEventListener('message',({data})=>{
      if(!Array.isArray(data?.recoveries))return
      const due=new Map(data.recoveries.map(r=>[r.prefix,r.due]))
      for(const p of profiles)p.recoveryDue=due.get(p.prefix)
    })
    window.eccLifetimeRequest=async op=>(await request('lifetime.request',{op})).result
-   window.diagnosticsRequest=async(op,payload={})=>(await request('settings.request',{...payload,op})).result
+   window.diagnosticsRequest=async(op,payload={},progress)=>(await request('settings.request',{...payload,op},progress)).result
    window.settingsRequest=async(op,payload={})=>(await request('settings.request',{...payload,op})).result
    window.eccVerifyFiles=async()=>(await request('desktop.verify',{})).summary
    window.agentRequest=async(op,payload={})=>{
@@ -186,7 +203,7 @@
      // The global listener merges the receipt before this promise resumes.
      return reply.type==='discord.delta'?discordState:reply.result
    }
-   window.chrome.webview.addEventListener('message',({data})=>{
+   window.chrome?.webview?.addEventListener('message',({data})=>{
      if(data?.type==='discord.state'&&data.result)acceptDiscord(data.result)
      if(data?.type==='discord.channels')applyDiscordLabels(data)
      if(data?.type==='discord.delta'&&discordState){
@@ -196,7 +213,7 @@
          counts.set(m.channelId,count)
          return count<=100
        }).reverse()
-       acceptDiscord({...discordState,connected:data.connected,status:data.status,messages},data.messages)
+       acceptDiscord({...discordState,connected:data.connected,status:data.status,messages},data.messages,true)
      }
      if(data?.type==='discord.server'){
        appendServerLogs(data.logs)
@@ -210,7 +227,7 @@
      if(Array.isArray(reply.servers))acceptServers(reply.servers)
      return reply.result
    }
-   window.chrome.webview.addEventListener('message',({data})=>{
+   window.chrome?.webview?.addEventListener('message',({data})=>{
      if(data?.type==='server.observations'){
        // File output is useful after a disconnect, but cannot prove ownership.
        appendServerLogs(data.logs)
@@ -244,9 +261,23 @@
      return tool==='game'&&window.eccOperations?.trackMod
        ?window.eccOperations.trackMod(p.prefix,payload?.operation,payload?.op,send,payload?.job):send()
    }
-   window.openDeviceLink=url=>window.chrome.webview.postMessage({type:'tools.device',url})
+   if(!window.eccLan)window.openDeviceLink=url=>window.chrome.webview.postMessage({type:'tools.device',url})
  }
- if(nativeProfiles)window.serverRequest=(action,p,payload={})=>request('server.'+action.toLowerCase(),p?{
+ if(window.eccLan)window.serverRequest=async(action,p,payload={})=>{
+   const lan=window.eccLan
+   if(action==='send'){
+     const {mode,text}=payload
+     const permission=mode==='chat'?'chat':mode==='command'?'commands':null
+     if(!permission||!p?.online||serverLocked(p)||!p.lan.tools?.includes(permission))throw Error('Delivery unavailable for this server.')
+     const version=p.lan.revision||(await lan.task('game','overview',p.prefix,{})).version
+     if(!version||serverLocked(p)||!p.online)throw Error('Check server status before sending.')
+     const result=await lan.task('game',mode,p.prefix,{text,version,confirmed:true})
+     if(result?.outcome!=='adapter_returned')throw Error('Delivery unconfirmed. Check the server before retrying.')
+     return {result}
+   }
+   return request('server.'+action.toLowerCase(),{...payload,prefix:p?.prefix})
+ }
+ else if(nativeProfiles)window.serverRequest=(action,p,payload={})=>request('server.'+action.toLowerCase(),p?{
    ...payload,prefix:p.prefix,profileRevision:p.setup.revision,pid:p.pid,started:action==='cancelrecovery'?p.recoveryDue:p.started
  }:{})
  if(nativeProfiles)window.configRequest=(operation,p,payload={})=>request('config.'+operation,{
@@ -304,8 +335,18 @@
  async function loadProfiles(){
    addProfile.disabled=library.disabled=true
    status.hidden=false
-   status.textContent='Loading local server profiles…'
+   status.textContent=window.eccLan?'Loading LAN server profiles…':'Loading local server profiles…'
    try{
+     if(window.eccLan){
+       const data=await window.eccLan.ready
+       await window.eccLayout.load(request)
+       window.eccLan.applySnapshot(window.eccLan.state||data)
+       status.hidden=true
+       library.disabled=false
+       window.eccProfilesLoaded=true
+       showDashboard()
+       return true
+     }
      await window.eccLayout.load(request)
      const result=await request('profiles.list')
      const presets=result.defaults??(await request('profiles.defaults')).profiles
@@ -695,7 +736,7 @@
    health.dataset.severity=severity
    health.textContent=verdicts[severity]||'Untested'
    requirement.textContent=detail?.findings?.find(f=>f.severity===severity)?.message||detail?.message||
-     (nativeProfiles?(!p.setup.directory?'Missing server folder':!p.setup.executable?'Missing launcher':'Verify settings and files'):'Preview · Files untested')
+     (window.eccLan?'Server paths are private to the host.':nativeProfiles?(!p.setup.directory?'Missing server folder':!p.setup.executable?'Missing launcher':'Verify settings and files'):'Preview · Files untested')
    requirement.title=requirement.textContent
  }
  function updateRows(){
@@ -759,10 +800,11 @@
    element(side,'small',(p.gameName??p.name)+' · Player limit '+p.capacity)
    const tools=element(side,'div','','pl-actions')
    const open=name=>{switchDesktop(p);bringTool(name)}
-   action(tools,'Edit profile',()=>open('Profile Editor'),'primary')
-   action(tools,'Server Manager',()=>open('Server Manager'))
+   const lan=window.eccLan
+   action(tools,'Edit profile',()=>open('Profile Editor'),'primary').disabled=!!lan&&!lan.granted(p.prefix,'profile')
+   action(tools,'Server Manager',()=>open('Server Manager')).disabled=!!lan&&!lan.granted(p.prefix,'verify')
    action(tools,'Duplicate',()=>{try{beginTemplate(templateFor(p),true)}catch(err){problem(err)}},'pl-new').disabled=!!issues.length||refreshing
-   action(tools,'Export',e=>exportTemplate(p,e.currentTarget))
+   action(tools,'Export',e=>exportTemplate(p,e.currentTarget)).disabled=!!lan
    if(nativeProfiles){
      const rename=action(tools,'Rename prefix',()=>{fields.hidden=!fields.hidden;if(!fields.hidden)input.focus()})
      rename.className='pl-rename-button'
@@ -785,6 +827,19 @@
    }
    const health=element(side,'div','','pl-health')
    element(health,'strong','Config health')
+   if(lan){
+     const allowed=lan.granted(p.prefix,'verify')
+     action(health,'Verify',()=>verify([p]),'pl-lan-check').disabled=!allowed||!!checking||refreshing
+     action(health,'Connection Checks',()=>open('Connection Checks')).disabled=!allowed
+     const result=checks.get(p)
+     if(checking===p)element(side,'small','Checking saved settings and files…')
+     else if(result?.detail&&result.revision===p.setup?.revision)
+       element(side,'small',result.time+' · '+verdicts[result.detail.severity]+' · '+result.detail.message)
+     else if(!allowed)element(side,'small','This account needs Verify permission for this profile.')
+     for(const btn of tools.querySelectorAll('.pl-new,.pl-rename-button,.remove-profile'))btn.disabled=true
+     element(side,'small','Use the server PC to create, import, export, rename, remove or recover profiles. File paths stay on that PC.','pl-note')
+     return
+   }
    if(nativeProfiles)action(health,'Verify',()=>verify([p])).disabled=!!checking||refreshing
    const result=checks.get(p)
    if(checking===p)element(side,'small','Checking saved settings and files…')
@@ -798,6 +853,13 @@
    const busy=!!checking||refreshing
    page.toggleAttribute('data-checking',busy)
    lookup('.pl-list').setAttribute('aria-busy',String(busy))
+   if(window.eccLan){
+     for(const button of page.querySelectorAll('.recheck,.pl-recover,.pl-new,.remove-profile,.pl-rename-button'))button.disabled=true
+     lookup('.pl-verify').disabled=busy||!profiles.some(p=>window.eccLan.granted(p.prefix,'verify'))
+     const single=lookup('.pl-lan-check')
+     if(single)single.disabled=busy||!window.eccLan.granted(selected.prefix,'verify')
+     return
+   }
    lookup('.pl-verify').disabled=busy||!profiles.length
    lookup('.recheck').disabled=lookup('.pl-recover').disabled=busy
    for(const button of page.querySelectorAll('.pl-new'))button.disabled=refreshing||!!issues.length
@@ -824,7 +886,7 @@
        window.eccDiagnostic?.('DEBUG','Profiles','Checking saved settings and files for '+p.prefix+'.')
        let detail
        try{
-         detail=await window.profileMaintenance(p,'verify','offline')
+         detail=window.eccLan?await window.eccLan.verifyProfile(p):await window.profileMaintenance(p,'verify','offline')
          if(!detail?.severity)throw Error('No verification results returned.')
          window.eccDiagnostic?.('CONTEXT','Profiles',p.prefix+' offline review finished · '+detail.severity+'. No connection attempted.')
        }catch(err){
@@ -898,7 +960,7 @@
    if(nativeProfiles){
      action(heading,'Recheck files',refreshLibrary,'recheck')
      action(heading,'Recovery copies',recovery,'pl-recover')
-     action(heading,'Verify all',()=>verify([...profiles]),'pl-verify')
+     action(heading,'Verify all',()=>verify(profiles.filter(p=>!window.eccLan||window.eccLan.granted(p.prefix,'verify'))),'pl-verify')
    }
    const picker=element(heading,'input')
    picker.hidden=true
@@ -949,6 +1011,118 @@
    window.eccDiagnostic?.('PERF','Profiles','Built the profiles library.',performance.now()-start)
  }
  window.eccProfilesLibrary={mount:mountLibrary,update:updateRows,refreshIfVisible(){if(!page.hidden)mountLibrary()}}
+ const steamGuides={
+   vh:{steps:[
+     'In the server folder, copy start_headless_server.bat to a new BAT name. Keep the original for updates. In your copy set -name, -world, -port and -password. Keep the password private.',
+     'Run your copy. Wait for “Game server connected”. Press Ctrl+C in the server window and wait for it to close. Closing the window with X can leave the server running.',
+     'Use the same BAT copy in ECC with Original launch mode, or set matching arguments for valheim_server.exe. Keep the world name unchanged to reopen that world. By default, adminlist.txt is under %USERPROFILE%\\AppData\\LocalLow\\IronGate\\Valheim.'
+   ],links:[['Valheim server guide','https://www.valheimgame.com/support/a-guide-to-dedicated-servers/']]},
+   dz:{steps:[
+     'Back up serverconfig.xml in the server folder. Check ServerName, ServerPort, GameWorld and GameName. Keep the world and save name consistent for an existing game.',
+     'Run startdedicated.bat from that folder. Check its -configfile argument points to your XML. Wait for world generation to finish. Use shutdown in the server console or an authorized admin console and wait for exit.',
+     'In ECC choose the same BAT or 7DaysToDieServer.exe with -batchmode -nographics -configfile=serverconfig.xml -dedicated. Match the XML filename if you use a copy.'
+   ],links:[['Server config discussion · The Fun Pimps forum','https://community.thefunpimps.com/threads/pc-a20-the-setup-server-is-missing-somefile-xml-xml-files.25852/'],
+     ['Launch and shutdown example · community','https://community.thefunpimps.com/threads/botman-server-manager-official-support-thread.17793/']]},
+   pw:{steps:[
+     'Run PalServer.exe from the PalServer folder once. Wait for startup so Pal\\Saved\\Config\\WindowsServer is created. If you already have admin access, use /Save then /Shutdown 10 Setup in game. For a fresh console launch, use Ctrl+C in the server window and wait for exit.',
+     'While stopped, back up any existing Pal\\Saved\\Config\\WindowsServer\\PalWorldSettings.ini. If missing or empty, copy DefaultPalWorldSettings.ini from the server root into WindowsServer and rename the copy PalWorldSettings.ini. Keep an existing configured file intact.',
+     'Edit the active copy. Set ServerName and a private AdminPassword. In ECC choose the folder containing PalServer.exe and the active settings file. After starting, use /AdminPassword with your password in game to unlock admin commands.'
+   ],links:[['Palworld installation','https://docs.palworldgame.com/getting-started/deploy-dedicated-server/'],
+     ['Configuration','https://docs.palworldgame.com/settings-and-operation/configuration/'],['Admin commands','https://docs.palworldgame.com/settings-and-operation/commands/']]},
+   sf:{steps:[
+     'Run FactoryServer.exe from the installed folder. Open Satisfactory on a player PC. In Server Manager choose Add Server, enter the server address and game port, then claim the new server and set an admin password.',
+     'Use the Server Manager console command quit and wait for the server to exit. Some INI files only appear after the first clean shutdown.',
+     'Check FactoryGame\\Saved\\Config\\WindowsServer under the installation folder for Game.ini and Engine.ini. Back up files before editing. Use FactoryServer.exe in ECC and keep the same game port.'
+   ],links:[['Satisfactory server setup · official wiki','https://satisfactory.wiki.gg/wiki/Dedicated_servers'],
+     ['Configuration files','https://satisfactory.wiki.gg/wiki/Dedicated_servers/Configuration_files']]},
+   pz:{steps:[
+     'Run StartServer64.bat from the server folder. Create and confirm the admin password if prompted. Wait for startup to finish, type quit into the server console and wait for the save and exit.',
+     'Open %USERPROFILE%\\Zomboid\\Server under the Windows account that ran the server. With default settings, check servertest.ini and servertest_SandboxVars.lua. A custom -servername changes the filename stem.',
+     'Select the folder containing StartServer64.bat in ECC. Use the same account, server name and INI so the intended world loads. Check your installed branch if your filenames differ.'
+   ],links:[['Windows setup · The Indie Stone forum','https://theindiestone.com/forums/topic/20462-server-has-stopped-during-launch-normaltermination/'],
+     ['Settings location · community','https://theindiestone.com/forums/topic/17983-server-settings-after-install-winsteam-enabled/']]}
+ }
+ function setupGuide(id){
+   if(!steamGuides[id])return globalThis.eccOtherGuides[id]||{title:'Custom server',steps:[
+     'Get the dedicated server package from the game publisher. Put it in its own clean folder and back up existing saves.',
+     'Follow the publisher’s first-run instructions. Wait for configuration files to appear, then use the documented shutdown command and wait for exit.',
+     'Select the server folder and launcher in ECC. Match its arguments, config path and game port before starting.'
+   ],links:[]}
+   const [title]=steamServerFiles[id]
+   return {title,links:steamGuides[id].links,steps:[
+     'Choose a Steam library with space for a clean, separate server installation. Back up any existing world and settings first.',
+     'Open Steam → Library. In the library filter enable Tools. Search for “'+title+'”, select that entry and click Install. Choose the library and let the download finish.',
+     'For ECC setup, skip Steam’s Play button. Right-click the dedicated server → Manage → Browse local files. Keep this folder open and run the server from here so you can confirm which launcher and settings ECC should use.',
+     ...steamGuides[id].steps,
+     'Wait for the first run to stop completely before starting from ECC. Choose this same server folder below. After creation, use Server Control → Start. Check Live Logs for readiness, join using the game IP and port from a matching client, then confirm that Players changes when you join and leave.'
+   ]}
+ }
+ function showGuide(parent,expanded){
+   const guide=setupGuide(d.id),panel=document.createElement('details')
+   panel.className='wide setupGuide'
+   panel.open=expanded
+   const title=document.createElement('summary')
+   title.textContent='Setup guide · '+guide.title
+   const list=document.createElement('ol')
+   for(const step of guide.steps){
+     const li=document.createElement('li')
+     li.textContent=step
+     list.append(li)
+   }
+   const controls=document.createElement('div'),progress=document.createElement('strong')
+   controls.className='guideSteps'
+   progress.setAttribute('role','status')
+   const buttons=['Walk me through it','Previous step','Next step'].map(label=>{
+     const b=document.createElement('button')
+     b.type='button';b.textContent=label
+     controls.append(b)
+     return b
+   })
+   controls.append(progress)
+   const [mode,prev,next]=buttons
+   let step=-1
+   function move(position){
+     const start=performance.now()
+     const report=(level,message)=>window.eccDiagnostic?.(level,'Profiles',message,performance.now()-start)
+     if(position>=0)report('DEBUG','Showing a dedicated server setup step.')
+     try{
+       step=position
+       const all=step<0
+       mode.textContent=all?'Walk me through it':'Show all steps'
+       prev.hidden=next.hidden=all
+       prev.disabled=step<=0
+       next.textContent=step===guide.steps.length-1?'Finish guide':'Next step'
+       progress.textContent=all?'':('Step '+(step+1)+' of '+guide.steps.length)
+       Array.from(list.children).forEach((li,i)=>{li.hidden=!all&&i!==step;li.value=i+1})
+       if(!all)report('CONTEXT','Showing installation guidance only. No files or settings changed.')
+     }catch(err){report('ERROR','Could not display the installation step.');throw err}
+     finally{if(position>=0)report('PERF','Rendered setup step.')}
+   }
+   mode.onclick=()=>move(step<0?0:-1)
+   prev.onclick=()=>move(Math.max(0,step-1))
+   next.onclick=()=>{
+     if(step<guide.steps.length-1)return move(step+1)
+     move(-1);panel.open=false;title.focus()
+   }
+   move(-1)
+   panel.append(title,controls,list)
+   if(guide.links?.length){
+     const sources=document.createElement('details'),summary=document.createElement('summary')
+     summary.textContent='References · copy a link into your browser'
+     sources.append(summary)
+     for(const [label,url] of guide.links){
+       const row=document.createElement('label'),field=document.createElement('input')
+       row.textContent=label
+       field.readOnly=true
+       field.value=url
+       field.onfocus=()=>field.select()
+       row.append(field)
+       sources.append(row)
+     }
+     panel.append(sources)
+   }
+   parent.append(panel)
+ }
  function render(n){
    if(n<=3)clearSecret()
    window.eccDiagnostic?.('CONTEXT','Profiles','Profile wizard step '+(n+1))
@@ -989,6 +1163,8 @@
    steps.forEach((t,j)=>{const b=btn(`${j<n?'✓':j+1}   ${t}`,()=>render(j),side);b.disabled=j>n;b.setAttribute('aria-current',String(n===j))})
    add('h3',steps[n])
    if(n===0){
+     if(scan?.problem)error.textContent=scan.problem+' Clear detection or choose the server folder to continue.'
+     showGuide(f,false)
      const picker=add('input','')
      picker.type='file';picker.webkitdirectory=true;picker.hidden=true
      btn('Detect from server folder',()=>picker.click())
@@ -1001,7 +1177,7 @@
      }
      const grid=add('div','');grid.className='wGames'
      for(const g of games){
-       const b=btn(g.name,()=>{if(d.id!==g.id){choose(g);unfinished=true}render(0)},grid)
+       const b=btn(g.name,()=>{if(d.id!==g.id){scan=null;choose(g);unfinished=true}render(0)},grid)
        b.insertAdjacentHTML('afterbegin',icon(g.id==='custom'?'manager':g.id))
        b.setAttribute('aria-pressed',String(d.id===g.id))
      }
@@ -1009,6 +1185,7 @@
      if(scan)btn('Clear detection',()=>{scan=null;choose(games[0]);render(0)})
    }
    if(n===1){
+     showGuide(f,true)
      field('profile','Profile name').maxLength=28
      const prefix=field('prefix','Unique prefix')
      prefix.pattern='[A-Za-z0-9]{1,12}';prefix.maxLength=12
@@ -1024,6 +1201,7 @@
      note('Use a separate installation and free ports for servers that run together.')
    }
    if(n===2){
+     showGuide(f,false)
      const mode=field('launch','Launch mode',['Managed copy','Original','Manual'])
      const file=field('executable','Launch file')
      const source=add('strong','')
@@ -1035,6 +1213,9 @@
      window.launchReference(d.id,f)
      args.parentElement.className='wide'
      const showSource=()=>{
+       const problem=clientLaunchProblem(d.executable)
+       file.setCustomValidity(problem)
+       error.textContent=problem
        const [kind,label,detail]=wizardLaunchSource(d)
        const proposed=nativeProfiles&&d.id!=='custom'&&!d.overrideExecutable
        const text=(proposed?'Suggested · ':'')+kind
@@ -1077,7 +1258,7 @@
          }
        }else check('readback','Read settings from config')
        check('waiting','Generate config on first launch')
-       note(nativeProfiles?'Missing config? Start and stop the server once after creation. Open Server Manager → Credentials to apply or import. ECC does not retain a pending password.':'For first launch, return to Server Manager after the game generates its config. Credentials are simulated. Never enter real passwords.')
+       note(nativeProfiles?'Missing config? Follow the first-run steps in Server details. Once the server is stopped, use Server Manager → Credentials to apply or import. ECC does not retain a pending password.':'For first launch, return to Server Manager after the game generates its config. Credentials are simulated. Never enter real passwords.')
      }else note(d.protocol==='Console'?'Commands use the server console.':'Remote commands are disabled.')
    }
    if(n===4){
@@ -1114,6 +1295,8 @@
      e.preventDefault()
      if(w.hasAttribute('aria-busy'))return
      if(issues.length)return error.textContent='Review profile file issues in Profiles before continuing.'
+     if(n===0&&scan?.problem)return error.textContent=scan.problem+' Clear detection or choose the server folder to continue.'
+     if(n>=2&&clientLaunchProblem(d.executable))return error.textContent=clientLaunchProblem(d.executable)
      if(n===1){
        d.prefix=d.prefix.toUpperCase()
        if(profiles.some(p=>p.prefix===d.prefix))return error.textContent='That prefix is in use.'
@@ -1129,6 +1312,15 @@
        }
      }
      if(n===4&&d.auto&&d.warning>=d.restart)return error.textContent='Warning must be shorter than the restart interval.'
+     if(nativeProfiles&&!window.eccLan&&(n===1||(n===2&&/\.bat$/i.test(d.executable)))){
+       w.setAttribute('aria-busy','true')
+       const {id,directory}=d
+       w.inert=true
+       error.textContent='Checking the server folder and launch file…'
+       try{await request('profiles.checklauncher',{id,directory,executable:n===2?d.executable:''})}
+       catch(err){error.textContent=err.message;return}
+       finally{w.inert=false;w.removeAttribute('aria-busy')}
+     }
      if(n<5)return render(n+1)
      try{
        if(nativeProfiles){
@@ -1183,7 +1375,7 @@
      }
    }
  }
- window.openProfileWizard=(create=false)=>{if(w.open)return;if(!create||issues.length)return showProfiles();unfinished=false;scan=null;choose(games[0]);render(0);fit();w.showModal()}
+ window.openProfileWizard=(create=false)=>{if(w.open)return;if(window.eccLan||!create||issues.length)return showProfiles();unfinished=false;scan=null;choose(games[0]);render(0);fit();w.showModal()}
  addProfile.onclick=()=>window.openProfileWizard(true)
  if(nativeProfiles)window.eccProfilesReady=loadProfiles()
 })()

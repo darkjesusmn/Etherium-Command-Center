@@ -30,8 +30,9 @@ window.eccPlanning=(()=>{
     log('DEBUG','Requesting a seven-day launch estimate for '+targets.length+' profiles.')
     try{
       const rows=targets.map(p=>({prefix:p.prefix,revision:p.setup?.revision}))
-      if(!rows.length||rows.some(r=>!r.revision))throw Error()
-      const result=await window.planningRequest('Capacity',{targets:rows})
+      const remote=window.eccLan?.performanceRead
+      if(!rows.length||!remote&&rows.some(r=>!r.revision))throw Error()
+      const result=remote?await remote('Capacity',{targets:rows.map(({prefix})=>({prefix}))}):await window.planningRequest('Capacity',{targets:rows})
       if(!result?.headline)throw Error()
       log('CONTEXT',result.warning?'Resource pressure is likely. The operator controls launch.':
         result.confidence==='Insufficient'?'Insufficient evidence to project the full launch.':'Compared profile peaks with current host load.')

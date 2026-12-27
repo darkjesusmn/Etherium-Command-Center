@@ -23,19 +23,28 @@ const {pathToFileURL}=require('node:url')
       const scroll=Object.getOwnPropertyDescriptor(Element.prototype,'scrollTop')
       let writes=0
       const scenes=new Set()
+      const checkTab=key=>{
+        const active=document.querySelectorAll('#channels .selected')
+        if(active.length!==1||active[0]!==logTabs.get(key))throw Error('Incorrect log tab after switching to '+key)
+      }
       Object.defineProperty(feed,'scrollTop',{configurable:true,get(){return scroll.get.call(this)},
         set(value){writes++;scroll.set.call(this,value)}})
       try{
         for(let pass=0;pass<2;pass++)for(const profile of profiles){
           profile.nav.click()
+          checkTab(logTabs.has(profile.name)?profile.name:'Program')
           const art=document.querySelector('#wallpaper').firstElementChild
           if(art instanceof HTMLImageElement)await art.decode()
           if(profile.id!=='mc'){
-            if(!(art instanceof HTMLImageElement)||!art.naturalWidth)throw Error('Scene failed to load')
-            scenes.add(art)
+            if(art instanceof HTMLCanvasElement){
+              if(art.width!==1400||art.height!==600)throw Error('Bad cached scene')
+            }else if(!(art instanceof HTMLImageElement)||!art.naturalWidth)throw Error('Scene failed to load')
+            if(art!==desktopScene(profile.id)&&!(art instanceof HTMLImageElement&&desktopScene(profile.id) instanceof HTMLCanvasElement))throw Error('Uncached scene')
+            scenes.add(profile.id)
           }
           await new Promise(requestAnimationFrame)
           home.click()
+          checkTab('Program')
           await new Promise(requestAnimationFrame)
         }
       }finally{delete feed.scrollTop}
@@ -102,6 +111,25 @@ const {pathToFileURL}=require('node:url')
     await review()
     await page.evaluate(()=>profiles.find(p=>p.prefix==='MC').nav.click())
     await check('MC')
+    // A populated Program pane must show the latest line immediately on
+    // dashboard return, then allow review all the way back to older blocks.
+    await page.evaluate(()=>{
+      home.click()
+      for(let i=0;i<170;i++)record('program-tail-'+i,'DEBUG','Program')
+      profiles.find(p=>p.prefix==='MC').nav.click()
+      home.click()
+      const last=feed.querySelector('.log-block:last-child .entry:last-child')
+      const view=feed.getBoundingClientRect(),box=last.getBoundingClientRect()
+      if(!last.textContent.endsWith('program-tail-169')||box.bottom>view.bottom+1||box.top<view.top)
+        throw Error('Program tail missing on first dashboard layout '+JSON.stringify({tail:last.textContent.slice(-36),bottom:box.bottom,top:box.top,viewTop:view.top,viewBottom:view.bottom,scroll:feed.scrollTop}))
+    })
+    await settle()
+    assert.equal(await feed.evaluate(el=>el.scrollTop),0)
+    const first=feed.getByText('program-tail-0',{exact:true})
+    await first.scrollIntoViewIfNeeded()
+    await latest.waitFor({state:'visible'})
+    await latest.click()
+    assert.equal(await feed.evaluate(el=>el.scrollTop),0)
     assert.deepEqual(errors,[])
     console.log('PASS offline log navigation, follow, review and retention across two profiles and All',expected.length)
   }finally{await browser.close()}

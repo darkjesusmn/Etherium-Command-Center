@@ -102,7 +102,7 @@ function Fika {
         if($script:eccWork){Complete-EccSpan 'Fika' $eccSpan $eccFailed}
     }
 }
-function CurseForgeOptions {
+function CurseForgeOptions([switch]$Optional) {
     $key=$request.desktopApiKey
     if(!$key){$key=$profile.CurseForgeApiKey}
     if(!$key){
@@ -111,7 +111,10 @@ function CurseForgeOptions {
             $key=(ConvertFrom-Json -InputObject ([Ecc.ConfigFiles]::Read($settings,$null)).Text).CurseForgeApiKey
         }
     }
-    if($key -isnot [string] -or $key -notmatch '\A[!-~]{1,512}\z'){Refuse 'Save a valid CurseForge API key before using this action.'}
+    if($key -isnot [string] -or $key -notmatch '\A[!-~]{1,512}\z'){
+        if($Optional){return $null}
+        Refuse 'Set a valid CurseForge API key on the host under Settings > CurseForge. Then retry this action.'
+    }
     @{ApiBase='https://api.curseforge.com/v1';GameId=70216;ClassId=9137;ApiKey=$key}
 }
 function HAction($name,$options=@{}){
@@ -480,11 +483,16 @@ try{
                     $policy.Cancelled={ $modCancel.WaitOne(0) }
                     $policy.Progress={param($label,$done,$total) [Console]::WriteLine("ECC-STAGE:$label $done/$total")}
                 }
-                if($request.op -notin 'History','Restore','Manage'){$policy.Api=CurseForgeOptions}
+                $previewSearch=$request.op -eq 'Search' -and $request.automatic -is [bool] -and $request.automatic
+                if($request.op -notin 'History','Restore','Manage'){$policy.Api=CurseForgeOptions -Optional:$previewSearch}
                 if($request.manual -is [bool] -and $request.manual -and $request.op -in 'Plan','Apply'){
                     $policy.ManualJar=Local $request.localJar
                 }
-                $result=Invoke-EccModProvider $request $policy $game $folder $profile
+                if($previewSearch -and !$policy.Api){
+                    $result=@{items=@();needsKey=$true;more=$false}
+                }else{
+                    $result=Invoke-EccModProvider $request $policy $game $folder $profile
+                }
             }catch [OperationCanceledException]{
                 $result=@{cancelled=$true;message='Mod operation cancelled. Check Downloads for the final state.'}
             }finally{if($modCancel){$modCancel.Dispose()}}

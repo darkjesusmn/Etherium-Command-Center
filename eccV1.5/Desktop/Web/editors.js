@@ -123,7 +123,7 @@
   // Keep them out of creation defaults and send only fields explicitly edited.
   const advanced={
     'REST & startup':[
-      ['RestProtocol','REST protocol',['http','https']],['RestPollOnlyWhenRunning','Poll REST only while running','check'],
+      ['RestProtocol','REST protocol',['http','https']],['RestPollOnlyWhenRunning','Poll REST only while running (required for verified ownership)','check'],
       ['BlockStartIfRamPercentUsed','Block start at RAM used (%)','number'],
       ['BlockStartIfFreeRamBelowGB','Block start below free RAM (GB)','number'],
       ['StartupTimeoutSeconds','Startup timeout (sec)','number'],['BackupDir','Backup directory']
@@ -381,7 +381,7 @@
           const fragment=document.createDocumentFragment()
           if(!matches.length){
             const message=document.createElement('p')
-            message.textContent=fields.length?'No matching settings. Try another section or search term.':'No editable settings found. Use Raw to add entries.'
+            message.textContent=fields.length?'No matching settings. Try another section or search term.':window.eccLan?'No browser-editable settings. Check this file on the host.':'No editable settings found. Use Raw to add entries.'
             fragment.append(message)
           }
           let last
@@ -563,13 +563,65 @@
       find.onkeydown=e=>{if(e.key==='Enter')next()}
       loadRange(Math.min(doc.rawOffset||0,Math.max(0,doc.draft.length-1)))
   }
-  function nativeConfigEditor(body,p,state,log){
+  // Only the approved key/value projection enters the LAN text editor. Raw
+  // server files, paths and history never leave the desktop.
+  window.renderLanConfig=(body,p,call)=>{
+    const files=new Map()
+    async function projected(op,profile,payload={}){
+      if(op==='list'){
+        const result=await call('list')
+        for(const file of result.files)files.set(file.fileId,{...file,folder:''})
+        return {files:result.files.map(file=>files.get(file.fileId))}
+      }
+      const {fileId,revision}=payload,file=files.get(fileId)
+      if(!file)throw Error('Refresh the file list.')
+      if(op==='read'){
+        const data=await call('read',{fileId})
+        file.fields=data.fields
+        file.revision=data.revision
+      }else if(!['save','parse'].includes(op)||revision!==file.revision){
+        throw Error('File changed. Reload before continuing.')
+      }
+      const edits=new Map(payload.changes?.map(c=>[c.id,c.value]))
+      const raw=payload.text?.replace(/\r\n?/g,'\n').trimEnd().split('\n')
+      if(raw&&!edits.size&&raw.length!==file.fields.length)throw Error('Keep every setting in its original order.')
+      const fields=file.fields.map((f,i)=>{
+        let value=edits.get(f.id)??f.value
+        if(raw&&!edits.size){
+          if(!raw[i].startsWith(f.key+'='))throw Error('Keep each setting in its original order and edit only the value after =.')
+          value=raw[i].slice(f.key.length+1).trim()
+        }
+        if(!value||(/^(true|false)$/i.test(f.value)?!/^(true|false)$/i.test(value):
+          /^[a-z]+$/i.test(f.value)?!/^[a-z]+$/i.test(value):!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(value)))
+          throw Error('Check the value for '+f.key+'.')
+        return {...f,value}
+      })
+      const changes=fields.flatMap((f,i)=>f.value===file.fields[i].value?[]:[{id:f.id,value:f.value}])
+      if(op==='save'&&changes.length){
+        if(changes.length>100)throw Error('Edit up to 100 settings at once.')
+        const saved=await call('save',{fileId,revision,changes})
+        file.revision=saved.revision
+        file.fields=fields
+      }
+      const text=fields.map(f=>f.key+'='+f.value).join('\n')
+      return {document:{...file,text,encoding:'Approved settings only',fields:file.fields,
+        pending:new Map(changes.map(c=>[c.id,c.value]))}}
+    }
+    body.classList.add('eccEditor')
+    nativeConfigEditor(body,p,{},message=>record(message,'INFO',p.name),projected)
+  }
+  function nativeConfigEditor(body,p,state,log,request=window.configRequest){
+    const scoped=!!window.eccLan
     const workspace=state.workspace??={tabs:new Map(),files:[],active:null}
     const {tabs}=workspace
     body.classList.add('cfg','nativeCfg')
     body.innerHTML='<div class="cfgExplorer"><div class="cfgHeader">Explorer'+action('scan','Refresh')+'</div><input type="search" aria-label="Filter config files" placeholder="Filter files"><div class="cfgFiles"></div></div>'+
       '<div class="cfgWork"><div class="cfgTabs"></div><div class="edbar"><span class="cfgPath"></span>'+action('raw','Raw')+action('fields','Generated')+action('history','History')+action('reset','Reload')+action('save','Save',true)+'</div><div class="edstage"></div><div class="edstatus"><output role="status"></output><span></span></div></div>'
     const q=s=>body.querySelector(s),btn=k=>q('[data-action="'+k+'"]')
+    if(scoped){
+      btn('history').hidden=true
+      btn('raw').dataset.tip='Edit approved settings as text. Full files stay on the host.'
+    }
     const list=q('.cfgFiles'),filter=q('.cfgExplorer input'),stage=q('.edstage'),output=q('output')
     const path=f=>[f.folder,f.name].filter(Boolean).join('\\')
     const dirty=doc=>doc.draft!==doc.text||!!doc.changes?.size
@@ -677,7 +729,7 @@
       if(workspace.busy)return
       const trace=editorTrace('Config Editor',p,label)
       workspace.setBusy(true,label+'…')
-      let message,preserve=label==='Scan'||(label==='Save'&&tabs.get(workspace.active)?.mode==='Raw')
+      let message,preserve=label==='Scan'||(!scoped&&label==='Save'&&tabs.get(workspace.active)?.mode==='Raw')
       const resume=document.activeElement
       try{message=await operation();trace.context('Received the configuration result.')}
       catch(err){trace.fail();trace.context('Retained the current editor view.');message=label+' failed · '+err.message;preserve=true}
@@ -692,7 +744,7 @@
     }
     function scan(){
       return perform('Scan',async()=>{
-        const {files}=await window.configRequest('list',p)
+        const {files}=await request('list',p)
         workspace.files=files
         return files.length?files.length+' files found · Reload to reread an open file':'No editable files found'
       })
@@ -701,9 +753,9 @@
       const fileId=file.fileId
       if(tabs.has(fileId)&&!reload){workspace.active=fileId;paint();return}
       return perform('Read',async()=>{
-        const {document:d}=await window.configRequest('read',p,{fileId})
+        const {document:d}=await request('read',p,{fileId})
         const text=d.text.replace(/\r\n?/g,'\n')
-        tabs.set(fileId,{...d,file:d.name,text,draft:text,mode:'Raw'})
+        tabs.set(fileId,{...d,file:d.name,text,draft:text,mode:scoped?'Generated':'Raw',changes:scoped?new Map():null})
         workspace.active=fileId
         return 'Loaded from disk'
       })
@@ -712,15 +764,17 @@
       const doc=tabs.get(workspace.active)
       if(!doc||!dirty(doc)||workspace.busy)return
       return perform('Save',async()=>{
-        const {document:d}=await window.configRequest('save',p,payload(doc))
+        const {document:d}=await request('save',p,payload(doc))
         const saved=d.text.replace(/\r\n?/g,'\n')
-        if(!doc.changes?.size&&saved!==doc.draft)throw Error('Stored text differs. Draft retained. Reload to check disk.')
-        Object.assign(doc,d,{text:saved,draft:saved,fields:null,changes:null,mode:'Raw'})
+        if(!scoped&&!doc.changes?.size&&saved!==doc.draft)throw Error('Stored text differs. Draft retained. Reload to check disk.')
+        Object.assign(doc,d,{text:saved,draft:saved,fields:scoped?d.fields:null,changes:scoped?new Map():null,mode:scoped?doc.mode:'Raw'})
         log('Configuration saved to disk')
         return d.backup?'Saved to disk · Backup: '+d.backup:'Saved to disk · Changes may require a restart'
       })
     }
     btn('history').onclick=()=>{
+      if(scoped)return
+      if(scoped)return
       const doc=tabs.get(workspace.active)
       if(!doc||workspace.busy)return
       if(dirty(doc))return report('Save or reload your edits before opening history.')
@@ -824,7 +878,7 @@
       if(doc.mode==='Raw')return
       perform('Switch to Raw',async()=>{
         if(doc.changes?.size){
-          const {document:d}=await window.configRequest('parse',p,payload(doc))
+          const {document:d}=await request('parse',p,payload(doc))
           doc.draft=d.text.replace(/\r\n?/g,'\n')
         }
         Object.assign(doc,{fields:null,changes:null,mode:'Raw'})
@@ -834,6 +888,10 @@
       const doc=tabs.get(workspace.active)
       if(doc.draft.length>65536)return report('Large file · Use Raw mode')
       if(doc.mode==='Generated')return
+      if(scoped)return perform('Generate fields',async()=>{
+        const {document:d}=await request('parse',p,payload(doc))
+        Object.assign(doc,{fields:d.fields,changes:d.pending,draft:doc.text,mode:'Generated'})
+      })
       // Exact source edits use the same revision and validation path as Raw.
       if(/\.(json|ya?ml)$|^(?:adminlist|permittedlist|bannedlist|admins)\.txt$|^PalWorldSettings\.ini$/i.test(doc.file)||
          (/\.txt$/i.test(doc.file)&&!/^\s*[^#;\s][^=\n]*[=:]/m.test(doc.draft))||
@@ -857,24 +915,93 @@
     })
     paint()
     if(workspace.busy)workspace.setBusy(true,'Working…')
+    else if(scoped)scan().then(()=>{if(!workspace.active&&workspace.files.length)open(workspace.files[0])})
     else scan()
+  }
+  const heapDrafts=new WeakMap(),managerWindows=new WeakMap()
+  window.stageLanHeap=(p,revision,patch)=>{
+    const current=managerWindows.get(p)
+    if(current?.body.isConnected)return current.stage(revision,patch)
+    heapDrafts.set(p,{revision,patch})
+    return true
+  }
+  window.renderLanSettings=(body,name,p,log,lan)=>{
+    body.classList.add('eccEditor')
+    body.editorProfile=p
+    const state={lan,s:{...lan.launcher?.settings,...lan.profile?.settings},drafts:{}}
+    settings(body,name,p,state,log,()=>{})
   }
   function settings(body,name,p,state,log,refresh){
     const manager=name==='Server Manager',s=state.s
-    const pages=manager?tabs:['General','Launcher','Connections','Monitoring','Automation','Safety',...(nativeProfiles?Object.keys(advanced):[]),'Verify']
+    const lan=state.lan
+    const pages=lan&&!lan.owner?[manager?'Overview':'General',...(lan.verify?['Verify']:[])]:
+      manager?tabs:['General','Launcher','Connections','Monitoring','Automation','Safety',...(nativeProfiles?Object.keys(advanced):[]),'Verify']
     const draft=state.drafts[name]??={}
-    let tab=manager?'Launcher':'General'
+    let tab=manager?lan&&!lan.owner?'Overview':'Launcher':'General'
     const val=k=>Object.hasOwn(draft,k)?draft[k]:s[k]
+    const automation=k=>Object.hasOwn(lan.profile?.settings||{},k)
+    const dirty=()=>Object.keys(draft).length>0
+    const editable=k=>automation(k)||!!lan.launcher?.editable
+    async function changeLan(action,detail,status){
+      if(state.saving)return
+      const changes={},summary=[]
+      let family
+      if(action==='save'){
+        const problem=issues()[0]
+        if(problem)return status(problem)
+        for(const [k,v] of Object.entries(draft)){
+          if(!Object.hasOwn(s,k)||!editable(k))return status('Reload to check editing access.')
+          const value=typeof v==='boolean'||k==='priority'||v===''?v:Number(v)
+          if(value===(s[k]??''))continue
+          const source=automation(k)?'manage':'launcher'
+          if(family&&family!==source)return status('Save automation separately from launcher settings.')
+          family=source
+          if(k!=='priority'&&typeof v!=='boolean'&&!(v===''&&['ram','minRam'].includes(k))&&
+            (v===''||!Number.isFinite(value)||(!k.startsWith('BlockStartIf')&&!Number.isInteger(value))))
+            return status('Check the value for '+k+'.')
+          changes[k]=value
+          summary.push(k+' → '+(value===''?'Unset':value))
+        }
+        if(!family)return status('No changes.')
+      }
+      const reload=detail==='inspect'
+      if(!reload&&action!=='save'&&dirty())return status('Save or discard your edits first.')
+      const prompt=action==='save'?'Save profile settings for '+p.prefix+'?\n'+summary.join('\n'):
+        reload?'Discard your edits and reload the saved settings?':
+        detail==='apply'?'Apply a managed copy for '+p.prefix+'? The original stays unchanged.':
+        'Restore the original launcher for '+p.prefix+'? Previous copies stay on disk.'
+      state.saving=body.inert=true
+      let saved=false
+      try{
+        if((!reload||dirty())&&!await lan.review(prompt))return
+        if(!reload){
+          if(action==='save'){
+            const revision=family==='manage'?lan.profile.revision:lan.launcher.revision
+            await lan.task(family,'update',{revision,changes,...(family==='launcher'?{confirmed:true}:{})})
+          }else await lan.task('launcher',detail,{revision:lan.launcher.revision,confirmed:true})
+          saved=true
+          log('Profile settings saved. Review scheduled operations.')
+        }
+        const next=await lan.read()
+        Object.assign(lan,next)
+        for(const key of Object.keys(s))delete s[key]
+        Object.assign(s,next.launcher?.settings,next.profile?.settings)
+        for(const key of Object.keys(draft))delete draft[key]
+        paint(saved?'Saved. Review schedules after changing this profile.':'Settings refreshed.')
+      }catch{
+        status(saved?'Saved. Reload to confirm the current settings.':'Could not confirm changes. Check the host and reload before retrying.')
+      }finally{state.saving=body.inert=false}
+    }
     function issues(){
       const problems=[]
-      if(!String(val('profile')).trim())problems.push('Profile name is missing.')
-      if(!String(val('directory')).trim()||!String(val('executable')).trim())problems.push('Set folder and launch file.')
+      if(!lan&&!String(val('profile')).trim())problems.push('Profile name is missing.')
+      if(!lan&&(!String(val('directory')).trim()||!String(val('executable')).trim()))problems.push('Set folder and launch file.')
       const numbers=[['capacity','Player limit',Math.max(1,p.players),9999],['port','Game port',1,65535],['poll','Monitor interval',1,300],['cpu','CPU threshold',1,100],['memory','RAM threshold',1,100],['save','Save interval',1,2147483647],['restart','Restart interval',1,2147483647],['warning','Warning',0,1440],['retries','Retry limit',0,50],['idleFirst','Startup timeout',0,10080],['idleEmpty','Empty timeout',0,10080],['restartDelay','Restart delay',0,300]]
       if(val('ram')!=='')numbers.push(['ram','Memory',1,512])
       if(val('minRam')!=='')numbers.push(['minRam','Minimum RAM',1,512])
       if(val('ram')!==''&&Number(val('minRam'))>Number(val('ram')))problems.push('Minimum RAM exceeds maximum RAM.')
       if(hasSecret(val('protocol')))numbers.push(['remote','Connection port',1,65535])
-      if(Object.hasOwn(draft,'StartupTimeoutSeconds'))numbers.push(['StartupTimeoutSeconds','Startup timeout',1,2147483647])
+      if(Object.hasOwn(draft,'StartupTimeoutSeconds'))numbers.push(['StartupTimeoutSeconds','Startup timeout',lan?.launcher?.startupMinimum||1,2147483647])
       for(const [key,max] of [['BlockStartIfRamPercentUsed',100],['BlockStartIfFreeRamBelowGB',2147483647]]){
         if(Object.hasOwn(draft,key)&&!(String(val(key)).trim()&&+val(key)>=0&&+val(key)<=max))problems.push('RAM guard must be 0–'+max+'.')
       }
@@ -889,14 +1016,24 @@
         }catch{problems.push(label+' contains invalid JSON. Check quotes, commas and braces.')}
       }
       for(const [key,label,min,max] of numbers){
+        if(lan&&!Object.hasOwn(draft,key))continue
         if(!/^\d+$/.test(val(key))||+val(key)<min||+val(key)>max)problems.push(label+' must be '+min+'–'+max+'.')
       }
       if(val('auto')&&+val('warning')>=+val('restart'))problems.push('Restart warning must be shorter than the interval.')
       if(hasSecret(val('protocol'))&&!val('address').trim())problems.push('Set the connection address.')
       return problems
     }
+    function commandHostWarning(){
+      if(lan||!nativeProfiles||!hasSecret(val('protocol')))return ''
+      const host=String(val('address')||'').toLowerCase()
+      return host&&!['localhost','127.0.0.1','::1'].includes(host)
+        ?'Server Control requires a local command host. In Connections, set Host to 127.0.0.1, localhost or ::1 on the server PC. Keep the player join address separate.':''
+    }
     function checks(){
+      if(lan)return []
       const problems=issues()
+      const hostWarning=commandHostWarning()
+      if(hostWarning)problems.push(hostWarning)
       if(!nativeProfiles&&p.id==='hy'&&!p.downloaded)problems.push('Server files missing. Install them in Hytale Manager.')
       if(val('waiting'))problems.push('Waiting for first launch. Use Server Control and rescan.')
       if(!nativeProfiles&&hasSecret(val('protocol'))&&val('credential')!==val('protocol'))problems.push(val('protocol')+' needs a demo credential.')
@@ -904,7 +1041,9 @@
       return problems
     }
     const field=(k,label,type='text')=>{
-      const value=val(k),attr='data-key="'+k+'"'
+      if(lan&&k==='profile')return '<label>'+label+'<input readonly value="'+esc(p.profile)+'"></label>'
+      if(lan&&!Object.hasOwn(s,k))return ''
+      const value=val(k)??'',attr='data-key="'+k+'"'
       const html=Array.isArray(type)?'<select '+attr+'>'+type.map(o=>'<option '+(value===o?'selected':'')+'>'+o+'</option>').join('')+'</select>':
         type==='check'?'<input type="checkbox" '+attr+' '+(value?'checked':'')+'>':'<input '+attr+' type="'+type+'" value="'+esc(value)+'" '+(k==='profile'?'maxlength="28"':'')+'>'
       return '<label class="'+(type==='check'?'edcheck':'')+'">'+label+html+'</label>'+
@@ -915,12 +1054,17 @@
     function paint(note=''){
       const nav=body.querySelector('.ednav')
       const scroll=nav&&[nav.scrollLeft,nav.scrollTop]
-      s.auto=!!p.auto
+      if(!lan)s.auto=!!p.auto
       const report=checks(),route=val('protocol'),auth=hasSecret(route),credential=val('credential')===route
       const link=title=>action('open:'+title,title)
       let html=''
       const hint=text=>'<div class="edhint">'+esc(text)+'</div>'
       const extendedField=([key,label,type])=>{
+        if(lan&&!Object.hasOwn(s,key))return ''
+        if(p.id==='hy'){
+          if(key==='StopMethod')return hint('Hytale shuts down through its owned console. ECC waits for exit without force-closing Java.')
+          if(key==='StdinPreferWindow'||key==='StdinWindowProcessName')return ''
+        }
         if(p.setup?.protectedFields?.includes(key))return hint(label+' · Protected value retained on disk.')
         const value=val(key)??''
         if(type==='json'){
@@ -943,7 +1087,29 @@
         field('readback','Read server config','check')+action('credential',credential?'Clear demo credential':'Set demo credential')+
         hint('Preview only. No real password is stored or sent.')+action('test','Test simulated connection')+action('scan','Rescan after start'):
         hint(route+' does not use a connection password.')
-      switch(tab){
+      if(lan&&tab==='Launcher'){
+        const view=lan.launcher
+        const forwarding={all:'All profile arguments are forwarded.',partial:'Only numbered arguments are forwarded.',
+          none:'The original script ignores profile arguments.',direct:'ECC supplies arguments directly.'}
+        html=view?hint('Launcher · '+view.state+' · '+(forwarding[view.forwarding]||'Argument forwarding unverified.'))+
+          field('priority','Process priority',priorities)+field('boot','Start with ECC','check')+
+          field('minRam','Minimum RAM (GiB)','number')+field('ram','Maximum RAM (GiB)','number')+
+          hint('Edit paths, credentials and command text on the desktop. Settings apply on the next launch.')+
+          (['Pending','Changed'].includes(view.state)?hint('Apply a managed copy or restore the original before starting.'):'')+
+          (view.canApply?action('launcher:apply','Apply managed copy',true):'')+
+          (view.canRestore?action('launcher:restore','Restore original'):'')+
+          (view.canApply&&'ram' in s?hint('After saving heap changes, apply a new managed copy.'):''):
+          hint('Launcher settings unavailable. Check the server PC and reload.')
+      }else if(lan&&tab==='Overview'){
+        html=hint(p.profile+' ['+p.prefix+'] · '+serverState(p)+' · '+(p.players??'—')+' / '+p.capacity+' players')+
+          ['Profile Editor','Config Editor','Performance','Server Commands'].map(link).join('')
+      }else if(lan&&tab==='Verify'){
+        html=lan.verify?'<div class="edwide" data-lan-checks></div>':hint('Verification requires access to server checks.')
+      }else if(lan&&['Credentials','Commands','Misc & other','Connections','Files'].includes(tab)){
+        html=(tab==='Connections'?field('port','Game port','number'):'')+
+          hint('Use the ECC desktop on the server PC for private paths, command routes and credentials.')+
+          ['Config Editor','Server Commands'].map(link).join('')
+      }else switch(tab){
         case 'Overview':
           html=hint(p.name+' · '+p.profile+' ['+p.prefix+'] · '+(nativeProfiles?serverState(p):p.online?'Running':'Stopped')+' · '+(p.players??'—')+' / '+p.capacity+' players')+
             hint(window.eccLaunchSource({executable:val('executable'),launch:val('launch')})[0]+' · '+val('executable')+' · '+route)+['Profile Editor','Config Editor','Performance','Server Commands'].map(link).join('');break
@@ -952,7 +1118,7 @@
             field('capacity','Player limit','number')+field('port','Game port','number')+field('directory','Server folder')+
             field('priority','Process priority',priorities)+field('boot','Start with ECC','check')+(nativeProfiles?field('config','Config path · optional'):'')+link('Server Manager')
           if(val('priority')==='Realtime')html+=hint('Realtime can starve the operating system. Select a lower priority.')
-          if(nativeProfiles){
+          if(nativeProfiles&&!lan){
             html+=hint('Save profile sets priority for future launches. Default keeps the Windows launch priority. Applying Default restores tracked baselines.')
             html+=action('applyPriority','Save and apply priority')
           }
@@ -969,7 +1135,7 @@
             action('launcher:apply','Apply managed copy',true)+action('launcher:restore','Restore original'):
             action('original','Restore original')+action('managed','Use managed copy'));break
         case 'Connections':
-          html=field('protocol','Command route',protos)+field('address','Host')+field('remote','Connection port','number')+field('port','Game port','number')+authPanel();break
+          html=field('protocol','Command route',protos)+field('address','Host')+field('remote','Connection port','number')+field('port','Game port','number')+(commandHostWarning()?hint(commandHostWarning()):'')+authPanel();break
         case 'Credentials':
           html=field('protocol','Command route',protos)+field('waiting','Await first launch','check')+authPanel();break
         case 'Files':
@@ -1004,20 +1170,42 @@
             hint(verification.connection?.message||'Connection · Untested')+link('Config Editor')+action('page:Connections','Review connections'):
             hint('Session checks only · files, fields, config syntax and connection setup')+(report.length?report.map(hint).join(''):hint('✓ No profile issues found.'))+action('verify','Run checks',true)+link('Config Editor');break
       }
-      if(nativeProfiles&&['Launcher','Connections','Credentials'].includes(tab))
+      if(lan?.owner){
+        if(!lan.launcher?.editable)html+=hint('Launcher settings are read only. Stop the server, close desktop editors and reload.')
+        if(!lan.profile)html+=hint('Automation settings unavailable. Reload to check the saved profile.')
+        if(tab==='Launcher')html+=action('launcher:inspect','Check launcher')
+      }
+      if(nativeProfiles&&!lan&&['Launcher','Connections','Credentials'].includes(tab))
         html+='<div class="edhint" data-maintenance '+(maintenanceMessage?'':'hidden')+'>'+esc(maintenanceMessage)+'</div>'
       body.innerHTML='<div class="edheading"><strong>'+esc(p.name)+' · '+esc(p.prefix)+'</strong><span class="'+(report.length?'edwarn':'')+'">'+(report.length?report.length+' checks need attention':nativeProfiles?'Profile fields checked':'✓ Preview healthy')+'</span></div>'+
         '<div class="edmain"><div class="ednav">'+pages.map(t=>action('page:'+t,t,t===tab)).join('')+'</div><div class="edgrid">'+html+'</div></div>'+
         '<div class="edfoot"><output role="status"></output>'+action('reset','Discard')+action('save',nativeProfiles?'Save profile':'Save for session',true)+'</div>'
       if(scroll)body.querySelector('.ednav').scrollTo(...scroll)
       const results=body.querySelector('[data-results]')
-      if(tab==='Launcher')window.launchReference?.(p.id,body.querySelector('.edgrid'))
+      if(lan){
+        body.querySelector('.edheading span').textContent=lan.owner?'Approved profile settings':'Read only'
+        if(lan.owner)body.querySelector('.edfoot output').insertAdjacentHTML('afterend',action('launcher:inspect','Reload'))
+        if(tab==='Verify'&&lan.verify)window.eccLan.openChecks(body.querySelector('[data-lan-checks]'),p.prefix)
+      }else if(tab==='Launcher')window.launchReference?.(p.id,body.querySelector('.edgrid'))
       if(results)for(const mode of ['offline','settings','files']){
         if(verification[mode])window.renderProfileChecks(results,p,verification[mode])
       }
       function status(text){const out=body.querySelector('output');out.textContent=text;out.dataset.tip=text}
-      status(note||(Object.keys(draft).length?'Unsaved draft':nativeProfiles?'Local profile · Server Control uses saved settings':'Simulation · no disk writes'))
+      status(note||(dirty()?'Unsaved draft':lan?'LAN · Server Control uses saved settings':nativeProfiles?'Local profile · Server Control uses saved settings':'Simulation · no disk writes'))
+      function syncLan(){
+        if(!lan)return
+        const source=Object.keys(draft)[0]
+        for(const input of body.querySelectorAll('[data-key]')){
+          const k=input.dataset.key
+          input.disabled=!editable(k)||!!source&&automation(k)!==automation(source)
+          if(k==='priority')input.querySelector('option:last-child').disabled=true
+        }
+        for(const button of body.querySelectorAll('[data-action="launcher:apply"],[data-action="launcher:restore"]'))
+          button.disabled=dirty()||!lan.launcher?.editable
+        for(const button of body.querySelectorAll('.edfoot [data-action="save"],.edfoot [data-action="reset"]'))button.disabled=!dirty()
+      }
       function preview(){
+        if(lan)return syncLan()
         const code=body.querySelector('.edcommand')
         if(!code)return
         const target=String(val('executable')||'').trim()
@@ -1039,11 +1227,12 @@
         if(tab==='Launcher'&&val('launch')==='Original'&&['executable','minRam','ram','args'].includes(k))input.disabled=true
         input.oninput=()=>{
           draft[k]=input.type==='checkbox'?input.checked:input.value
+          if(lan&&String(draft[k])===String(s[k]??''))delete draft[k]
           verification={}
           maintenanceMessage=''
           const summary=body.querySelector('[data-maintenance]')
           if(summary)summary.hidden=true
-          status('Unsaved draft')
+          status(dirty()?lan?'Unsaved draft · Save automation separately from launcher settings.':'Unsaved draft':'No changes.')
           if(['protocol','priority','launch'].includes(k))paint()
           else preview()
         }
@@ -1059,6 +1248,7 @@
           finally{trace.finish()}
         }
         async function handleAction(action,detail,trace){
+          if(lan&&(action==='save'||action==='launcher'))return changeLan(action,detail,status)
           if(action==='browse')return window.browseProfileFolder(button,body.querySelector('[data-key="directory"]'),status)
           if(action==='insertPath')return window.insertLaunchPath(button,body.querySelector('[data-key="args"]'),val('directory'),status)
           if(nativeProfiles&&action==='check'){
@@ -1238,6 +1428,22 @@
     body.addEventListener('settingsSaved',e=>{
       if(e.detail===p){verification={};paint(Object.keys(draft).length?'Changes elsewhere · draft retained':'Settings refreshed')}
     })
+    if(lan&&manager){
+      const stage=(revision,patch)=>{
+        if(!lan.launcher?.editable||revision!==lan.launcher.revision||state.saving||dirty())return false
+        Object.assign(draft,patch)
+        tab='Launcher'
+        paint('Review the staged Java memory settings and save the profile.')
+        return true
+      }
+      managerWindows.set(p,{body,stage})
+      const pending=heapDrafts.get(p)
+      heapDrafts.delete(p)
+      if(pending){
+        if(!stage(pending.revision,pending.patch))paint('Settings changed. Reopen Java & Memory to review the current profile.')
+        return
+      }
+    }
     paint()
   }
   // Keep specialized launchers and the profile's main editor on the same draft.

@@ -6,10 +6,10 @@ on:
     inputs:
       channel:
         type: choice
-        options: [Stable, Beta]
+        options: [Beta, Stable]
         required: true
       sign:
-        description: Request publisher signature
+        description: Request publisher signature after build and approval
         type: boolean
         default: false
 
@@ -20,36 +20,71 @@ jobs:
   build:
     runs-on: windows-2025
     timeout-minutes: 20
-    if: ${{ !inputs.sign || github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-    # Configure required reviewers and default-branch protection on ecc-signing.
-    # Store the publisher secret only in that environment.
-    environment: ${{ github.event_name == 'workflow_dispatch' && inputs.sign && 'ecc-signing' || 'ecc-ci' }}
+    outputs:
+      artifact: ${{ steps.bundle.outputs.artifact-id }}
     defaults:
       run:
         shell: pwsh
         working-directory: eccV1.5
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          clean: true
-      - uses: actions/setup-dotnet@d4c94342e560b34958eacfc5d055d21461ed1c5d # v4
+      - uses: actions/setup-dotnet@d4c94342e560b34958eacfc5d055d21461ed1c5d
         with:
           dotnet-version: 10.0.x
-      - name: Test checkout and build unsigned package
-        if: ${{ !inputs.sign }}
+      - name: Build and test without publisher credentials
         env:
           CHANNEL: ${{ inputs.channel || 'Auto' }}
-        run: ./Tools/Build-EccUpdate.ps1 -Channel $env:CHANNEL -OutputDirectory "$env:RUNNER_TEMP/ecc-update"
-      - name: Test checkout and sign package
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.sign }}
+        run: |
+          ./Tools/Build-EccUpdate.ps1 -Channel $env:CHANNEL -Verbose
+          ./Tools/Test-EccSigning.ps1
+      - id: bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ecc-unsigned-${{ github.sha }}-${{ github.run_attempt }}
+          path: eccV1.5/Desktop/Host/obj/updates/ECC-*
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    needs: build
+    if: github.repository == 'darkjesusmn/Etherium-Command-Center' && github.event_name == 'workflow_dispatch' && inputs.sign && github.ref == 'refs/heads/main' && github.ref_protected && needs.build.result == 'success'
+    environment: ecc-signing
+    runs-on: windows-2025
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: eccV1.5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-dotnet@d4c94342e560b34958eacfc5d055d21461ed1c5d
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/ecc-update
+      - name: Sign the reviewed manifest
         env:
           CHANNEL: ${{ inputs.channel }}
           ECC_UPDATE_SIGNING_KEY_PEM: ${{ secrets.ECC_UPDATE_SIGNING_KEY_PEM }}
-        run: ./Tools/Build-EccUpdate.ps1 -Sign -Channel $env:CHANNEL -OutputDirectory "$env:RUNNER_TEMP/ecc-update"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        run: |
+          $version=([xml](Get-Content Desktop/Ecc.Version.props -Raw)).Project.PropertyGroup.Version
+          ./Tools/Sign-EccManifest.ps1 -Directory "$env:RUNNER_TEMP/ecc-update" -Version $version -Channel $env:CHANNEL -Revision $env:GITHUB_SHA -Verbose
+      - name: Verify signature and inventory without publisher credentials
+        env:
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          ./Tools/Prepare-EccRelease.ps1 -ArtifactDirectory "$env:RUNNER_TEMP/ecc-update" -Revision $env:GITHUB_SHA -Verbose
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ecc-win-x64-${{ inputs.sign && 'signed' || 'unsigned' }}-${{ github.sha }}
+          name: ecc-signed-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ecc-update/ECC-*
           if-no-files-found: error
           retention-days: 7

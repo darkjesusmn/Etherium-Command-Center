@@ -17,7 +17,8 @@ function bridge(){
     let result
     switch(p.op){
       case 'Get':result={providers:[{provider:'hermes',status:'Verified',endpoint:'http://localhost:1234',model:'fixture'}]};break
-      case 'GrantTools':result={status:'granted',prefix:p.prefix,role:p.role,canPropose:p.allowStop,canUpdate:p.allowUpdate,canEditFiles:p.allowFiles,minutes:15};break
+      case 'GrantTools':result={status:'granted',prefix:p.prefix,role:p.role,canPropose:p.allowStop,canUpdate:p.allowUpdate,canEditFiles:p.allowFiles,canReadRecording:p.allowRecording,minutes:15};break
+      case 'InspectRecording':result={status:'observed',frames:[{utc:'2025-01-01T00:00:00Z',cpu:p.id?22:33,ram:2,read:1}],next:p.id?null:hostId};break
       case 'RefreshPlayers':result={status:'observed',players:1};break
       case 'StopWhenEmpty':result={status:'waiting',id:hostId,seenPlayers:false,expiresInSeconds:300};break
       case 'CheckStop':result={status:'waiting',id:hostId,seenPlayers:true};break
@@ -27,6 +28,7 @@ function bridge(){
       case 'PreviewUpdate':result={status:'pending',prefix:p.prefix,id:hostId,expiresInSeconds:60};break
       case 'ApproveUpdate':result={status:'confirmed'};break
       case 'Inspect':result={status:'observed',snapshot};break
+      case 'InspectActivity':result={status:'observed',activity:{page:p.page,manual:true,sessions:[],queue:{history:[],more:p.page===1}}};break
       case 'Analyze':result={status:'analyzed',snapshot,text:attack};break
       case 'ReviewStop':
         result={status:'pending',snapshot,id:hostId,prefix:'MC',pid:1200,started:Date.now()-3600000,expiresInSeconds:60}
@@ -124,9 +126,25 @@ async function run(){
     assert.deepEqual(await page.evaluate(()=>calls.filter(c=>/^server\.(start|stop|restart|send|transport)$/.test(c.type))),[])
     await click('permissions')
     await page.selectOption('#at-prefix','MC')
+    await page.selectOption('#at-role','Observer')
+    await page.check('#at-recording')
+    await click('grant')
+    await click('newest')
+    assert.match(await page.innerText('.at-review'),/33% · 2 GiB/)
+    await click('older')
+    assert.match(await page.innerText('.at-review'),/22% · 2 GiB/)
+    assert.equal(await page.locator('#at-older').count(),0)
+    await click('disable')
+    await click('permissions')
+    await page.selectOption('#at-prefix','MC')
     await page.selectOption('#at-role','Autonomous')
+    assert(await page.isDisabled('#at-recording'))
     await page.check('#at-allow')
     await click('grant')
+    await click('activity')
+    assert.match(await page.innerText('.at-review'),/Server control pending/)
+    await click('later')
+    assert.match(await page.innerText('.at-review'),/Page 2/)
     await click('roster')
     assert.match(await page.innerText('.at-actions'),/Confirmed players/)
     await click('plan')
@@ -184,37 +202,80 @@ async function run(){
     assert.match(await page.innerText('.at-review'),/Installation verified/)
     await click('disable')
     await page.evaluate(()=>{
-      profiles.push(...['mc','pz'].map(id=>({id,prefix:'OFF'+id.toUpperCase(),profile:'Offline',checked:true,observedAt:Date.now(),online:false,setup:{revision:'B'.repeat(64)}})))
+      profiles.push(...['mc','pz','hy','spt'].map(id=>({id,prefix:'OFF'+id.toUpperCase(),profile:'Offline',checked:true,observedAt:Date.now(),online:false,setup:{revision:'B'.repeat(64)}})))
+      window.settingsText='pvp=true\r\nforce-gamemode=false\r\nallow-flight=false\r\nallow-nether=true\r\nlevel-name=unchanged\r\n'
+      window.hyId='reviewed'
+      window.sptVersion='1.0'
       window.configRequest=async(op,p,arg)=>{
         if(op==='list')return {files:[{name:'server.properties',fileId:'file1'}]}
-        if(op==='read')return {document:{revision:'original',text:'pvp=true\r\nlevel-name=unchanged\r\n'}}
+        if(op==='read')return {document:{revision:'original',text:settingsText}}
         writes.push({op,body:arg})
         return {document:{backup:'ok',text:arg.text}}
       }
       window.toolRequest=async(op,p,arg)=>{
+        if(arg.op==='Files')return {result:{files:[{kind:'mod',fileId:hyId,name:'Sample.jar',enabled:true},{kind:'config',fileId:'bad',name:'config.json'}]}}
+        if(arg.op==='List')return {result:{inventory:{installed:[
+          {scope:'Server',canToggle:true,folder:'ServerMod',version:sptVersion,enabled:false},
+          {scope:'Server',canToggle:true,warning:'Protected',folder:'Protected',enabled:true},
+          {scope:'Client',canToggle:true,folder:'ClientMod',enabled:true},
+          {scope:'Headless',canToggle:true,folder:'HeadlessMod',enabled:true}
+        ]}}}
         if(arg.operation==='Inspect')return {result:{pz:{configHash:'fixture',mods:[{name:'My Mod',id:'M1',installed:true,enabled:false}]}}}
         writes.push({op,body:arg})
         return {result:{ok:true}}
       }
     })
-    for(const key of ['OFFMC','OFFPZ']){
+    for(const [key,index] of [['OFFMC',0],['OFFPZ',0],['OFFMC',1],['OFFHY',0],['OFFSPT',0],['OFFMC',2],['OFFMC',3]]){
       await click('permissions')
       await page.selectOption('#at-prefix',key)
       await page.selectOption('#at-role','Administrator')
       await page.check('#at-files')
+      if(key==='OFFHY'){
+        await page.check('#at-update')
+        assert.equal(await page.isChecked('#at-files'),false)
+        await page.check('#at-files')
+        assert.equal(await page.isChecked('#at-update'),false)
+      }
       await click('grant')
       await click('scan')
-      await page.locator('.at-line button').first().click()
+      await page.locator('.at-line button').nth(index).click()
       await click('send')
       await click('approve')
       assert.match(await page.innerText('.at-review'),/· Confirmed/)
       await click('disable')
     }
     const saved=await page.evaluate(()=>window.writes.slice(2))
-    assert.equal(saved[0].body.text,'pvp=false\r\nlevel-name=unchanged\r\n')
+    const original=await page.evaluate(()=>settingsText)
+    assert.equal(saved[0].body.text,original.replace('pvp=true','pvp=false'))
+    assert.equal(saved[2].body.text,original.replace('force-gamemode=false','force-gamemode=true'))
     assert.equal(saved[1].body.modId,'M1')
     assert.equal(saved[1].body.configHash,'fixture')
     assert.equal(saved[1].body.op,'Enable')
+    assert.deepEqual(saved[3].body,{operation:'Hytale',op:'Toggle',fileId:'reviewed'})
+    assert.deepEqual(saved[4].body,{operation:'SptMod',op:'Enable',folder:'ServerMod',scope:'Server'})
+    assert.equal(saved[5].body.text,original.replace('allow-flight=false','allow-flight=true'))
+    assert.equal(saved[6].body.text,original.replace('allow-nether=true','allow-nether=false'))
+    await page.evaluate(async()=>{
+      const before=writes.length
+      async function denied(fn){
+        try{await fn()}catch{return}
+        throw Error('Unexpected authorization')
+      }
+      for(const prefix of ['OFFHY','OFFSPT']){
+        const {items}=await agentFileChoices(prefix)
+        if(items.length!==1)throw Error('Unexpected mod choices')
+        const receipt={...items[0],prefix,status:'authorized'}
+        if(prefix==='OFFHY')hyId='replacement'
+        else sptVersion='2.0'
+        await denied(()=>applyAgentReceipt(receipt))
+        hyId='reviewed'
+        sptVersion='1.0'
+        await denied(()=>applyAgentReceipt(receipt))
+      }
+      settingsText+='Allow-Flight=true\r\n'
+      await denied(()=>agentFileChoices('OFFMC'))
+      if(writes.length!==before)throw Error('Stale or duplicate action wrote files')
+    })
     assert.deepEqual(errors,[])
     console.log(JSON.stringify({pass:true,operations:await ops(),timing}))
   } finally {await browser.close()}

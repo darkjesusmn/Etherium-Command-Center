@@ -73,11 +73,12 @@ async function recorder(root){
     {...options,env:{...process.env,ECC_STRESS_ROOT:root}})
   return JSON.parse(stdout)
 }
-async function prepare(browser,errors){
+async function prepare(browser,errors,empty){
   const page=await browser.newPage({offline:true,viewport:{width:1920,height:1080},reducedMotion:'reduce'})
   page.on('pageerror',e=>errors.push(e.message))
   page.setDefaultTimeout(8000)
   await page.route('**/*',r=>r.request().url().startsWith('file:')?r.continue():r.abort())
+  if(empty)return page.locator('body') // Initial about:blank, same offline context.
   await page.addInitScript(fixture)
   await page.goto(pathToFileURL(path.join(__dirname,'Web/index.html')).href)
   await page.waitForFunction(()=>window.eccProfilesLoaded===true)
@@ -88,28 +89,54 @@ async function prepare(browser,errors){
   return list
 }
 async function run(){
+  const baseline=process.argv.includes('--baseline'),cold=process.argv.includes('--cold'),empty=process.argv.includes('--empty')
+  assert.ok(!cold||baseline,'Use --cold with --baseline')
+  assert.ok(!empty||cold,'Use --empty with --baseline --cold')
   const root=fs.mkdtempSync(path.join(__dirname,'Host/obj/stress14-'))
   console.log(root)
   const build=fingerprint(),errors=[],worker=[]
   const browser=await chromium.launch({channel:'msedge',headless:true,args:['--disable-background-networking']})
   let running=true
   try{
-    const lists=await Promise.all([prepare(browser,errors),prepare(browser,errors)])
-    if(process.argv.includes('--baseline')){
+    const lists=await Promise.all([prepare(browser,errors,empty),prepare(browser,errors,empty)])
+    if(baseline){
       // Same open catalogs without navigation, injected logs, matcher or REC.
-      const clients=await Promise.all(lists.map(list=>list.page().evaluate(async()=>{
+      const clients=await Promise.all(lists.map(list=>list.page().evaluate(async cold=>{
         const frames=[]
         const start=performance.now()
-        while(performance.now()-start<12000)frames.push(await new Promise(requestAnimationFrame))
-        const delta=frames.slice(1).map((t,i)=>t-frames[i]).sort((a,b)=>a-b)
-        return {duration:frames.at(-1)-frames[0],intervals:delta.length,
-          p50:delta[Math.floor(delta.length*.5)],p95:delta[Math.floor(delta.length*.95)],
-          p99:delta[Math.floor(delta.length*.99)],max:delta.at(-1),over16_67:delta.filter(t=>t>1000/60).length}
-      })))
+        let firstCallbackMs
+        while(performance.now()-start<12000){
+          frames.push(await new Promise(requestAnimationFrame))
+          // The animation timeline may predate this request. Measure the
+          // actual wait on the same monotonic clock as the request itself.
+          firstCallbackMs??=performance.now()-start
+        }
+        const delta=frames.slice(1).map((t,i)=>t-frames[i])
+        function summarize(values){
+          const sorted=values.slice().sort((a,b)=>a-b)
+          const percentile=p=>sorted[Math.floor(sorted.length*p)]??null
+          return {intervals:values.length,p50:percentile(.5),p95:percentile(.95),
+            p99:percentile(.99),max:sorted.at(-1)??null,over16_67:values.filter(t=>t>1000/60).length}
+        }
+        const result={duration:frames.at(-1)-frames[0],...summarize(delta)}
+        if(cold){
+          // Post-setup observation, not page load. Charge each whole interval
+          // to its start time, including one crossing the first second.
+          let split=0
+          while(split<delta.length&&frames[split]-start<1000)split++
+          result.firstFrameMs=firstCallbackMs
+          if(!(firstCallbackMs>=0))throw Error('Invalid initial callback timing')
+          result.firstSecond=summarize(delta.slice(0,split))
+          result.afterFirstSecond=summarize(delta.slice(split))
+          result.frameTimesMs=frames.map(t=>t-start)
+        }
+        return result
+      },cold)))
       assert.deepEqual(errors,[])
       assert.equal(build,fingerprint())
-      fs.writeFileSync(path.join(root,'baseline.json'),JSON.stringify({build,edge:browser.version(),clients},null,2))
-      console.log(JSON.stringify(clients))
+      const mode=cold?{cold,control:empty?'about:blank':'catalog'}:{}
+      fs.writeFileSync(path.join(root,'baseline.json'),JSON.stringify({build,edge:browser.version(),...mode,clients},null,2))
+      console.log(JSON.stringify(clients.map(({frameTimesMs,...summary})=>summary)))
       return
     }
     const recording=recorder(root).catch(e=>e)
@@ -125,18 +152,42 @@ async function run(){
         worker.push({startMs,endMs:Date.now(),result:stdout.trim()})
       }
     })().catch(e=>e)
+    // Read cumulative counters at the boundaries only. GPU process CPU
+    // time measures driver-side work and is not GPU hardware utilization.
+    const monitor=await browser.newBrowserCDPSession()
+    const cpuSnapshot=async()=>{
+      const {processInfo}=await monitor.send('SystemInfo.getProcessInfo')
+      return new Map(processInfo.map(p=>[p.id,p]))
+    }
+    const pages=await Promise.all(lists.map(async list=>{
+      const session=await list.page().context().newCDPSession(list.page())
+      await session.send('Performance.enable')
+      return session
+    }))
+    const memory=async()=>Promise.all(pages.map(async session=>{
+      const {metrics}=await session.send('Performance.getMetrics')
+      return Object.fromEntries(metrics.filter(m=>['JSHeapUsedSize','Nodes','LayoutCount','RecalcStyleCount'].includes(m.name)).map(m=>[m.name,m.value]))
+    }))
     const trace=process.argv.includes('--trace')?await browser.newBrowserCDPSession():null
-    const costs={},longest=[]
+    const costs={},longest=[],tasks=[],parts=[]
+    // Associate long renderer tasks with nested work on the same thread.
+    // Trace callbacks are batched out of order. Keep numeric times and
+    // allowlisted categories only, never browser arguments or page content.
     if(trace){
       // Aggregate durations only. Do not persist browser events, URLs or script contents.
       trace.on('Tracing.dataCollected',({value})=>{
         for(const e of value){
           if(e.ph!=='X'||!['Layout','UpdateLayoutTree','Paint','PrePaint','RasterTask','FunctionCall','RunTask','MajorGC','MinorGC'].includes(e.name))continue
           const ms=e.dur/1000
+          if(ms>=1){
+            const row={pid:e.pid,tid:e.tid,start:e.ts,end:e.ts+e.dur,ms,name:e.name}
+            if(e.name==='RunTask'){if(ms>1000/60&&tasks.length<64)tasks.push(row)}
+            else if(parts.length<50000)parts.push(row)
+          }
           const c=costs[e.name]??={count:0,total:0,max:0,overBudget:0}
           c.count++;c.total+=ms;c.max=Math.max(ms,c.max)
           if(ms>1000/60)c.overBudget++
-          if(ms>=50){
+          if(ms>1000/60){
             longest.push({name:e.name,ms})
             longest.sort((a,b)=>b.ms-a.ms)
             longest.length=Math.min(16,longest.length)
@@ -145,19 +196,28 @@ async function run(){
       })
       await trace.send('Tracing.start',{categories:'devtools.timeline,disabled-by-default-devtools.timeline,toplevel',transferMode:'ReportEvents'})
     }
+    const before=await memory(),initial=await cpuSnapshot()
     const clients=await Promise.all(lists.map(list=>list.page().evaluate("("+measure+")(document.querySelector('#phase10 .mv-list'),true)"))).finally(()=>{running=false})
     if(trace){
       const complete=new Promise(resolve=>trace.once('Tracing.tracingComplete',resolve))
       await trace.send('Tracing.end')
       const {dataLossOccurred}=await complete
-      fs.writeFileSync(path.join(root,'costs.json'),JSON.stringify({build,costs,longest,dataLossOccurred},null,2))
+      const taskBreakdown=tasks.map(t=>({ms:t.ms,inside:parts.filter(p=>p.pid===t.pid&&p.tid===t.tid&&
+        p.start>=t.start&&p.end<=t.end).sort((a,b)=>b.ms-a.ms).slice(0,12).map(({name,ms})=>({name,ms}))}))
+      fs.writeFileSync(path.join(root,'costs.json'),JSON.stringify({build,costs,longest,taskBreakdown,dataLossOccurred},null,2))
       await trace.detach()
     }
+    const cpuSeconds={},after=await memory()
+    for(const [id,p] of await cpuSnapshot()){
+      const start=initial.get(id)
+      if(start?.type===p.type)cpuSeconds[p.type]=(cpuSeconds[p.type]||0)+Math.max(0,p.cpuTime-start.cpuTime)
+    }
+    await Promise.all([...pages,monitor].map(s=>s.detach()))
     const failure=await matcher,rec=await recording
     if(failure||rec instanceof Error)throw failure||rec
     const report={build,unchanged:build===fingerprint(),version:read('Ecc.Version.props').match(/<Version>([^<]+)/)[1],
       edge:browser.version(),os:os.release(),cpu:os.cpus()[0].model,logical:os.cpus().length,memoryBytes:os.totalmem(),
-      viewport:'1920x1080 reduced motion',clients,worker,rec,errors}
+      viewport:'1920x1080 reduced motion',before,after,cpuSeconds,clients,worker,rec,errors}
     fs.writeFileSync(path.join(root,'summary.json'),JSON.stringify(report,null,2))
     console.log(JSON.stringify({build,clients,workerRuns:worker.length,rows:rec.rows,drops:rec.status.dropped,errors}))
     assert.ok(report.unchanged&&worker.length)

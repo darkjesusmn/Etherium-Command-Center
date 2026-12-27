@@ -22,12 +22,24 @@
       root.style.setProperty('--violet',violet)
       root.style.backgroundColor=base
     }else{
-      const {palettes}=window.eccThemeCatalog
+      const palettes=window.eccThemeCatalog?.palettes||['ECC Original','Neon Black','Inferno','Discord','TeamSpeak','Mumble','Codex Dark']
       for(const key of ['--palette-base','--cyan','--violet','background-color'])root.style.removeProperty(key)
       root.dataset.palette=palettes.includes(name)?name:palettes[0]
     }
     applied=name
     window.dispatchEvent(new Event('ecc-theme-change'))
+  }
+  if(window.eccLan){
+    const lan=window.eccLan
+    window.eccPreviewTheme=lan.previewTheme
+    const light=matchMedia('(prefers-color-scheme: light)')
+    lan.applyTheme=theme=>{
+      applyTheme(theme||'ECC Original')
+      document.body.classList.toggle('lanLight',theme==='light'||theme==='system'&&light.matches)
+    }
+    light.addEventListener('change',()=>lan.applyTheme(lan.state?.theme))
+    window.eccSettingsReady=lan.ready.then(data=>lan.applyTheme((lan.state||data)?.theme),()=>{})
+    return
   }
   window.eccPreviewTheme=name=>{
     if(applied===name)return

@@ -39,7 +39,7 @@ async function testRecordingFeed(){
   vm.runInNewContext('let checking=false,after=0,latestWriter,latestRecording;'+
     part('desktop','let reviewingLogs=false','function appendVisible(')+
     part('desktop','function appendServerLogs(','function schedulePendingLogs(')+
-    part('settings','async function health()','if(window.diagnosticsRequest){'),ctx)
+    part('settings','async function health()','if(!lan&&window.diagnosticsRequest){'),ctx)
   await ctx.health()
   await ctx.health()
   assert.deepEqual(rows.map(r=>r.level),events.map(e=>e.level))

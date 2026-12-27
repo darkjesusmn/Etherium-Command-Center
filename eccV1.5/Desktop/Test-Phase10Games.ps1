@@ -64,6 +64,8 @@ function Invoke-Catalog($params){
 function Test-Catalog($version,$loader,$expectedRoute){
     $filter=@{gameVersion=$version;loader=$loader}
     Read-GameTool @{operation='Mod';op='Search'} -ExpectNoKey
+    $missing=Read-GameTool @{operation='Mod';op='Search';automatic=$true}
+    if(!$missing.needsKey -or $missing.items.Count){throw 'Unconfigured automatic search should offer setup.'}
     $search=Invoke-Catalog ($filter+@{op='Search';categoryId=42})
     $row=$search.items[0]
     if($routes[0] -notmatch $expectedRoute -or $routes[0] -notmatch 'categoryId=42' -or $row.author -ne 'Author' -or
@@ -140,6 +142,60 @@ try{
     $null=Read-GameTool @{operation='Mod';op='Restore';transactionId=$receipt.transactionId}
     if((Read-GameTool).files.Count){throw 'Hytale rollback incomplete'}
     'PASS Hytale catalog fixture, key refusal, release filtering, verified install, worker restart, notes, toggle, restore and profile preservation.'
+
+    Set-TestGame Minecraft PACK
+    $folder="$folder\SERVER-PACK-Society-Sunlit-Valley-4.1.5A"
+    $definition.FolderPath=$folder
+    [IO.File]::WriteAllText($profilePath,($definition|ConvertTo-Json))
+    $revision=$policy.Revision=Get-EccModHash $profilePath
+    $null=[IO.Directory]::CreateDirectory("$folder\mods")
+    $null=[IO.Directory]::CreateDirectory("$folder\libraries\net\minecraftforge\forge\1.20.1-47.4.0")
+    [IO.File]::WriteAllLines("$folder\variables.txt",@('MINECRAFT_VERSION=1.20.1','MODLOADER=Forge','MODLOADER_VERSION=47.4.0','PRIVATE_VALUE=ignore-this'))
+    foreach($name in 'run.bat','start.bat'){[IO.File]::WriteAllText("$folder\$name",'exit /b 99')}
+    foreach($n in 1..312){
+        New-TestJar @{'META-INF/mods.toml'=("modLoader=`"javafml`"`n[[mods]]`nmodId=`"fixture$n`"`nversion=`"2.0.$n`"")
+            'META-INF/MANIFEST.MF'="Manifest-Version: 1.0`r`nImplementation-Version: 2.0.$n`r`n"}
+        [IO.File]::WriteAllBytes("$folder\mods\fixture-$n-forge-1.20.1-2.0.$n.jar",$blob)
+    }
+    $snapshot=Read-GameTool
+    $mc=$snapshot.minecraft
+    if(!$mc.protectedPack -or $mc.packName -ne 'Society Sunlit Valley' -or $mc.packVersion -cne '4.1.5A' -or
+        $mc.packVersionSource -ne 'folder' -or $mc.version -ne '1.20.1' -or $mc.loader -ne 'Forge' -or $mc.loaderVersion -ne '47.4.0' -or
+        $mc.packNameSource -ne 'folder' -or $mc.packProjectId -or $mc.packFileId -or $mc.mods.Count -ne 312 -or
+        @($mc.mods|Where-Object {$_.origin -ne 'pack' -or $_.loader -ne 'Forge' -or $_.managed}).Count -or ($snapshot|ConvertTo-Json -Depth 8) -match 'ignore-this'){
+        throw 'Server pack metadata or manual inventory protection failed'
+    }
+    $unsafe=Invoke-Catalog @{op='Plan';gameVersion='1.20.1';loader='Forge';targets=@(@{projectId='1';fileId='2'})}
+    if($unsafe.plan.ok -or $unsafe.plan.issues[0] -notmatch 'Existing pack' -or $routes.Count){throw 'Manual pack permitted JAR planning'}
+    $project.classId=4471
+    $release.isServerPack=$true
+    $release.fileName='SERVER-PACK-Society-Sunlit-Valley-4.1.5A.zip'
+    $lookup=@{op='Versions';packs=$true;projectId=1}
+    if((Invoke-Catalog $lookup).versions[0].description -notmatch 'Same version label'){throw 'Matching pack release not identified'}
+    $release.fileName='SERVER-PACK-Society-Sunlit-Valley-4.1.6.zip'
+    if((Invoke-Catalog $lookup).versions[0].description -notmatch 'Different version label'){throw 'Different pack release not identified'}
+    [IO.File]::WriteAllText("$folder\manifest.json",'{"name":"Publisher name","version":"5.0","minecraft":{"version":"1.20.1"}}')
+    [IO.File]::WriteAllText("$folder\minecraftinstance.json",'{"name":"Local rename","installedModpack":{"addonID":123,"fileID":"456","version":"4.9"}}')
+    [IO.File]::WriteAllText("$folder\modrinth.index.json",'{"name":"Alternate","versionId":"3.0"}')
+    $official=Get-MinecraftLayout $folder
+    if(!$official.packConflict -or (Invoke-Catalog $lookup).comparison -notmatch 'disagree'){throw 'Conflicting instance metadata must require manual comparison'}
+    if($official.packVersion -ne '5.0' -or $official.packName -ne 'Publisher name' -or $official.packNameSource -ne 'manifest.json' -or
+        $official.packVersionSource -ne 'manifest.json' -or $official.packProjectId -cne '123' -or $official.packFileId -cne '456'){throw 'Manifest precedence or local instance ID pair lost'}
+    foreach($bad in 'null','0','-1','2147483648','"001"','[123]','"123x"'){
+        [IO.File]::WriteAllText("$folder\minecraftinstance.json",('{"fileID":999,"installedModpack":{"addonID":123,"fileID":'+$bad+'}}'))
+        $invalid=Get-MinecraftLayout $folder
+        if($invalid.packProjectId -or $invalid.packFileId){throw 'Invalid or incomplete instance ID pair accepted'}
+    }
+    foreach($suffix in '1.20.1','47.4.0','Forge-47.4.1','MC-1.21.1'){
+        $misleading="$fixture\Games\SERVER-PACK-Example-$suffix"
+        $null=[IO.Directory]::CreateDirectory($misleading)
+        [IO.File]::Copy("$folder\variables.txt","$misleading\variables.txt")
+        [IO.File]::WriteAllText("$misleading\manifest.json",'{broken')
+        $hint=Get-MinecraftLayout $misleading
+        if(!$hint.protectedPack -or $hint.packName -ne 'Example' -or $hint.packVersion -or $hint.packVersionSource){throw "Misleading pack version $suffix"}
+    }
+    if(!$script:eccWork.'Read-MinecraftMarker'.errors){throw 'Missing malformed marker diagnostics'}
+    'PASS Minecraft protected 312-JAR pack, game/loader exclusions, offline comparisons, manifest precedence and validated local ID pairs.'
 
     Set-TestGame Minecraft MC
     $release.gameVersions=@('1.21.1','Fabric','Server')

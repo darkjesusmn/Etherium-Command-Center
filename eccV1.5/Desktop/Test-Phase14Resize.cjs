@@ -85,8 +85,33 @@ const {pathToFileURL}=require('node:url')
     }
     const area=await page.locator('#desk').boundingBox()
     const title=await win.locator('.winhead').first().boundingBox()
+    const start=await win.boundingBox()
+    const x0=title.x+80, y0=title.y+title.height/2
+    const dist=area.x+area.width-start.x-start.width>145?120:-120
+    await page.mouse.move(x0,y0)
+    await page.mouse.down()
+    await page.evaluate(()=>{window.frameLog=[];window.finished=false;requestAnimationFrame(function capture(t){frameLog.push(t);if(!window.finished)requestAnimationFrame(capture)})})
+    for(let pass=0;pass<4;pass++){
+      await page.mouse.move(x0+dist,y0+30,{steps:70})
+      assert(Math.abs((await win.boundingBox()).x-start.x-dist)<3)
+      await page.mouse.move(x0,y0,{steps:70})
+    }
+    await page.mouse.up()
+    await settle()
+    const times=await page.evaluate(()=>{window.finished=true;return frameLog})
+    const delta=times.slice(1).map((t,i)=>t-times[i])
+    assert(delta.length>1,'free dragging needs frame samples')
+    const drag={intervals:delta.length,over16_67:delta.filter(d=>d>1000/60).length,maxMs:Math.max(...delta)}
+    check(await win.boundingBox(),start,'return to origin')
     const preview=page.locator('#desk .tile-preview > div').first()
     const y=area.y+area.height/2
+    await page.evaluate(()=>{
+      window.snapTimes=[]
+      requestAnimationFrame(function sample(t){
+        snapTimes.push(t)
+        if(!window.snapFinished)requestAnimationFrame(sample)
+      })
+    })
     await page.mouse.move(title.x+80,title.y+title.height/2)
     await page.mouse.down()
     await page.mouse.move(area.x+5,y,{steps:6})
@@ -101,7 +126,13 @@ const {pathToFileURL}=require('node:url')
     await settle()
     await preview.waitFor({state:'detached'})
     check(await win.boundingBox(),right,'release matches right snap preview')
+    const snapGaps=await page.evaluate(()=>{
+      window.snapFinished=true
+      return snapTimes.slice(1).map((t,i)=>t-snapTimes[i])
+    })
+    assert(snapGaps.length>1,'snap preview needs frame samples')
+    const snapFrames={intervals:snapGaps.length,over16_67:snapGaps.filter(d=>d>1000/60).length,maxMs:Math.max(...snapGaps)}
     assert.deepEqual(errors,[])
-    console.log(JSON.stringify({software,original,results,snap:true,slowFrames:await page.evaluate(()=>slowFrames)}))
+    console.log(JSON.stringify({software,original,results,drag,snapFrames,snap:true,slowFrames:await page.evaluate(()=>slowFrames)}))
   }finally{await browser.close()}
 })().catch(error=>{console.error(error);process.exitCode=1})

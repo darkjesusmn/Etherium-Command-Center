@@ -147,6 +147,10 @@ internal sealed partial class ServerChannel
         Require((await stopping).GetProperty("servers").GetArrayLength()==0,"Late shutdown retained the fixture");
         Require(phases.Contains("saving")&&phases.Contains("waiting")&&logSeen,"Missing in-flight progress or real output: "+string.Join(",",phases)+" logs="+logSeen);
         Require(File.Exists(Path.Combine(fixture,"SyntheticGame",pid+".events.complete")),"Backup incomplete");
+        if(File.Exists(Path.Combine(fixture,"SyntheticGame","HytaleServer.jar"))){
+            var commands=File.ReadAllLines(Path.Combine(fixture,"SyntheticGame",pid+".events"));
+            Require(commands.Where(line=>line=="backup"||line=="stop").SequenceEqual(new[]{"backup","stop"}),"Missing, repeated or out-of-order Hytale backup and stop");
+        }
         channel.Exiting=true;
         Require(await channel.ConfirmUpdateIdleAsync(),"Idle worker did not confirm update");
         channel.Exiting=false;

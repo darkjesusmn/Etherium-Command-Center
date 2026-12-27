@@ -12,9 +12,9 @@ This reproduces the host build, not a redistributable game server bundle. The ex
 
 ## Windows update candidates
 
-Run Tools/Build-EccUpdate.ps1 with an empty -OutputDirectory and optional -SdkArchive. This produces an application overlay for an existing compatible portable installation. It excludes game data, user settings, runtimes and test files. Use numeric X.Y.Z for Stable and X.Y.Z-beta.N for Beta. A release tag must be v followed by the exact version. Release assets share the basename ECC-{version}-win-x64 and require .zip, .json and .json.sig. The signature covers the exact UTF-8 manifest bytes using RSA SHA-256 PKCS#1 v1.5. Keep the public SPKI PEM at Desktop/Host/Ecc.UpdatePublicKey.pem. With no enrolled key, ordinary builds run but cannot accept an update.
+Run Tools/Build-EccUpdate.ps1 with an empty -OutputDirectory and optional -SdkArchive. The builder produces only unsigned candidates. The former signing switch has been retired. The ZIP contains an application overlay for an existing compatible portable installation. It excludes game data, user settings, runtimes and test files. Use numeric X.Y.Z for Stable and X.Y.Z-beta.N for Beta. A release tag must be v followed by the exact version. Release assets share the basename ECC-{version}-win-x64 and require .zip, .json and .json.sig. The signature covers the exact UTF-8 manifest bytes using RSA SHA-256 PKCS#1 v1.5. Keep the public SPKI PEM at Desktop/Host/Ecc.UpdatePublicKey.pem. With no enrolled key, ordinary builds run but cannot accept an update.
 
-Before signing, protect the default branch and restrict the ecc-signing environment to that branch with mandatory independent reviewers. Store ECC_UPDATE_SIGNING_KEY_PEM only in that environment. Never put the private key in source, packages or ecc-ci. Review the exact workflow and build scripts before approving a dispatch. This workflow creates candidate artifacts only. Publication, trust rotation and installation require separate review.
+Protect main and restrict the ecc-signing environment to main with mandatory independent reviewers. The isolated build job creates the unsigned candidate without access to the signing key. For a manually requested signed candidate on main, a separate signing job waits for ecc-signing approval before signing the manifest. Store ECC_UPDATE_SIGNING_KEY_PEM only in that environment. Never put the private key in source, packages or ecc-ci. Review the exact revision, workflow, scripts and unsigned candidate before approving the signing job. The workflow never publishes automatically. Publication, trust rotation and installation require separate review.
 
 Startup checks begin after the desktop opens. Stable is the default. Config/EccUpdates.json holds channel and automatic check preferences. Downloads are staged below Requirements/Updates and revalidated on reuse. Signing enrollment, installation and rollback are separate gates.
 
@@ -37,3 +37,13 @@ If startup is interrupted, first confirm the worker and ECC have exited. From th
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Tools\Recover-EccUpdate.ps1
 
 For a manual rollback after a committed update, use the Updates control or run that script with -Rollback -Version followed by the previous version recorded in Previous.txt beside the newest Committed.txt. Manual rollback restores application files while retaining subsequent user settings and profiles. Failed installation recovery restores the verified snapshot. Leave ECC closed if verification fails. Never use the developer signing folder as an update source.
+
+## Preparing a release for review
+
+The repository LICENSE applies to original ECC code and documentation. Keep third-party material under its own notices. Start.bat at the repository root launches Classic. Test updates from the installed eccV1.5 desktop launcher. Stable is the default. To test 1.5.1-beta.1 from 1.5.0, opt into Beta on a disposable installation. Startup can download verified assets automatically. Installation requires confirmation and stopped servers.
+
+Request signing when manually dispatching the workflow on a reviewed revision of main after checking the ecc-signing environment reviewers, branch restrictions and publisher key match. Download the signed artifact from the separate signing job into a clean local directory. Verify from a trusted checkout of the same revision with PowerShell 7.4 or newer.
+
+    ./Tools/Prepare-EccRelease.ps1 -ArtifactDirectory <directory> -Revision <full-commit-sha> -Verbose
+
+This command checks the receipt, signature, package inventory and version offline. The receipt is a cross-check. Confirm the workflow revision independently. Only after authorization to upload a draft, add -CreateDraft with GitHub CLI authenticated. This targets darkjesusmn/Etherium-Command-Center and uploads only the ZIP, manifest and detached signature. It never publishes. Verify the target revision, tag, prerelease flag, notes and assets. A draft is invisible to the update feed. Publication and testing a published build require separate approval. A developer tool, Git or GitHub account is unnecessary on client machines.

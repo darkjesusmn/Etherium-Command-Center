@@ -25,7 +25,12 @@ function session(prefix){
     sourcePicker:{add(){}},sendMode:{},message:{},drafts:new Map(),draftKey:t=>t.p.prefix,updateChat(){},
     filterLogs(){},$:id=>id==='#clear'?clear:new Element()}
   Object.assign(ui,{filteredDiscord:()=>false,hiddenDiscordIds:new Set(),discordState:null,
-    logTabs:new Map(['Program','All','Minecraft ['+prefix+']','Minecraft [B]'].map(k=>[k,true]))})
+    revealSelection:{observe(tab){assert(tab.classList.has('selected'))}},
+    logTabs:new Map(['Program','All','Minecraft ['+prefix+']','Minecraft [B]'].map(k=>{
+      const classList=new Set(k==='Program'?['selected']:[])
+      classList.remove=classList.delete
+      return [k,{classList}]
+    }))})
   vm.runInNewContext(section('const parkedLogs=', 'const logTabs=')+section("$('#clear').onclick=", 'function measurement(')+
     section('window.registerPreviewProfile=', 'function showDashboard('),ui)
   for(const key of [prefix,'B'])ui.window.registerPreviewProfile({id:'mc',prefix:key,profile:'Survival'},true)
@@ -39,6 +44,7 @@ ui.appendServerLogs([{prefix:'A',text:'a'},{prefix:'B',text:'b'}]);drain()
 assert.deepEqual(view(),['a'])
 ui.showLogs('Minecraft [B]')
 assert.deepEqual(view(),['b'])
+assert.deepEqual([...ui.logTabs].filter(([,tab])=>tab.classList.has('selected')).map(([key])=>key),['Minecraft [B]'])
 ui.feed.scrollTop=-90;ui.feed.scroll()
 ui.appendServerLogs([{prefix:'B',text:'b2'}]);drain()
 assert.equal(ui.feed.scrollTop,-90)

@@ -4,12 +4,15 @@
   const layouts=new Map()
   let request
   const id=p=>p.id+'-'+p.prefix
+  const layoutKey=p=>window.eccLan?'ecc.lan.layout.'+JSON.stringify([window.eccLan.state.username,p.id,p.prefix]):id(p)
   const log=(level,detail,duration)=>window.eccDiagnostic(level,'Desktop personalization',detail,duration)
   function failure(){
     log('ERROR','Layout storage unavailable. Check Config folder access or browser storage.')
     record('Desktop layout storage unavailable. Changes may only last until this window closes.','ERROR','Program')
   }
   async function load(bridge){
+    // LAN layouts are local to this account and tab. The host never receives them.
+    if(window.eccLan)return
     request=bridge
     const start=performance.now()
     log('DEBUG','Reading profile layouts.')
@@ -21,11 +24,11 @@
     finally{log('PERF','Read profile layouts.',performance.now()-start)}
   }
   function get(p=sim){
-    const key=id(p)
+    const key=layoutKey(p)
     if(!layouts.has(key)){
       let value
-      if(!nativeProfiles){
-        try{value=JSON.parse(localStorage.getItem('ecc.layout.'+key))}catch{failure()}
+      if(window.eccLan||!nativeProfiles){
+        try{value=JSON.parse(window.eccLan?sessionStorage.getItem(key):localStorage.getItem('ecc.layout.'+key))}catch{failure()}
       }
       layouts.set(key,value&&typeof value==='object'&&!Array.isArray(value)?value:{})
     }
@@ -35,15 +38,16 @@
     const start=performance.now()
     log('DEBUG','Saving the changed profile layout.')
     try{
-      const key=id(p), layout=get(p)
-      if(nativeProfiles)await request('layout.save',{id:key,layout})
+      const key=layoutKey(p), layout=get(p)
+      if(window.eccLan)sessionStorage.setItem(key,JSON.stringify(layout))
+      else if(nativeProfiles)await request('layout.save',{id:key,layout})
       else localStorage.setItem('ecc.layout.'+key,JSON.stringify(layout))
       log('CONTEXT','Saved the profile layout.')
     }catch{failure()}
     finally{log('PERF','Profile layout save attempt.',performance.now()-start)}
   }
   function reset(p=sim){
-    layouts.set(id(p),{})
+    layouts.set(layoutKey(p),{})
     window.eccWindowLayout.reset(p===sim?undefined:p.windows)
     if(p===sim){applyDesktop(p);window.eccCustomize.mount()}
     return save(p)
@@ -64,7 +68,7 @@
       <button>Auto-arrange icons</button><button>Reset desktop layout</button>
       <p>Reset restores icon visibility, size and placement, plus window positions and sizes for this profile.</p></article>
       <article><h3>Visible shortcuts</h3><div class="personal-tools"></div></article></div>
-      <p>${nativeProfiles?'Changes save automatically in ECC.':'Preview changes save in this browser.'} Drag icons or use Alt + arrow keys on the desktop. Right-click the wallpaper for quick settings.</p>`
+      <p>${window.eccLan?'Changes last for this browser tab and account.':nativeProfiles?'Changes save automatically in ECC.':'Preview changes save in this browser.'} Drag icons or use Alt + arrow keys on the desktop. Right-click the wallpaper for quick settings.</p>`
     const [picker,size,wallpaper]=settingsPage.querySelectorAll('select')
     const [open,arrange,restore]=settingsPage.querySelectorAll('button')
     const snap=settingsPage.querySelector('input'), list=settingsPage.querySelector('.personal-tools')

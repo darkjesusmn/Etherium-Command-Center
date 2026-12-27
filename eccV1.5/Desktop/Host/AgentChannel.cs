@@ -13,20 +13,29 @@ internal sealed partial class ServerChannel
     private AdminReview? taskReview;
     private readonly Queue<long> taskAttempts=new();
 
+    private static string? FileActionGame(string kind)=>kind switch {
+        "EnableMod" or "DisableMod"=>"ProjectZomboid",
+        "EnableHytaleMod" or "DisableHytaleMod"=>"Hytale",
+        "EnableSptMod" or "DisableSptMod"=>"SPT",
+        "EnablePvp" or "DisablePvp" or "EnableForceGamemode" or "DisableForceGamemode" or
+        "EnableFlight" or "DisableFlight" or "EnableNether" or "DisableNether"=>"Minecraft",
+        _=>null
+    };
+
     // Exchange only a fixed action code and a scoped observation with the provider.
     // The trusted desktop applies the one-use receipt through the normal editors.
     internal async Task<object> AdminTask(string agent,string prefix,string operation,string kind,string id,string destination,
         Func<string,CancellationToken,Task<string>> ask,string revision="")
     {
         if(delegated is not {Role:"Administrator"} scope||scope.Agent!=agent||scope.Profile!=prefix||updateGrant!=null)
-            throw new InvalidDataException("Grant management access on a running profile first.");
+            throw new InvalidDataException("Grant Administrator access for this profile first.");
         string area=$"DesktopOwner/{scope.Agent}/Administrator [{prefix}]";
         var current=taskReview;
         bool offline=ReferenceEquals(scope,fileGrant);
         async Task<MaintenanceTarget> Target(string action,string hash){
             if(!offline)return (await MaintenanceTargets(shutdown,prefix)).Single();
             if(hash.Length!=64||!hash.All(char.IsAsciiHexDigitUpper)||InUse(prefix))throw new InvalidDataException("Review the offline profile.");
-            var game=action is "EnablePvp" or "DisablePvp"?"Minecraft":"ProjectZomboid";
+            var game=FileActionGame(action)??throw new InvalidDataException("Choose a supported offline action.");
             await MaintenanceRequest(new{action="Preflight",prefix,profileRevision=hash,requiredGame=game},shutdown,beforeDispatch:Check);
             if(InUse(prefix))throw new InvalidDataException("The server is no longer offline.");
             return new(prefix,hash,0,0);
@@ -44,7 +53,7 @@ internal sealed partial class ServerChannel
         }
         Check();
         if(operation=="ReviewTask"){
-            if(offline ? kind is not ("EnableMod" or "DisableMod" or "EnablePvp" or "DisablePvp")||!Guid.TryParseExact(destination,"D",out _)
+            if(offline ? FileActionGame(kind)==null||!Guid.TryParseExact(destination,"D",out var choice)||choice==Guid.Empty
                 :kind is not ("EnableAutoRestart" or "DisableAutoRestart" or "ScheduleRestart" or "DiscordNotice")||
                 (kind=="DiscordNotice"?!System.Text.RegularExpressions.Regex.IsMatch(destination,@"\A[0-9]{15,20}\z"):destination!=""))
                 throw new InvalidDataException("Choose a supported operation and destination.");
@@ -61,7 +70,7 @@ internal sealed partial class ServerChannel
                 providerCall=call;
                 call.CancelAfter(TimeSpan.FromSeconds(60));
                 try{
-                    response=await ask("Owner requests "+kind+" for an offline "+(kind.EndsWith("Mod")?"Project Zomboid installed mod":"Minecraft server")+". ECC will verify the saved revision and require human approval. Return only PROPOSE or HOLD.",call.Token);
+                    response=await ask("Owner requests "+kind+" for an offline "+FileActionGame(kind)+" server. ECC will verify the saved revision and require human approval. Return only PROPOSE or HOLD.",call.Token);
                     call.Token.ThrowIfCancellationRequested();
                 }finally{providerCall=null;}
             }else{
@@ -200,7 +209,7 @@ internal sealed partial class DesktopWindow
                 var op=Read("op");
                 if(op=="Close"){servers?.DisableTools();CloseAgentBrowser();Reply(new{requestId,ok=true,result=new{}});return;}
                 var id=Read("provider");
-                if(op is "GrantTools" or "DisableTools" or "Inspect" or "Analyze" or "ReviewStop" or "CancelStop" or "ApproveStop"
+                if(op is "GrantTools" or "DisableTools" or "Inspect" or "InspectActivity" or "InspectRecording" or "Analyze" or "ReviewStop" or "CancelStop" or "ApproveStop"
                     or "RefreshPlayers" or "StopWhenEmpty" or "CheckStop" or "ReviewAction"
                     or "PreviewUpdate" or "ApproveUpdate" or "CancelUpdate" or "ReviewTask" or "ApproveTask" or "DismissTask"){
                     var owner=servers??throw new InvalidDataException("Server Control is unavailable.");
@@ -238,8 +247,9 @@ internal sealed partial class DesktopWindow
                         :op=="GrantTools"
                         ?owner.GrantTools(id,prefix,Read("role"),args.TryGetProperty("allowStop",out var enabled)&&enabled.ValueKind==JsonValueKind.True,
                             args.TryGetProperty("allowUpdate",out var update)&&update.ValueKind==JsonValueKind.True,
-                            args.TryGetProperty("allowFiles",out var files)&&files.ValueKind==JsonValueKind.True)
-                        :await owner.AgentTool(id,prefix,op,Read("id"),Ask);
+                            args.TryGetProperty("allowFiles",out var files)&&files.ValueKind==JsonValueKind.True,
+                            args.TryGetProperty("allowRecording",out var rec)&&rec.ValueKind==JsonValueKind.True)
+                        :await owner.AgentTool(id,prefix,op,Read("id"),Ask,op=="InspectActivity"?args.GetProperty("page").GetInt32():1);
                     Reply(new{requestId,ok=true,result=outcome});
                     return;
                 }

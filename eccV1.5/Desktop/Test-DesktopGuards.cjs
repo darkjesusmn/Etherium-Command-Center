@@ -42,7 +42,7 @@ async function joinGuard(){
     setTimeout(fn){expire=fn},clearTimeout(){},document:{createElement(){return {append(){}}}}}
   vm.runInNewContext(part('wizard','let nextRequest=0','if(nativeProfiles){')+
     part('wizard','if(nativeProfiles)window.profileMaintenance=','if(nativeProfiles)window.updateStoredProfile=')+
-    part('desktop','async function refreshJoinInfo(','function display()'),ui)
+    part('desktop','async function refreshJoinInfo(','function display('),ui)
   const output={replaceChildren(){this.textContent=''},append(node){this.textContent+=node.textContent||''}}
   const button={setAttribute(){}}
   const panel={querySelector:()=>({querySelector:key=>key==='button'?button:output})}

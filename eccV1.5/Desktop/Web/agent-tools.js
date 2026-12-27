@@ -6,9 +6,19 @@ window.eccAgentTools=(()=>{
   let draft=null
   tasks.set('EnablePvp','Enable Minecraft PvP')
   tasks.set('DisablePvp','Disable Minecraft PvP')
+  tasks.set('EnableForceGamemode','Force the default game mode on join')
+  tasks.set('DisableForceGamemode','Keep the player’s game mode on join')
   tasks.set('EnableMod','Enable installed Zomboid mod')
   tasks.set('DisableMod','Disable installed Zomboid mod')
-  let files=null
+  tasks.set('EnableFlight','Set allow-flight to true')
+  tasks.set('DisableFlight','Set allow-flight to false')
+  tasks.set('EnableNether','Allow Nether travel')
+  tasks.set('DisableNether','Disable Nether travel')
+  for(const [key,label] of [['Hytale','Hytale'],['Spt','SPT server']]){
+    tasks.set('Enable'+key+'Mod','Enable installed '+label+' mod')
+    tasks.set('Disable'+key+'Mod','Disable installed '+label+' mod')
+  }
+  let files=null,activity=null,replay=null
   let tool='',handoff='',nextPoll=0
   let root,agent,pane,observer,grant,proposal,snapshot,analysis,notice='',busy='',tab='Permissions',share='',generation=0,timer
   const el=(parent,tag,text,cls)=>{
@@ -25,6 +35,8 @@ window.eccAgentTools=(()=>{
     tool=handoff=''
     draft=null
     files=null
+    activity=null
+    replay=null
     busy=share=analysis=notice=''
     tab='Permissions'
   }
@@ -63,6 +75,7 @@ window.eccAgentTools=(()=>{
     const token=++generation
     const start=Date.now()
     busy=op
+    if(op==='InspectRecording')replay=null
     share=notice=''
     paint()
     try{
@@ -111,6 +124,14 @@ window.eccAgentTools=(()=>{
         proposal=null
         tab='Audit'
         record(status==='confirmed'?'Installation verified. Server remains offline.':status==='cancelling'?'Cancellation requested. Check the installation.':'Update cancelled',prefix)
+      }else if(op==='InspectRecording'&&status==='observed'&&grant?.canReadRecording){
+        replay=result
+        tab='Observer'
+        record('Inspected '+result.frames.length+' local REC samples',prefix)
+      }else if(op==='InspectActivity'&&status==='observed'&&result.activity?.page===data.page){
+        activity=result.activity
+        tab='Observer'
+        record('Local activity page '+activity.page,prefix)
       }else if(op==='RefreshPlayers'){
         snapshot=analysis=null
         record(status==='observed'?'Confirmed players · '+result.players:'Roster not yet confirmed. Refresh again.',prefix)
@@ -141,6 +162,10 @@ window.eccAgentTools=(()=>{
       }else throw Error('Unexpected tool receipt')
     }catch{
       if(token!==generation)return
+      if(op==='InspectRecording'){
+        record('REC unavailable. Wait for recording or export to finish, check access and retry from newest.',prefix)
+        return
+      }
       if(op.endsWith('Task')){
         proposal=null
         tab='Audit'
@@ -238,7 +263,8 @@ window.eccAgentTools=(()=>{
         }
         return s
       }
-      const prefix=select('Profile','prefix',profiles.filter(p=>(p.online||['hy','mc','pz'].includes(p.id))&&!p.unknown&&!p.shutdown&&!p.pending&&!p.launcherPending).sort((a,b)=>Number(b.online)-Number(a.online)).map(p=>[p.prefix,p.prefix+' · '+p.profile+(p.online?'':' · Offline')]))
+      const offlineGames=['hy','mc','pz','spt']
+      const prefix=select('Profile','prefix',profiles.filter(p=>(p.online||offlineGames.includes(p.id))&&!p.unknown&&!p.shutdown&&!p.pending&&!p.launcherPending).sort((a,b)=>Number(b.online)-Number(a.online)).map(p=>[p.prefix,p.prefix+' · '+p.profile+(p.online?'':' · Offline')]))
       const role=select('Session role','role',[['Observer','Observer · Read and analyze'],['Assistant','Assistant · Propose actions'],['Operator','Operator · Roster and reviewed stops'],['Autonomous','Autonomous · One-time empty shutdown'],['Administrator','Administrator · Reviewed management']])
       const label=el(line('Action limit'),'label')
       const check=el(label,'input')
@@ -257,16 +283,28 @@ window.eccAgentTools=(()=>{
       edit.type='checkbox'
       edit.id='at-files'
       edit.checked=!!grant?.canEditFiles
-      editLabel.append(' Review Minecraft PvP or Project Zomboid mod changes')
-      const apply=button(actions,'grant','Apply permissions',()=>run('GrantTools',{prefix:prefix.value,role:role.value,allowStop:check.checked,allowUpdate:update.checked,allowFiles:edit.checked}),true,'at-go')
-      prefix.onchange=role.onchange=update.onchange=edit.onchange=()=>{
+      editLabel.append(' Review Minecraft settings or installed Zomboid, Hytale or SPT server mods')
+      const recLabel=el(line('Host recordings'),'label')
+      const rec=el(recLabel,'input')
+      rec.type='checkbox'
+      rec.id='at-recording'
+      rec.checked=!!grant?.canReadRecording
+      recLabel.append(' Observer only · Read recorded host CPU and RAM and selected profile disk rates locally')
+      const apply=button(actions,'grant','Apply permissions',()=>run('GrantTools',{prefix:prefix.value,role:role.value,allowStop:check.checked,allowUpdate:update.checked,allowFiles:edit.checked,allowRecording:rec.checked}),true,'at-go')
+      prefix.onchange=role.onchange=update.onchange=edit.onchange=event=>{
         const p=profiles.find(p=>p.prefix===prefix.value)
+        rec.disabled=locked||!p?.online||role.value!=='Observer'
+        if(!locked)rec.checked=false
         check.disabled=locked||!p?.online||role.value==='Observer'
         if(!locked&&check.disabled)check.checked=false
         update.disabled=locked||p?.id!=='hy'||p.online||role.value!=='Administrator'
         if(!locked&&update.disabled)update.checked=false
-        edit.disabled=locked||!['mc','pz'].includes(p?.id)||p.online||role.value!=='Administrator'
+        edit.disabled=locked||!offlineGames.includes(p?.id)||p.online||role.value!=='Administrator'
         if(!locked&&edit.disabled)edit.checked=false
+        if(!locked&&update.checked&&edit.checked){
+          if(event?.target===edit)update.checked=false
+          else edit.checked=false
+        }
         apply.disabled=locked||!p||(!p.online&&!update.checked&&!edit.checked)
       }
       role.onchange()
@@ -311,7 +349,7 @@ window.eccAgentTools=(()=>{
     }else{
       title(grant.prefix+' · '+grant.role)
       if(grant.canEditFiles){
-        note('Only existing Minecraft PvP settings and installed Project Zomboid mods are eligible. Changes use the normal server tools while offline.')
+        note('Review existing Minecraft pvp, force-gamemode, allow-flight and allow-nether settings or switch installed Zomboid, Hytale or SPT server mods on or off. Each offline change needs your approval.')
         async function load(page){
           const token=++generation
           busy='Reading profile'
@@ -342,6 +380,33 @@ window.eccAgentTools=(()=>{
         note('Review the offline Hytale installation. Approval applies only to the current saved profile. No credentials or files are sent to a model.')
         go('preview','Review update',()=>run('PreviewUpdate',{revision:p.setup.revision,id:crypto.randomUUID().replaceAll('-','')}),!!proposal||!p?.setup?.revision||p.online)
         return
+      }
+      if(grant.canReadRecording){
+        const row=line('Host REC · Local only')
+        button(row,'newest','Newest samples',()=>run('InspectRecording'))
+        if(replay?.next)button(row,'older','Older samples',()=>run('InspectRecording',{id:replay.next}))
+        if(replay){
+          note('Newest first · Host CPU and memory · '+grant.prefix+' read / write in MiB/s. Missing values are unknown.')
+          if(!replay.frames.length)note('No samples in this segment.')
+          for(const f of replay.frames)line(new Date(f.utc).toLocaleString(),(f.cpu??'—')+'% · '+(f.ram??'—')+' GiB · '+(f.read??'—')+' / '+(f.write??'—'))
+        }
+      }
+      const historyRow=line('Local activity')
+      const inspectPage=page=>{activity=null;run('InspectActivity',{page})}
+      button(historyRow,'activity','Profile queue & host recording health',()=>inspectPage(1),!!proposal)
+      if(activity){
+        const a=activity
+        line('Profile at last check',[a.manual&&'Server control pending',a.editing&&'Profile or tool busy',a.staged&&'Update staged'].filter(Boolean).join(' · ')||'No manual, edit or update reservation')
+        const nav=line('History · Page '+a.page)
+        if(a.page>1)button(nav,'earlier','Previous',()=>inspectPage(a.page-1),!!proposal)
+        if(a.queue?.more||a.moreSessions)button(nav,'later','Next',()=>inspectPage(a.page+1),!!proposal)
+        if(!a.queue)note('Schedule history unavailable.')
+        else if(!a.queue.history.length)note('No scheduled operations on this page.')
+        else for(const item of a.queue.history)line(item.kind,item.status+' · '+new Date(item.time).toLocaleString())
+        if(!a.sessions)note('Recording history unavailable.')
+        else if(!a.sessions.length)note('No completed recordings on this page.')
+        else for(const item of a.sessions)line('Host REC · '+item.outcome,new Date(item.startedUtc).toLocaleString()+' · '+item.written+' samples')
+        note('Activity stays on this desktop. Raw recordings and event text can include other profiles and are excluded.')
       }
       if(snapshot){
         const s=snapshot,l=s.logs||{}
@@ -380,7 +445,7 @@ window.eccAgentTools=(()=>{
           const row=line('Managed changes')
           const select=el(row,'select')
           select.setAttribute('aria-label','Managed action')
-          for(const [code,text] of tasks)el(select,'option',text).value=code
+          for(const [code,text] of tasks)if(['EnableAutoRestart','DisableAutoRestart','ScheduleRestart','DiscordNotice'].includes(code))el(select,'option',text).value=code
           const channel=el(row,'select')
           channel.setAttribute('aria-label','Discord channel')
           channel.hidden=true

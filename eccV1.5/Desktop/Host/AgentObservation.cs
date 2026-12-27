@@ -91,7 +91,31 @@ internal static class AgentObservation
 
     // Read one bounded snapshot of ScheduleStore's atomically replaced ledger.
     // A missing or unreadable ledger is unknown, never an assertion of an empty queue.
-    private static object? ReadOperations(string root,string prefix){
+    internal static object Activity(string root,string prefix,int page,object? status,
+        bool manual,bool editing,bool staged){
+        if(page is <1 or >52)throw Invalid();
+        // Recording samples and events span profiles. Return only host writer health
+        // for an explicit local history request, never destinations or event counts.
+        var rows=Field(JsonSerializer.SerializeToElement(status),"history");
+        var sessions=new List<object>(10);
+        bool available=rows.ValueKind==JsonValueKind.Array && rows.GetArrayLength()<=64;
+        if(available){
+            foreach(var item in rows.EnumerateArray().Skip((page-1)*10).Take(10)){
+                var start=Field(item,"startedUtc");
+                var outcome=Allowed(item,"outcome","Stopped","Interrupted","Failed");
+                var written=Number(item,"written");
+                if(start.ValueKind!=JsonValueKind.String||!start.TryGetDateTime(out var stamp)||
+                    stamp.Kind!=DateTimeKind.Utc||outcome==null||written is not >=0){
+                    available=false;
+                    break;
+                }
+                sessions.Add(new {startedUtc=stamp,written,outcome});
+            }
+        }
+        return new {page,manual,editing,staged,queue=ReadOperations(root,prefix,page),
+            sessions=available?sessions:null,moreSessions=available&&rows.GetArrayLength()>10*page};
+    }
+    private static object? ReadOperations(string root,string prefix,int page=1){
         try{
             string dir=Path.Combine(root,"Config"), path=Path.Combine(dir,"DesktopOperations.json");
             if((File.GetAttributes(dir)&FileAttributes.ReparsePoint)!=0 ||
@@ -115,16 +139,19 @@ internal static class AgentObservation
                 if(enabled)enabledSchedules++;else pausedSchedules++;
             }
             var history=new List<object>(10);
+            int skip=(page-1)*10;
+            bool more=false;
             foreach(var item in events.EnumerateArray()){
                 if(!Matches(item,prefix))continue;
+                if(skip-->0)continue;
+                if(history.Count==10){more=true;break;}
                 var kind=Allowed(item,"kind","Start","Stop","Restart");
                 var status=Allowed(item,"status","Succeeded","Failed","Skipped","Interrupted");
                 var time=Number(item,"time");
                 if(kind==null || status==null || time is not (>0 and <=253402300799999))return null;
                 history.Add(new {kind,status,time});
-                if(history.Count==10)break;
             }
-            return new {enabledSchedules,pausedSchedules,history};
+            return new {enabledSchedules,pausedSchedules,history,more};
         }catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or JsonException){
             return null;
         }

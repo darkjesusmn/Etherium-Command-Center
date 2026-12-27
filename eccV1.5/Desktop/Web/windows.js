@@ -23,15 +23,18 @@
   const style = document.createElement('style')
   style.textContent = `
     #desk .window .winhead{flex-shrink:0;user-select:none}
-    #desk .window.tiled{min-width:0;min-height:0;box-shadow:0 3px 12px #0007}
+    #desk .window.tiled{min-width:0;min-height:0}
     #desk .window.tiled .content{min-height:0;overflow:auto}
+    /* Prepare a bounded pair of visible surfaces before the first pointer
+       move. Keep older tools eligible during a drag, including touch. */
+    #desk>.window:nth-last-child(-n+2 of .window:not([hidden])),
     #desk .window.is-dragging{will-change:transform}
     .tile-preview{position:absolute;inset:0;pointer-events:none;z-index:2147483645}
-    .tile-preview div{position:absolute;background:#412e9255;border:1px dashed #c294ff;border-radius:12px}
-    .tile-preview div:first-child{background:#00eaff30;border:2px solid #1eeeff;box-shadow:inset 0 0 26px #2adfff42}
-    .tile-picker{position:absolute;z-index:2147483646;top:6px;left:50%;transform:translateX(-50%);
+    .tile-preview div{position:absolute;background:#412e9255;border:1px solid #c294ff;border-radius:12px}
+    .tile-preview div:first-child{background:#00eaff30;border:2px solid #1eeeff}
+    .tile-picker{position:absolute;z-index:2147483646;top:6px;inset-inline:0;width:max-content;margin-inline:auto;
       background:#091329fa;color:#e4f9ff;display:flex;align-items:center;gap:6px;padding:6px 9px;
-      border:1px solid var(--cyan);box-shadow:0 5px 26px #020418b0;border-radius:12px;max-width:99%;overflow:auto}
+      border:1px solid var(--cyan);border-radius:12px;max-width:99%;overflow:auto}
     .tile-picker button{padding:5px;flex:none;font-size:.8rem}
     .tile-picker svg{width:44px;height:30px}
     .tile-picker strong{font-size:.83rem;white-space:nowrap}
@@ -127,15 +130,17 @@
   }
   function clearPreview() { preview?.remove(); preview=null }
   function hint(rects) {
-    clearPreview()
-    preview=document.createElement('div')
-    preview.className='tile-preview'
-    for (const rect of rects) {
-      const pane=document.createElement('div')
-      place(pane,rect)
-      preview.append(pane)
+    // Crossing between edges can reuse the same compositor surfaces.
+    if(!preview){
+      preview=document.createElement('div')
+      preview.className='tile-preview'
     }
-    desktop.append(preview)
+    while(preview.childElementCount>rects.length)preview.lastElementChild.remove()
+    rects.forEach((rect,i)=>{
+      const pane=preview.children[i]||preview.appendChild(document.createElement('div'))
+      place(pane,rect)
+    })
+    if(!preview.isConnected)desktop.append(preview)
   }
   function dismiss() { picker?.remove(); picker=null; clearPreview() }
   document.addEventListener('pointerdown',e=>{
@@ -315,10 +320,24 @@
       if(e.target.closest('button') || e.button!==0 || !e.isPrimary) return
       finishEntrance(w)
       const area=desktop.getBoundingClientRect()
-      const group=groupFor(w)
       const ratio=(e.clientX-area.left-w.offsetLeft)/w.offsetWidth
       const grabY=e.clientY-area.top-w.offsetTop
       let active=false,frame=0,edge='',shownEdge='',x,y,ox,oy,width,height
+      let drawnX,drawnY,groupSize
+      function draw(){
+        frame=0
+        if(shownEdge!==edge){
+          shownEdge=edge
+          // Free movement needs neither sibling measurements nor stacking order.
+          if(edge){
+            groupSize??=windows().length
+            hint(options(groupSize,edge)[0][1])
+          }else clearPreview()
+        }
+        if(x===drawnX&&y===drawnY)return
+        w.style.transform='translate3d('+(x-ox)+'px,'+(y-oy)+'px,0)'
+        drawnX=x; drawnY=y
+      }
       head.setPointerCapture(e.pointerId)
       head.onpointermove=ev=>{
         if (ev.pointerId!==e.pointerId) return
@@ -326,8 +345,8 @@
           if (Math.hypot(ev.clientX-e.clientX,ev.clientY-e.clientY)<4) return
           active=true
           restore(w)
-          w.classList.add('is-dragging')
           ox=w.offsetLeft; oy=w.offsetTop; width=w.offsetWidth; height=w.offsetHeight
+          w.classList.add('is-dragging')
         }
         const px=ev.clientX-area.left, py=ev.clientY-area.top
         x=clamp(px-width*ratio,area.width-width)
@@ -335,19 +354,11 @@
         const side=px<24?'l':px>area.width-24?'r':''
         const vertical=py<24?'t':py>area.height-24?'b':''
         edge=side+vertical
-        if(!frame) frame=requestAnimationFrame(()=>{
-          frame=0
-          if (shownEdge!==edge) {
-            shownEdge=edge
-            if(edge)hint(options(group.length,edge)[0][1])
-            else clearPreview()
-          }
-          w.style.transform='translate3d('+(x-ox)+'px,'+(y-oy)+'px,0)'
-        })
+        if(!frame&&(x!==drawnX||y!==drawnY||shownEdge!==edge))frame=requestAnimationFrame(draw)
       }
       head.onlostpointercapture=()=>{
         cancelAnimationFrame(frame)
-        head.onpointermove=null
+        head.onpointermove=head.onlostpointercapture=null
         if (!active) return
         w.classList.remove('is-dragging')
         Object.assign(w.style,{transform:'',left:x+'px',top:y+'px',right:'auto',bottom:'auto'})

@@ -1,10 +1,19 @@
 <!doctype html>
-<html lang="en" data-lan>
+<html lang="en" data-lan class="lanSignIn">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <title>Etherium Command Center · LAN</title>
+  <link rel="stylesheet" href="desktop.css">
+  <link rel="stylesheet" href="header.css">
+  <link rel="stylesheet" href="dashboard.css">
+  <link rel="stylesheet" href="tools.css">
+  <link rel="stylesheet" href="editors.css">
+  <link rel="stylesheet" href="settings.css">
+  <link rel="stylesheet" href="operations.css">
+  <link rel="stylesheet" href="discord.css">
+  <link rel="stylesheet" href="agents.css">
   <link rel="stylesheet" href="remote.css">
   <link rel="stylesheet" href="embed-editor.css">
   <link rel="stylesheet" href="reply-library.css">
@@ -12,6 +21,8 @@
   <link rel="stylesheet" href="performance.css">
   <link rel="stylesheet" href="personalize.css">
   <script defer src="icons.js"></script>
+  <script defer src="header.js"></script>
+  <script defer src="dashboard.js"></script>
   <script defer src="performance.js"></script>
   <script defer src="lan-users.js"></script>
   <script defer src="art.js"></script><script defer src="images.js"></script>
@@ -21,12 +32,30 @@
 </head>
 <body>
   <header>
-    <img id="patch" src="patch.png" alt="Patch" width="48" height="48">
-    <div><h1>Etherium Command Center</h1><small>eccV1.5 · LAN console</small></div>
-    <span id="link" role="status">Checking session…</span>
-    <button id="personal" hidden><span id="avatar"></span> My account</button>
-    <button id="manage" hidden>Users &amp; permissions</button>
-    <button id="leave" hidden>Sign out / switch user</button>
+    <div class="brand">
+      <img id="patch" src="patch.png" alt="Patch">
+      <h1>Etherium Command Center</h1><span>eccV1.5 · LAN</span>
+    </div>
+    <div class="preview-mode">
+      <strong id="link" role="status">Checking session…</strong>
+      <details id="accountMenu">
+        <summary><span id="avatar"></span> Account</summary>
+        <div id="sessionBar" role="group" aria-label="Browser session">
+          <button id="personal" hidden>My account</button>
+          <button id="manage" hidden>Users &amp; permissions</button>
+          <button id="overview" aria-pressed="false">Server overview</button>
+          <button data-view="schedules" data-owner-view hidden>Schedules</button>
+          <button data-view="embeds" data-owner-view hidden>Send embed</button>
+          <button data-view="replies" data-owner-view hidden>Manage replies</button>
+          <button data-view="providers" data-owner-view hidden>Providers</button>
+          <button id="chooseWorkspace">Workspaces</button>
+          <button id="fullscreen">Fullscreen</button>
+          <button id="disconnect">Disconnect</button>
+          <button id="exitReview" hidden>Close ECC…</button>
+          <button id="leave" hidden>Sign out / switch user</button>
+        </div>
+      </details>
+    </div>
   </header>
   <main>
     <form id="login" hidden>
@@ -51,63 +80,9 @@
       <h2>Choose a workspace</h2>
       <button class="primary" id="openEcc">Etherium Command Center</button>
     </section>
-    <section id="dashboard" hidden>
-      <div id="metrics">
-        <div>CPU<strong id="cpu">—</strong></div>
-        <div>RAM<strong id="ram">—</strong></div>
-        <div>GPU<strong id="gpu">—</strong></div>
-        <div>Online<strong id="running">—</strong></div>
-      </div>
-
-      <output id="warning" role="alert"></output>
-      <output id="result" role="status"></output>
-      <nav id="sessionBar" aria-label="Browser session"><h2 id="workspaceName">Dashboard</h2><small id="integrations" hidden></small><small id="last"></small>
-        <button id="chooseWorkspace">Workspaces</button>
-        <button id="overview" aria-pressed="false">Server overview</button>
-        <button id="fullscreen">Fullscreen</button>
-        <button id="disconnect">Disconnect</button>
-        <button id="exitReview" hidden>Close ECC…</button>
-      </nav>
-      <div id="workspaceShell">
-      <nav id="workspaceBar" aria-label="Workspace">
-        <button id="home">Dashboard</button>
-        <button data-view="performance">Performance</button>
-        <button data-view="library">Profiles</button>
-        <button data-view="operations">Operations</button>
-        <button data-view="schedules" data-owner-view hidden>Schedules</button>
-        <button data-view="discord" data-owner-view hidden>Discord</button>
-        <button data-view="embeds" data-owner-view hidden>Send embed</button>
-        <button data-view="replies" data-owner-view hidden>Manage replies</button>
-        <button data-view="agents" data-owner-view hidden>AI Agents</button>
-        <button data-view="providers" data-owner-view hidden>Providers</button>
-        <button id="accountSettings">My settings</button>
-      </nav>
-      <div id="desktop"></div>
-      </div>
-      <section id="overviewPanel" hidden>
-      <div id="servers"></div>
-      <p id="empty" hidden>No server profiles are available.</p>
-      </section>
-      <section id="logs">
-        <div class="title"><h2>Live logs</h2><nav id="logSources" aria-label="Live log sources"></nav><button id="follow" aria-pressed="true">Follow latest</button><button id="foldLogs" aria-controls="feed" aria-expanded="true">Collapse</button></div>
-        <pre id="feed" tabindex="0" aria-label="Recent log entries"></pre>
-        <div id="gameComposer" hidden>
-          <input id="liveText" maxlength="2048" autocomplete="off" aria-label="Message to server players">
-          <button id="liveSend" class="primary">Send chat</button>
-          <output id="delivery" role="status"></output>
-        </div>
-      </section>
-    </section>
+    <output id="warning" role="alert"></output>
+    <output id="result" role="status"></output>
   </main>
-  <template id="trendTemplate">
-    <div class="trend">
-      <div><strong></strong><b></b></div>
-      <svg viewBox="0 0 300 80" preserveAspectRatio="none" aria-hidden="true">
-        <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" vector-effect="non-scaling-stroke"></path>
-      </svg>
-      <small></small>
-    </div>
-  </template>
   <dialog id="personalDialog" aria-labelledby="personalHeading">
     <div class="title"><h2 id="personalHeading">My account</h2><button id="closeAccount">Close</button></div>
     <form id="preferences">

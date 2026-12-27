@@ -272,12 +272,7 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
                             DesktopTrace.Log("CONTEXT",area,"Saved remote command permissions. The next Discord poll uses the updated rules. Chat and pending deliveries were preserved.");
                             break;
                         }
-                        if(connected)throw new Notice("Disconnect before editing the bot configuration.");
-                        await Task.Run(()=>Save(input),shutdown);
-                        channelNames=new();webhookChannelId="";
-                        if(outbox.Count>0)DesktopTrace.Log("ERROR",area,"Cleared pending deliveries after a settings change.");
-                        outbox.Clear();
-                        botName=botId="";status="Disconnected";
+                        await ApplySettings(input);
                         DesktopTrace.Log("CONTEXT",area,"Saved channel, user permissions and reply rules for this Windows account.");
                         break;
                     case "Connect":
@@ -311,7 +306,7 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
                         if(channel=="webhook"){
                             if(input.TryGetProperty("attachments",out _)||input.TryGetProperty("embed",out var blocked)&&blocked.ValueKind!=JsonValueKind.Null)
                                 throw new Notice("Choose a connected bot channel for embeds and file uploads.");
-                            await SendWebhook(input.GetProperty("text").GetString()??"");
+                            await SendWebhook(ManualText(input,false));
                             break;
                         }
                         if(!connected||!Routes(account.settings).Any(r=>r.id==channel))
@@ -319,7 +314,7 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
                         var (manual,files)=await Task.Run(()=>ManualEmbed(input),shutdown);
                         if(generation!=page||disposed||draining||disconnectRequested||!connected)
                             throw new Notice("The Discord session changed. Check the bot connection before sending.");
-                        await Send(channel,input.GetProperty("text").GetString()??"",manual,uploads:files);
+                        await Send(channel,ManualText(input,manual!=null),manual,uploads:files);
                         break;
                     case "Outbox":
                         if(!outbox.TryPeek(out var queued))return;
@@ -435,7 +430,7 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
                 var snapshot=new {connected,botName,botId,status,channelNames,webhookChannelId,webhookId,hasToken=account.token.Length!=0,hasWebhook=!string.IsNullOrEmpty(account.webhook),account.webhookNotices,settingsRevision,settings=account.settings,messages};
                 var json=await Task.Run(()=>JsonSerializer.Serialize(new {type="discord.state",requestId=poll?(int?)null:id,error,result=snapshot}));
                 if(page==generation)post!(json);
-                if(op=="Connect"&&connected&&before!=status&&aiTestHandler==null)_=ResolveChannelNames(account,session);
+                if(connected&&aiTestHandler==null&&(op=="Connect"&&before!=status||op=="Save"&&error==null&&channelNames.Count==0))_=ResolveChannelNames(account,session);
             }
         }finally{
             if(!poll||changed||Environment.TickCount64-lastPerf>30000){
@@ -525,6 +520,68 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
             using var decoded=System.Drawing.Image.FromStream(stream,false,true);
             return decoded.Width<=4096&&decoded.Height<=4096;
         }catch(Exception){return false;}
+    }
+    private static string ManualText(JsonElement input,bool hasEmbed){
+        var text=(input.GetProperty("text").GetString()??"").Trim();
+        while(text.StartsWith("[BOT]",StringComparison.OrdinalIgnoreCase))text=text[5..].TrimStart();
+        if(text.Length==0&&!hasEmbed)throw new Notice("Enter a message after [BOT].");
+        if(text.Length>1994)throw new Notice("Use up to 1,994 characters after the [BOT] marker.");
+        return text.Length==0?"[BOT]":"[BOT] "+text;
+    }
+    // The existing gate pauses polling. Only the active channel owns a poll
+    // loop. Its replacement checks access and reads history without posting.
+    private async Task ApplySettings(JsonElement input){
+        var next=await Task.Run(()=>PrepareSettings(input),shutdown);
+        var ids=Routes(next.settings).Select(r=>r.id).ToArray();
+        bool reload=connected&&(next.token!=account.token||next.settings.channelId!=account.settings.channelId||
+            !ids.SequenceEqual(Routes(account.settings).Select(r=>r.id)));
+        void CheckQueue(){
+            if((reload&&aiStop!=null)||outbox.Any(q=>q.channel=="webhook"?next.webhook!=account.webhook:
+                next.token!=account.token||!ids.Contains(q.channel)))
+                throw new Notice("A delivery is pending for a changed destination. Wait for delivery and save again.");
+        }
+        CheckQueue();
+        var catalog=connected?await Task.Run(()=>CommandCatalog(next),shutdown):null;
+        using var candidate=reload?new DiscordChannel(root,dataRoot,shutdown,command,null):null;
+        if(candidate!=null){
+            if(next.token.Length<16)throw new Notice("Disconnect before clearing the active bot token.");
+            if(Environment.TickCount64<retryAt)throw new Notice("Wait for Discord's retry interval before changing connections.");
+            DesktopTrace.Log("DEBUG","Discord","Validating replacement bot and channel access while polling is paused.");
+            try{
+                var info=await candidate.Exchange(new {action="Connect",token=next.token,channelId=next.settings.channelId,
+                    channelIds=ids,validateAll=true,shifts=Routes(next.settings).Any(r=>r.id==next.settings.channelId&&r.notices)});
+                candidate.botName=info.GetProperty("botName").GetString()!;
+                candidate.botId=info.GetProperty("botId").GetString()!;
+                foreach(var row in info.GetProperty("messages").EnumerateArray())candidate.Add(row);
+                if(info.TryGetProperty("shifts",out var desk)&&desk.ValueKind==JsonValueKind.Object){
+                    candidate.offShift=desk.GetProperty("offline").GetString();
+                    candidate.offlineParts=desk.TryGetProperty("off",out var off)?off:default;
+                }
+            }catch(Exception){
+                retryAt=Math.Max(retryAt,candidate.retryAt);
+                throw new Notice("Could not verify the new bot and channels. The previous connection and settings are unchanged.");
+            }
+        }
+        var (temp,path)=await Task.Run(()=>StageAccount(next),shutdown);
+        try{
+            shutdown.ThrowIfCancellationRequested();
+            if(disposed||draining||connected&&disconnectRequested)throw new Notice("Discord is closing. Settings unchanged.");
+            // Game notices can arrive during validation. Recheck immediately
+            // before the atomic file replacement and worker swap on the UI thread.
+            CheckQueue();
+            CommitAccount(next,temp,path,keepChat:connected&&!reload);
+            commandSettings=catalog;
+            channelNames=new();webhookChannelId="";
+            if(candidate!=null){
+                (process,candidate.process)=(candidate.process,process);
+                botName=candidate.botName;botId=candidate.botId;
+                offShift=candidate.offShift;offlineParts=candidate.offlineParts;
+                messages.AddRange(candidate.messages);
+                session++;pollSettings=null;routeIndex=0;nextPoll=0;
+                failedPolls.Clear();status="Connected";
+                DesktopTrace.Log("CONTEXT","Discord","Switched the listener once. Preserved pending deliveries and skipped repeat shift announcements.");
+            }else if(!connected){botName=botId="";status="Disconnected";}
+        }finally{if(File.Exists(temp))File.Delete(temp);}
     }
     private async Task Send(string channelId,string text,Embed? embed,int timeoutMs=30000,Dictionary<string,byte[]>? uploads=null){
         var reply=await Exchange(new {action="Send",channelId,text,embed,uploads},timeoutMs,uploads!=null);

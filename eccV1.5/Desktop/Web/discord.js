@@ -6,6 +6,7 @@ window.eccDiscord=(()=>{
   let root,profiles=[],snap,tab=0,busy=false,ready=false
   let view,bar,tabs,state,connection,feedback,overview,config,commands,replyList
   let applied='',frame=0
+  let lanAdapter,lanPanel,closePanel
   const names=['Overview','Commands','Manage Replies','Bot Settings']
   const actions=['status','players','start','stop','restart','save','info','version']
   const diagnostics=(level,message,ms)=>window.eccDiagnostic?.(level,'Discord',message,ms)
@@ -60,8 +61,8 @@ window.eccDiscord=(()=>{
     state.dataset.tip=snap?.status||state.textContent
     state.classList.toggle('edc-error',!!interrupted)
     connection.textContent=on?'Disconnect':'Connect'
-    connection.disabled=busy||!ready||(!on&&(!snap?.hasToken||!base().channelId))
-    for(const b of root.querySelectorAll('[data-write]'))b.disabled=busy||!ready||(on&&!['permissions','replies'].includes(b.dataset.write))
+    connection.disabled=busy||!ready||(!lanAdapter&&!on&&(!snap?.hasToken||!base().channelId))
+    for(const b of root.querySelectorAll('[data-write]'))b.disabled=busy||!ready||(on&&!['permissions','replies','connection'].includes(b.dataset.write))
   }
   async function request(op,payload={},out){
     if(busy)return false
@@ -71,7 +72,8 @@ window.eccDiscord=(()=>{
     report(({ImportClassic:'Reading local classic settings…',Get:'Reading Discord settings…',Save:'Saving Discord settings…',Connect:'Connecting to Discord…',Disconnect:'Disconnecting…',Send:'Sending…'})[op])
     diagnostics('CONTEXT','Requested '+op)
     try{
-      const data=await window.discordRequest(op,payload)
+      const data=await (lanAdapter?lanAdapter.request(op):window.discordRequest(op,payload))
+      if(lanAdapter&&!data){report('');return false}
       if(!data?.settings)throw Error('Discord did not return its current settings.')
       if(config&&['Save','ImportClassic'].includes(op)){config.token.value='';config.webhook.value='';config=null}
       update(data)
@@ -109,13 +111,14 @@ window.eccDiscord=(()=>{
     snap=data;ready=true
     if(visible()&&!frame)frame=requestAnimationFrame(render)
   }
-  function select(i){
+  async function select(i){
+    if(lanAdapter&&tab!==i&&lanPanel?.canClose&&!await lanPanel.canClose())return
     diagnostics('DEBUG','Switching Discord panels.')
     tab=i
     for(const [j,b] of [...tabs.children].entries())b.setAttribute('aria-pressed',String(i===j))
     if(ready)render()
     else view.replaceChildren()
-    diagnostics('CONTEXT','Opened '+names[i])
+    diagnostics('CONTEXT','Opened '+(lanAdapter?lanAdapter.tabs:names)[i])
   }
   function render(){
     frame=0
@@ -129,6 +132,22 @@ window.eccDiscord=(()=>{
     }finally{diagnostics('PERF','Updated Discord view',performance.now()-started)}
   }
   function paintPanel(){
+    if(lanAdapter){
+      if(!tab){
+        closePanel?.();closePanel=lanPanel=null
+        overview??=buildOverview()
+        if(view.firstChild!==overview.panel)view.replaceChildren(overview.panel)
+        refreshOverview()
+      }else if(lanPanel?.dataset.tab!==String(tab)){
+        closePanel?.()
+        lanPanel=settingsPanel(tab===1?'edc-replies':'edc-embed-editor',lanAdapter.tabs[tab],'editor')
+        lanPanel.dataset.tab=tab
+        view.replaceChildren(lanPanel)
+        closePanel=lanAdapter.panel(lanPanel,tab===1?'replies':'embeds')
+      }
+      activity()
+      return
+    }
     const signature=JSON.stringify([snap.settingsRevision||base(),snap.hasToken,snap.hasWebhook,snap.webhookId,snap.webhookNotices,snap.connected,profiles.map(p=>[p.prefix,p.profile,p.setup?.revision])])
     if(applied!==signature){
       applied=signature
@@ -151,18 +170,22 @@ window.eccDiscord=(()=>{
     const status=tip(botCard,'')
     const webhook=node(botCard,'small')
     const links=node(botCard,'div','edc-line edc-setup-links')
-    btn(links,'Setup guide',setupGuide,'primary edc-guide-open','Discord')
-    btn(links,'Bot Settings',()=>select(3),'','settings')
-    const commandCard=card(panel,'Server commands','commands')
+    if(lanAdapter)btn(links,'Send embed',()=>select(2),'primary','send')
+    else{
+      btn(links,'Setup guide',setupGuide,'primary edc-guide-open','Discord')
+      btn(links,'Bot Settings',()=>select(3),'','settings')
+    }
+    const commandCard=card(panel,lanAdapter?'Discord chat':'Server commands','commands')
     const cmd=node(commandCard,'strong')
     const access=tip(commandCard,'')
     const scope=node(commandCard,'small')
-    btn(commandCard,'Commands',()=>select(1),'','commands')
+    if(lanAdapter)btn(commandCard,'Open live logs',lanAdapter.chat,'','terminal')
+    else btn(commandCard,'Commands',()=>select(1),'','commands')
     const replyCard=card(panel,'Automated replies','editor')
     const reply=node(replyCard,'strong')
     const replyChannels=tip(replyCard,'')
     const ai=node(replyCard,'small')
-    btn(replyCard,'Manage Replies',()=>select(2),'','editor')
+    btn(replyCard,'Manage Replies',()=>select(lanAdapter?1:2),'','editor')
     return {panel,bot,status,webhook,cmd,access,scope,reply,replyChannels,ai}
   }
   function refreshOverview(){
@@ -170,8 +193,17 @@ window.eccDiscord=(()=>{
     const count=(n,what)=>n+' '+what+(n===1?'':'s')
     const set=(item,value)=>{if(item.textContent!==value)item.textContent=value}
     set(overview.bot,snap.botName||'Discord bot')
-    set(overview.status,snap.status||(snap.hasToken?'Connect to start receiving messages.':'Add a bot token and channel in Bot Settings.'))
+    set(overview.status,lanAdapter?(snap.connected?'Connected':'Disconnected'):snap.status||(snap.hasToken?'Connect to start receiving messages.':'Add a bot token and channel in Bot Settings.'))
     set(overview.webhook,snap.hasWebhook?'Webhook configured':'No webhook configured')
+    if(lanAdapter){
+      set(overview.cmd,count(channels.length,'bot channel'))
+      set(overview.access,channels.map(c=>c.name||c.id).join(' · ')||'No bot channels configured.')
+      set(overview.scope,'Choose a destination in Live logs to read or send messages.')
+      set(overview.reply,'Reply library')
+      set(overview.replyChannels,'Review triggers, channels and responses.')
+      set(overview.ai,'Manage bot credentials and command permissions on the server PC.')
+      return
+    }
     set(overview.cmd,s.commandsEnabled?'Enabled · '+s.commandPrefix:'Disabled')
     set(overview.access,s.commandsEnabled?count(s.allowedUsers.length,'permitted user')+' · '+count(s.prefixes.length,'server')+' · '+count(s.allowedCommands.length,'action'):'Remote server control is off.')
     set(overview.scope,'Command routing · '+count(channels.filter(r=>r.commands).length,'channel'))
@@ -235,8 +267,8 @@ window.eccDiscord=(()=>{
     const panel=document.createElement('div')
     panel.className='edc-card '+cls
     glyph(node(panel,'h3','',title),icon)
-    if(snap.connected&&cls==='edc-settings')tip(panel,'Disconnect the bot before changing these settings.')
-    else if(!base().channelId&&cls!=='edc-settings')tip(panel,'Save a channel ID in Bot Settings before saving changes here.')
+    if(snap.connected&&cls==='edc-settings')tip(panel,'Saving a token or channel change checks access before switching the connected bot. A failed check leaves your connection unchanged.')
+    else if(!lanAdapter&&!base().channelId&&cls!=='edc-settings')tip(panel,'Save a channel ID in Bot Settings before saving changes here.')
     return panel
   }
   let guideStep=0
@@ -268,7 +300,7 @@ window.eccDiscord=(()=>{
         'In Bot Settings, paste the token from the portal into Bot token. If the field says Stored, leave it blank to keep the existing token. Leave Command prefix at ! for a new bot.',
         'Skip the webhook and AI fields for now. A webhook is optional for outgoing notices. It cannot read chat. Turn on Connect bot when ECC starts if you want automatic sign-in.',
         'Choose Save settings, then Connect at the top of Discord. Look for your bot name and the Disconnect button. Saving alone does not start the connection.',
-        'If the bot is connected, disconnect only to edit Bot Settings. Commands and Manage Replies can be updated while connected.'
+        'While connected, save bot changes to verify and switch channels. Commands and Manage Replies take effect without a reconnect.'
       ],'token','Go to Bot token'],
       ['Test both directions',[
         'Open Discord in Live Logs and choose the test channel. Type “Hello from ECC” and send it. Check that the bot posted the message in Discord.',
@@ -392,7 +424,7 @@ window.eccDiscord=(()=>{
     const add=btn(line,'Add channel',()=>addRoute({}), '','plus')
     const host=node(panel,'div','edc-routes')
     const rows=[]
-    function limit(){add.disabled=!!snap.connected||rows.length>=8}
+    function limit(){add.disabled=rows.length>=8}
     function addRoute(r){
       if(rows.length>=8)return
       const main=!rows.length
@@ -431,7 +463,7 @@ window.eccDiscord=(()=>{
       rows.push(get)
       if(!main){
         node(flags,'i')
-        btn(flags,'Remove',()=>{row.remove();rows.splice(rows.indexOf(get),1);limit()},'edc-remove','trash').disabled=!!snap.connected
+        btn(flags,'Remove',()=>{row.remove();rows.splice(rows.indexOf(get),1);limit()},'edc-remove','trash')
       }
       limit()
     }
@@ -446,7 +478,7 @@ window.eccDiscord=(()=>{
     tip(panel,'Only rules marked AI send the triggering message, instructions and expanded fallback to the local model. ECC sends the fallback if generation fails. Never put secrets here.')
     tip(panel,'Saving approves the current versions of all selected command profiles.')
     const actions=node(panel,'div','edc-line')
-    saveButton(actions,'Save settings',async()=>{
+    const save=saveButton(actions,'Save settings',async()=>{
       const channels=rows.map(get=>get()),channelId=channels[0].id,commandPrefix=prefix.value.trim()
       const aiModel=model.value.trim(),aiInstructions=instructions.value.trim()
       const ids=new Set(channels.map(c=>c.id))
@@ -456,7 +488,7 @@ window.eccDiscord=(()=>{
       if(aiModel&&(!/^\w[\w.:/-]*$/.test(aiModel)||/cloud/i.test(aiModel)))return report('Enter a valid local Ollama model name.',true)
       if(!aiModel&&base().replies.some(r=>r.ai&&r.enabled))return report('Disable AI generation on active replies before removing the model.',true)
       if(!/^[!?.$+/#~%&*:\-]{1,4}$/.test(commandPrefix))return report('Use 1–4 characters from ! ? . $ - + / # ~ % & * :',true)
-      const payload={settings:{...base(),channelId,commandPrefix,channels,aiModel,aiInstructions,connectOnStartup:auto.checked,webhookFallback:auto.checked&&fallback.checked&&!notices.checked},clearToken:clear.checked}
+      const payload={expectedRevision:snap.settingsRevision,settings:{...base(),channelId,commandPrefix,channels,aiModel,aiInstructions,connectOnStartup:auto.checked,webhookFallback:auto.checked&&fallback.checked&&!notices.checked},clearToken:clear.checked}
       payload.clearWebhook=removeHook.checked
       payload.settings.webhookName=webhookName.value.trim()
       payload.webhookNotices=notices.checked
@@ -464,7 +496,7 @@ window.eccDiscord=(()=>{
       if(token.value.trim())payload.token=token.value.trim()
       await request('Save',payload)
     })
-    for(const input of panel.querySelectorAll('input,textarea'))input.disabled=snap.connected
+    save.dataset.write='connection'
     return {panel,token,webhook}
   }
   function buildCommands(){
@@ -682,6 +714,7 @@ window.eccDiscord=(()=>{
   }
   function composeEmbed(text){
     if(!snap?.connected||busy||!channelId())return
+    if(lanAdapter||window.eccLan)return window.eccLan.composeDiscordEmbed(text,channelId())
     const target=channelId(),draft=text.value,revision=snap.settingsRevision
     const route=routes(base()).find(r=>r.id===target)
     if(!route)return
@@ -812,7 +845,7 @@ window.eccDiscord=(()=>{
       bar=node(root,'div','edc-bar')
       glyph(node(bar,'h2','','Discord'),'Discord')
       tabs=node(bar,'div','edc-tabs')
-      names.forEach((name,i)=>btn(tabs,name,()=>select(i)))
+      ;(lanAdapter?lanAdapter.tabs:names).forEach((name,i)=>btn(tabs,name,()=>select(i)))
       node(bar,'i')
       state=node(bar,'span','edc-state')
       connection=btn(bar,'Connect',()=>request(snap.connected?'Disconnect':'Connect'),'primary edc-connection')
@@ -822,11 +855,15 @@ window.eccDiscord=(()=>{
     }
     activity()
     select(tab)
-    if(!ready)request('Get')
+    if(!ready&&!busy)request('Get')
+  }
+  function mountLan(container,adapter){
+    lanAdapter=adapter
+    mount(container,[])
   }
   document.addEventListener('visibilitychange',()=>{if(visible()&&ready)render()})
-  return {mount,update,channelId,selectChannel,composeEmbed,renderMessage:message,
-    hasDraft:()=>busy||!!document.querySelector('dialog.edc-dialog[open] form.ee-form')}
+  return {mount,mountLan,update,channelId,selectChannel,composeEmbed,renderMessage:message,
+    hasDraft:()=>busy||!!lanPanel?.querySelector('.ee-form[data-edited]')||!!document.querySelector('dialog.edc-dialog[open] form.ee-form')}
 })()
 
 ;globalThis.eccScriptTrace?.('finish','discord.js');

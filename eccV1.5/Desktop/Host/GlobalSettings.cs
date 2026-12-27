@@ -20,7 +20,11 @@ internal sealed partial class DesktopWindow
         var updater = updates = new EccUpdates(dataRoot, token);
         bool pickingUpdate = false;
         int generation = 0;
-        core.NavigationStarting += (_, _) => { generation++;pendingSettings=false; };
+        var jobs=new Dictionary<Guid,CancellationTokenSource>();
+        core.NavigationStarting += (_, _) => {
+            generation++;pendingSettings=false;
+            foreach(var job in jobs.Values)job.Cancel();
+        };
         core.WebMessageReceived += async (_, e) =>
         {
             if(updateClosing)return;
@@ -130,6 +134,36 @@ internal sealed partial class DesktopWindow
                     if(!token.IsCancellationRequested&&generation==page)core.PostWebMessageAsJson(snapshot);
                     return;
                 }
+                var id=input.TryGetProperty("job",out var j)?j.GetGuid():Guid.NewGuid();
+                if(op=="CancelJob"){
+                    if(jobs.TryGetValue(id,out var pending))pending.Cancel();
+                    core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId,ok=true,result=new {ok=pending!=null}}));
+                    return;
+                }
+                if(op=="ArchiveSearch"){
+                    area=DesktopTrace.Context("Log Explorer",requestId,default);
+                    using var search=CancellationTokenSource.CreateLinkedTokenSource(token);
+                    if(jobs.Count>=3||!jobs.TryAdd(id,search)){
+                        core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId,ok=false,error="Wait for another search to finish."}));
+                        return;
+                    }
+                    try{
+                        DesktopTrace.Log("DEBUG",area,"Searching saved profile logs on a background worker.");
+                        var query=input.GetRawText();
+                        response=await Task.Run(async()=>{
+                            var result=await RunSettingsWorker(dataRoot,query,search.Token,archive:true);
+                            return JsonSerializer.Serialize(new {requestId,ok=true,result});
+                        },search.Token);
+                        DesktopTrace.Log("CONTEXT",area,"Returned filtered local log history. Live collection continued.");
+                    }catch(Exception ex){
+                        bool cancelled=search.IsCancellationRequested;
+                        string error=cancelled?"Search cancelled.":ex is OperationCanceledException?"Search timed out. Narrow the search.":"Search failed. Check the saved profile, log location and permissions.";
+                        DesktopTrace.Log(cancelled?"CONTEXT":"ERROR",area,error);
+                        response=JsonSerializer.Serialize(new {requestId,ok=false,error});
+                    }finally{jobs.Remove(id);}
+                    if(!token.IsCancellationRequested&&generation==page)core.PostWebMessageAsJson(response);
+                    return;
+                }
                 if(op is "HistoryPreview" or "HistoryArchive" or "Private" or "Replay" or "Sanitized" or "Preview" or "Cleanup" or "RetryRecording"){
                     area=DesktopTrace.Context("Diagnostics · "+op,requestId,default);
                     if(diagnosticsBusy || servers?.Exiting==true || (op!="RetryRecording" && DesktopPreferences.Recording)){
@@ -137,6 +171,13 @@ internal sealed partial class DesktopWindow
                         return;
                     }
                     var ticket=input.TryGetProperty("ticket",out var t)?t.GetString():null;
+                    using var work=CancellationTokenSource.CreateLinkedTokenSource(token);
+                    bool exporting=op is "Private" or "Sanitized";
+                    if(exporting&&!jobs.TryAdd(id,work))throw new InvalidDataException();
+                    IProgress<object> updatesProgress=new Progress<object>(progress=>{
+                        if(!work.IsCancellationRequested&&generation==page&&jobs.ContainsKey(id))
+                            core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId,progress}));
+                    });
                     diagnosticsBusy=true;
                     try{
                         DesktopTrace.Log("DEBUG",area,"Accepted the local diagnostics action.");
@@ -146,14 +187,16 @@ internal sealed partial class DesktopWindow
                             result=new {ok=true,message="Recording retry requested. Check the next sample."};
                         }else if(op is "HistoryPreview" or "HistoryArchive")
                             result=await Task.Run(()=>history.RunAsync(op,ticket,token),token);
-                        else result=await Task.Run(()=>exports.RunAsync(op,ticket,token),token);
+                        else result=await Task.Run(()=>exports.RunAsync(op,ticket,work.Token,
+                            (bytes,done,total)=>updatesProgress.Report(new {bytes,done,total})),token);
                         if(op is "Cleanup" or "HistoryArchive")telemetry?.RetryRecording();
                         var data=JsonSerializer.SerializeToElement(result);
                         bool success=data.GetProperty("ok").GetBoolean();
-                        DesktopTrace.Log(success?"CONTEXT":"ERROR",area,success?(op=="HistoryArchive"?"Reviewed history archived. Check the removal summary.":"Local action completed. Original files retained."):"Local action failed. Review Logging & recording.");
+                        if(!success&&work.IsCancellationRequested)DesktopTrace.Log("CONTEXT",area,"Export cancelled. Original files retained.");
+                        else DesktopTrace.Log(success?"CONTEXT":"ERROR",area,success?(op=="HistoryArchive"?"Reviewed history archived. Check the removal summary.":"Local action completed. Original files retained."):"Local action failed. Review Logging & recording.");
                         if(!token.IsCancellationRequested&&generation==page)
                             core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId,ok=true,result=data}));
-                    }finally{diagnosticsBusy=false;}
+                    }finally{if(exporting)jobs.Remove(id);diagnosticsBusy=false;}
                     return;
                 }
                 if(op=="Save"&&diagnosticsBusy){
@@ -202,7 +245,7 @@ internal sealed partial class DesktopWindow
         };
     }
 
-    private async Task<JsonElement> RunSettingsWorker(string dataRoot, string input, CancellationToken token, bool profiles=false)
+    private async Task<JsonElement> RunSettingsWorker(string dataRoot, string input, CancellationToken token, bool profiles=false,bool archive=false)
     {
         var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
         {
@@ -212,8 +255,9 @@ internal sealed partial class DesktopWindow
         };
         info.Environment.Remove("PSModulePath");
         foreach (var arg in new[] { "-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass",
-            "-File", Path.Combine(root,"Desktop",profiles?"ProfileBridge.ps1":"SettingsBridge.ps1"), "-Root", dataRoot })
+            "-File", Path.Combine(root,"Desktop",archive?"ServerBridge.ps1":profiles?"ProfileBridge.ps1":"SettingsBridge.ps1"), "-Root", dataRoot })
             info.ArgumentList.Add(arg);
+        if(archive)info.ArgumentList.Add("-ArchiveSearch");
         if(profiles){info.ArgumentList.Add("-Action");info.ArgumentList.Add("List");}
         using var process = Process.Start(info) ?? throw new InvalidOperationException();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
