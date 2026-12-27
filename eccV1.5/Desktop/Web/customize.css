@@ -1,0 +1,18 @@
+/* Keep the left launch area as a window placement hint while allowing icons
+   to be dragged anywhere within the clipped game desktop. */
+#shortcuts.customizable{display:block;inset:8px auto 8px 8px;padding:0;overflow:visible}
+#shortcuts.customizable button{position:absolute;width:var(--tile-width);height:var(--tile-height);touch-action:none;font-size:min(.92rem,14px);gap:5px;padding:4px 2px;overflow-wrap:anywhere}
+#shortcuts.customizable button[hidden]{display:none}
+#shortcuts.customizable button span{width:var(--tile-size);flex:none}
+#shortcuts.customizable button.moving{cursor:grabbing;transition:none;will-change:translate;z-index:100000;outline:1px dashed var(--cyan);background:#091c3bcc}
+#shortcuts.customizable button.moving span{box-shadow:0 0 18px var(--ink);transform:scale(1.04)}
+.shortcutMenu{position:fixed;inset:auto;width:min(19rem,96vw);max-height:calc(100dvh - 16px);overflow:auto;padding:.85rem;color:#eff7ff;background:linear-gradient(150deg,#0b2140,#080e21 50%,#180f30);border-radius:.85rem;box-shadow:0 12px 36px #000b,0 0 18px #00d8ff22}
+.shortcutMenu h3{color:var(--cyan);margin:0 0 .55rem}
+.shortcutMenu label,.shortcutMenu summary{cursor:pointer;padding:.36rem .25rem;border-radius:.38rem}
+.shortcutMenu label{display:flex;align-items:center;gap:.55rem}
+.shortcutMenu select{margin-left:auto;padding:.25rem .55rem}
+.shortcutMenu input{accent-color:var(--cyan);width:1.1rem;height:1.1rem;margin:0}
+.shortcutMenu label:hover,.shortcutMenu summary:hover{background:#4e83cf2b}
+.shortcutMenu details{border-block:1px solid var(--line);margin:.55rem 0;padding:.35rem 0}
+.shortcutMenu summary{color:#a9eaff;font-weight:600}
+.shortcutMenu button:last-child{color:#d7adff}

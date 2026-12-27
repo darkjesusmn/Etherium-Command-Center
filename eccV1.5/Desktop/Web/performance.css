@@ -1,0 +1,187 @@
+#fleetPerformance[hidden]{display:none}
+.window .content.serverMetrics{display:flex;flex-direction:column;gap:.6rem;padding:.8rem;overflow:auto;container-type:inline-size}
+.serverMetrics .pf-curves{grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr));grid-auto-rows:minmax(12rem,1fr)}
+.serverMetrics strong{margin-right:auto;color:var(--cyan)}
+.serverMetrics button[aria-pressed=true]{background:#512193;border-color:#b36aff}
+.serverMetrics .pf-card .icon{width:1.1em;color:var(--ink)}
+.serverMetrics small{color:#aac1df}
+section#fleetPerformance{width:auto;min-width:0;min-height:0;display:flex;flex-direction:column;padding:.4rem .65rem .6rem;gap:.65rem;container-type:inline-size;font-variant-numeric:tabular-nums}
+#fleetPerformance svg.icon{width:1.28em;height:1.28em;display:inline-block;color:var(--cyan)}
+.pf-bar,.pf-switch,.pf-card h3,.pf-strip,.pf-key,.pf-curves,.pf-bar h2{display:flex;align-items:center;gap:.55rem}
+.pf-bar{flex-wrap:wrap}
+.pf-card[role=button]{cursor:zoom-in}
+.pf-card[role=button]:is(:hover,:focus-visible){outline:2px solid var(--ink);outline-offset:1px}
+.pf-detail[open]{display:grid;grid-template-rows:auto minmax(10rem,1fr);gap:.8rem;margin:auto;width:min(88vw,85rem);height:68vh;padding:1rem;border:1px solid #29ddfe;border-radius:1rem;color:#eef6ff;background:#06112a;box-shadow:0 0 32px #17dafa30;overflow:auto}
+.pf-detail::backdrop{background:#020718bf}
+.pf-sensors{max-width:min(34rem,90vw);margin:auto;padding:1.3rem;line-height:1.55;border:1px solid #29ddfe;border-radius:1rem;color:#eef6ff;background:#06112a}
+.pf-sensors::backdrop{background:#020718bf}
+.pf-detail .pf-bar{justify-content:space-between}
+.pf-detail .pf-card{min-height:0}
+.pf-stats{font-variant-numeric:tabular-nums}
+.pf-bar h2{font-size:1.32rem;margin-right:.55rem}
+.pf-bar button,.pf-bar select{font-size:.92rem;padding:.4rem .75rem}
+.pf-bar select{max-width:16rem;text-overflow:ellipsis}
+.pf-switch{gap:.26rem}
+.pf-switch button[aria-pressed=true]{border-color:#bd7bff;background:linear-gradient(140deg,#6925c2,#3d148e);box-shadow:inset 0 0 .7rem #ba90ff42,0 0 .55rem #883eff47;transform:none}
+.pf-range button{font-size:.86rem;padding:.35rem .54rem}
+.pf-range button[aria-pressed=true]{color:var(--cyan);border-color:#18cae9;background:#092c43;box-shadow:none}
+.pf-live{font-size:.85rem;color:#ffd473;white-space:nowrap}
+.pf-live[data-current=true]{color:var(--green)}
+.pf-live:before{content:"";display:inline-block;height:.48rem;width:.48rem;margin-right:.4rem;background:currentColor;box-shadow:0 0 .5rem currentColor;border-radius:50%;vertical-align:.08rem}
+.pf-content{min-height:0;overflow:auto;flex:1;display:flex;flex-direction:column;gap:.65rem}
+.pf-curves{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));grid-auto-rows:minmax(11rem,1fr);gap:.68rem;flex:1 0 auto;align-items:stretch}
+.pf-card,.pf-details{min-width:0;display:flex;flex-direction:column;padding:.72rem .86rem;background:linear-gradient(135deg,#0b1933,#040919 80%);border:1px solid #314e76;border-radius:.78rem}
+.pf-card{border-top-color:color-mix(in srgb,var(--ink) 62%,#284365);gap:.4rem}
+.pf-card h3{font-size:1rem;line-height:1.2;flex-wrap:wrap}
+#fleetPerformance .pf-card .icon{color:var(--ink)}
+.pf-key{font-weight:600;font-size:.94rem;color:var(--ink);margin-left:auto;flex-wrap:wrap}
+.pf-chart{position:relative;min-height:max(5.2rem,72px);flex:1;font:11px/1.1 "Segoe UI",sans-serif;color:#aac1df;--pf-axis:34px}
+.pf-track{position:absolute;inset:0 4px 0 var(--pf-axis);overflow:hidden}
+.pf-track:before{content:"";position:absolute;inset:8px 0 18px;background:linear-gradient(to right,#223c5d 1px,transparent 1px),linear-gradient(to bottom,#223c5d 1px,transparent 1px);background-size:25% 25%;box-shadow:inset -1px -1px #223c5d;pointer-events:none}
+.pf-chart canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.pf-chart>span{position:absolute;pointer-events:none}
+.pf-high,.pf-low{right:calc(100% - var(--pf-axis) + 6px)}
+.pf-high{top:2px}.pf-low{bottom:12px}
+.pf-ago,.pf-mid,.pf-now{bottom:1px}
+.pf-older{bottom:1px;left:calc(25% + var(--pf-axis) * .75 - 1px);transform:translateX(-50%)}
+.pf-ago{left:var(--pf-axis)}.pf-now{right:4px}
+.pf-mid,.pf-empty{left:calc(50% + var(--pf-axis) / 2 - 2px);transform:translateX(-50%)}
+.pf-empty{top:calc(50% - 10px)}
+.pf-card .pf-summary{font-size:.78rem;white-space:pre-line;color:#acd4f3}
+.pf-chart output{pointer-events:none;position:absolute;z-index:1;top:0;left:50%;transform:translateX(-50%);min-width:max-content;padding:.24rem .52rem;border-radius:.35rem;background:#081022ed;border:1px solid var(--ink);font-size:.79rem}
+.pf-note,.pf-card small,.pf-strip,.pf-details p{color:#b3c7e3;font-size:.85rem;overflow-wrap:anywhere}
+.pf-card small{min-height:1.15rem}
+.pf-note{display:flex;justify-content:space-between;gap:.5rem}
+.pf-strip{gap:.65rem 1.5rem;flex-wrap:wrap}
+.pf-strip strong{color:var(--cyan);font-weight:500}
+.pf-details{flex:1 0 auto;padding:0;overflow:hidden}
+.pf-details table{width:100%;border-spacing:0;font-size:.9rem;overflow-wrap:anywhere;table-layout:fixed}
+.pf-details th,.pf-details td{padding:.5rem .9rem;border-bottom:1px solid #283958;text-align:right}
+.pf-details th:first-child,.pf-details td:first-child{text-align:left;width:38%}
+.pf-details th{color:#a7c3e4;background:#101d3a;font-weight:500}
+.pf-details p{margin:.7rem .9rem}
+.pf-details td:first-child{color:var(--cyan)}
+.pf-details button{white-space:normal;text-align:left;border:none;background:none;padding:0;color:inherit}
+.pf-details button:hover{box-shadow:none}
+@container(max-width:66rem){
+ .pf-curves{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .pf-bar h2{display:none}
+ .pf-card{padding:.6rem}
+}
+@container(max-width:44rem){
+ .pf-curves{grid-template-columns:1fr}
+ .pf-bar{gap:.4rem}
+ .pf-details th,.pf-details td{padding:.4rem}
+ .pf-note{flex-wrap:wrap}
+}
+.pf-primary{font-size:.9rem;white-space:nowrap}
+.pf-curves{grid-template-rows:minmax(17rem,2fr)}
+.pf-main{grid-column:1/-1;order:-1;border-color:var(--ink)}
+.pf-main h3,.pf-main .pf-key{font-size:1.15rem}
+/* Each direction has its own zero baseline, with a shared scale and time axis. */
+.pf-curves:has(.pf-network){grid-auto-rows:minmax(min-content,1fr);grid-template-rows:minmax(min-content,2fr)}
+.pf-curves:has(.pf-network) .pf-main{min-height:17rem}
+.pf-network .pf-key{min-width:0;max-width:100%;gap:.2rem .85rem}
+.pf-network .pf-key>span{white-space:nowrap}
+.pf-network .pf-chart{min-height:106px}
+.pf-network .pf-track:before{background-size:25% 100%;background-image:linear-gradient(to right,#223c5d 1px,transparent 1px),linear-gradient(#23eeff0a 0 calc(50% - 7px),#223c5d calc(50% - 7px) calc(50% - 6px),transparent calc(50% - 6px) calc(50% + 6px),#223c5d calc(50% + 6px) calc(50% + 7px),#ce81ff0a calc(50% + 7px))}
+.pf-network .pf-receive-low,.pf-network .pf-send-high{right:calc(100% - var(--pf-axis) + 6px);transform:translateY(-50%)}
+.pf-network .pf-receive-low{top:calc(50% - 12px)}
+.pf-network .pf-send-high{top:calc(50% + 2px)}
+.pf-network :is(.pf-high,.pf-receive-low){color:var(--ink)}
+.pf-network :is(.pf-send-high,.pf-low){color:var(--out)}
+.pf-network output{box-sizing:border-box;min-width:0;width:max-content;max-width:100%;white-space:pre-line;text-align:center;line-height:1.4}
+
+/* The header retains Patch, window controls and status. Live Logs keeps
+   its existing grid track, so the reclaimed height belongs to the board. */
+body.pf-active{--header-height:clamp(48px,3.4vw,64px)}
+body.pf-active>header{align-items:center;padding-block:.18rem}
+body.pf-active .brand{display:flex;align-items:center;flex-direction:row;gap:.55rem}
+body.pf-active .brand img{width:2.8rem;height:calc(var(--header-height) - 8px)}
+body.pf-active .brand h1{white-space:nowrap}
+body.pf-active .brand span,body.pf-active .has-caption .preview-mode :is(strong,span){display:none}
+body.pf-active .shell-actions{margin:0;flex-direction:row}
+body.pf-active header #metrics{display:flex;justify-content:flex-end;align-items:center;gap:.45rem}
+body.pf-active #metrics .metric:nth-child(-n+5),body.pf-active #metrics .plot{display:none}
+body.pf-active #metrics .metric:nth-child(n+6){display:flex;align-items:center;gap:.6rem;padding:.36rem .66rem}
+body.pf-active #metrics .metric b{margin:0}
+body.pf-active #metrics .metric>span{display:inline}
+body.pf-active #metrics .metric #agent-picker{flex-direction:row;align-items:center;gap:.6rem;padding:0}
+@media(max-width:850px){
+ body.pf-active .brand h1,body.pf-active #metrics .metric:nth-child(6)>span+span{display:none}
+}
+section#fleetPerformance{container-type:size}
+#fleetPerformance .pf-card{margin:0}
+#fleetPerformance .pf-card h3{margin:0}
+#fleetPerformance .pf-card output{margin:0}
+#fleetPerformance .pf-temp{color:var(--muted,#b3c7e3);font-weight:500;font-size:.9em;white-space:nowrap}
+#fleetPerformance .pf-drive{white-space:nowrap}
+#fleetPerformance .pf-drive select{max-width:7rem}
+#fleetPerformance .pf-bar button,#fleetPerformance .pf-bar select{min-height:0}
+#fleetPerformance[data-view=Host]{padding:.42rem .55rem;gap:.42rem}
+#fleetPerformance[data-view=Host]>.pf-bar{gap:.38rem}
+#fleetPerformance[data-view=Host]>.pf-bar :is(button,select){padding:.33rem .5rem}
+#fleetPerformance[data-view=Host]>.pf-bar select{font:inherit;color:inherit;background:var(--panel,#060d21);border:1px solid var(--line);border-radius:.45rem}
+#fleetPerformance[data-view=Host] .pf-curves .pf-card{gap:.22rem;min-height:0;grid-column:auto}
+#fleetPerformance[data-view=Host] .pf-main{box-shadow:inset 0 0 1rem color-mix(in srgb,var(--ink) 8%,transparent)}
+#fleetPerformance[data-view=Host] .pf-curves{grid-template-rows:none;grid-auto-rows:minmax(13rem,1fr)}
+#fleetPerformance[data-view=Host] .pf-curves .pf-card small{min-height:0}
+#fleetPerformance .pf-curves .pf-chart output{min-width:0;max-width:100%;width:max-content}
+@container (min-width:720px){
+ #fleetPerformance[data-view=Host] .pf-curves{grid-template-columns:repeat(3,minmax(0,1fr));grid-template-rows:repeat(2,minmax(112px,1fr));flex:1 0 0;gap:.42rem}
+ #fleetPerformance[data-view=Host] .pf-curves .pf-card{padding:clamp(4px,1.1cqh,.8rem) clamp(6px,.72cqw,1rem);gap:clamp(2px,.55cqh,.45rem)}
+ #fleetPerformance[data-view=Host] .pf-curves .pf-chart{min-height:0}
+ #fleetPerformance[data-view=Host] .pf-curves .pf-card h3{font-size:clamp(13px,1.12cqw,1.1rem);gap:.4rem;flex-wrap:nowrap}
+ #fleetPerformance[data-view=Host] .pf-curves .pf-key{font-size:clamp(12px,1.05cqw,1rem);gap:.18rem .6rem;justify-content:flex-end}
+ #fleetPerformance[data-view=Host] .pf-curves .pf-card small{font-size:clamp(11px,.98cqw,.9rem);line-height:1.16}
+}
+@container (max-width:1220px){
+ #fleetPerformance[data-view=Host]>.pf-bar h2{display:none}
+ #fleetPerformance[data-view=Host]>.pf-bar :is(button,select){padding:.32rem .38rem}
+ #fleetPerformance[data-view=Host] .pf-curves .pf-card h3 .icon{display:none}
+}
+@container (max-width:1060px){
+ #fleetPerformance[data-view=Host]>.pf-bar{font-size:12px;gap:.27rem}
+ #fleetPerformance[data-view=Host]>.pf-bar :is(button,select,.pf-primary,.pf-live){font-size:12px}
+}
+@container (max-height:490px) or (max-width:910px){
+ #fleetPerformance[data-view=Host] .pf-curves .pf-summary{display:none}
+}
+@container (max-height:340px) and (min-width:720px){
+ #fleetPerformance[data-view=Host] .pf-curves{gap:4px;grid-template-rows:repeat(2,minmax(90px,1fr))}
+ #fleetPerformance[data-view=Host]>.pf-bar .pf-primary{display:none}
+ #fleetPerformance[data-view=Host] .pf-curves .pf-card{padding:3px 6px;gap:1px}
+ #fleetPerformance[data-view=Host] .pf-curves .pf-card h3{font-size:13px}
+ #fleetPerformance[data-view=Host] .pf-curves .pf-key{font-size:12px}
+ #fleetPerformance[data-view=Host] .pf-curves .pf-card small{font-size:11px}
+ #fleetPerformance[data-view=Host] .pf-curves .pf-network :is(.pf-receive-low,.pf-send-high){display:none}
+}
+@container (min-width:720px) and (max-width:820px){
+ #fleetPerformance[data-view=Host]>.pf-bar :is(button,select){padding:.26rem .25rem}
+ #fleetPerformance[data-view=Host]>.pf-bar .pf-primary{display:none}
+}
+/* 1366 × 768 at 150% scale with half the screen reserved for Live Logs. */
+@media(max-height:560px){
+ body.pf-active{--header-height:36px}
+ body.pf-active #fleetPerformance[data-view=Host]{padding-block:0;gap:2px}
+}
+@container (min-width:720px) and (max-height:220px){
+ #fleetPerformance[data-view=Host]>.pf-bar :is(button,select){padding:1px 3px}
+ #fleetPerformance[data-view=Host] .pf-curves{gap:2px;grid-template-rows:repeat(2,minmax(82px,1fr))}
+ #fleetPerformance[data-view=Host] .pf-curves .pf-card{padding:1px 4px;gap:0;border-radius:.45rem}
+ #fleetPerformance[data-view=Host] .pf-curves .pf-card h3{font-size:12px}
+ #fleetPerformance[data-view=Host] .pf-curves .pf-card small{line-height:1.05}
+}
+@container (max-width:719px){
+ #fleetPerformance[data-view=Host] .pf-curves{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@container (max-width:560px){
+ #fleetPerformance[data-view=Host] .pf-curves{grid-template-columns:minmax(0,1fr)}
+ #fleetPerformance[data-view=Host]>.pf-bar .pf-primary{display:none}
+}
+@media(prefers-reduced-motion:no-preference){
+ body.pf-active #fleetPerformance[data-view=Host] .pf-curves .pf-card{animation:pf-arrive .16s ease-out}
+ body.pf-restored header #metrics .metric:nth-child(-n+5){animation:pf-return .16s ease-out}
+ @keyframes pf-arrive{from{transform:translateY(-.55rem);opacity:.72}}
+ @keyframes pf-return{from{transform:translateY(.55rem);opacity:.72}}
+}

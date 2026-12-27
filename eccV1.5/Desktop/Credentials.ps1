@@ -1,0 +1,226 @@
+# Called only by the profile worker while holding its revision lock. Never return
+# file text, parsed secrets, save receipts or exception messages to the web UI.
+function Resolve-CredentialConfig($p,$game){
+    $folder=LocalPath $p.FolderPath
+    switch($game){
+        Minecraft { $name='server.properties' }
+        ProjectZomboid {
+            $folder=LocalPath ([Environment]::ExpandEnvironmentVariables([string]$p.ConfigRoot))
+            $name='servertest.ini'
+            if($p.LaunchArgs -match '(?:^|\s)-servername(?:\s+|=)("[^"]+"|\S+)'){
+                $name=$Matches[1].Trim('"')+'.ini'
+            }elseif($p.EccDesktop.config -match '^[^\\/:]+\.ini$'){
+                $name=$p.EccDesktop.config
+            }
+        }
+        '7DaysToDie' {
+            $name='serverconfig.xml'
+            if($p.LaunchArgs -match '(?:^|\s)-configfile(?:\s+|=)("[^"]+"|\S+)'){$name=$Matches[1].Trim('"')}
+        }
+        Palworld {
+            $name='PalWorldSettings.ini'
+            $folder=LocalPath ([IO.Path]::Combine($folder,'Pal\Saved\Config\WindowsServer'))
+            if(![IO.File]::Exists([Ecc.ConfigFiles]::PathFor($folder,$name))){
+                $alternate=LocalPath ([IO.Path]::Combine($p.FolderPath,'Saved\Config\WindowsServer'))
+                if([IO.File]::Exists([Ecc.ConfigFiles]::PathFor($alternate,$name))){$folder=$alternate}
+            }
+        }
+    }
+    if($name -notmatch '^[\w .()-]+\.(ini|properties|xml)$' -or ($game -eq '7DaysToDie' -and $name -notmatch '\.xml$')){
+        Fail 'Review the server config filename before syncing credentials.'
+    }
+    [Ecc.ConfigFiles]::PathFor($folder,$name)
+}
+
+function Edit-CredentialSettings($source,$game,$settings,$write){
+    $text=$source.Text
+    if([string]::IsNullOrWhiteSpace($text) -or $text.Contains([char]0)){
+        Fail 'The config is empty or malformed. Review it in Config Editor before syncing.'
+    }
+    if($game -eq 'Minecraft' -and $text -match '(?m)(?<!\\)(?:\\\\)*\\\r?$'){
+        Fail 'Review multiline properties in Config Editor before syncing.'
+    }
+    if($game -eq '7DaysToDie'){
+        $xml=[Xml.XmlDocument]::new()
+        $xml.PreserveWhitespace=$true
+        $xml.XmlResolver=$null
+        if($text -match '<!DOCTYPE'){Fail 'Unsupported server XML. Review it in Config Editor.'}
+        $xml.LoadXml($text)
+    }
+    if($game -eq 'Palworld'){
+        $rows=[regex]::Matches($text,'(?im)^[ \t]*OptionSettings[ \t]*=[ \t]*\(([^\r\n]*)\)[ \t]*\r?$')
+        if($rows.Count -ne 1){Fail 'Expected one Palworld OptionSettings row. Review the INI in Config Editor.'}
+        $row=$rows[0].Groups[1]
+        $text=$row.Value
+        # A comma inside a quoted description is not a field boundary.
+        $quoted=[regex]::Matches($text,'"([^"\\]|\\.)*"')
+        if([regex]::Replace($text,'"([^"\\]|\\.)*"','').Contains('"')){
+            Fail 'Review unbalanced quotes in Palworld settings before syncing.'
+        }
+    }
+    $values=@{}
+    foreach($key in $settings.Keys){
+        if($game -eq '7DaysToDie'){
+            $nodes=$xml.SelectNodes("/ServerSettings/property[@name='$key']/@value")
+            if($nodes.Count -ne 1){Fail 'Expected one entry per Telnet setting in serverconfig.xml.'}
+            $values[$key]=$nodes[0].Value
+            if($write){$nodes[0].Value=$settings[$key]}
+            continue
+        }
+        $escaped=[regex]::Escape($key)
+        $pattern=if($game -eq 'Palworld'){'(?i)(?:^|,)[ \t]*'+$escaped+'[ \t]*=[ \t]*("[^"]*"|[^,"]*)(?=,|$)'}
+                 else{'(?m)^[ \t]*'+$escaped+'[ \t]*[=:][ \t]*([^\r\n]*)'}
+        $hits=[regex]::Matches($text,$pattern)
+        if($game -eq 'Palworld'){
+            $hits=@(foreach($hit in $hits){
+                $inside=$false
+                foreach($span in $quoted){
+                    if($hit.Index -gt $span.Index -and $hit.Index -lt $span.Index+$span.Length){$inside=$true;break}
+                }
+                if(!$inside){$hit}
+            })
+        }
+        if($hits.Count -gt 1){Fail 'Duplicate connection settings. Resolve them in Config Editor before syncing.'}
+        $value=[string]$settings[$key]
+        if($game -eq 'Palworld' -and $key -in 'AdminPassword','RESTAPIKey'){$value='"'+$value+'"'}
+        if(!$hits.Count){
+            if($write){
+                if($game -eq 'Palworld'){$text+=','+$key+'='+$value}
+                else{
+                    if($text -and !$text.EndsWith("`n") -and !$text.EndsWith("`r")){$text+=$source.NewLine}
+                    $text+=$key+'='+$value+$source.NewLine
+                }
+            }
+            continue
+        }
+        $capture=$hits[0].Groups[1]
+        $values[$key]=$capture.Value
+        if($game -eq 'Palworld'){$values[$key]=$capture.Value.Trim('"')}
+        if($write){$text=$text.Remove($capture.Index,$capture.Length).Insert($capture.Index,$value)}
+        if($write -and $game -eq 'Palworld'){$quoted=[regex]::Matches($text,'"([^"\\]|\\.)*"')}
+    }
+    if($game -eq '7DaysToDie'){$text=$xml.OuterXml}
+    if($game -eq 'Palworld'){$text=$source.Text.Remove($row.Index,$row.Length).Insert($row.Index,$text)}
+    @{text=$text;values=$values}
+}
+
+function Assert-CredentialValue($value){
+    # A rescan reads external data. Enforce the same transport boundary as
+    # manual entry before it can reach a line protocol or HTTP request.
+    if($value -isnot [string] -or !$value -or $value.Length -gt 2048 -or $value -match '[\p{Cc}\p{Zl}\p{Zp}]|^\s|\s$'){
+        Fail 'Use a nonempty credential of up to 2048 characters without control characters or surrounding whitespace.'
+    }
+}
+function Invoke-DesktopCredentials($p,$request){
+    $eccSpan=[Diagnostics.Stopwatch]::StartNew()
+    $eccFailed=$false
+    try {
+
+    $mode=[string]$request.mode
+    if($mode -notin 'inspect','rescan','apply'){Fail 'Choose inspect, rescan or apply.'}
+    $protocol=[string]$request.protocol
+    if(!$protocol){$protocol=$p.EccDesktop.protocol}
+    $route=@{'RCON'='Rcon';Telnet='Telnet';REST='Rest';'HTTPS API'='SatisfactoryApi'}[[string]$protocol]
+    $result=@{changed=$false;configured=$false;fileReady=$false;supported=$false;remote=0;status='unsupported';message='This protocol has no managed password or API token.'}
+    if(!$route){return $result}
+    $field=if($route -eq 'SatisfactoryApi'){'SatisfactoryApiToken'}else{$route+'Password'}
+    $port=[int]$p[$route+'Port']
+    $result.remote=$port
+    $result.supported=$true
+    $result.configured=![string]::IsNullOrWhiteSpace($p[$field])
+    $game=[string]$p.KnownGame
+    $keys=switch("$game/$route"){
+        'Minecraft/Rcon' {'rcon.password','rcon.port','enable-rcon'}
+        'ProjectZomboid/Rcon' {'RCONPassword','RCONPort'}
+        '7DaysToDie/Telnet' {'TelnetPassword','TelnetPort','TelnetEnabled'}
+        'Palworld/Rest' {'RESTAPIKey','RESTAPIPort','RESTAPIEnabled'}
+        'Palworld/Rcon' {'AdminPassword','RCONPort','RCONEnabled'}
+    }
+    # Only field names and the saved port belong in the review. Never echo a secret.
+    $result.reviewFields=@($field+' = [hidden]')
+    if($keys){
+        $result.reviewFields+=@(($keys[0]+' = [hidden]'),($keys[1]+' = '+$port))
+        if($keys.Count -gt 2){$result.reviewFields+=($keys[2]+' = true')}
+    }
+    $write=$mode -eq 'apply'
+    $secret=$null
+    if($write){
+        $secret=$request.password
+        if($request -is [Collections.IDictionary]){[void]$request.Remove('password')}
+        Assert-CredentialValue $secret
+        if($request.remote){$port=[int]$request.remote}
+        if($port -lt 1 -or $port -gt 65535){Fail 'Set a valid connection port first.'}
+    }
+    if(!$keys){
+        $result.status='profile'
+        $result.message='Profile credential only. Configure the matching credential on the server separately.'
+        if(!$write){return $result}
+    }else{
+        $path=Resolve-CredentialConfig $p $game
+        if(![IO.File]::Exists($path)){
+            $result.status='waiting'
+            $result.message='Config file missing. Check the folder or start the server once, stop it, then rescan. Nothing was changed.'
+            return $result
+        }
+        $result.fileReady=$true
+        if($write -and (($game -eq 'Minecraft' -and $secret -match '[\\]|[^ -~]') -or ($game -eq 'Palworld' -and $secret -match '["\\,()]'))){
+            Fail 'This credential contains characters that require escaping in the server configuration.'
+        }
+        $settings=[ordered]@{}
+        $settings[$keys[0]]=$secret
+        $settings[$keys[1]]=[string]$port
+        if($keys.Count -gt 2){$settings[$keys[2]]=if($game -eq 'Palworld'){'True'}else{'true'}}
+        $source=[Ecc.ConfigFiles]::Read($path,$null)
+        $parsed=Edit-CredentialSettings $source $game $settings $write
+        if($write){
+            if($parsed.text -cne $source.Text){
+                $saved=[Ecc.ConfigFiles]::Save([IO.Path]::GetDirectoryName($path),[IO.Path]::GetFileName($path),$parsed.text,$source.Hash,$source.CodePage,$source.Bom,$null)
+                $source=[Ecc.ConfigFiles]::Read($path,$null)
+                if($source.Hash -cne $saved.Hash){Fail 'Config changed during verification. Rescan before continuing.'}
+            }
+            $parsed=Edit-CredentialSettings $source $game $settings $false
+            foreach($key in $settings.Keys){
+                if($parsed.values[$key] -cne $settings[$key]){Fail 'Credential readback failed. Review the configuration and rescan.'}
+            }
+        }
+        $secret=$parsed.values[$keys[0]]
+        $rawPort=$parsed.values[$keys[1]]
+        if([string]::IsNullOrWhiteSpace($secret) -or $rawPort -notmatch '^[0-9]{1,5}$' -or [int]$rawPort -lt 1 -or [int]$rawPort -gt 65535){
+            $result.status='missing'
+            $result.message='The server config needs a credential and a valid port.'
+            return $result
+        }
+        Assert-CredentialValue $secret
+        if($game -eq 'Minecraft' -and $secret.Contains('\')){Fail 'Escaped Minecraft credentials require manual review.'}
+        $port=[int]$rawPort
+        $result.remote=$port
+        if($keys.Count -gt 2 -and $parsed.values[$keys[2]] -ne 'true'){
+            $result.status='disabled'
+            $result.message='The protocol is disabled in the server config. Apply to enable it.'
+            return $result
+        }
+        $result.status='ready'
+        $result.message='Profile and server configuration match. Connectivity has not been tested.'
+        if($mode -eq 'inspect'){
+            if($p[$field] -cne $secret -or $p[$route+'Port'] -ne $port){
+                $result.status='mismatch'
+                $result.message='Profile and server settings differ. Rescan to import or apply to overwrite the server settings.'
+            }
+            return $result
+        }
+        if($write){$result.message='Server configuration verified. Restart the server to activate changes.'}
+    }
+    $p[$field]=$secret
+    $p[$route+'Port']=$port
+    if($route -eq 'Rest'){$p.RestEnabled=$true}
+    if($p.EccDesktop -and $p.EccDesktop.protocol -eq $protocol){$p.EccDesktop.remote=$port}
+    $result.changed=$true
+    $result.configured=$true
+    $result.remote=$port
+    return $result
+
+    }catch{$eccFailed=$true;throw}
+    finally{
+        if($script:eccWork){Complete-EccSpan 'Invoke-DesktopCredentials' $eccSpan $eccFailed}
+    }
+}

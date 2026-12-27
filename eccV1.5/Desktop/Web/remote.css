@@ -1,0 +1,63 @@
+[hidden]{display:none!important}
+:root{--muted:#b2c5e3}
+body{display:flex;flex-direction:column;min-height:100dvh;height:auto;overflow:auto;user-select:text}
+body>header{height:var(--header-height);flex:none}
+.preview-mode{margin-left:auto;min-width:0}
+#link{display:block;max-width:12rem;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+#accountMenu{position:relative;text-align:right}
+#accountMenu:not(:has(#leave:not([hidden]),#personal:not([hidden]),#manage:not([hidden]))){display:none}
+#accountMenu summary{cursor:pointer;padding:.28rem .4rem;border:1px solid var(--line);border-radius:.48rem;font-size:.88rem;white-space:nowrap}
+#accountMenu summary #avatar{display:inline}
+#accountMenu summary:hover,#accountMenu[open] summary{border-color:var(--cyan)}
+#sessionBar{position:absolute;right:0;top:calc(100% + .4rem);min-width:13rem;padding:.4rem;border:1px solid var(--cyan);border-radius:.65rem;background:var(--panel);box-shadow:0 .8rem 2rem #000a;overflow:auto;max-height:calc(100dvh - var(--header-height) - 1rem)}
+#sessionBar button{justify-content:flex-start;width:100%;background:none;border-color:transparent}
+#sessionBar button:hover{border-color:var(--cyan)}
+main{display:block;width:min(94vw,94rem);margin:auto;padding:1rem 0}
+.title,.actions{display:flex;align-items:center;gap:.65rem;flex-wrap:wrap}
+.title h2{margin-right:auto}
+p{margin:0;overflow-wrap:anywhere}
+#login,#preferences{align-items:stretch;justify-content:stretch}
+#login :is(input,button),#preferences button{min-height:2.6rem}
+form,dialog{background:linear-gradient(130deg,#0c1935,#050b20);border:1px solid var(--line);border-radius:.85rem}
+small,#link,p{color:var(--muted)}
+header small,.title h2,#host{color:var(--cyan)}
+form,dialog{width:min(32rem,94vw);padding:1.5rem;box-shadow:0 1rem 4rem #0008;border-color:#3988af}
+form{display:grid;gap:.9rem;margin:0 auto}
+dialog::backdrop{background:#010617ce}
+dialog p{margin:1rem 0}
+#toolImpact{white-space:pre-wrap}
+dialog .actions{justify-content:flex-end}
+output:not(:empty){display:block;color:var(--cyan);margin:.6rem 0;overflow-wrap:anywhere}
+#failure,#warning,#result.error,.stop{color:var(--red)}
+.start,#link.live,.online{color:var(--green)}
+.restart{color:var(--violet)}
+.trust{display:flex;align-items:center;gap:.6rem;cursor:pointer}
+#remember{min-height:0;width:1.25rem;height:1.25rem;accent-color:var(--cyan);flex:none}
+#link,#host{overflow-wrap:anywhere}
+.title{margin:1rem 0 .6rem}
+#personalDialog{width:min(36rem,94vw);max-height:88dvh;overflow:auto}
+#preferences{margin:1rem 0;width:100%;padding:0;box-shadow:none;border:none;background:transparent;grid-template-columns:1fr 1fr;align-items:center}
+#preferences select{border:1px solid var(--line);border-radius:.5rem;background:#101e38;color:inherit;padding:.55rem;font:inherit}
+#preferences input[type=checkbox]{min-height:0;accent-color:var(--cyan)}
+#devices div{display:flex;align-items:center;justify-content:space-between;gap:.7rem;padding:.7rem 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
+#noAccess{padding:2rem;border:1px solid var(--line);border-radius:1rem}
+#administration{margin:auto;max-width:78rem}
+body.light{color-scheme:light;--cyan:#055a86;--line:#90b3d6;--green:#00654b;--violet:#6126aa;--red:#a52145;--muted:#374969;color:#102442;background:#edf6ff}
+.light button.primary{background:#50249d;color:white}
+@media(max-width:540px){#preferences{grid-template-columns:1fr}}
+/* Only session and account controls live here. The desktop is a separate document. */
+.lanSignIn #sessionBar :is([data-view],#overview,#chooseWorkspace,#fullscreen,#disconnect,#exitReview){display:none}
+.lanSignIn .preview-mode{display:block;max-width:none}
+#chooser{display:grid;gap:1rem;width:min(26rem,100%);margin:auto;padding:1.5rem;border:1px solid var(--line);border-radius:.85rem}
+#chooser h2{justify-content:center}
+#login{max-width:100%}
+#login p,#login small{line-height:1.4}
+#login output:empty{display:none}
+#login input:not([type=checkbox]){width:100%}
+.light :is(header,#sessionBar,#chooser,#personalDialog,#preferences select,dialog,form,input,button){background:white;color:#102442}
+@media(max-width:835px){
+  header .brand span:after{content:"LAN"}
+  #link{max-width:48vw}
+  #login{gap:.7rem;padding:1.15rem}
+}
+@media(pointer:coarse){button,#login input:not([type=checkbox]){min-height:44px}}

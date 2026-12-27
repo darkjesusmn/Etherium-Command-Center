@@ -1,0 +1,1291 @@
+{
+  "SchemaVersion": 1,
+  "PreviewUtilities": [
+    "Tools\\OperatorTrace.ps1",
+    "Tools\\EccUpdateWorker.ps1",
+    "Tools\\Recover-EccUpdate.ps1",
+    "Desktop\\Host\\Ecc.UpdateFiles.txt",
+    "Tools\\EccUpdateBackup.ps1",
+    "Tools\\EccUpdateTransaction.ps1",
+    "Check Profile Drive Capture.bat",
+    "Tools\\ReadDiagnostics.ps1",
+    "Tools\\DiagnosticGapContext.psm1",
+    "Tools\\DiagnosticUiSpanContext.psm1"
+  ],
+  "Files": [
+    {"Source":"Desktop\\PerformanceBridge.ps1","Target":"Desktop\\PerformanceBridge.ps1","Role":"Process and disk telemetry"},
+    {"Source":"Desktop\\PerformanceSensors.ps1","Target":"Desktop\\PerformanceSensors.ps1","Role":"Sensor setup"},
+    {"Source":"Desktop\\LocalGuards.ps1","Target":"Desktop\\LocalGuards.ps1","Role":"Local tool paths"},
+    {"Source":"Desktop\\MinecraftInventory.ps1","Target":"Desktop\\MinecraftInventory.ps1","Role":"Minecraft server and mod detection"},
+    {"Source":"Desktop\\ModHistory.ps1","Target":"Desktop\\ModHistory.ps1","Role":"Mod history and recovery"},
+    {"Source":"Desktop\\ModProvider.ps1","Target":"Desktop\\ModProvider.ps1","Role":"CurseForge mod and server pack installer"},
+    {"Source":"Desktop\\ModStaging.ps1","Target":"Desktop\\ModStaging.ps1","Role":"Mod archive and integrity checks"},
+    {"Source":"Desktop\\ModTransaction.ps1","Target":"Desktop\\ModTransaction.ps1","Role":"Mod install and recovery"},
+    {"Source":"Desktop\\GameToolsBridge.ps1","Target":"Desktop\\GameToolsBridge.ps1","Role":"Game tools"},
+    {"Source":"Desktop\\PzWorkshop.ps1","Target":"Desktop\\PzWorkshop.ps1","Role":"Project Zomboid mod inventory"},
+    {"Source":"Desktop\\PzChanges.ps1","Target":"Desktop\\PzChanges.ps1","Role":"Project Zomboid mod changes"},
+    {"Source":"Desktop\\PzImport.ps1","Target":"Desktop\\PzImport.ps1","Role":"Local Project Zomboid mod imports"},
+    {"Source":"Desktop\\PzMarket.ps1","Target":"Desktop\\PzMarket.ps1","Role":"Steam Workshop discovery"},
+    {"Source":"Desktop\\SptForge.ps1","Target":"Desktop\\SptForge.ps1","Role":"SPT Forge catalog and downloads"},
+    {"Source":"Desktop\\SptMods.ps1","Target":"Desktop\\SptMods.ps1","Role":"SPT server mod management"},
+    {"Source":"Desktop\\CommandCatalog.ps1","Target":"Desktop\\CommandCatalog.ps1","Role":"Command catalog worker"},
+    {"Source":"Desktop\\DesktopImages.ps1","Target":"Desktop\\DesktopImages.ps1","Role":"Local item image repairs"},
+    {"Source":"Desktop\\Web\\images.js","Target":"Desktop\\Web\\images.js","Role":"Command previews and game images"},
+    {"Source":"Desktop\\Web\\mod-plan.js","Target":"Desktop\\Web\\mod-plan.js","Role":"Mod compatibility and dependency previews"},
+    {"Source":"Desktop\\Web\\mod-view.css","Target":"Desktop\\Web\\mod-view.css","Role":"Mod manager layout"},
+    {"Source":"Desktop\\Web\\mod-view.js","Target":"Desktop\\Web\\mod-view.js","Role":"Shared mod catalog and details"},
+    {"Source":"Desktop\\Web\\lan-users.css","Target":"Desktop\\Web\\lan-users.css","Role":"Browser account settings layout"},
+    {"Source":"Desktop\\Web\\lan-users.js","Target":"Desktop\\Web\\lan-users.js","Role":"Browser account settings controls"},
+    {"Source":"Desktop\\CommandBridge.ps1","Target":"Desktop\\CommandBridge.ps1","Role":"Commands and player queries"},
+    {"Source":"Desktop\\ScheduleStore.ps1","Target":"Desktop\\ScheduleStore.ps1","Role":"Desktop scheduling and operations history"},
+    {"Source":"Desktop\\DiscordBridge.ps1","Target":"Desktop\\DiscordBridge.ps1","Role":"Discord bot worker"},
+    {"Source":"Desktop\\DiscordRules.ps1","Target":"Desktop\\DiscordRules.ps1","Role":"Discord command and reply policy"},
+    {"Source":"Desktop\\DiscordTemplates.ps1","Target":"Desktop\\DiscordTemplates.ps1","Role":"ECC game-specific Discord messages"},
+    {"Source":"Desktop\\Web\\discord.js","Target":"Desktop\\Web\\discord.js","Role":"Discord chat and settings"},
+    {"Source":"Desktop\\Web\\discord.css","Target":"Desktop\\Web\\discord.css","Role":"Discord styles"},
+    {"Source":"Desktop\\Web\\embed-editor.css","Target":"Desktop\\Web\\embed-editor.css","Role":"Discord embed editor"},
+    {"Source":"Desktop\\Web\\embed-editor.js","Target":"Desktop\\Web\\embed-editor.js","Role":"Discord embed editor"},
+    {"Source":"Desktop\\Web\\reply-library.css","Target":"Desktop\\Web\\reply-library.css","Role":"Discord reply library"},
+    {"Source":"Desktop\\Web\\reply-library.js","Target":"Desktop\\Web\\reply-library.js","Role":"Discord reply library"},
+    {"Source":"Desktop\\Web\\layout.js","Target":"Desktop\\Web\\layout.js","Role":"Desktop personalization and preview"},
+    {"Source":"Desktop\\Web\\window-layout.js","Target":"Desktop\\Web\\window-layout.js","Role":"Desktop personalization and preview"},
+    {"Source":"Desktop\\Web\\customize.js","Target":"Desktop\\Web\\customize.js","Role":"Desktop personalization and preview"},
+    {"Source":"Desktop\\Web\\customize.css","Target":"Desktop\\Web\\customize.css","Role":"Desktop personalization and preview"},
+    {"Source":"Desktop\\Web\\browser-preview.js","Target":"Desktop\\Web\\browser-preview.js","Role":"Desktop personalization and preview"},
+    {"Source":"Desktop\\Web\\personalize.css","Target":"Desktop\\Web\\personalize.css","Role":"Desktop personalization and preview"},
+    {"Source":"Desktop\\Web\\settings.js","Target":"Desktop\\Web\\settings.js","Role":"Global Settings"},
+    {"Source":"Desktop\\Web\\settings.css","Target":"Desktop\\Web\\settings.css","Role":"Global Settings"},
+    {"Source":"Desktop\\Web\\settings-preview.js","Target":"Desktop\\Web\\settings-preview.js","Role":"Global Settings"},
+    {"Source":"Desktop\\Web\\settings-runtime.js","Target":"Desktop\\Web\\settings-runtime.js","Role":"Global Settings"},
+    {"Source":"Desktop\\SettingsBridge.ps1","Target":"Desktop\\SettingsBridge.ps1","Role":"Global Settings"},
+    {"Source":"Desktop\\Web\\patch-dialogs.js","Target":"Desktop\\Web\\patch-dialogs.js","Role":"Desktop lifecycle and Patch menus"},
+    {"Source":"Desktop\\Web\\patch-dialogs.css","Target":"Desktop\\Web\\patch-dialogs.css","Role":"Desktop lifecycle and Patch menus"},
+    {"Source":"Desktop\\Web\\context-menus.js","Target":"Desktop\\Web\\context-menus.js","Role":"Desktop lifecycle and Patch menus"},
+    {"Source":"Desktop\\Web\\context-menus.css","Target":"Desktop\\Web\\context-menus.css","Role":"Desktop lifecycle and Patch menus"},
+    {"Source":"Desktop\\Web\\lifetime.js","Target":"Desktop\\Web\\lifetime.js","Role":"Desktop lifecycle and Patch menus"},
+    {"Source":"Desktop\\Web\\lifetime.css","Target":"Desktop\\Web\\lifetime.css","Role":"Desktop lifecycle and Patch menus"},
+    {"Source":"Desktop\\Web\\agents.js","Target":"Desktop\\Web\\agents.js","Role":"AI provider workspace"},
+    {"Source":"Desktop\\Web\\agent-tools.js","Target":"Desktop\\Web\\agent-tools.js","Role":"Scoped agent tools"},
+    {"Source":"Desktop\\Web\\agent-tools.css","Target":"Desktop\\Web\\agent-tools.css","Role":"Scoped agent tool styles"},
+    {"Source":"Desktop\\Web\\remote.html","Target":"Desktop\\Web\\remote.html","Role":"LAN browser dashboard"},
+    {"Source":"Desktop\\Web\\remote.css","Target":"Desktop\\Web\\remote.css","Role":"LAN browser theme"},
+    {"Source":"Desktop\\Web\\remote.js","Target":"Desktop\\Web\\remote.js","Role":"LAN browser controls"},
+    {"Source":"Desktop\\Web\\agents.css","Target":"Desktop\\Web\\agents.css","Role":"AI provider styles"},
+    {"Source":"Desktop\\Web\\operations.js","Target":"Desktop\\Web\\operations.js","Role":"Desktop operations queue"},
+    {"Source":"Desktop\\Web\\history.js","Target":"Desktop\\Web\\history.js","Role":"Historical performance"},
+    {"Source":"Desktop\\Web\\maintenance.js","Target":"Desktop\\Web\\maintenance.js","Role":"Maintenance operations"},
+    {"Source":"Desktop\\Web\\planning.js","Target":"Desktop\\Web\\planning.js","Role":"Resource planning"},
+    {"Source":"Desktop\\Web\\planning.css","Target":"Desktop\\Web\\planning.css","Role":"History and maintenance styles"},
+    {"Source":"Desktop\\Web\\operations.css","Target":"Desktop\\Web\\operations.css","Role":"Desktop operations styles"},
+    {"Source":"Desktop\\ServerMessages.ps1","Target":"Desktop\\ServerMessages.ps1","Role":"Server chat and commands"},
+    {"Source":"Desktop\\ServerBridge.ps1","Target":"Desktop\\ServerBridge.ps1","Role":"Desktop server control"},
+    {"Source":"Desktop\\ConfigBridge.ps1","Target":"Desktop\\ConfigBridge.ps1","Role":"Desktop game configuration storage"},
+    {"Source":"Desktop\\Host\\bin\\Portable\\Ecc.ProfileTypes.dll","Target":"Desktop\\Host\\bin\\Portable\\Ecc.ProfileTypes.dll","Role":"Compiled desktop profile helpers"},
+    {"Source":"Desktop\\Transcript.ps1","Target":"Desktop\\Transcript.ps1","Role":"Private desktop lifecycle transcript"},
+    {"Source":"Desktop\\Automation.ps1","Target":"Desktop\\Automation.ps1","Role":"Desktop unattended server management"},
+    {"Source":"Desktop\\CrashPolicy.ps1","Target":"Desktop\\CrashPolicy.ps1","Role":"Desktop unattended server management"},
+    {"Source":"Desktop\\RoutinePolicy.ps1","Target":"Desktop\\RoutinePolicy.ps1","Role":"Desktop unattended server management"},
+    {"Source":"Desktop\\PlayerPolicy.ps1","Target":"Desktop\\PlayerPolicy.ps1","Role":"Desktop unattended server management"},
+    {"Source":"Desktop\\Credentials.ps1","Target":"Desktop\\Credentials.ps1","Role":"Local protocol setup"},
+    {"Source":"Desktop\\ManagedLauncher.ps1","Target":"Desktop\\ManagedLauncher.ps1","Role":"Managed server launch scripts"},
+    {"Source":"Desktop\\ProfileBridge.ps1","Target":"Desktop\\ProfileBridge.ps1","Role":"Desktop profile storage"},
+    {"Source":"Desktop\\WorkerTiming.ps1","Target":"Desktop\\WorkerTiming.ps1","Role":"Worker operation timing"},
+    {"Source":"Desktop\\ProfileIdentity.ps1","Target":"Desktop\\ProfileIdentity.ps1","Role":"Profile identity changes"},
+    {"Source":"Desktop\\ProfileVerification.ps1","Target":"Desktop\\ProfileVerification.ps1","Role":"Profile verification"},
+    {"Source":"Desktop\\ProfileDiscovery.ps1","Target":"Desktop\\ProfileDiscovery.ps1","Role":"Local profile discovery"},
+    {"Source":"Desktop\\Web\\wizard.js","Target":"Desktop\\Web\\wizard.js","Role":"Profile setup"},
+    {"Source":"Desktop\\Web\\wizard.css","Target":"Desktop\\Web\\wizard.css","Role":"Profile setup"},
+    {"Source":"Desktop\\Web\\detect.js","Target":"Desktop\\Web\\detect.js","Role":"Server detection"},
+    {
+      "Source": "Desktop\\Web\\dashboard.css",
+      "Target": "Desktop\\Web\\dashboard.css",
+      "Role": "Initial server dashboard"
+    },
+    {
+      "Source": "Desktop\\Web\\dashboard.js",
+      "Target": "Desktop\\Web\\dashboard.js",
+      "Role": "Initial server dashboard"
+    },
+    {
+      "Source": "Desktop\\Web\\overview-side.css",
+      "Target": "Desktop\\Web\\overview-side.css",
+      "Role": "Initial server dashboard"
+    },
+    {
+      "Source": "Desktop\\Web\\overview-side.js",
+      "Target": "Desktop\\Web\\overview-side.js",
+      "Role": "Initial server dashboard"
+    },
+    {
+      "Source": "Desktop\\StartingEcc.cs",
+      "Target": "Desktop\\StartingEcc.cs",
+      "Role": "Portable prerequisite startup screen"
+    },
+    {
+      "Source": "Desktop\\Start ECC Preview.exe",
+      "Target": "Desktop\\Start ECC Preview.exe",
+      "Role": "Desktop preview entry point"
+    },
+    {
+      "Source": "Desktop\\Web\\art.js",
+      "Target": "Desktop\\Web\\art.js",
+      "Role": "Game desktops and profile tools"
+    },
+    {
+      "Source": "Desktop\\Web\\editors.js",
+      "Target": "Desktop\\Web\\editors.js",
+      "Role": "Game desktops and profile tools"
+    },
+    {
+      "Source": "Desktop\\Web\\editors.css",
+      "Target": "Desktop\\Web\\editors.css",
+      "Role": "Game desktops and profile tools"
+    },
+    {
+      "Source": "Desktop\\Web\\performance.js",
+      "Target": "Desktop\\Web\\performance.js",
+      "Role": "Performance history and AI metrics"
+    },
+    {
+      "Source": "Desktop\\Web\\performance.css",
+      "Target": "Desktop\\Web\\performance.css",
+      "Role": "Performance graphs"
+    },
+    {
+      "Source": "Desktop\\Web\\tools.js",
+      "Target": "Desktop\\Web\\tools.js",
+      "Role": "Game desktops and profile tools"
+    },
+    {
+      "Source": "Desktop\\Web\\tools.css",
+      "Target": "Desktop\\Web\\tools.css",
+      "Role": "Game desktops and profile tools"
+    },
+    {
+      "Source": "Desktop\\Web\\windows.js",
+      "Target": "Desktop\\Web\\windows.js",
+      "Role": "Desktop app window snapping and layout"
+    },
+    {
+      "Source": "Desktop\\Web\\header.js",
+      "Target": "Desktop\\Web\\header.js",
+      "Role": "Desktop telemetry and connection menus"
+    },
+    {
+      "Source": "Desktop\\Web\\header.css",
+      "Target": "Desktop\\Web\\header.css",
+      "Role": "Desktop title bar layout"
+    },
+    {
+      "Source": "Desktop\\Start Minecraft Preview.cmd",
+      "Target": "Desktop\\Start Minecraft Preview.cmd",
+      "Role": "Isolated eccV1.5 Minecraft preview"
+    },
+    {
+      "Source": "Desktop\\Start-Preview.ps1",
+      "Target": "Desktop\\Start-Preview.ps1",
+      "Role": "Isolated eccV1.5 Minecraft preview"
+    },
+    {
+      "Source": "Desktop\\Web\\desktop.js",
+      "Target": "Desktop\\Web\\desktop.js",
+      "Role": "Isolated eccV1.5 Minecraft preview"
+    },
+    {
+      "Source": "Desktop\\Web\\desktop.css",
+      "Target": "Desktop\\Web\\desktop.css",
+      "Role": "Isolated eccV1.5 Minecraft preview"
+    },
+    {
+      "Source": "Desktop\\Web\\icons.js",
+      "Target": "Desktop\\Web\\icons.js",
+      "Role": "Isolated eccV1.5 Minecraft preview"
+    },
+    {
+      "Source": "Desktop\\Web\\diagnostics.js",
+      "Target": "Desktop\\Web\\diagnostics.js",
+      "Role": "Desktop diagnostics"
+    },
+    {
+      "Source": "Desktop\\Web\\index.html",
+      "Target": "Desktop\\Web\\index.html",
+      "Role": "Isolated eccV1.5 Minecraft preview"
+    },
+    {
+      "Source": "Desktop\\Web\\landscape.svg",
+      "Target": "Desktop\\Web\\landscape.svg",
+      "Role": "Isolated eccV1.5 Minecraft preview"
+    },
+    {
+      "Source": "Desktop\\Host\\bin\\Portable\\Ecc.Desktop.dll",
+      "Target": "Desktop\\Host\\bin\\Portable\\Ecc.Desktop.dll",
+      "Role": "Isolated eccV1.5 Minecraft preview"
+    },
+    {
+      "Source": "Desktop\\Host\\bin\\Portable\\Ecc.Desktop.deps.json",
+      "Target": "Desktop\\Host\\bin\\Portable\\Ecc.Desktop.deps.json",
+      "Role": "Isolated eccV1.5 Minecraft preview"
+    },
+    {
+      "Source": "Desktop\\Host\\bin\\Portable\\Ecc.Desktop.runtimeconfig.json",
+      "Target": "Desktop\\Host\\bin\\Portable\\Ecc.Desktop.runtimeconfig.json",
+      "Role": "Isolated eccV1.5 Minecraft preview"
+    },
+    {
+      "Source": "Desktop\\Host\\bin\\Portable\\Microsoft.Web.WebView2.Core.dll",
+      "Target": "Desktop\\Host\\bin\\Portable\\Microsoft.Web.WebView2.Core.dll",
+      "Role": "Isolated eccV1.5 Minecraft preview"
+    },
+    {
+      "Source": "Desktop\\Host\\bin\\Portable\\Microsoft.Web.WebView2.WinForms.dll",
+      "Target": "Desktop\\Host\\bin\\Portable\\Microsoft.Web.WebView2.WinForms.dll",
+      "Role": "Isolated eccV1.5 Minecraft preview"
+    },
+    {
+      "Source": "Desktop\\Host\\bin\\Portable\\WebView2Loader.dll",
+      "Target": "Desktop\\Host\\bin\\Portable\\WebView2Loader.dll",
+      "Role": "Isolated eccV1.5 Minecraft preview"
+    },
+    {
+      "Source": "Modules\\PortableRequirements.ps1",
+      "Target": "Modules\\PortableRequirements.ps1",
+      "Role": "Portable startup verification and repair"
+    },
+    {
+      "Source": "Requirements\\Windows-x64.json",
+      "Target": "Requirements\\Windows-x64.json",
+      "Role": "Pinned Windows x64 prerequisite manifest"
+    },
+    {
+      "Source": "Check CPU Sensors.bat",
+      "Target": "Check CPU Sensors.bat",
+      "Role": "Troubleshooting support referenced by CPU status guidance"
+    },
+    {
+      "Source": "Tools\\CheckCpuSensors.ps1",
+      "Target": "Tools\\CheckCpuSensors.ps1",
+      "Role": "Troubleshooting support referenced by CPU status guidance"
+    },
+    {
+      "Source": "Config\\Branding\\ECC.ico",
+      "Target": "Config\\Branding\\ECC.ico",
+      "Role": "Launcher, catalog or branding"
+    },
+    {
+      "Source": "Config\\Branding\\official-ecc-logo.png",
+      "Target": "Config\\Branding\\official-ecc-logo.png",
+      "Role": "Launcher, catalog or branding"
+    },
+    {
+      "Source": "Config\\Branding\\patchy.png",
+      "Target": "Config\\Branding\\patchy.png",
+      "Role": "Launcher, catalog or branding"
+    },
+    {
+      "Source": "Config\\DefaultProfileTemplates.json",
+      "Target": "Config\\DefaultProfileTemplates.json",
+      "Role": "Launcher, catalog or branding"
+    },
+    {
+      "Source": "Config\\HytaleVanillaItemCatalog.json",
+      "Target": "Config\\HytaleVanillaItemCatalog.json",
+      "Role": "Launcher, catalog or branding"
+    },
+    {
+      "Source": "Config\\LaunchArgCatalog.json",
+      "Target": "Config\\LaunchArgCatalog.json",
+      "Role": "Launcher, catalog or branding"
+    },
+    {
+      "Source": "Config\\MinecraftVanillaItemCatalog.json",
+      "Target": "Config\\MinecraftVanillaItemCatalog.json",
+      "Role": "Launcher, catalog or branding"
+    },
+    {
+      "Source": "Config\\ProjectZomboidVanillaItemCatalog.json",
+      "Target": "Config\\ProjectZomboidVanillaItemCatalog.json",
+      "Role": "Launcher, catalog or branding"
+    },
+    {
+      "Source": "Config\\ProjectZomboidVanillaVehicleCatalog.json",
+      "Target": "Config\\ProjectZomboidVanillaVehicleCatalog.json",
+      "Role": "Launcher, catalog or branding"
+    },
+    {
+      "Source": "Create ECC shortcut.bat",
+      "Target": "Create ECC shortcut.bat",
+      "Role": "Launcher, catalog or branding"
+    },
+    {
+      "Source": "Launch.ps1",
+      "Target": "Launch.ps1",
+      "Role": "Launcher, catalog or branding"
+    },
+    {
+      "Source": "Launch.vbs",
+      "Target": "Launch.vbs",
+      "Role": "Launcher, catalog or branding"
+    },
+    {
+      "Source": "Modules\\ApiOutcome.psm1",
+      "Target": "Modules\\ApiOutcome.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\CatalogCache.psm1",
+      "Target": "Modules\\CatalogCache.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\HttpResources.psm1",
+      "Target": "Modules\\HttpResources.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\ImageResolution.psm1",
+      "Target": "Modules\\ImageResolution.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\NativeOutcome.psm1",
+      "Target": "Modules\\NativeOutcome.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\ReadinessEvidence.psm1",
+      "Target": "Modules\\ReadinessEvidence.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\ServerDiscovery.psm1",
+      "Target": "Modules\\ServerDiscovery.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\TcpCommandOutcome.psm1",
+      "Target": "Modules\\TcpCommandOutcome.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\ActivityDebug.psm1",
+      "Target": "Modules\\ActivityDebug.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\AppHandoff.psm1",
+      "Target": "Modules\\AppHandoff.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\BoundedLogReader.cs",
+      "Target": "Modules\\BoundedLogReader.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\BufferedLogBox.cs",
+      "Target": "Modules\\BufferedLogBox.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\Commands.psm1",
+      "Target": "Modules\\Commands.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\ConfigDocuments.psm1",
+      "Target": "Modules\\ConfigDocuments.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\ConfigFiles.cs",
+      "Target": "Modules\\ConfigFiles.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\ContinuousProfileDiskCapture.cs",
+      "Target": "Modules\\ContinuousProfileDiskCapture.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\DashboardHealthWorker.psm1",
+      "Target": "Modules\\DashboardHealthWorker.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\DashboardLayout.cs",
+      "Target": "Modules\\DashboardLayout.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\FleetOverview.cs",
+      "Target": "Modules\\FleetOverview.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\GameDesktop.cs",
+      "Target": "Modules\\GameDesktop.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\ServerControl.cs",
+      "Target": "Modules\\ServerControl.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\DashboardStateView.psm1",
+      "Target": "Modules\\DashboardStateView.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\DashboardTimerPlan.cs",
+      "Target": "Modules\\DashboardTimerPlan.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\DashboardTimerValidation.cs",
+      "Target": "Modules\\DashboardTimerValidation.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\DashboardTimerView.psm1",
+      "Target": "Modules\\DashboardTimerView.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\Diagnostics.cs",
+      "Target": "Modules\\Diagnostics.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\Diagnostics.psm1",
+      "Target": "Modules\\Diagnostics.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\DiscordListener.psm1",
+      "Target": "Modules\\DiscordListener.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\DiskCheckpointCoordinator.cs",
+      "Target": "Modules\\DiskCheckpointCoordinator.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\DiskProcessIdentity.cs",
+      "Target": "Modules\\DiskProcessIdentity.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\DiskTraceConsumer.cs",
+      "Target": "Modules\\DiskTraceConsumer.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\DiskTraceCorrelation.cs",
+      "Target": "Modules\\DiskTraceCorrelation.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\DiskTraceDecoder.cs",
+      "Target": "Modules\\DiskTraceDecoder.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\DiskTraceSession.cs",
+      "Target": "Modules\\DiskTraceSession.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\DiskTraceSession.psm1",
+      "Target": "Modules\\DiskTraceSession.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\ExternalHandoff.psm1",
+      "Target": "Modules\\ExternalHandoff.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\FolderBrowser.psm1",
+      "Target": "Modules\\FolderBrowser.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\FolderData.psm1",
+      "Target": "Modules\\FolderData.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\GameImages.psm1",
+      "Target": "Modules\\GameImages.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\GameLogParser.psm1",
+      "Target": "Modules\\GameLogParser.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\GameLogParserWorker.psm1",
+      "Target": "Modules\\GameLogParserWorker.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\GUI.psm1",
+      "Target": "Modules\\GUI.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\GuiLifetime.psm1",
+      "Target": "Modules\\GuiLifetime.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\HardwareMetrics.psm1",
+      "Target": "Modules\\HardwareMetrics.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\BlackSharp.Core.dll",
+      "Target": "Modules\\HardwareSensors\\BlackSharp.Core.dll",
+      "Role": "Sensor dependency"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\DiskInfoToolkit.dll",
+      "Target": "Modules\\HardwareSensors\\DiskInfoToolkit.dll",
+      "Role": "Sensor dependency"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\HidSharp.dll",
+      "Target": "Modules\\HardwareSensors\\HidSharp.dll",
+      "Role": "Sensor dependency"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\LibreHardwareMonitorLib.dll",
+      "Target": "Modules\\HardwareSensors\\LibreHardwareMonitorLib.dll",
+      "Role": "Sensor dependency"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\Microsoft.Bcl.AsyncInterfaces.dll",
+      "Target": "Modules\\HardwareSensors\\Microsoft.Bcl.AsyncInterfaces.dll",
+      "Role": "Sensor dependency"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\Microsoft.Bcl.HashCode.dll",
+      "Target": "Modules\\HardwareSensors\\Microsoft.Bcl.HashCode.dll",
+      "Role": "Sensor dependency"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\RAMSPDToolkit-NDD.dll",
+      "Target": "Modules\\HardwareSensors\\RAMSPDToolkit-NDD.dll",
+      "Role": "Sensor dependency"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\System.Buffers.dll",
+      "Target": "Modules\\HardwareSensors\\System.Buffers.dll",
+      "Role": "Sensor dependency"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\System.CodeDom.dll",
+      "Target": "Modules\\HardwareSensors\\System.CodeDom.dll",
+      "Role": "Sensor dependency"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\System.Collections.Immutable.dll",
+      "Target": "Modules\\HardwareSensors\\System.Collections.Immutable.dll",
+      "Role": "Sensor dependency"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\System.Formats.Nrbf.dll",
+      "Target": "Modules\\HardwareSensors\\System.Formats.Nrbf.dll",
+      "Role": "Sensor dependency"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\System.IO.Pipelines.dll",
+      "Target": "Modules\\HardwareSensors\\System.IO.Pipelines.dll",
+      "Role": "Sensor dependency"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\System.Memory.dll",
+      "Target": "Modules\\HardwareSensors\\System.Memory.dll",
+      "Role": "Sensor dependency"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\System.Numerics.Vectors.dll",
+      "Target": "Modules\\HardwareSensors\\System.Numerics.Vectors.dll",
+      "Role": "Sensor dependency"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\System.Reflection.Metadata.dll",
+      "Target": "Modules\\HardwareSensors\\System.Reflection.Metadata.dll",
+      "Role": "Sensor dependency"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\System.Resources.Extensions.dll",
+      "Target": "Modules\\HardwareSensors\\System.Resources.Extensions.dll",
+      "Role": "Sensor dependency"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\System.Runtime.CompilerServices.Unsafe.dll",
+      "Target": "Modules\\HardwareSensors\\System.Runtime.CompilerServices.Unsafe.dll",
+      "Role": "Sensor dependency"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\System.Security.AccessControl.dll",
+      "Target": "Modules\\HardwareSensors\\System.Security.AccessControl.dll",
+      "Role": "Sensor dependency"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\System.Security.Principal.Windows.dll",
+      "Target": "Modules\\HardwareSensors\\System.Security.Principal.Windows.dll",
+      "Role": "Sensor dependency"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\System.Text.Encodings.Web.dll",
+      "Target": "Modules\\HardwareSensors\\System.Text.Encodings.Web.dll",
+      "Role": "Sensor dependency"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\System.Text.Json.dll",
+      "Target": "Modules\\HardwareSensors\\System.Text.Json.dll",
+      "Role": "Sensor dependency"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\System.Threading.AccessControl.dll",
+      "Target": "Modules\\HardwareSensors\\System.Threading.AccessControl.dll",
+      "Role": "Sensor dependency"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\System.Threading.Tasks.Extensions.dll",
+      "Target": "Modules\\HardwareSensors\\System.Threading.Tasks.Extensions.dll",
+      "Role": "Sensor dependency"
+    },
+    {
+      "Source": "Modules\\HardwareSetup.psm1",
+      "Target": "Modules\\HardwareSetup.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\HeaderMetrics.psm1",
+      "Target": "Modules\\HeaderMetrics.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\HytaleDeviceAuth.psm1",
+      "Target": "Modules\\HytaleDeviceAuth.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\HytaleDeviceAuthUi.psm1",
+      "Target": "Modules\\HytaleDeviceAuthUi.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\HytaleManagement.psm1",
+      "Target": "Modules\\HytaleManagement.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\HytaleTransfers.cs",
+      "Target": "Modules\\HytaleTransfers.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\LaunchDiscovery.psm1",
+      "Target": "Modules\\LaunchDiscovery.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\LaunchTokens.cs",
+      "Target": "Modules\\LaunchTokens.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\ListenerControl.psm1",
+      "Target": "Modules\\ListenerControl.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\Logging.psm1",
+      "Target": "Modules\\Logging.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\LogMaintenance.cs",
+      "Target": "Modules\\LogMaintenance.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\LogMaintenance.psm1",
+      "Target": "Modules\\LogMaintenance.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\LogRefresh.psm1",
+      "Target": "Modules\\LogRefresh.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\LogViewState.cs",
+      "Target": "Modules\\LogViewState.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\LogWriter.cs",
+      "Target": "Modules\\LogWriter.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\MetricsCadence.psm1",
+      "Target": "Modules\\MetricsCadence.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\Operations.cs",
+      "Target": "Modules\\Operations.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\Operations.psm1",
+      "Target": "Modules\\Operations.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\PerformanceCollector.psm1",
+      "Target": "Modules\\PerformanceCollector.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\PerformanceCounterReader.cs",
+      "Target": "Modules\\PerformanceCounterReader.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\PerformanceGraph.cs",
+      "Target": "Modules\\PerformanceGraph.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\PerformanceHistory.cs",
+      "Target": "Modules\\PerformanceHistory.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\PerformanceHistory.psm1",
+      "Target": "Modules\\PerformanceHistory.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\PriorityDescendants.psm1",
+      "Target": "Modules\\PriorityDescendants.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\PriorityLaunchJob.cs",
+      "Target": "Modules\\PriorityLaunchJob.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\PriorityLaunchJob.psm1",
+      "Target": "Modules\\PriorityLaunchJob.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\ProcessPriority.psm1",
+      "Target": "Modules\\ProcessPriority.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\ProfileDiskActivity.cs",
+      "Target": "Modules\\ProfileDiskActivity.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\ProfileDiskActivity.psm1",
+      "Target": "Modules\\ProfileDiskActivity.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\ProfileDiskCapture.cs",
+      "Target": "Modules\\ProfileDiskCapture.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\ProfileDiskWorker.psm1",
+      "Target": "Modules\\ProfileDiskWorker.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\ProfileManager.psm1",
+      "Target": "Modules\\ProfileManager.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\ProfilePerformance.psm1",
+      "Target": "Modules\\ProfilePerformance.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\ProfileStore.psm1",
+      "Target": "Modules\\ProfileStore.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\PzCommandWrite.cs",
+      "Target": "Modules\\PzCommandWrite.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\PzImagePack.cs",
+      "Target": "Modules\\PzImagePack.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\PzLifecycleCountdown.cs",
+      "Target": "Modules\\PzLifecycleCountdown.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\PzLifecycleRequests.psm1",
+      "Target": "Modules\\PzLifecycleRequests.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\PzLifecycleWorker.psm1",
+      "Target": "Modules\\PzLifecycleWorker.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\PzModCatalog.psm1",
+      "Target": "Modules\\PzModCatalog.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\PzModSpawner.psm1",
+      "Target": "Modules\\PzModSpawner.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\PzPlayerQuery.cs",
+      "Target": "Modules\\PzPlayerQuery.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\RollingProfileDiskAccounting.cs",
+      "Target": "Modules\\RollingProfileDiskAccounting.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\ServerManager.psm1",
+      "Target": "Modules\\ServerManager.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\SettingsStore.psm1",
+      "Target": "Modules\\SettingsStore.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\Shutdown.psm1",
+      "Target": "Modules\\Shutdown.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\SpawnerCatalogs.psm1",
+      "Target": "Modules\\SpawnerCatalogs.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\Spawners.psm1",
+      "Target": "Modules\\Spawners.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\StartupSplash.cs",
+      "Target": "Modules\\StartupSplash.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\StartupSplash.psm1",
+      "Target": "Modules\\StartupSplash.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\TabDrawing.psm1",
+      "Target": "Modules\\TabDrawing.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\ToolWorkspace.cs",
+      "Target": "Modules\\ToolWorkspace.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\Transcript.psm1",
+      "Target": "Modules\\Transcript.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\UiFonts.cs",
+      "Target": "Modules\\UiFonts.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\UiTheme.cs",
+      "Target": "Modules\\UiTheme.cs",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Modules\\UiTheme.psm1",
+      "Target": "Modules\\UiTheme.psm1",
+      "Role": "Runtime module"
+    },
+    {
+      "Source": "Start.bat",
+      "Target": "Start.bat",
+      "Role": "Launcher, catalog or branding"
+    },
+    {
+      "Source": "Tools\\CreateEccShortcut.ps1",
+      "Target": "Tools\\CreateEccShortcut.ps1",
+      "Role": "Launcher, catalog or branding"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\manifest.json",
+      "Target": "Modules\\HardwareSensors\\manifest.json",
+      "Role": "Sensor support and upstream notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\README.md",
+      "Target": "Modules\\HardwareSensors\\README.md",
+      "Role": "Sensor support and upstream notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\PawnIO_setup.exe",
+      "Target": "Modules\\HardwareSensors\\PawnIO_setup.exe",
+      "Role": "Sensor support and upstream notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\Licenses\\LICENSE",
+      "Target": "Modules\\HardwareSensors\\Licenses\\LICENSE",
+      "Role": "Sensor support and upstream notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\Licenses\\THIRD-PARTY-NOTICES.txt",
+      "Target": "Modules\\HardwareSensors\\Licenses\\THIRD-PARTY-NOTICES.txt",
+      "Role": "Sensor support and upstream notices"
+    },
+    {
+      "Source": "Packaging\\FirstRun\\CommandCatalog.json",
+      "Target": "Config\\CommandCatalog.json",
+      "Role": "Empty generic command-catalog seed"
+    },
+    {
+      "Source": "Packaging\\FirstRun\\README.md",
+      "Target": "README.md",
+      "Role": "Private first-run instructions"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\provenance.json",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\provenance.json",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\BlackSharp.Core.1.0.7\\package.nuspec",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\BlackSharp.Core.1.0.7\\package.nuspec",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\BlackSharp.Core.1.0.7\\SOURCE-LICENSE.txt",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\BlackSharp.Core.1.0.7\\SOURCE-LICENSE.txt",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\DiskInfoToolkit.1.1.2\\package.nuspec",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\DiskInfoToolkit.1.1.2\\package.nuspec",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\DiskInfoToolkit.1.1.2\\SOURCE-LICENSE.txt",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\DiskInfoToolkit.1.1.2\\SOURCE-LICENSE.txt",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\HidSharp.2.6.4\\LICENSE.txt",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\HidSharp.2.6.4\\LICENSE.txt",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\HidSharp.2.6.4\\package.nuspec",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\HidSharp.2.6.4\\package.nuspec",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\Microsoft.Bcl.AsyncInterfaces.10.0.3\\package.nuspec",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\Microsoft.Bcl.AsyncInterfaces.10.0.3\\package.nuspec",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\Microsoft.Bcl.AsyncInterfaces.10.0.3\\SOURCE-LICENSE.txt",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\Microsoft.Bcl.AsyncInterfaces.10.0.3\\SOURCE-LICENSE.txt",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\Microsoft.Bcl.AsyncInterfaces.10.0.3\\THIRD-PARTY-NOTICES.TXT",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\Microsoft.Bcl.AsyncInterfaces.10.0.3\\THIRD-PARTY-NOTICES.TXT",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\Microsoft.Bcl.HashCode.6.0.0\\package.nuspec",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\Microsoft.Bcl.HashCode.6.0.0\\package.nuspec",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\Microsoft.Bcl.HashCode.6.0.0\\SOURCE-LICENSE.txt",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\Microsoft.Bcl.HashCode.6.0.0\\SOURCE-LICENSE.txt",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\RAMSPDToolkit-NDD.1.4.2\\package.nuspec",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\RAMSPDToolkit-NDD.1.4.2\\package.nuspec",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\RAMSPDToolkit-NDD.1.4.2\\SOURCE-LICENSE.txt",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\RAMSPDToolkit-NDD.1.4.2\\SOURCE-LICENSE.txt",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Buffers.4.6.1\\package.nuspec",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Buffers.4.6.1\\package.nuspec",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Buffers.4.6.1\\SOURCE-LICENSE.txt",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Buffers.4.6.1\\SOURCE-LICENSE.txt",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.CodeDom.10.0.3\\package.nuspec",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.CodeDom.10.0.3\\package.nuspec",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.CodeDom.10.0.3\\SOURCE-LICENSE.txt",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.CodeDom.10.0.3\\SOURCE-LICENSE.txt",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.CodeDom.10.0.3\\THIRD-PARTY-NOTICES.TXT",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.CodeDom.10.0.3\\THIRD-PARTY-NOTICES.TXT",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Collections.Immutable.10.0.3\\package.nuspec",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Collections.Immutable.10.0.3\\package.nuspec",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Collections.Immutable.10.0.3\\SOURCE-LICENSE.txt",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Collections.Immutable.10.0.3\\SOURCE-LICENSE.txt",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Collections.Immutable.10.0.3\\THIRD-PARTY-NOTICES.TXT",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Collections.Immutable.10.0.3\\THIRD-PARTY-NOTICES.TXT",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Formats.Nrbf.10.0.3\\package.nuspec",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Formats.Nrbf.10.0.3\\package.nuspec",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Formats.Nrbf.10.0.3\\SOURCE-LICENSE.txt",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Formats.Nrbf.10.0.3\\SOURCE-LICENSE.txt",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Formats.Nrbf.10.0.3\\THIRD-PARTY-NOTICES.TXT",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Formats.Nrbf.10.0.3\\THIRD-PARTY-NOTICES.TXT",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.IO.Pipelines.10.0.3\\package.nuspec",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.IO.Pipelines.10.0.3\\package.nuspec",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.IO.Pipelines.10.0.3\\SOURCE-LICENSE.txt",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.IO.Pipelines.10.0.3\\SOURCE-LICENSE.txt",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.IO.Pipelines.10.0.3\\THIRD-PARTY-NOTICES.TXT",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.IO.Pipelines.10.0.3\\THIRD-PARTY-NOTICES.TXT",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Memory.4.6.3\\package.nuspec",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Memory.4.6.3\\package.nuspec",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Memory.4.6.3\\SOURCE-LICENSE.txt",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Memory.4.6.3\\SOURCE-LICENSE.txt",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Numerics.Vectors.4.6.1\\package.nuspec",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Numerics.Vectors.4.6.1\\package.nuspec",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Numerics.Vectors.4.6.1\\SOURCE-LICENSE.txt",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Numerics.Vectors.4.6.1\\SOURCE-LICENSE.txt",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Reflection.Metadata.10.0.3\\package.nuspec",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Reflection.Metadata.10.0.3\\package.nuspec",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Reflection.Metadata.10.0.3\\SOURCE-LICENSE.txt",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Reflection.Metadata.10.0.3\\SOURCE-LICENSE.txt",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Reflection.Metadata.10.0.3\\THIRD-PARTY-NOTICES.TXT",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Reflection.Metadata.10.0.3\\THIRD-PARTY-NOTICES.TXT",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Resources.Extensions.10.0.3\\package.nuspec",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Resources.Extensions.10.0.3\\package.nuspec",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Resources.Extensions.10.0.3\\SOURCE-LICENSE.txt",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Resources.Extensions.10.0.3\\SOURCE-LICENSE.txt",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Resources.Extensions.10.0.3\\THIRD-PARTY-NOTICES.TXT",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Resources.Extensions.10.0.3\\THIRD-PARTY-NOTICES.TXT",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Runtime.CompilerServices.Unsafe.6.1.2\\package.nuspec",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Runtime.CompilerServices.Unsafe.6.1.2\\package.nuspec",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Runtime.CompilerServices.Unsafe.6.1.2\\SOURCE-LICENSE.txt",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Runtime.CompilerServices.Unsafe.6.1.2\\SOURCE-LICENSE.txt",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Security.AccessControl.6.0.0\\LICENSE.TXT",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Security.AccessControl.6.0.0\\LICENSE.TXT",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Security.AccessControl.6.0.0\\package.nuspec",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Security.AccessControl.6.0.0\\package.nuspec",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Security.AccessControl.6.0.0\\THIRD-PARTY-NOTICES.TXT",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Security.AccessControl.6.0.0\\THIRD-PARTY-NOTICES.TXT",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Security.Principal.Windows.5.0.0\\LICENSE.TXT",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Security.Principal.Windows.5.0.0\\LICENSE.TXT",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Security.Principal.Windows.5.0.0\\package.nuspec",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Security.Principal.Windows.5.0.0\\package.nuspec",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Security.Principal.Windows.5.0.0\\THIRD-PARTY-NOTICES.TXT",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Security.Principal.Windows.5.0.0\\THIRD-PARTY-NOTICES.TXT",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Text.Encodings.Web.10.0.3\\package.nuspec",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Text.Encodings.Web.10.0.3\\package.nuspec",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Text.Encodings.Web.10.0.3\\SOURCE-LICENSE.txt",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Text.Encodings.Web.10.0.3\\SOURCE-LICENSE.txt",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Text.Encodings.Web.10.0.3\\THIRD-PARTY-NOTICES.TXT",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Text.Encodings.Web.10.0.3\\THIRD-PARTY-NOTICES.TXT",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Text.Json.10.0.3\\package.nuspec",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Text.Json.10.0.3\\package.nuspec",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Text.Json.10.0.3\\SOURCE-LICENSE.txt",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Text.Json.10.0.3\\SOURCE-LICENSE.txt",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Text.Json.10.0.3\\THIRD-PARTY-NOTICES.TXT",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Text.Json.10.0.3\\THIRD-PARTY-NOTICES.TXT",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Threading.AccessControl.10.0.3\\package.nuspec",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Threading.AccessControl.10.0.3\\package.nuspec",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Threading.AccessControl.10.0.3\\SOURCE-LICENSE.txt",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Threading.AccessControl.10.0.3\\SOURCE-LICENSE.txt",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Threading.AccessControl.10.0.3\\THIRD-PARTY-NOTICES.TXT",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Threading.AccessControl.10.0.3\\THIRD-PARTY-NOTICES.TXT",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Threading.Tasks.Extensions.4.6.3\\package.nuspec",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Threading.Tasks.Extensions.4.6.3\\package.nuspec",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Source": "Modules\\HardwareSensors\\ComponentNotices\\System.Threading.Tasks.Extensions.4.6.3\\SOURCE-LICENSE.txt",
+      "Target": "Modules\\HardwareSensors\\ComponentNotices\\System.Threading.Tasks.Extensions.4.6.3\\SOURCE-LICENSE.txt",
+      "Role": "Verified component package metadata and license notices"
+    },
+    {
+      "Role": "Runtime module",
+      "Source": "Modules\\DiagnosticPolicy.psm1",
+      "Target": "Modules\\DiagnosticPolicy.psm1"
+    },
+    {
+      "Role": "Runtime module",
+      "Source": "Modules\\ManagedOutputCapture.cs",
+      "Target": "Modules\\ManagedOutputCapture.cs"
+    },
+    {
+      "Role": "Runtime module",
+      "Source": "Modules\\TranscriptCapture.psm1",
+      "Target": "Modules\\TranscriptCapture.psm1"
+    }
+  ],
+  "PrivateReviewOnly": true
+}

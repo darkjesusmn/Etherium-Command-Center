@@ -1,0 +1,4 @@
+#session-recovery:not([hidden]){color:#ffdb77;border-color:#e8a43a;background:#392112;padding:.12rem .55rem;font-size:.9em}
+#session-recovery[hidden]{display:none}
+body.ecc-shutting-down::after{content:"Shutting down ECC · Waiting for confirmation…";position:fixed;z-index:2147483646;inset:0;display:grid;place-content:center;background:#020818ce;color:var(--cyan);font-size:1.35rem;font-weight:600}
+body.ecc-shutting-down{cursor:progress}

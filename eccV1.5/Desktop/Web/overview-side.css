@@ -1,0 +1,53 @@
+.overviewSide{
+  display:grid;grid-template-rows:minmax(0,auto) minmax(0,1fr);gap:.7rem;
+  min-height:0;min-width:0;overflow:hidden;font-size:.92rem;
+}
+.overviewSide>section{
+  background:linear-gradient(155deg,#0e1831,#04081a 74%) padding-box,
+    linear-gradient(145deg,#606caa,#ca76ff 76%,#914ef5) border-box;
+  border:1px solid transparent;border-radius:.72rem;
+  display:flex;flex-direction:column;overflow:hidden;min-height:0;
+}
+.overviewSide h2{font-size:1.12rem;gap:.54rem;padding:.7rem .84rem;flex:none}
+.overviewSide .ovAttention h2 .icon{color:#ffcf59}
+.overviewSide .ovClear h2 .icon{color:var(--green)}
+.overviewSide .ovUpcoming h2{border-bottom:1px solid var(--line)}
+.overviewSide .ovUpcoming h2 .icon{color:var(--violet)}
+.overviewSide .ovIssues,.overviewSide .ovTimeline{
+  min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;
+  padding:.7rem;color:#bbcae5
+}
+.overviewSide .ovIssues{padding-top:0;max-height:8.5rem}
+.overviewSide .ovIssues button{
+  width:100%;justify-content:flex-start;text-align:left;padding:.62rem;gap:.65rem;
+  border-color:#cc9937;background:linear-gradient(110deg,#302131,#171328);color:#fff;
+}
+.overviewSide .ovIssues button+button{margin-top:.45rem}
+.overviewSide .ovIssues button .block{width:2.5rem;height:2.5rem}
+.overviewSide .ovIssues button span:first-of-type{min-width:0;flex:1}
+.overviewSide .ovIssues button span:last-child{font-size:1.5rem;line-height:1}
+.overviewSide .ovIssues small{color:#ffcf59}
+.overviewSide b,.overviewSide small{display:block;overflow:hidden;text-overflow:ellipsis}
+.overviewSide small{margin-top:.12rem;font-size:.89em;font-weight:500}
+.overviewSide .ovTimeline{padding:.32rem .45rem .55rem;scrollbar-gutter:stable}
+.overviewSide .ovTimeline button{
+  width:100%;justify-content:flex-start;text-align:left;gap:.75rem;
+  padding:.54rem .4rem;border:1px solid transparent;background:none;color:#eff6ff;
+}
+.overviewSide .ovTimeline button>span:first-child{
+  position:relative;display:grid;place-items:center;width:2.12rem;height:2.12rem;
+  border-radius:.46rem;flex:none;color:var(--green);background:#09262b;
+  border:1px solid #207869;
+}
+.overviewSide .ovTimeline button.ovRestart>span:first-child{
+  color:var(--violet);background:#211338;border-color:#7143a0;
+}
+.overviewSide .ovTimeline button:not(:last-child)>span:first-child:after{
+  content:"";position:absolute;top:100%;height:1.95rem;width:1px;background:#46557d
+}
+.overviewSide .ovTimeline button>span:last-child{min-width:0;flex:1}
+.overviewSide .ovTimeline small{
+  display:flex;gap:.7rem;flex-wrap:wrap;color:#abbddd;font-variant-numeric:tabular-nums
+}
+.overviewSide .ovTimeline time{color:#cbe8ff}
+.overviewSide .ovTimeline button:hover{background:#122647;border-color:#5586b6}

@@ -1,0 +1,177 @@
+#personalize{min-height:0;overflow:auto;padding:clamp(12px,2vw,36px);background:radial-gradient(ellipse at top right,#32186166,transparent 58%)}
+#personalize h2 span,#personalize h3{color:var(--cyan)}
+#personalize .personal-head,#personalize label{display:flex;gap:.8rem;align-items:center;flex-wrap:wrap}
+#personalize .personal-head{margin:1.25rem 0}
+#personalize select{max-width:40vw}
+.personal-grid{display:grid;grid-template-columns:minmax(240px,1fr) 2fr;gap:1rem}
+.personal-grid article{border:1px solid #314b82;background:linear-gradient(135deg,#101f41,#080f24);padding:1.3rem;border-radius:1rem}
+.personal-grid article>*+*{margin-top:1rem}
+.personal-tools{display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:.55rem}
+.personal-tools label{background:#09132c;cursor:pointer;padding:.85rem;border-radius:.65rem;border:1px solid #263e69;transition:border-color .15s}
+.personal-tools label:hover{border-color:var(--cyan)}
+#personalize input{width:1.1rem;height:1.1rem;accent-color:var(--cyan)}
+#personalize p{line-height:1.5;color:#adc1e1}
+#personalize .icon{color:var(--cyan)}
+@media(max-width:850px){.personal-grid{grid-template-columns:1fr}}
+#desk[data-wallpaper=aurora] #wallpaper{background:radial-gradient(ellipse at 75% 110%,#762eb5,transparent 63%),radial-gradient(ellipse at 18% 0,#046b85,transparent 65%),#060923}
+#desk[data-wallpaper=midnight] #wallpaper{background:#070e20}
+#desk:is([data-wallpaper=midnight],[data-wallpaper=aurora]) #wallpaper>*{display:none}
+.reduce-motion *,.reduce-motion *::before,.reduce-motion *::after{transition-duration:0s!important;animation-duration:.001ms!important;animation-iteration-count:1!important;scroll-behavior:auto!important}
+#failure-notice{position:fixed;z-index:100000;right:1rem;bottom:3rem;padding:1rem;border-color:var(--red);background:#290e21;color:#ffe4e9}
+body:has(#latestLog:not([hidden])) #failure-notice{bottom:9rem}
+
+/* Shared desktop and LAN roles. The empty data-palette value belongs to
+   classic desktop themes, which still use the existing settings.css rules. */
+:where(:root[data-palette]:not([data-palette=""])){
+  --palette-line:color-mix(in srgb,var(--cyan) 67%,var(--palette-raised));
+  --palette-error:#ff8395;--palette-focus:#fff88c
+}
+:root[data-palette="ECC Original"]{
+  --palette-base:#030717;--palette-panel:#060d21;--palette-raised:#101e3a;
+  --cyan:#23eeff;--violet:#ce81ff;--palette-text:#f2f6ff;--palette-muted:#b6cbe6
+}
+:root[data-palette="Neon Black"]{
+  --palette-base:#000;--palette-panel:#000;--palette-raised:#101010;
+  --cyan:#00fff2;--violet:#ff88ff;--palette-text:#fff;--palette-muted:#dedede;
+  --palette-line:#629690;--palette-focus:#f6ff61
+}
+:root[data-palette="Inferno"]{
+  --palette-base:#100304;--palette-panel:#1c090b;--palette-raised:#331214;
+  --cyan:#ff6570;--violet:#ffea39;--palette-text:#fff6ea;--palette-muted:#efc8bd;
+  --palette-focus:#73f7ff;--palette-error:#ff98c1
+}
+:root[data-palette="Discord"]{
+  --palette-base:#10101f;--palette-panel:#191b30;--palette-raised:#262942;
+  --cyan:#a4afff;--violet:#f398ff;--palette-text:#f8f8ff;--palette-muted:#c3c8e4
+}
+:root[data-palette="TeamSpeak"]{
+  --palette-base:#02111c;--palette-panel:#071e2b;--palette-raised:#102d40;
+  --cyan:#56caff;--violet:#4bffd7;--palette-text:#effaff;--palette-muted:#afd3e8
+}
+:root[data-palette="Mumble"]{
+  --palette-base:#061514;--palette-panel:#0b2221;--palette-raised:#10312e;
+  --cyan:#68ffb8;--violet:#9ad6ff;--palette-text:#effff7;--palette-muted:#badbd2
+}
+:root[data-palette="Codex Dark"]{
+  --palette-base:#0e0f11;--palette-panel:#181a1d;--palette-raised:#25272b;
+  --cyan:#66f3d1;--violet:#c4aeff;--palette-text:#f6f6f6;--palette-muted:#cdced2
+}
+html:root[data-palette]:not([data-palette=""]){
+  --palette-good:#51f5ac;--palette-warn:#ffcf6b;--palette-info:#8acaff;
+  --green:var(--palette-good);--red:var(--palette-error);--muted:var(--palette-muted);--gold:var(--palette-warn);
+  --line:var(--palette-line);--panel:var(--palette-panel);
+  --surface:linear-gradient(130deg,var(--palette-raised),var(--panel) 72%);
+  --bar:linear-gradient(110deg,color-mix(in srgb,var(--cyan) 9%,var(--panel)),var(--palette-base) 57%,color-mix(in srgb,var(--violet) 9%,var(--panel)));
+  --palette-active:color-mix(in srgb,var(--cyan) 14%,var(--panel));
+  --palette-selected:color-mix(in srgb,var(--violet) 14%,var(--panel));
+  --palette-caution:color-mix(in srgb,var(--palette-warn) 9%,var(--panel));
+  --palette-glow:color-mix(in srgb,var(--cyan) 23%,transparent);
+  color:var(--palette-text);background:var(--palette-base);accent-color:var(--cyan);
+  scrollbar-color:var(--line) var(--palette-base);
+
+  & body,& #globalSettings:not([hidden]){
+    background:radial-gradient(ellipse at 85% 0,color-mix(in srgb,var(--violet) 10%,transparent),transparent 65%),var(--palette-base);
+    border-color:var(--line)
+  }
+  & #personalize{background:none}
+  & :is(#desk,.edc-preview,.edc-embed,.eo-scroll tr:nth-child(even),.logStudio .results button:nth-child(even)){background:var(--panel)}
+  & :is(.overview-title strong,.edc-state,.eo-running,.shell-actions button,.gt-native .gt-pz-drop,#control .stop-progress:not([hidden]),#exitNotice:not([hidden])){
+    background:var(--surface);border-color:var(--line)
+  }
+  & nav .game[data-state=Pending]{--signal:var(--palette-warn)}
+  & :is(.edc-bubble:hover,.gt-native .gt-pz-window .gt-pz-item:has(input:checked),.gt-native .gt-pz-check:has(input:checked)){
+    background:var(--palette-active);border-color:var(--cyan)
+  }
+  & :is(.gt-alert,.eo-recovery,.overviewSide .ovIssues button){background:var(--palette-caution);border-color:var(--palette-warn)}
+  & :is(.gt-pz-item[data-state=warning],#composer.command #message,#composer.command #sendMode){border-color:var(--palette-warn)}
+  & .gt-native .gt-pz-drop.over{box-shadow:inset 0 0 2rem var(--palette-glow)}
+  & .gt-native .gt-pz-preview img{background:var(--palette-base)}
+  & .gt .gt-banner{background:var(--surface);color:var(--palette-text)}
+  & :is(.gt-read strong,.gt-hy-code,.edc-overview strong,.edc-text,.wTop h2,.overviewSide .ovTimeline button,.logStudio .results button){color:var(--palette-text)}
+  & :is(.gt-code,.edc-route summary,.edc-card code,.edc-dialog code,.eo-row .eo-server,.cfgIdentity strong){color:var(--cyan)}
+  & :is(.eo-row .eo-kind,.edc-vars button,.edc-builtin summary,#delivery:not([data-error=true])){color:var(--violet)}
+  & :is(.gt-read small,.gt-talk,.gt-native .gt-list small,.gt-pz-details,.gt-pz-description,.gt-banner small,.gt-banner span:not(.gt-connected),.gt-inventory button small,.sptMeta small,
+    .logStudio header small,.logStudio time,.eo-scroll th,.eo-bottom,.eo-help,.eo-form label,.edc-state:not([data-online=true]),.edc-card p,.edc-card small,.edc-foot,.edc-bubble time,.edc-dialog p,.edc-dialog small,
+    .ea-link p,.ea-guide section,.ecc-agents small,.ovTimeline small,.ovTimeline time,.wTop,.wBottom,#setupForm label,#setupForm small,.gs-access-field,.patch-band){color:var(--muted)}
+  & :is(.gt-banner .gt-connected,#runningTotal,.edc-state[data-online=true],#startAll){color:var(--green);border-color:var(--green)}
+  & :is(.eo-scroll td,.ej-row,.wBody,.edc-preview,.overviewSide .ovTimeline button>span:first-child){border-color:var(--line)}
+  & .overviewSide .ovTimeline button>span:first-child{background:var(--panel)}
+  & .overviewSide .ovTimeline button>span:first-child:after{background:var(--line)}
+  & :is(.logStudio,.ej-list,.edc-preview) mark{background:var(--palette-focus);color:var(--palette-base)}
+  & :is(.metric-detail,[role=tooltip],.meter-menu,dialog[data-patch-tone]){box-shadow:0 12px 30px #0009,0 0 16px var(--palette-glow)}
+  & :is(header,footer,nav,.gs-title,.gs-bottom,.toolbar,.winhead,.edbar,.edstatus,.cfgTabs,.wTop,.wBottom,.ea-bar,#composer){background:var(--bar);border-color:var(--line)}
+  & :is(.gs-card,.personal-grid article,.fleet-list,.overviewSide>section,#metrics .metric,.ea-pane,.eo-scroll,.edc-card,.edc-route,.edc-rich,.pf-card,.pf-details,.profile-card,.profile-link,.gt-hy-card,.gt-targets,.gt-insert,.sptEntry,.joinInfo,#login){
+    background:var(--surface);border-color:var(--line)
+  }
+  & :is(.window,#control,dialog,#eccContext,#serverActions,.spawnMenu,.shortcutMenu,.metric-detail,.meter-menu,.pf-chart output,[role=tooltip]){
+    color:var(--palette-text);border-color:transparent;
+    background:var(--surface) padding-box,linear-gradient(120deg,var(--patch-accent,var(--cyan)),var(--line) 58%,var(--violet)) border-box
+  }
+  & dialog[data-patch-tone=warning]{--patch-accent:var(--palette-warn)}
+  & dialog::backdrop{background:color-mix(in srgb,var(--palette-base) 78%,transparent)}
+  & :is(.gs-menu,#feed,#logs,.results,.ej-list,.edcode,.cfgExplorer,.wBody aside,.ea-modes,.ea-chat,.gt-read,.gt-code,.gt-scan,.gt-notes){
+    background:var(--palette-base);border-color:var(--line)
+  }
+  & :is(#logs,#logs #feed){border-color:var(--cyan)}
+  & :is(.cfgSettings label,.ecc-finding,.edcode .edlines,.ea-bubble.user){background:var(--palette-raised);border-color:var(--line)}
+  & .nativeCfg{--editor-edge:var(--line);--editor-bg:var(--palette-base)}
+  & :is(.window .content,.gs-menu,.gs-body){scrollbar-color:var(--line) var(--palette-base)}
+  & :is(.window .content,.ea-actions,.cfgIdentity,.edfind,.cfgSettings,.gt-pz-toolbar,.logStudio aside,.ea-bubble,.edhint,.edcheck,.personal-tools label,.fleet-list th,.eo-scroll th,.pf-details th){
+    background:var(--panel);border-color:var(--line)
+  }
+  & :is(.row,.fleet-list td,.patch-band,.gs-row){border-color:var(--line)}
+  & :is(.fleet-list,.eo-scroll) tr:is(:hover,:focus-within) td,& :is(.personal-tools,.cfgSettings) label:hover{background:var(--palette-active)}
+  & :is(.gs-menu button,.gs-story,.gs-dialog p,dialog[data-patch-tone]>p,.edstatus,.edhint,.edcode pre,.gt label,.edgrid label,.metric span){color:var(--palette-text)}
+  & :is(footer,.gs-lines small,.gs-value small,.gs-hint,.gs-status:not([data-kind]),.fleet-list small,.fleet-list th,.entry time,.edcode .edlines,.metric span+span,.pf-chart,#personalize p){color:var(--muted)}
+  & :is(#playerTotal,.metric b .icon,.gs-menu button .icon,.row .icon,.network-meter>span){color:var(--cyan)}
+  & :is(.network-meter>span+span,.entry.perf b,.entry.chat b){color:var(--violet)}
+  & :is(.entry.debug b,.entry.outgoing span){color:var(--palette-info)}
+  & :is(.entry.warn b,.ej-row[data-level=WARN] b,.gs-state.pending,.diag-alert,.edwarn,.fleet-list tr[data-state="Setup needed"] td:nth-child(2),
+    .gt-status.warn,.gt-alert,.eo-warning,.eo-recovery strong,.eo-state[data-status=Skipped],.ovIssues small,.ovAttention h2 .icon,#composer.command #sendMode,.wBottom output,#setupForm .profile-warning){color:var(--palette-warn)}
+  & :is(.entry.error b,.gs-status[data-kind=error],#failure-notice,.ea-provider[data-status=Unavailable] small,.ea-note.ea-error,.edc-error,.edc-remove,.edc-dialog output,.gt-pz-remove,#setupForm .remove-profile,#stopAll){color:var(--red)}
+
+  /* Keep the transparent syntax editor overlay, image assets and game
+     shortcut art independent of the palette. */
+  & :is(#shortcuts button span,.appIcon span,.block,.gt-art){--cyan:#23eeff;--violet:#ce81ff}
+  & :is(input:not([type=checkbox],[type=radio],[type=color],[type=range]),select,textarea:not(.edcode textarea),#message){
+    background:var(--palette-base);color:var(--palette-text);border-color:var(--line);caret-color:var(--cyan)
+  }
+  & :is(input,textarea)::placeholder{color:var(--muted);opacity:1}
+  & :is(.gs-value,.cfgSettings) input[role=switch]::before{background:var(--muted)}
+  & #automatic{background:var(--palette-raised);border-color:var(--line)}
+  & #automatic[aria-checked=true]{background:var(--palette-active);border-color:var(--green)}
+  & #automatic[aria-checked=true]::before{background:var(--green)}
+  & :is(.gs-value,.cfgSettings) input[role=switch]{background:var(--palette-raised);border-color:var(--line)}
+  & :is(.gs-value,.cfgSettings) input[role=switch]:checked{background:var(--palette-active);border-color:var(--cyan);box-shadow:inset 0 0 10px var(--palette-glow)}
+  & :is(.gs-value,.cfgSettings) input[role=switch]:checked::before{background:var(--cyan);box-shadow:0 0 6px var(--cyan)}
+  & button:where(:not(.appIcon,#shortcuts *,nav *,.gs-menu *,.metric *,.fleet-list td:first-child *,.logStudio .results *,#automatic,.shell-actions *,.ovTimeline *,.ovIssues *)),
+  & .gt .gt-grid.gt-cards button{
+    background:linear-gradient(var(--palette-raised),var(--panel))
+  }
+  & .gt .gt-grid.gt-cards button{border-color:var(--line)}
+  & :is(button.primary,#confirm,#channels .selected,.gt button.on,button[aria-pressed=true]:not(.appIcon,#shortcuts button),button[aria-current=true],.cfgFile[aria-current=true],.cfgTab[aria-current=true],.nativeCfg .edbar [data-action=save]){
+    background:var(--palette-selected);border-color:var(--violet);color:var(--palette-text);
+    box-shadow:inset 0 0 12px color-mix(in srgb,var(--violet) 13%,transparent)
+  }
+  & :is(nav button.current,.gs-menu button[aria-pressed=true],#metrics button[aria-expanded=true]){
+    background:var(--palette-active);color:var(--cyan);border-color:var(--cyan);box-shadow:inset 3px 0 var(--cyan)
+  }
+  & :is(button:not(:disabled,.appIcon,#shortcuts *,#automatic),.gt .gt-grid.gt-cards button:enabled):hover{
+    background:var(--palette-active);border-color:var(--cyan);box-shadow:inset 0 0 14px var(--palette-glow),0 0 9px var(--palette-glow)
+  }
+  & :is(button,input,select,textarea):disabled:not(.appIcon,#shortcuts *,nav *,[type=checkbox],.edcode textarea){
+    background:var(--panel);color:var(--muted);border-style:dashed;box-shadow:none;opacity:1
+  }
+  & :is(#stopAll,#actions #stop,#failure-notice,.shell-actions button:last-child:hover,dialog[data-patch-tone=warning] #confirm,dialog[data-patch-tone] .patch-danger){
+    background:color-mix(in srgb,var(--red) 12%,var(--palette-base));border-color:var(--red)
+  }
+  & :is(.cfgSettings input[aria-invalid=true],#delivery[data-error=true],#message[aria-invalid=true],.gt-pz-remove,#setupForm .remove-profile){border-color:var(--red)}
+  & :is(:focus-visible,#message:focus-visible,#metrics .metric:focus-visible,#shortcuts button:focus-visible){outline:2px solid var(--palette-focus);outline-offset:-3px}
+  & .plot{--series:var(--cyan)}
+  & .plot:is([data-series="1"],[data-series="7"]){--series:var(--violet)}
+  & .plot[data-series="2"]{--series:var(--green)}
+  & .plot[data-series="3"]>:nth-child(n+3){--series:var(--violet)}
+  & .plot>[stroke]{stroke:var(--series)}
+  & .plot>[fill]:not([fill=none]){fill:var(--series)}
+}
+html:root[data-palette="Neon Black"] :is(body,#globalSettings:not([hidden])){background:#000}

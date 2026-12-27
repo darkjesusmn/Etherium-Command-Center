@@ -1,0 +1,115 @@
+[CmdletBinding()]
+param([string]$DestinationDirectory='',[switch]$Desktop)
+$ErrorActionPreference='Stop'
+$operatorTraceFile=Join-Path $PSScriptRoot OperatorTrace.ps1
+$operatorAction='Create the ECC shortcut'
+$operatorClock=$null
+$operatorFailure=$null
+if(Test-Path -LiteralPath $operatorTraceFile){
+    . $operatorTraceFile
+    $operatorClock=Start-EccOperatorLog $operatorAction
+}
+try {
+$root=[IO.Path]::GetFullPath((Split-Path $PSScriptRoot))
+$shell=$null;$link=$null;$existing=$null;$check=$null;$temporary=$null
+$primary=$null;$result=$null
+# This standalone helper has no ECC logger. Keep a bounded caller-owned receipt
+# so a saved shortcut is never reported as rolled back by a later cleanup error.
+$receipt=@{Phase='validate';StagedSettingsVerified=$false;CommitAttempted=$false;CommitReturned=$false;CommitOutcome='not_attempted';CleanupComplete=$false;Cleanup=@()}
+$cleanupErrors=[Collections.Generic.List[object]]::new()
+try {
+    if($Desktop -and $DestinationDirectory){throw 'Choose Desktop or DestinationDirectory, not both.'}
+    $destination=if($Desktop){[Environment]::GetFolderPath('DesktopDirectory')}elseif($DestinationDirectory){[IO.Path]::GetFullPath($DestinationDirectory)}else{$root}
+    if(-not $destination -or -not [IO.Directory]::Exists($destination)){throw 'Shortcut destination folder is unavailable. Choose an existing writable folder.'}
+    $launcher=Join-Path $root 'Launch.vbs';$icon=Join-Path $root 'Config\Branding\ECC.ico'
+    $wscript=Join-Path ([Environment]::GetFolderPath('Windows')) 'System32\wscript.exe'
+    $preview=!(Test-Path -LiteralPath $launcher) -and (Test-Path -LiteralPath (Join-Path $root 'Start ECC Preview.exe') -PathType Leaf)
+    if($preview){
+        $launcher=Join-Path $root 'Start ECC Preview.exe'
+        $target=$launcher
+        $arguments=''
+        $requiredFiles=@($launcher,$icon,(Join-Path $root 'Desktop\Start-Preview.ps1'))
+        $path=Join-Path $destination 'Etherium Command Center Preview.lnk'
+        $description='Etherium Command Center - generated preview launcher'
+    }else{
+        $target=$wscript
+        $arguments='"'+$launcher+'"'
+        $requiredFiles=@($launcher,(Join-Path $root 'Launch.ps1'),$icon,$wscript)
+        $path=Join-Path $destination 'Etherium Command Center.lnk'
+        $description='Etherium Command Center - generated portable launcher'
+    }
+    foreach($required in $requiredFiles){
+        if(-not [IO.File]::Exists($required)){throw "Required launcher file is missing: $required. Extract the complete ECC package first."}
+    }
+    $shell=New-Object -ComObject WScript.Shell
+    $receipt.Phase='inspect_existing'
+    if(Test-Path -LiteralPath $path){
+        $item=Get-Item -LiteralPath $path -Force
+        if($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Shortcut destination is a directory or link. Choose a different folder.'}
+        $existing=$shell.CreateShortcut($path)
+        $matchesLauncher=if($preview){
+            [IO.Path]::GetFileName($existing.TargetPath) -ieq 'Start ECC Preview.exe' -and !$existing.Arguments
+        }else{
+            [IO.Path]::GetFileName($existing.TargetPath) -ieq 'wscript.exe' -and $existing.Arguments -match '(?i)Launch\.vbs"$'
+        }
+        if($existing.Description -cne $description -or !$matchesLauncher){
+            throw 'An unrelated Etherium Command Center shortcut already exists. Rename it or choose a different destination; it has been kept.'
+        }
+    }
+    $temporary=Join-Path $destination ('.ecc-shortcut-'+[guid]::NewGuid().ToString('N')+'.lnk')
+    $receipt.Phase='prepare'
+    $link=$shell.CreateShortcut($temporary)
+    $link.TargetPath=$target;$link.Arguments=$arguments
+    $link.WorkingDirectory=$root;$link.IconLocation=$icon+',0';$link.WindowStyle=$(if($preview){1}else{7});$link.Description=$description
+    $link.Save()
+    $receipt.Phase='verify_staged'
+    $check=$shell.CreateShortcut($temporary)
+    if($check.TargetPath -ine $target -or [string]$check.Arguments -cne $arguments -or $check.WorkingDirectory.TrimEnd('\') -ine $root.TrimEnd('\') -or $check.IconLocation -ine ($icon+',0')){
+        throw 'Windows did not retain the shortcut settings. The existing shortcut has been kept.'
+    }
+    $receipt.StagedSettingsVerified=$true
+    $receipt.Phase='commit';$receipt.CommitAttempted=$true;$receipt.CommitOutcome='unconfirmed'
+    if([IO.File]::Exists($path)){[IO.File]::Replace($temporary,$path,[NullString]::Value)}else{[IO.File]::Move($temporary,$path)}
+    $receipt.CommitReturned=$true;$receipt.CommitOutcome='returned';$receipt.Phase='result'
+    $result=[pscustomobject]@{Shortcut=$path;Target=$target;Launcher=$launcher;Icon=$icon;WorkingDirectory=$root;Desktop=[bool]$Desktop;Outcome=$receipt}
+} catch {
+    $primary=$_
+} finally {
+    # Release each independently, then attempt owned temporary cleanup even if
+    # a COM release failed. Never repeat commit or mask its original ErrorRecord.
+    foreach($entry in @(@{Stage='check';Value=$check},@{Stage='existing';Value=$existing},@{Stage='link';Value=$link},@{Stage='shell';Value=$shell})){
+        $outcome='not_owned'
+        try{
+            if($null -ne $entry.Value -and [Runtime.InteropServices.Marshal]::IsComObject($entry.Value)){
+                $outcome='unconfirmed';[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($entry.Value);$outcome='returned'
+            }
+        }catch{$outcome='unconfirmed';$cleanupErrors.Add(@{Stage=$entry.Stage;ErrorRecord=$_})}
+        $receipt.Cleanup+=,@{Stage=$entry.Stage;Outcome=$outcome}
+    }
+    $outcome='not_present'
+    try{if($temporary -and [IO.File]::Exists($temporary)){$outcome='unconfirmed';[IO.File]::Delete($temporary);$outcome='returned'}}
+    catch{$outcome='unconfirmed';$cleanupErrors.Add(@{Stage='temporary';ErrorRecord=$_})}
+    $receipt.Cleanup+=,@{Stage='temporary';Outcome=$outcome}
+    $receipt.CleanupComplete=($cleanupErrors.Count -eq 0)
+}
+if($primary -or $cleanupErrors.Count){
+    # Preserve private causes on the caller's ErrorRecord, outside safe scalar
+    # outcome metadata. A throwing move/replace has unconfirmed effects: do not
+    # claim the previous shortcut survived or encourage blind creation retry.
+    $message=if($receipt.CommitReturned){'ECC shortcut was saved, but setup cleanup did not complete. Do not recreate it solely to retry cleanup.'}elseif($receipt.CommitAttempted){'ECC shortcut save was attempted but its result is unconfirmed. Inspect the destination before retrying.'}else{'ECC shortcut failed before saving the destination. Run the helper from the extracted ECC folder in a writable location.'}
+    $cause=if($primary){$primary.Exception}else{$cleanupErrors[0].ErrorRecord.Exception}
+    if($primary){$message+=' '+$primary.Exception.Message}
+    $failure=[InvalidOperationException]::new($message,$cause)
+    $failure.Data['EccShortcutOutcome']=$receipt
+    if($primary){$failure.Data['EccShortcutPrimaryError']=$primary}
+    $failure.Data['EccShortcutCleanupErrors']=$cleanupErrors.ToArray()
+    $record=[Management.Automation.ErrorRecord]::new($failure,'EccShortcutSetupIncomplete',[Management.Automation.ErrorCategory]::InvalidResult,$null)
+    $PSCmdlet.ThrowTerminatingError($record)
+}
+$result
+} catch {
+    $operatorFailure=$_
+    throw
+} finally {
+    if($operatorClock){Stop-EccOperatorLog $operatorAction $operatorClock $operatorFailure}
+}

@@ -1,0 +1,21 @@
+/* Desktop session delegation */
+.ecc-agents .at-review{flex:1;min-height:0;overflow:auto;padding:1rem 1.25rem;line-height:1.45;color:#bccfe8;overflow-wrap:anywhere;user-select:text}
+.at-review h3{margin:0;color:#f4f8ff;font-size:1.18rem}
+.at-review p{margin:.25rem 0 .65rem;white-space:pre-wrap}
+.at-review .at-line{display:flex;align-items:center;flex-wrap:wrap;gap:.6rem;border-top:1px solid #34476980;padding:.28rem 0}
+.at-line b{min-width:8rem;color:#f0f7ff}
+.at-line span{flex:1;min-width:10rem}
+.at-line select{max-width:100%;color:white;background:#101b38;padding:.32rem;border-radius:.4rem;border:1px solid #4475a2}
+.at-line input{accent-color:var(--cyan)}
+.ecc-agents .at-stop{border-color:#fd7c94;color:#ffabbc;background:#31162c}
+.ecc-agents .at-go,.ecc-agents .ea-bar button[aria-pressed=true]{border-color:#26d9f2;color:#acffff;background:#0b344d}
+.at-actions{display:flex;align-items:center;flex-wrap:wrap;gap:.55rem;border-top:1px solid var(--line);padding:.7rem 1rem;background:#09192f}
+.at-actions span{margin-right:auto;color:#b7cbe6;flex:1;min-width:9rem;overflow-wrap:anywhere}
+.ecc-agents .at-disable{font-size:.85rem}
+@media(max-height:850px){
+ .at-tools .at-review{padding:.6rem .85rem;font-size:.92rem}
+ .at-review .at-line{padding:.21rem 0}
+ .at-review p{margin:.15rem 0 .4rem}
+ .at-tools .ea-bar,.at-actions,.at-tools .ea-modes{padding:.3rem .6rem}
+ .at-tools button{padding:.35rem .55rem}
+}

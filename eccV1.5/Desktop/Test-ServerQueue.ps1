@@ -1,0 +1,67 @@
+param([switch]$Maintenance,[switch]$Hytale)
+$ErrorActionPreference='Stop'
+if($Maintenance -and $Hytale){throw 'Choose one fixture.'}
+$root=Split-Path $PSScriptRoot
+$test=Join-Path $PSScriptRoot ("Host\obj\queue-"+[guid]::NewGuid().ToString("N"))
+$hostPath=Join-Path $test 'Desktop\Host'
+$fixture=Join-Path $test 'Fixture'
+New-Item -ItemType Directory -Path $hostPath,"$fixture\Profiles","$test\Modules" | Out-Null
+Copy-Item "$PSScriptRoot\Host\*.cs","$PSScriptRoot\Host\Ecc.Desktop.csproj","$PSScriptRoot\Test-ServerQueue.cs" $hostPath
+Copy-Item "$PSScriptRoot\Host\Ecc.UpdateFiles.txt" $hostPath
+Copy-Item "$PSScriptRoot/Test-Phase12Cycle.cs" $hostPath
+Copy-Item "$PSScriptRoot\Ecc.Version.props" (Split-Path $hostPath)
+Copy-Item "$root\Modules\PerformanceCounterReader.cs","$root\Modules\BoundedLogReader.cs" "$test\Modules"
+$sdk=Join-Path $root 'Requirements\WebView2\SDK\1.0.4402.50'
+dotnet build "$hostPath\Ecc.Desktop.csproj" "-p:WebViewSdk=$sdk" -p:StartupObject=Ecc.Desktop.ServerChannel -p:OutputType=Exe --verbosity quiet
+if($LASTEXITCODE){throw 'Queue test build failed'}
+$game=New-Item -ItemType Directory -Path "$fixture/SyntheticGame"
+& "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:exe "/out:$($game.FullName)\EccFixture.exe" (Join-Path $root 'Tools\ServerControlFixture.cs')
+if($LASTEXITCODE){throw 'Synthetic server compile failed'}
+$draft=@{id='custom';prefix='FIX';profile='Console Fixture';directory=$game.FullName;executable='EccFixture.exe';args='fixture-argument'
+    launch='Manual';priority='Normal';config='';protocol='Console';address='127.0.0.1';remote='';ram=''
+    capacity=10;port=2456;save=5;restart=360;warning=5;poll=5;cpu=90;memory=90;retries=3
+    auto=$false;boot=$false;backup=$false;drain=$false;monitor=$false;readback=$false;waiting=$false}
+$created=$draft|ConvertTo-Json -Compress|powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot/ProfileBridge.ps1" -Root $fixture -Action Create|ConvertFrom-Json
+if(!$created.ok){throw "Synthetic profile failed: $($created.error)"}
+$path="$fixture/Profiles/Console_Fixture.json"
+$p=Get-Content $path -Raw|ConvertFrom-Json -AsHashtable
+if($p.FolderPath -ne $game.FullName -or $p.Executable -ne 'EccFixture.exe'){throw 'Unexpected fixture target'}
+$p.HideConsoleWindow=$true
+$p.StopMethod='stdin'
+$p.SaveMethod='stdin'
+$p.StdinStopCommand='stop'
+$p.StdinSaveCommand='save'
+$p.SaveWaitSeconds=2
+if($Hytale){
+    Copy-Item "$game/EccFixture.exe" "$game/java.exe"
+    Set-Content "$game/HytaleServer.jar" 'Synthetic fixture'
+    $p.DesktopJavaPath="$game\java.exe"
+    $p.Executable='HytaleServer.jar'
+    $p.KnownGame='Hytale'
+    $p.StopMethod='processKill'
+    $p.StdinPreferWindow=$true
+    $p.StdinStopCommand=''
+    $p.SaveMethod='none'
+    $p.StdinSaveCommand=''
+}
+if($Maintenance){
+    # Exercise the production game identity check with a recognized image name.
+    Copy-Item "$game/EccFixture.exe" "$game/minecraft_server.exe"
+    $p.Executable='minecraft_server.exe'
+    $p.KnownGame='Minecraft'
+    $p.StdinPreferWindow=$false
+    $p.StdinSaveCommand='save-all'
+    $p.ServerLogRoot=(New-Item -ItemType Directory -Path "$game/logs").FullName
+    $p.ServerLogFile='latest.log'
+    $p.ServerLogPath="$game/logs/latest.log"
+    Set-Content -LiteralPath $p.ServerLogPath -Value 'Old session'
+    Set-Content -LiteralPath "$game/maintenance.fixture" -Value 'readiness'
+}
+$p|ConvertTo-Json -Depth 32|Set-Content $path -Encoding utf8NoBOM
+Set-Content "$game/backup.fixture" 'delay'
+try{
+    dotnet "$hostPath\bin\Debug\net10.0-windows\Ecc.Desktop.dll" $root $fixture
+}finally{
+    Set-Content -LiteralPath "$game/exit.fixture" -Value 'done'
+}
+if($LASTEXITCODE){throw "Queue test failed. Fixture retained at $test"}

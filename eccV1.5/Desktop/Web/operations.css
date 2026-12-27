@@ -1,0 +1,92 @@
+.ecc-ops[hidden],.ecc-ops [hidden]{display:none}
+.ecc-ops{display:flex;flex-direction:column;gap:.5rem;min-width:0;min-height:0;padding:.45rem .65rem .4rem;container-type:inline-size;font-variant-numeric:tabular-nums}
+.eo-bar,.eo-tools,.eo-tabs,.eo-controls,.eo-bottom{display:flex;align-items:center;gap:.5rem}
+.eo-bar h2{margin-right:.6rem}
+.eo-recovery{display:flex;align-items:center;gap:.5rem .9rem;flex-wrap:wrap;flex:none;padding:.38rem .75rem;border:1px solid #ebaf43;border-radius:.6rem;background:linear-gradient(100deg,#382510,#0c1731);font-size:.9rem}
+.eo-recovery strong{color:#ffd36c}
+.eo-recovery span{flex:1 1 18rem}
+.eo-recovery button{margin-left:auto;padding:.4rem .8rem}
+.eo-bar h2 svg,.eo-editor h2 svg,.eo-count,.eo-running{color:var(--cyan)}
+.eo-bar button,.eo-tools button,.eo-tools input,.eo-tools select{font-size:.91rem;padding:.37rem .72rem}
+.eo-tabs{gap:.25rem}
+.eo-tabs button[aria-pressed=true]{border-color:#bd7bff;background:linear-gradient(140deg,#6925c2,#3d148e);box-shadow:inset 0 0 .7rem #ba90ff42,0 0 .55rem #883eff47;transform:none}
+.eo-tools select,.eo-tools input{width:17rem;max-width:25%;text-overflow:ellipsis}
+.eo-count,.eo-bottom,.eo-running{font-size:.86rem}
+.eo-running{border:1px solid #1785a2;background:linear-gradient(90deg,#0b354e,#061127);padding:.3rem .72rem;border-radius:.48rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:none}
+.eo-scroll{flex:1;min-height:0;overflow:auto;border:1px solid #345a86;border-top-color:#4198ba;border-radius:.75rem;background:linear-gradient(135deg,#0b1933,#040919 80%)}
+.eo-scroll table{width:100%;table-layout:fixed;border-spacing:0;font-size:clamp(12px,.875rem,16px);min-width:55rem;white-space:nowrap;text-align:left}
+.eo-scroll th,.eo-scroll td{padding:.12rem .65rem;border-bottom:1px solid #223452;overflow:hidden;text-overflow:ellipsis}
+.eo-scroll th{position:sticky;z-index:1;top:0;background:#101e3b;color:#afcdec;font-weight:550;padding-block:.39rem}
+.eo-scroll th:first-child{width:14rem}
+.eo-scroll th:nth-child(3){width:8rem}
+.eo-scroll th:nth-child(4){width:10rem}
+.eo-scroll th:nth-child(5){width:8rem}
+.eo-scroll th:nth-child(6){width:15rem}
+.eo-scroll table[data-tab="2"] th:nth-child(5){width:32%}
+.eo-scroll tr:nth-child(even){background:#081327ac}
+.eo-scroll tr:hover td,.eo-scroll tr:focus-within td{background:#11325a80}
+.eo-row .icon,.eo-row .block{width:1.22em;height:1.22em;vertical-align:-.21em;margin-right:.52em}
+.eo-row .eo-kind{color:#e3c4ff;font-weight:550}
+.eo-row .eo-server{color:#b3deff}
+.eo-state{color:#91a8c6}
+.eo-state[data-status="Scheduled"],.eo-state[data-status="Running"]{color:var(--cyan)}
+.eo-state[data-status="Succeeded"]{color:var(--green)}
+.eo-state[data-status="Skipped"],.eo-warning{color:#ffd36b}
+.eo-state[data-status="Failed"],.eo-state[data-status="Interrupted"],.eo-delete,.eo-error{color:var(--red)}
+.eo-scroll .eo-row td{padding-block:.06rem}
+.eo-row button{display:inline-block;font-size:.94em;line-height:1.15;padding:.08em .56em;margin-right:.34em;border-radius:.35rem;vertical-align:middle}
+.eo-row .eo-actions button{min-width:27%}
+.eo-detail span{display:inline-block;vertical-align:middle;max-width:calc(100% - 5rem);overflow:hidden;text-overflow:ellipsis}
+.eo-detail button{float:right}
+.eo-scroll .eo-empty{padding:3rem 1rem;text-align:center;font-size:1rem;color:#abc7e1;white-space:normal}
+.eo-bottom{justify-content:space-between;color:#abc4df;gap:.85rem}
+.eo-bottom output{overflow-wrap:anywhere}
+.eo-bottom span{white-space:nowrap}
+.eo-editor{width:min(40rem,92vw);max-height:90vh;padding:1.25rem;overflow:auto}
+.eo-editor h2{margin:0 0 1.1rem}
+.eo-editor form{display:grid;gap:.88rem;justify-content:stretch}
+.eo-form{grid-template-columns:1.35fr 1fr}
+.eo-form label{font-size:.92rem;display:grid;gap:.35rem;color:#bfceec;min-width:0}
+.eo-form select,.eo-form input{color:white;width:100%}
+.eo-form .eo-help,.eo-editor output,.eo-controls{grid-column:1/-1}
+.eo-help,.eo-editor output{font-size:.9rem}
+.eo-help{color:#aac5e0}
+.eo-editor p{margin:.15rem 0;overflow-wrap:anywhere}
+.eo-editor strong{color:var(--cyan);overflow-wrap:anywhere}
+.eo-review{grid-template-columns:minmax(0,1fr)}
+.eo-editor output{color:#ffad98;overflow-wrap:anywhere}
+.eo-editor output:empty{display:none}
+.eo-controls{justify-content:flex-end;border-top:1px solid var(--line);padding-top:.8rem}
+.eo-message{white-space:pre-wrap;user-select:text;padding:.8rem 0}
+@container(max-width:66rem){
+  .eo-bar h2{font-size:1.08rem;margin:0}
+  .eo-bar button,.eo-tools button{padding-inline:.52rem}
+  .eo-scroll th:first-child{width:12.5rem}
+  .eo-scroll th:nth-child(3){width:6.7rem}
+  .eo-scroll th:nth-child(4){width:8.4rem}
+  .eo-scroll th:nth-child(5){width:6.8rem}
+  .eo-scroll th:nth-child(6){width:13.3rem}
+  .eo-scroll th,.eo-scroll td{padding-inline:.36rem}
+  .eo-scroll table{min-width:59rem}
+  .eo-bottom{font-size:.8rem}
+}
+@container(max-width:51rem){
+  .eo-bar,.eo-tools,.eo-bottom{flex-wrap:wrap}
+  .eo-tools input,.eo-tools select{max-width:27%}
+}
+@media(max-height:870px){
+  .ecc-ops{gap:.3rem}
+  .eo-scroll td{padding-block:.06rem}
+  .eo-tools button,.eo-tools input,.eo-tools select{padding-block:.22rem}
+}
+.ecc-ops .eo-recording{display:flex;align-items:center;gap:.75rem;padding:.45rem .75rem;border:1px solid var(--cyan);border-radius:.65rem;background:color-mix(in srgb,var(--cyan) 6%,transparent);font-size:.85rem}
+.eo-recording strong{color:var(--cyan);white-space:nowrap}
+.eo-recording span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ecc-ops .eo-recording[hidden]{display:none}
+.eo-maintenance .eo-maint-body{display:flex;flex-direction:column;gap:.72rem;flex:1;overflow-wrap:anywhere}
+.eo-maintenance output:empty,.eo-maintenance small:empty{display:none}
+.eo-maintenance .p12-split{grid-template-columns:minmax(0,1.8fr) minmax(18rem,1fr)}
+.eo-maintenance input[type=number]{width:6rem}
+.eo-maintenance input[type=datetime-local]{max-width:100%}
+.eo-maintenance .p12-entry strong{white-space:nowrap}
+@container(max-width:60rem){.eo-maintenance .p12-split{grid-template-columns:minmax(0,1fr)}.eo-bar,.eo-tabs{flex-wrap:wrap}}
