@@ -22,7 +22,40 @@ function Get-EccBackupDigest([string]$Path) {
     } finally { $hash.Dispose() }
 }
 
-function Get-EccBackupTree([string]$Base,[switch]$Installed,[switch]$CheckOnly,[switch]$Sizes,[string]$StageName='', [int]$StagePercent=0, [int]$Expected=0) {
+function Get-EccBackupFileCategory([string]$Relative) {
+    switch -Regex ($Relative) {
+        '^Config\\' {'configuration';return}
+        '^Profiles\\' {'profiles';return}
+        '^Logs\\' {'logs';return}
+        '^(Desktop|Modules|Tools)\\|^[^\\]+\.(exe|bat|ps1)$' {'application';return}
+        default {'other'}
+    }
+}
+
+function Get-EccBackupFailureReason([Exception]$ErrorObject) {
+    $cause=$ErrorObject.GetBaseException()
+    if ($ErrorObject.Message -in 'Backup inventory mismatch.','Restore source changed.') { return 'inventory-mismatch' }
+    if ($cause -is [UnauthorizedAccessException]) { return 'access-denied' }
+    if ($cause -is [IO.IOException] -and ($cause.HResult -band 65535) -in 32,33) { return 'file-in-use' }
+    if ($cause -is [OperationCanceledException]) { return 'cancelled' }
+    'check-incomplete'
+}
+
+# Retry only sharing/lock violations. Bound the wait per file and across the
+# operation. The caller must recheck paths and verify content on each attempt.
+function Wait-EccBackupFile([hashtable]$Io,[Exception]$ErrorObject,[int]$Retry) {
+    if ($Retry -ge 3 -or $Io.Retries -ge 12 -or (Get-EccBackupFailureReason $ErrorObject) -ne 'file-in-use') { return $false }
+    $delay=150 -shl $Retry
+    $Io.Retries++
+    # Count across both rollback verifications and the subsequent copy without
+    # changing each operation's retry budget or returning extra pipeline data.
+    if (Get-Variable EccBackupRetries -Scope Script -ErrorAction SilentlyContinue) { $script:EccBackupRetries++ }
+    Write-Verbose "[DEBUG] Waiting for file access. $($Io.Tag) category=$($Io.Category) operation=$($Io.Operation) reason=file-in-use retry=$($Io.Retries) delayMs=$delay"
+    Start-Sleep -Milliseconds $delay
+    return $true
+}
+
+function Get-EccBackupTree([string]$Base,[switch]$Installed,[switch]$CheckOnly,[switch]$Sizes,[string]$StageName='', [int]$StagePercent=0, [int]$Expected=0,[hashtable]$Io) {
     $observer=Get-Variable EccProgressCallback -Scope Script -ValueOnly -ErrorAction SilentlyContinue
     $pulse=[Diagnostics.Stopwatch]::StartNew()
     $hashed=0
@@ -59,19 +92,40 @@ function Get-EccBackupTree([string]$Base,[switch]$Installed,[switch]$CheckOnly,[
                     }
                     & $observer $StageName $position 'Calculating file checksums.' ([IO.Path]::GetFileName($path)) $detail
                 }
-                "$(Get-EccBackupDigest $path) $relative"
+                for ($retry=0;;$retry++) {
+                    try {
+                        if ($retry) { Assert-EccBackupPath $path }
+                        $digest=Get-EccBackupDigest $path
+                        if ($retry) { $Io.Category='other' }
+                        break
+                    } catch {
+                        if (!$Io) { throw }
+                        $Io.Category=Get-EccBackupFileCategory $relative
+                        if (!(Wait-EccBackupFile $Io $_.Exception $retry)) { throw }
+                    }
+                }
+                "$digest $relative"
             }
         }
     }
 }
 
-function Copy-EccBackupTree([string[]]$Rows,[string]$Source,[string]$Target,[switch]$Restore,[switch]$Rehearse,[Collections.Generic.List[string]]$CreatedFiles) {
+function Copy-EccBackupTree([string[]]$Rows,[string]$Source,[string]$Target,[switch]$Restore,[switch]$Rehearse,[Collections.Generic.List[string]]$CreatedFiles,[hashtable]$Io) {
     $count=0
     $pulse=[Diagnostics.Stopwatch]::StartNew()
     $report=Get-Variable EccProgressCallback -Scope Script -ValueOnly -ErrorAction SilentlyContinue
     if($Rehearse){$step='Testing backup restore';$start=64;$span=4}
     elseif(!$Restore){$step='Creating backup';$start=25;$span=30}
-    elseif($Source -like '*\Backups\EccUpdates\*'){$step='Restoring backup';$start=25;$span=70}
+    elseif($Source -like '*\Backups\EccUpdates\*'){
+        $step='Restoring backup';$start=25;$span=70
+        # A manual rollback copies selected application rows directly.
+        $manual=!$Io
+        if ($manual) {
+            $parent=Get-Variable offlineTransactionId -ValueOnly -ErrorAction SilentlyContinue
+            if($parent -isnot [string] -or $parent -cnotmatch '\A[a-f0-9]{32}\z'){$parent='none'}
+            $Io=@{Tag="source=EccUpdateBackup.ps1 request=$([guid]::NewGuid().ToString('N')) parent=$parent action=Restore attempt=1";Retries=0}
+        }
+    }
     else{$step='Installing update';$start=70;$span=22}
     foreach ($row in $Rows) {
         $digest,$relative=$row.Split([char[]]' ',2)
@@ -92,15 +146,49 @@ function Copy-EccBackupTree([string[]]$Rows,[string]$Source,[string]$Target,[swi
             # Never replace an existing entry in the supposedly empty probe.
             [IO.File]::Copy($from,$to,$false)
             $CreatedFiles.Add($to)
-        } elseif ($Restore -and [IO.File]::Exists($to)) {
-            if ((Get-EccBackupDigest $to) -ceq $digest) { continue }
-            # Replace the directory entry without writing through a hard link.
-            $temp=[IO.Path]::Combine([IO.Path]::GetDirectoryName($to),[IO.Path]::GetRandomFileName())
-            [IO.File]::Copy($from,$temp)
-            try {
-                if ((Get-EccBackupDigest $temp) -cne $digest) { throw 'Restore source changed.' }
-                [IO.File]::Replace($temp,$to,[NullString]::Value)
-            } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+        } elseif ($Restore) {
+            for ($retry=0;;$retry++) {
+                $operation='read'
+                try {
+                    if ($retry) { Assert-EccBackupPath $to; Assert-EccBackupPath $from }
+                    $exists=[IO.File]::Exists($to)
+                    if ($exists -and (Get-EccBackupDigest $to) -ceq $digest) { break }
+                    # Publish only a verified copy, without writing through a hard link.
+                    $operation='copy'
+                    $temp=[IO.Path]::Combine([IO.Path]::GetDirectoryName($to),[IO.Path]::GetRandomFileName())
+                    [IO.File]::Copy($from,$temp)
+                    try {
+                        if ((Get-EccBackupDigest $temp) -cne $digest) { throw 'Restore source changed.' }
+                        $operation='replace'
+                        if ($exists) { [IO.File]::Replace($temp,$to,[NullString]::Value) }
+                        else { [IO.File]::Move($temp,$to) }
+                    } finally {
+                        if ([IO.File]::Exists($temp)) {
+                            # Copy inherits read-only attributes. Only clear them on our temporary copy.
+                            Assert-EccBackupPath $temp
+                            if ([IO.File]::GetAttributes($temp) -band [IO.FileAttributes]::ReadOnly) {
+                                [IO.File]::SetAttributes($temp,[IO.FileAttributes]::Normal)
+                            }
+                            [IO.File]::Delete($temp)
+                        }
+                    }
+                    $operation='verify'
+                    if ((Get-EccBackupDigest $to) -cne $digest) { throw 'Backup copy verification failed.' }
+                    break
+                } catch {
+                    if (!$Io) { throw }
+                    $Io.Category=Get-EccBackupFileCategory $relative
+                    $Io.Operation=$operation
+                    if (Wait-EccBackupFile $Io $_.Exception $retry) { continue }
+                    if ($manual) {
+                        $reason=Get-EccBackupFailureReason $_.Exception
+                        throw "Portable backup Restore failed at line $($_.InvocationInfo.ScriptLineNumber). category=$($Io.Category) operation=$operation retries=$($Io.Retries) reason=$reason"
+                    }
+                    throw
+                }
+            }
+            if ($retry) { $Io.Category='other'; $Io.Operation='validate' }
+            continue
         } else { [IO.File]::Copy($from,$to) }
         if ((Get-EccBackupDigest $to) -cne $digest) { throw 'Backup copy verification failed.' }
     }
@@ -113,6 +201,7 @@ function Invoke-EccBackupOperation([ValidateSet('Create','Verify','Restore')][st
     $parent=Get-Variable offlineTransactionId -ValueOnly -ErrorAction SilentlyContinue
     if($parent -isnot [string] -or $parent -cnotmatch '\A[a-f0-9]{32}\z'){$parent='none'}
     $tag="source=EccUpdateBackup.ps1 request=$([guid]::NewGuid().ToString('N')) parent=$parent action=$Action attempt=1"
+    $io=@{Tag=$tag;Category='other';Operation='validate';Retries=0}
     $stage='validate-path'
     $result='failed'
     try {
@@ -137,6 +226,7 @@ function Invoke-EccBackupOperation([ValidateSet('Create','Verify','Restore')][st
             [IO.File]::WriteAllLines($manifest,$original)
         }
         $stage='verify-snapshot'
+        $io.Operation='verify'
         Assert-EccBackupPath $files
         Assert-EccBackupPath $manifest
         if($report){
@@ -146,35 +236,35 @@ function Invoke-EccBackupOperation([ValidateSet('Create','Verify','Restore')][st
         if($Action -eq 'Create'){
             [string[]]$rows=@(Get-EccBackupTree $files -StageName 'Verifying backup' -StagePercent 56 -Expected @($original -notmatch '^D ').Count)
         }else{
-            [string[]]$rows=@(Get-EccBackupTree $files -StageName 'Checking rollback' -StagePercent 20)
+            [string[]]$rows=@(Get-EccBackupTree $files -StageName 'Checking rollback' -StagePercent 20 -Io $io)
         }
         [Array]::Sort($rows,[StringComparer]::Ordinal)
+        $io.Category='manifest'
         if (!($rows -match '^[A-F0-9]{64} ') -or
             ![string]::Equals(($rows -join [char]10),([IO.File]::ReadAllLines($manifest) -join [char]10),[StringComparison]::Ordinal)) {
             throw 'Backup inventory mismatch.'
         }
         if ($Action -eq 'Restore') {
             $stage='restore-snapshot'
+            $io.Category='other'
+            $io.Operation='validate'
             # Check for links and developer markers before any writes.
             Get-EccBackupTree $base -Installed -CheckOnly | Out-Null
-            Copy-EccBackupTree $rows $files $base -Restore
+            Copy-EccBackupTree $rows $files $base -Restore -Io $io
         }
         $result='verified'
         Write-Verbose "[CONTEXT] $Action completed and the portable backup passed verification. $tag stage=$stage"
     } catch {
-        $cause=$_.Exception.GetBaseException()
-        $reason=if($_.Exception.Message -eq 'Backup inventory mismatch.'){'inventory-mismatch'}
-            elseif($cause -is [UnauthorizedAccessException]){'access-denied'}
-            elseif(($cause.HResult -band 65535) -eq 32){'file-in-use'}
-            elseif($cause -is [OperationCanceledException]){$result='cancelled';'cancelled'}
-            else{'check-incomplete'}
+        $reason=Get-EccBackupFailureReason $_.Exception
+        if($reason -eq 'cancelled'){$result='cancelled'}
+        $detail="category=$($io.Category) operation=$($io.Operation) retries=$($io.Retries) reason=$reason"
         $next=if($reason -eq 'inventory-mismatch'){'Backup files differ from Manifest.txt. Keep ECC closed and compare the snapshot with a known good copy before recovery.'}
             elseif($reason -eq 'file-in-use'){'Close the application holding the file and verify the backup before recovery.'}
             else{'Keep ECC closed. Check the backup folder permissions and verify Manifest.txt before recovery.'}
-        Write-Verbose "[ERROR] Backup $Action $result. $tag stage=$stage reason=$reason. $next"
-        Write-Verbose "[CONTEXT] $tag stage=$stage result=$result. No automatic retry. Treat any partial copy as unverified."
-        throw "Portable backup $Action failed at line $($_.InvocationInfo.ScriptLineNumber). reason=$reason"
-    } finally { Write-Verbose "[PERF] Backup $Action elapsed_ms=$($backupTimer.ElapsedMilliseconds) $tag stage=$stage result=$result queueMs=0 retries=0 skipped=0" }
+        Write-Verbose "[ERROR] Backup $Action $result. $tag stage=$stage $detail. $next"
+        Write-Verbose "[CONTEXT] $tag stage=$stage result=$result. No further retries. Treat any partial copy as unverified."
+        throw "Portable backup $Action failed at line $($_.InvocationInfo.ScriptLineNumber). $detail"
+    } finally { Write-Verbose "[PERF] Backup $Action elapsed_ms=$($backupTimer.ElapsedMilliseconds) $tag stage=$stage result=$result queueMs=0 retries=$($io.Retries) skipped=0" }
 }
 
 function New-EccUpdateBackup {

@@ -802,7 +802,10 @@ internal sealed class DesktopTrace : IDisposable
                 "Finish pending changes and operations before installing." or
                 "Resolve server recovery and confirm Server Control is connected." or
                 "Check players, stop the servers yourself and resolve pending restarts before updating." or
-                "Wait for server commands, game tools, Discord and profile jobs to finish."=>detail+" No installation started.",
+                "Wait for server commands, maintenance or profile changes to finish in Operations." or
+                "Wait for game tools and staged server updates to finish." or
+                "Wait for the current Discord request to finish before updating." or
+                "Server Control is still checking status. Wait for the refresh to finish and retry."=>detail+" No installation started.",
                 _=>"Installation was refused before shutdown. Review Updates and check for active servers or tasks."
             },
             "Browser access" when detail.StartsWith("Local request failed") && detail.Contains("JsonException")=>
@@ -929,7 +932,11 @@ internal sealed class DesktopTrace : IDisposable
             || detail.StartsWith("Worker communication failed (",StringComparison.Ordinal);
         // A child step may fail inside an already failed request. Its evidence
         // belongs in the file, while the operator gets one decision to act on.
-        if(diagnosis)Notify(level,detail,area,coalesce:true);
+        // Curated worker history belongs in Journal even with REC off. A failed
+        // progress window is historical evidence, not a current install alert.
+        bool updateHistory=known && area=="ECC Updates" && detail.StartsWith("Previous update · ",StringComparison.Ordinal);
+        if(updateHistory)Remember(level,area,detail,ms);
+        else if(diagnosis)Notify(level,detail,area,coalesce:true);
         else if(!fileOnly && (level is "WARN" or "ERROR") && !reportedByControl)Alert(level,area,detail);
         if(!diagnosis && !fileOnly && reportedByControl && level is "WARN" or "ERROR"){
             ObserveIncident(level,"Server Control","Communication interrupted. Check ownership before repeating a command.");
@@ -960,7 +967,7 @@ internal sealed class DesktopTrace : IDisposable
             if(detail=="Downloader is waiting for device approval."&&area.StartsWith("Game tools · Hytale ",StringComparison.Ordinal))
                 ObserveIncident("WARN",area,approval);
         }
-        if(level is "DEBUG" or "PERF" or "CONTEXT"){
+        if(!updateHistory && level is "DEBUG" or "PERF" or "CONTEXT"){
             if(known && (DesktopPreferences.Recording || level=="CONTEXT" && area.Contains(" · request ",StringComparison.Ordinal))){
                 Remember(level,area,detail,ms);
             }else if(area.StartsWith("Server monitor · [",StringComparison.Ordinal) &&
