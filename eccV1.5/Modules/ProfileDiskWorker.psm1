@@ -242,20 +242,33 @@ function _GetEccDiskWorkerSignature {
 }
 function _ResetEccDiskWorkerResources {
     param($Worker)
-    $ErrorActionPreference='Stop'
-    if($Worker.Resources){
-        try{
-            $Worker.Resources.Owner.Dispose() # Retain the whole bundle if cleanup throws.
-            $Worker.Resources.Consumer.Dispose() # Also release an unattached consumer after StartTrace refusal.
-        }finally{
-            # Sample before dropping the last bundle reference; this finally
-            # cannot replace the original disposal exception or imply release.
-            try{$Worker.CleanupLossSources=@(_GetEccDiskLossSources $Worker.Resources)}catch{$Worker.CleanupLossSources=@()}
-            try{$Worker.CleanupCapacitySources=@(_GetEccDiskCapacitySources $Worker.Resources $Worker.Measurement)}catch{$Worker.CleanupCapacitySources=@()}
+    # Keep the operation result and original exception independent of REC.
+    $classicStart=[Diagnostics.Stopwatch]::GetTimestamp()
+    $classicOutcome='completed'
+    try{
+        $ErrorActionPreference='Stop'
+        if($Worker.Resources){
+            try{
+                $Worker.Resources.Owner.Dispose() # Retain the whole bundle if cleanup throws.
+                $Worker.Resources.Consumer.Dispose() # Also release an unattached consumer after StartTrace refusal.
+            }finally{
+                # Sample before dropping the last bundle reference; this finally
+                # cannot replace the original disposal exception or imply release.
+                try{$Worker.CleanupLossSources=@(_GetEccDiskLossSources $Worker.Resources)}catch{$Worker.CleanupLossSources=@()}
+                try{$Worker.CleanupCapacitySources=@(_GetEccDiskCapacitySources $Worker.Resources $Worker.Measurement)}catch{$Worker.CleanupCapacitySources=@()}
+            }
+            $Worker.Resources=$null
         }
-        $Worker.Resources=$null
+        $Worker.Measurement=$null;$Worker.Ownership=@();$Worker.Verified=@{}
+    }catch{
+        $classicOutcome=if($_.Exception.GetBaseException() -is [OperationCanceledException]){'cancelled'}else{'failed'}
+        throw
+    }finally{
+        try{
+            $classicSink=[AppDomain]::CurrentDomain.GetData('Ecc.ClassicOperation')
+            if($classicSink){$classicSink.Invoke('ProfileDiskWorker.psm1','Release the trace owner and consumer before resetting disk sampling','The worker could not confirm release of its trace resources. Keep the original owner for cleanup and verify capture status before starting another trace.',$classicStart,$classicOutcome)}
+        }catch{}
     }
-    $Worker.Measurement=$null;$Worker.Ownership=@();$Worker.Verified=@{}
 }
 function _SetEccDiskWorkerFailure {
     param($Worker,[string]$Detail,[double]$Now)
@@ -268,7 +281,7 @@ function _SetEccDiskWorkerFailure {
     # Only known timing failures get a fast retry. Keep the conservative
     # cooldown for access, capacity, startup and unclassified failures.
     $delay=60
-    if($Detail -match '^(Disk trace failed: Disk and lifetime events share a timestamp|Timed out verifying profile disk identities;|Continuous disk delivery did not advance within its deadline;|Disk window did not drain within its deadline;)'){
+    if($Detail -match '^(Disk trace failed: Disk and lifetime events share a timestamp|Owned child appeared; rolling ownership baseline must restart\.$|Timed out verifying profile disk identities;|Continuous disk delivery did not advance within its deadline;|Disk window did not drain within its deadline;)'){
         $Worker.TransientFailures=[Math]::Min(5,1+[int]$Worker.TransientFailures)
         $delay=@(2,5,10,30,60)[$Worker.TransientFailures-1]
     }
@@ -457,7 +470,13 @@ function Invoke-EccProfileDiskWorkerStep {
             $Worker.FreshResult=$result;$Worker.PendingResult=$null;$Worker.Phase='Idle';$Worker.NextStart=$now+2
             $Worker.Detail='Verified finite disk window; gaps between windows remain unmeasured.'
         }
-    }catch{_SetEccDiskWorkerFailure $Worker $_.Exception.Message $now}
+    }catch{
+        $detail=$_.Exception.Message
+        if($Worker.Phase -eq 'Continuous' -and $_.Exception -is [System.Management.Automation.MethodInvocationException]){
+            $detail=$_.Exception.GetBaseException().Message
+        }
+        _SetEccDiskWorkerFailure $Worker $detail $now
+    }
     finally{
         if($Worker.Phase -in @('Unavailable','CleanupPending')){_PublishEccDiskLoss $SharedState $Worker}
         if($Worker.Phase -in @('Unavailable','CleanupPending') -and ($null -eq $Worker.DiskHealth -or $Worker.DiskHealth.FailureSequence -ne $Worker.FailureSequence)){
@@ -466,7 +485,7 @@ function Invoke-EccProfileDiskWorkerStep {
         }
         _PublishEccDiskVerification $SharedState $Worker
         # Opening a trace does not prove that a usable interval was delivered.
-        if($Worker.FreshResult -and $Worker.FreshResult.Certified){
+        if($Worker.FreshResult -and $Worker.FreshResult.Certified -and (!$Worker.FreshResult.Observation -or $Worker.FreshResult.Observation.AccountingComplete)){
             $Worker.Reconnecting=$false;$Worker.TransientFailures=0
         }
         $reconnecting=($Worker.Reconnecting -and $Snapshot.Count -gt 0)

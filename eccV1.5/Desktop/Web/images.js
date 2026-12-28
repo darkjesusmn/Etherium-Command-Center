@@ -135,7 +135,7 @@ window.gameImages={
         }
       }catch(error){
         if(current())message.textContent=error.message
-        report('ERROR',action+' failed')
+        report('CONTEXT',action==='detect'?'ECC could not confirm the installed client image source.':'The image repair result is unknown. Some files may have changed.');report('ERROR',action+' failed. Check the installed client folder and its permissions, then select Auto-detect to verify the source.')
       }finally{
         active=id=''
         render()

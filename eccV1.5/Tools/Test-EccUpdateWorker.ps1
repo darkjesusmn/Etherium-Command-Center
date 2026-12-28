@@ -16,6 +16,10 @@ function Invoke-WorkerFixture([string]$Action,[string]$Version,[string]$Expected
         if(!$ExpectedError -or $_.Exception.Message -notlike $ExpectedError){throw}
     }
     if ($Action -ne 'Apply' -or $ExpectedError){Start-Sleep -Milliseconds 350}
+    $progress=Get-Content -Raw -LiteralPath "$app\Requirements\Updates\$token\Progress.json"|ConvertFrom-Json
+    if(!$progress.done -or $progress.error -ne [bool]$ExpectedError -or (!$ExpectedError -and $progress.percent -ne 100)){
+        throw "Terminal update progress missing or incorrect for $Action."
+    }
     return $token
 }
 try{

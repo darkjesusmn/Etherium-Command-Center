@@ -76,8 +76,16 @@ window.eccAgentTools=(()=>{
     const start=Date.now()
     busy=op
     if(op==='InspectRecording')replay=null
+    // Keep the reader's position and selected action during a local refresh.
+    // Disable only pane controls. Emergency revocation lives outside the pane.
+    const refresh=op==='Inspect'&&tab==='Observer'&&snapshot&&!proposal&&!share&&!analysis&&!handoff&&pane?.querySelector('.at-actions [role=status]')
+    const previous=refresh&&snapshot
+    const locked=refresh?[...pane.querySelectorAll('button:enabled,select:enabled,input:enabled')]:[]
     share=notice=''
-    paint()
+    if(refresh){
+      for(const control of locked)control.disabled=true
+      refresh.textContent='Inspect in progress…'
+    }else paint()
     try{
       const result=await window.agentRequest(op,{provider:agent.provider,prefix,...data})
       if(token!==generation)return
@@ -107,10 +115,10 @@ window.eccAgentTools=(()=>{
         const context='DesktopOwner · '+agent.provider+' · '+prefix+' · '+result.kind+' · '+result.id
         try{
           window.eccDiagnostic('DEBUG','Agent tools','Applying approved action · '+context)
-          await window.applyAgentReceipt(result)
+          await window.applyAgentReceipt(result,()=>generation===token)
           window.eccDiagnostic('CONTEXT','Agent tools','Desktop confirmed · '+context)
         }catch(error){
-          window.eccDiagnostic('ERROR','Agent tools','Result unconfirmed. Check the affected tool · '+context)
+          window.eccDiagnostic('CONTEXT','Agent tools','The approval was consumed. The action may have started, but ECC did not confirm its result.');window.eccDiagnostic('ERROR','Agent tools','Result unconfirmed. Check the affected tool before requesting another review · '+context)
           throw error
         }finally{window.eccDiagnostic('PERF','Agent tools','Desktop action · '+context,performance.now()-began)}
         if(token!==generation)return
@@ -187,7 +195,13 @@ window.eccAgentTools=(()=>{
       record(op==='DisableTools'?'Disable unconfirmed. Retry immediately.':op==='ApproveStop'?'Stop outcome unknown. Check Operations.':op+' failed. Check access and connection settings.',prefix)
     }finally{
       if(token===generation)busy=''
-      if(pane?.isConnected&&!root.hidden)paint()
+      if(pane?.isConnected&&!root.hidden){
+        if(token===generation&&refresh?.isConnected&&Date.now()<grant.until&&tab==='Observer'&&
+            JSON.stringify(previous)===JSON.stringify(snapshot)){
+          for(const control of locked)control.disabled=false
+          refresh.textContent=notice
+        }else paint()
+      }
     }
   }
   function paint(){

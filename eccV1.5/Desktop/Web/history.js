@@ -214,12 +214,12 @@ window.eccHistoryView=function(container,profiles){
       cards.hidden=split.hidden=false
       status.textContent=view.warning||''
       status.hidden=!view.warning
-      log('DEBUG','Rendered '+requested+' history for '+(prefix?'a profile':'the host'))
+      log('DEBUG','Rendered '+requested+' history for '+(prefix?'a profile':'the host'));log('CONTEXT',view.warning?'History opened with a warning. Check the displayed intervals before relying on them.':'ECC displayed the requested performance history.')
     }catch{
       if(!bar.isConnected||changed)return
       status.hidden=false
       status.textContent=sameScope?'Refresh failed. Showing the previous readings.':'History unavailable. Select Refresh to try again.'
-      log('ERROR','Could not display verified history.')
+      log('DEBUG','History response or display failed for '+(prefix?'a profile':'the host')+' during '+requested+'.');log('CONTEXT',status.textContent);log('ERROR','Could not display verified history. Select Refresh and confirm the interval and target before relying on the readings.')
     }finally{
       requesting=refresh.disabled=false
       log('PERF','Read and render performance history',performance.now()-before)

@@ -77,7 +77,7 @@
       files.readOnly=true
       files.setAttribute('aria-label','Files selected for archiving')
       files.rows=Math.min(items.length,8)
-      files.style.cssText='width:100%;box-sizing:border-box;background:#080e22;color:#b9eaff;border:1px solid #38577a;border-radius:8px;padding:8px'
+      files.style.cssText='width:100%;box-sizing:border-box;background:var(--palette-base,#080e22);color:var(--palette-text,#b9eaff);border:1px solid var(--palette-line,#38577a);border-radius:8px;padding:8px'
       files.value=items.join('\n')
       copy.append(document.createElement('br'),files)
     }
@@ -130,7 +130,7 @@
         trace('PERF','Built and opened Patch prompt',performance.now()-start)
       }catch{
         panel.remove()
-        trace('ERROR','Could not open the Patch prompt. Canceled the pending action.')
+        trace('CONTEXT','ECC canceled the pending decision without receiving a selection.');trace('ERROR','Could not open the Patch prompt. Canceled the pending action. Close other dialogs and reopen the request.')
         trace('PERF','Failed prompt setup.',performance.now()-start)
         resolve('cancel')
       }

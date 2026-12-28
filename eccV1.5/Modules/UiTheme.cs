@@ -84,40 +84,54 @@ namespace Ecc {
             button.Enabled=enabled;
         }
         public void SetProfiles(string[] keys,string[] labels) {
-            if(keys==null||labels==null||keys.Length!=labels.Length)
-                throw new ArgumentException("Supply one label per profile key.");
-            int start=globals.Length+1;
-            bool unchanged=Controls.Count==start+keys.Length;
-            var seen=new System.Collections.Generic.HashSet<string>(globals,StringComparer.Ordinal);
-            for(int i=0;i<keys.Length;i++){
-                if(String.IsNullOrWhiteSpace(keys[i])||String.IsNullOrWhiteSpace(labels[i])||!seen.Add(keys[i]))
-                    throw new ArgumentException("Profile labels and distinct nonempty keys are required.");
-                if(unchanged)unchanged=keys[i]==(string)Controls[start+i].Tag&&labels[i]==Controls[start+i].Text;
-            }
-            if(unchanged)return;
-            if(selected!=null&&!seen.Contains(selected))SelectedKey="Dashboard";
-            var offset=AutoScrollPosition;
-            string focused=ActiveControl==null?null:ActiveControl.Tag as string;
-            bool keepFocus=ContainsFocus;
-            SuspendLayout();
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            string outcome = "failed";
             try {
-                for(int i=Controls.Count-1;i>=start;i--){
-                    var row=(RouteButton)Controls[i];
-                    string key=(string)row.Tag;
-                    if(!seen.Contains(key)){routes.Remove(key);row.Dispose();}
-                }
+                if(keys==null||labels==null||keys.Length!=labels.Length)
+                    throw new ArgumentException("Supply one label per profile key.");
+                int start=globals.Length+1;
+                bool unchanged=Controls.Count==start+keys.Length;
+                var seen=new System.Collections.Generic.HashSet<string>(globals,StringComparer.Ordinal);
                 for(int i=0;i<keys.Length;i++){
-                    RouteButton row;
-                    if(!routes.TryGetValue(keys[i],out row))AddRoute(keys[i],labels[i]);
-                    else if(row.Text!=labels[i])row.SetLabel(labels[i]);
-                    row=routes[keys[i]];
-                    if(Controls[start+i]!=row)Controls.SetChildIndex(row,start+i);
-                    row.TabIndex=start+i;
+                    if(String.IsNullOrWhiteSpace(keys[i])||String.IsNullOrWhiteSpace(labels[i])||!seen.Add(keys[i]))
+                        throw new ArgumentException("Profile labels and distinct nonempty keys are required.");
+                    if(unchanged)unchanged=keys[i]==(string)Controls[start+i].Tag&&labels[i]==Controls[start+i].Text;
                 }
-                ArrangeRows();
-            } finally { ResumeLayout(true); }
-            AutoScrollPosition=new Point(0,-offset.Y);
-            if(keepFocus&&focused!=null)routes[routes.ContainsKey(focused)?focused:"Dashboard"].Focus();
+                if(unchanged) { outcome = null; return; }
+                if(selected!=null&&!seen.Contains(selected))SelectedKey="Dashboard";
+                var offset=AutoScrollPosition;
+                string focused=ActiveControl==null?null:ActiveControl.Tag as string;
+                bool keepFocus=ContainsFocus;
+                SuspendLayout();
+                try {
+                    for(int i=Controls.Count-1;i>=start;i--){
+                        var row=(RouteButton)Controls[i];
+                        string key=(string)row.Tag;
+                        if(!seen.Contains(key)){routes.Remove(key);row.Dispose();}
+                    }
+                    for(int i=0;i<keys.Length;i++){
+                        RouteButton row;
+                        if(!routes.TryGetValue(keys[i],out row))AddRoute(keys[i],labels[i]);
+                        else if(row.Text!=labels[i])row.SetLabel(labels[i]);
+                        row=routes[keys[i]];
+                        if(Controls[start+i]!=row)Controls.SetChildIndex(row,start+i);
+                        row.TabIndex=start+i;
+                    }
+                    ArrangeRows();
+                } finally { ResumeLayout(true); }
+                AutoScrollPosition=new Point(0,-offset.Y);
+                if(keepFocus&&focused!=null)routes[routes.ContainsKey(focused)?focused:"Dashboard"].Focus();
+                outcome = "completed";
+            } finally {
+                if (outcome != null) {
+                    try {
+                        var trace = System.AppDomain.CurrentDomain.GetData("Ecc.ClassicOperation") as System.Action<string,string,string,long,string>;
+                        if (trace != null) trace("UiTheme.cs",
+                            "Update server navigation rows to match the configured profiles",
+                            "Navigation could not apply the profile list. Check for duplicate or reserved keys and supply one nonblank label per key before refreshing.", started, outcome);
+                    } catch { /* Diagnostics must not change the operation result. */ }
+                }
+            }
         }
         protected override void OnResize(EventArgs e){base.OnResize(e);ArrangeRows();}
         protected override void OnFontChanged(EventArgs e){base.OnFontChanged(e);ArrangeRows();}

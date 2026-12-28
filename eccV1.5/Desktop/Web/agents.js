@@ -68,6 +68,12 @@
       }
       const list=add(body,'ol','')
       steps.forEach(step=>add(list,'li',step))
+      if(a.local){
+        add(body,'h3','Using LM Studio instead?')
+        add(body,'p','In LM Studio, load a chat model. Open Developer, start the local server and copy the model identifier and port. See https://lmstudio.ai/docs/developer/openai-compat for the API format.')
+        add(body,'p','In ECC use the Hermes connection for its compatible API. This shares one slot with Hermes. Saving here replaces that connection and its tool grants. Keep your existing setup if you need Hermes running alongside LM Studio.')
+        add(body,'p','In Hermes → Connection, enter the model identifier and the server address, for example http://127.0.0.1:1234. ECC adds /v1 automatically. Use your LM Studio token if authentication is enabled. Otherwise clear any saved Hermes key. Save, test, then send a short message before granting any tool access.')
+      }
       if(a.local)add(body,'p','Another PC must already accept requests from the ECC host. Loopback points to the ECC computer. Use a private IPv4 address and port with no API path. Keep access on your LAN, restrict it to ECC and use trusted HTTPS for keys. Never forward the service port to the internet.')
       else add(body,'p','API requests may incur charges. Keep the key in the API key field only. Never paste it into chat, Discord or a support log.')
       add(body,'h3','2 · Save and verify')
@@ -84,7 +90,7 @@
       add(body,'p','Observer can inspect and analyze. Other roles can review tasks and open the existing editors for manual changes. Operator, Autonomous and Administrator can refresh a player roster. Immediate stops require explicit approval within 60 seconds. Operator and Autonomous can authorize one five-minute last-player watch. It requires an occupied roster followed by a fresh empty roster. Disable all tools or leave AI Agents to revoke access. An action already underway may still finish.')
       add(body,'p','Administrator can request a proposal to change automatic restarts, schedule a single restart in 30 minutes or send a fixed notice to a configured Discord channel. Review the exact effect in Requests and approve once within 60 seconds. Other edits stay in their original tools. Never paste passwords or keys into prompts.')
       add(body,'p','For an offline Hytale server, select Administrator and enable reviewed updates. Preview the installation and approve once. Verify files and downloader login in Hytale Manager before retrying. The installer backs up replaced files only. Keep a separate world backup.')
-      add(body,'p','For offline Minecraft or Project Zomboid, select Administrator and enable offline changes. Read the saved profile. Select an existing PvP setting or installed mod, request a proposal and review the exact target. Only the game and action type go to the model. If the file changes, read it again before retrying.')
+      add(body,'p','For offline Minecraft, Project Zomboid, Hytale or SPT, select Administrator and enable offline changes. Read the saved profile. Select an existing Minecraft setting or installed server mod, request a proposal and review the exact target. Only the game and action type go to the model. If the file changes, read it again before retrying.')
       add(body,'p','Discord commands have separate permissions under Discord → Commands. Discord AI replies use local Ollama on the ECC host. Selecting this provider does not change either feature.')
       if(!settings&&ready&&!pending)add(dialog,'button','Open API connection').onclick=()=>{dialog.close();mode='api';settings=true;render()}
       dialog.onclose=()=>dialog.remove()
@@ -357,12 +363,12 @@
         a.draft='';
       }
     } catch(error) {
-      diagnostic('ERROR','AI operation failed during '+op+'.');
+      diagnostic('CONTEXT',op==='Get'?'ECC could not refresh provider connections. The displayed status may be outdated.':'The AI action did not return a confirmed result. Check its status before repeating it.');if(!error?.reported&&!error?.hostReported)diagnostic('ERROR','AI operation failed during '+op+'. Reopen AI Agents and check the provider connection and permissions.');
       a.failed=true;
       a.notice=error.message || 'Could not complete this request.';
       if (op==='Test' || op==='Chat') {
         try { applyConnections((await (lanRequest||window.agentRequest)('Get')).providers); }
-        catch { diagnostic('ERROR','Failed to refresh provider status.'); }
+        catch(refreshError){diagnostic(refreshError?.reported||refreshError?.hostReported?'CONTEXT':'ERROR','The provider status could not refresh. Check AI Agents before retrying.')}
       }
     } finally {
       pending='';

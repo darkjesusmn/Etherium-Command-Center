@@ -34,7 +34,15 @@ function Assert-DesktopScheduleFields($item){
         $item.minutes -lt 1 -or $item.minutes -gt 525600)){Refuse 'Interval must be 1 to 525600 whole minutes.'}
 }
 
-function Set-DesktopNextOccurrence($item,[long]$now){
+function Get-DesktopCalendarDue([datetime]$date,[int]$clockMs,[TimeZoneInfo]$zone){
+    # Convert an unspecified wall time in the host zone. A repeated hour uses
+    # standard time once. A missing hour moves to the first available minute.
+    $local=[datetime]::SpecifyKind($date.AddMilliseconds($clockMs),[DateTimeKind]::Unspecified)
+    while($zone.IsInvalidTime($local)){$local=$local.AddTicks(-($local.Ticks%[timespan]::TicksPerMinute)).AddMinutes(1)}
+    [DateTimeOffset]::new([TimeZoneInfo]::ConvertTimeToUtc($local,$zone)).ToUnixTimeMilliseconds()
+}
+
+function Set-DesktopNextOccurrence($item,[long]$now,[TimeZoneInfo]$zone=[TimeZoneInfo]::Local){
     if($item.repeat -eq 'Once'){$item.enabled=$false;return}
     if($item.due -gt $now){return} # Manual Run before a recurring deadline preserves that deadline.
     if($item.repeat -eq 'Interval'){
@@ -42,19 +50,16 @@ function Set-DesktopNextOccurrence($item,[long]$now){
         $item.due=[long]($now+$step-(($now-$item.due)%$step))
         return
     }
-    # Calendar repeats retain the intended local clock time across DST changes.
-    # Move an invalid spring-forward time to the first available minute that day.
     $days=if($item.repeat -eq 'Weekly'){7}else{1}
-    $start=[DateTimeOffset]::FromUnixTimeMilliseconds($item.due).LocalDateTime.Date
-    $today=[DateTimeOffset]::FromUnixTimeMilliseconds($now).LocalDateTime.Date
+    $start=[TimeZoneInfo]::ConvertTime([DateTimeOffset]::FromUnixTimeMilliseconds($item.due),$zone).Date
+    $today=[TimeZoneInfo]::ConvertTime([DateTimeOffset]::FromUnixTimeMilliseconds($now),$zone).Date
     $elapsed=[int]($today-$start).Days
     $date=$start.AddDays([math]::Max($days,($elapsed-($elapsed%$days))))
     do{
-        $local=[datetime]::SpecifyKind($date.AddMilliseconds($item.clockMs),[DateTimeKind]::Unspecified)
-        while([TimeZoneInfo]::Local.IsInvalidTime($local)){$local=$local.AddMinutes(1)}
-        $item.due=[DateTimeOffset]::new($local).ToUnixTimeMilliseconds()
+        $item.due=Get-DesktopCalendarDue $date $item.clockMs $zone
         $date=$date.AddDays($days)
     }while($item.due -le $now)
+    $item.offsetMinutes=[int]$zone.GetUtcOffset([DateTimeOffset]::FromUnixTimeMilliseconds($item.due)).TotalMinutes
 }
 
 function Save-DesktopScheduleStore($store){
@@ -77,7 +82,7 @@ function Add-DesktopManualHistory($request,[bool]$ok){
     $null=Invoke-DesktopSchedule $request -Manual -Succeeded:$ok
 }
 
-function Invoke-DesktopSchedule($request,[switch]$Manual,[switch]$Succeeded,[switch]$FinishRestart){
+function Invoke-DesktopSchedule($request,[switch]$Manual,[switch]$Succeeded,[switch]$FinishRestart,[TimeZoneInfo]$CalendarZone){
     $eccSpan=[Diagnostics.Stopwatch]::StartNew()
     $eccFailed=$false
     try {
@@ -96,6 +101,16 @@ function Invoke-DesktopSchedule($request,[switch]$Manual,[switch]$Succeeded,[swi
     try{
         $store=@{dir=$dir;name=$name;hash=$null}
         $data=[pscustomobject]@{schema=1;schedules=@();history=@()}
+        $clockChanged=$false
+        if(!$CalendarZone){
+            # The worker stays alive across Windows time zone changes. Refresh
+            # the .NET cache at most once per scheduler rescan interval.
+            if(!$script:scheduleZoneAge -or $script:scheduleZoneAge.Elapsed.TotalSeconds -ge 30){
+                [TimeZoneInfo]::ClearCachedData()
+                $script:scheduleZoneAge=[Diagnostics.Stopwatch]::StartNew()
+            }
+            $CalendarZone=[TimeZoneInfo]::Local
+        }
         if([IO.File]::Exists($path)){
             try{
                 $source=[Ecc.ConfigFiles]::Read($path,$null)
@@ -107,9 +122,31 @@ function Invoke-DesktopSchedule($request,[switch]$Manual,[switch]$Succeeded,[swi
                 foreach($row in $data.schedules){
                     Assert-DesktopScheduleFields $row
                     if($row.id -cnotmatch '\A[a-f0-9]{32}\z' -or $seen[$row.id] -or
-                       $row.version -lt 1 -or $row.enabled -isnot [bool] -or $null -eq $row.clockMs -or
+                       $row.version -lt 1 -or $row.enabled -isnot [bool] -or ($row.clockMs -isnot [int] -and $row.clockMs -isnot [long]) -or
                        $row.clockMs -lt 0 -or $row.clockMs -ge 86400000){throw 'invalid record'}
                     $seen[$row.id]=$true
+                    if($row.repeat -notin 'Daily','Weekly'){continue}
+                    # Keep the calendar date even if the new zone is across
+                    # midnight. Schema 1 legacy rows have no offset, so retain
+                    # their already published first instant without guessing.
+                    $instant=[DateTimeOffset]::FromUnixTimeMilliseconds($row.due)
+                    $offset=[int]$CalendarZone.GetUtcOffset($instant).TotalMinutes
+                    if($null -eq $row.offsetMinutes){
+                        Add-Member -InputObject $row -NotePropertyName offsetMinutes -NotePropertyValue $offset -Force
+                        $clockChanged=$true
+                    }elseif(($row.offsetMinutes -isnot [int] -and $row.offsetMinutes -isnot [long]) -or
+                            $row.offsetMinutes -lt -840 -or $row.offsetMinutes -gt 840){throw 'invalid calendar offset'}
+                    elseif($offset -ne $row.offsetMinutes){
+                        $date=$instant.UtcDateTime.AddMinutes($row.offsetMinutes).Date
+                        $rebased=Get-DesktopCalendarDue $date $row.clockMs $CalendarZone
+                        # Keep the published instant at the two schema limits.
+                        # Writing an out-of-range date would block the whole queue.
+                        if($rebased -lt 0 -or $rebased -gt 32503680000000){continue}
+                        $row.due=$rebased
+                        $row.offsetMinutes=[int]$CalendarZone.GetUtcOffset([DateTimeOffset]::FromUnixTimeMilliseconds($row.due)).TotalMinutes
+                        $row.version++
+                        $clockChanged=$true
+                    }
                 }
             }catch{Refuse 'DesktopOperations.json could not be verified. No scheduled action was started. Check the file before retrying.'}
         }
@@ -143,7 +180,11 @@ function Invoke-DesktopSchedule($request,[switch]$Manual,[switch]$Succeeded,[swi
             }
             foreach($key in 'prefix','profileRevision','kind','repeat','due'){$item.$key=$request.$key}
             $item.minutes=if($item.repeat -eq 'Interval'){[int]$request.minutes}else{0}
-            $item.clockMs=[int][DateTimeOffset]::FromUnixTimeMilliseconds($item.due).LocalDateTime.TimeOfDay.TotalMilliseconds
+            $local=[TimeZoneInfo]::ConvertTime([DateTimeOffset]::FromUnixTimeMilliseconds($item.due),$CalendarZone)
+            $item.clockMs=[int]$local.TimeOfDay.TotalMilliseconds
+            if($item.repeat -in 'Daily','Weekly'){
+                Add-Member -InputObject $item -NotePropertyName offsetMinutes -NotePropertyValue ([int]$local.Offset.TotalMinutes) -Force
+            }else{$item.PSObject.Properties.Remove('offsetMinutes')}
             $item.enabled=if($request.enabled -is [bool]){$request.enabled}else{$true}
             $item.version++
         }elseif($op -eq 'Delete'){
@@ -153,9 +194,22 @@ function Invoke-DesktopSchedule($request,[switch]$Manual,[switch]$Succeeded,[swi
             if($item.enabled){
                 Assert-DesktopScheduleProfile $item
                 if($item.due -le $now -and $item.repeat -eq 'Once'){Refuse 'Choose a new time for this expired operation.'}
-                if($item.due -le $now){Set-DesktopNextOccurrence $item $now}
+                if($item.due -le $now){Set-DesktopNextOccurrence $item $now $CalendarZone}
             }
             $item.version++
+        }
+        # Check the effective next deadline under the same lock as dispatch.
+        # Resume can move a missed occurrence, and different repeats can converge.
+        $conflicts=@()
+        if($item -and $item.enabled -and $op -in 'Save','Resume','Run','Tick'){
+            $conflicts=@(foreach($row in $data.schedules){
+                if($row.enabled -and $row.id -cne $item.id -and $row.prefix -eq $item.prefix -and $row.due -eq $item.due){
+                    $row
+                }
+            })
+            if($conflicts.Count -and $op -ne 'Tick'){
+                Refuse 'Another operation is scheduled for this server at the same time. Choose a different time or pause the other operation.'
+            }
         }
         if(!$FinishRestart){$event=$null}
         if($Manual){
@@ -163,12 +217,23 @@ function Invoke-DesktopSchedule($request,[switch]$Manual,[switch]$Succeeded,[swi
                 status=$(if($Succeeded){'Succeeded'}else{'Failed'});
                 message=$(if($request.automatic){if($Succeeded){'Automatic action confirmed by Server Control.'}else{'Automatic action failed. Review Live Logs.'}}elseif($Succeeded){'Manual operation confirmed by Server Control.'}else{'Manual operation failed. Check server status and Live Logs.'})}
             $data.history=@($event)+@($data.history | Select-Object -First 511)
+        }elseif($conflicts.Count){
+            # Consume the entire group in one write so the next tick cannot
+            # dispatch the last row left at this deadline.
+            $skipped=@(foreach($row in (@($item)+$conflicts)){
+                [pscustomobject]@{id=$row.id;prefix=$row.prefix;kind=$row.kind;time=$now;due=$row.due;
+                    status='Skipped';message='Multiple operations were due for this server at the same time. ECC skipped them all. Review the schedules and choose separate times.'}
+                Set-DesktopNextOccurrence $row $now $CalendarZone
+                $row.version++
+            })
+            $event=$skipped[0]
+            $data.history=@(($skipped+$data.history) | Select-Object -First 512)
         }elseif($item -and $op -in 'Run','Tick'){
             if(!$item.enabled){Refuse 'Resume this operation before running it.'}
             $event=[pscustomobject]@{id=$item.id;prefix=$item.prefix;kind=$item.kind;time=$now;due=$item.due;
                 status='Interrupted';message='ECC did not record the final result. Check the server before retrying.'}
             $data.history=@($event)+@($data.history | Select-Object -First 511)
-            Set-DesktopNextOccurrence $item $now
+            Set-DesktopNextOccurrence $item $now $CalendarZone
             $item.version++
             if($op -eq 'Tick' -and $now-$event.due -gt 120000){
                 $event.status='Skipped'
@@ -202,7 +267,7 @@ function Invoke-DesktopSchedule($request,[switch]$Manual,[switch]$Succeeded,[swi
                 }
             }
         }
-        if($op -ne 'List' -and ($op -ne 'Tick' -or $event)){Save-DesktopScheduleStore $store}
+        if($op -ne 'List' -and ($op -ne 'Tick' -or $event -or $clockChanged)){Save-DesktopScheduleStore $store}
         $next=$null
         foreach($row in $data.schedules){if($row.enabled -and ($null -eq $next -or $row.due -lt $next)){$next=$row.due}}
         if($null -ne $reply){$reply.nextDue=$next}
@@ -212,7 +277,7 @@ function Invoke-DesktopSchedule($request,[switch]$Manual,[switch]$Succeeded,[swi
         @{schedules=@($data.schedules | Sort-Object due);history=$data.history}
     }finally{$scheduleLock.Dispose()}
 
-    }catch{$eccFailed=$true;throw}
+    }catch{$eccFailed=$_;throw}
     finally{
         if($script:eccWork){Complete-EccSpan 'Invoke-DesktopSchedule' $eccSpan $eccFailed}
     }

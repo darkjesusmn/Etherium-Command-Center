@@ -156,10 +156,11 @@ internal sealed class EccUpdates(string root, CancellationToken shutdown,
         }
         DesktopTrace.Log("CONTEXT","ECC Updates","Download deferred.");
     }
-    internal Task Check(bool scheduled=false) => Begin(scheduled,false);
-    internal Task Download() => Begin(false,true);
+    private static int localRequestSequence;
+    internal Task Check(bool scheduled=false,int requestId=0) => Begin(scheduled,false,requestId);
+    internal Task Download(int requestId=0) => Begin(false,true,requestId);
 
-    private Task Begin(bool scheduled,bool manualDownload)
+    private Task Begin(bool scheduled,bool manualDownload,int requestId)
     {
         lock(gate)
         {
@@ -171,7 +172,10 @@ internal sealed class EccUpdates(string root, CancellationToken shutdown,
             var channel=state.channel;
             state=manualDownload ? state with {busy=true,error=false,message="Downloading…"} :
                 state with {busy=true,error=false,canDownload=false,staged=false,message="Checking GitHub…",version="",notes=""};
-            return Task.Run(()=>Run(channel,token,manualDownload));
+            // Keep the desktop request number. Scheduled and browser jobs have
+            // no numeric caller ID, so use a bounded counter above ordinary UI IDs.
+            if(requestId<=0)requestId=1_000_000_000+(Interlocked.Increment(ref localRequestSequence)&0x3fff_ffff);
+            return Task.Run(()=>Run(channel,token,manualDownload,requestId));
         }
     }
 
@@ -181,19 +185,22 @@ internal sealed class EccUpdates(string root, CancellationToken shutdown,
         lock(gate) state=state with {canDownload=false,staged=true,message="Verified download saved. No files installed."};
     }
 
-    private async Task Run(string channel,CancellationToken token,bool manualDownload)
+    private async Task Run(string channel,CancellationToken token,bool manualDownload,int requestId)
     {
         var start=Stopwatch.GetTimestamp();
-        DesktopTrace.Log("DEBUG","ECC Updates",manualDownload?"Manual download requested.":$"Checking {channel} releases for ECC {EccReleaseFeed.Current}.");
+        var area=$"ECC Updates · request {requestId}";
+        var readingFeed=!manualDownload;
+        DesktopTrace.Log("DEBUG",area,manualDownload?"Manual download requested.":$"Checking {channel} releases for ECC {EccReleaseFeed.Current}.");
         try
         {
             if(manualDownload)
             {
                 await Stage(Status.version,token);
-                DesktopTrace.Log("CONTEXT","ECC Updates",Status.message);
+                DesktopTrace.Log("CONTEXT",area,Status.message);
                 return;
             }
             var release=JsonSerializer.SerializeToElement(await EccReleaseFeed.CheckAsync(channel=="Beta",token));
+            readingFeed=false;
             token.ThrowIfCancellationRequested();
             var version=release.GetProperty("version").GetString()!;
             var notes=release.GetProperty("notes").GetString()!;
@@ -208,12 +215,12 @@ internal sealed class EccUpdates(string root, CancellationToken shutdown,
             else if(Status.download) await Stage(version,token);
             else Report("Update available for download.");
             failures=0;
-            DesktopTrace.Log("CONTEXT","ECC Updates",$"{channel} check finished. {Status.message}");
+            DesktopTrace.Log("CONTEXT",area,$"{channel} check finished. {Status.message}");
         }
         catch(OperationCanceledException) when(token.IsCancellationRequested)
         {
             Report(Status.canDownload?"Download cancelled.":"Check cancelled.");
-            DesktopTrace.Log("CONTEXT","ECC Updates","Update cancelled. ECC files are unchanged.");
+            DesktopTrace.Log("CONTEXT",area,"Update cancelled. ECC files are unchanged.");
         }
         catch(Exception ex)
         {
@@ -221,14 +228,20 @@ internal sealed class EccUpdates(string root, CancellationToken shutdown,
             var reason=ex switch {
                 InvalidOperationException when typeof(EccUpdates).Assembly.GetManifestResourceInfo("Ecc.UpdatePublicKey.pem")==null
                     => "This build has no trusted release key. Download blocked.",
-                HttpRequestException {StatusCode:System.Net.HttpStatusCode.TooManyRequests or System.Net.HttpStatusCode.Forbidden}
-                    => "GitHub limited this request. Try again later.",
+                HttpRequestException {StatusCode:System.Net.HttpStatusCode.Forbidden}
+                    => "GitHub refused access (HTTP 403). Check release visibility or rate limits before retrying Updates.",
+                HttpRequestException {StatusCode:System.Net.HttpStatusCode.TooManyRequests}
+                    => "GitHub limited this request (HTTP 429). Wait before checking Updates again.",
+                HttpRequestException {StatusCode:System.Net.HttpStatusCode.NotFound}
+                    => "GitHub could not find the release or asset (HTTP 404). Check for updates again to refresh the release.",
+                JsonException when readingFeed => "GitHub returned an invalid release list. No download started. Retry Check for updates later.",
                 HttpRequestException or TimeoutException or OperationCanceledException => "GitHub unavailable or timed out. Retry later.",
                 IOException => "Could not save update. Check folder access and free space.",
                 _ => "Release verification failed. Check the publisher and package."
             };
             lock(gate) state=state with {message=reason,error=true};
-            DesktopTrace.Log("ERROR","ECC Updates",$"{reason} ({ex.GetType().Name}) ECC continues unchanged.");
+            DesktopTrace.Log("CONTEXT",area,readingFeed?"The release check stopped before downloading. ECC remains installed.":"Staging stopped before installation. Check the verified download status in Updates.");
+            DesktopTrace.Log("ERROR",area,$"{reason} ({ex.GetType().Name}) ECC continues unchanged.");
         }
         finally
         {
@@ -239,10 +252,10 @@ internal sealed class EccUpdates(string root, CancellationToken shutdown,
                 var history=new History(snapshot.lastSuccess,[entry,..snapshot.history.Take(HistoryLimit-1)]);
                 lock(gate) state=state with {history=history.history};
                 try { WriteJson(Preferences("EccUpdateHistory.json"),history); }
-                catch(Exception ex) { DesktopTrace.Log("ERROR","ECC Updates",$"Could not save check history ({ex.GetType().Name})."); }
+                catch(Exception ex) { DesktopTrace.Log("ERROR",area,$"Could not save check history ({ex.GetType().Name})."); }
             }
             lock(gate) { active!.Dispose(); active=null; state=state with {busy=false}; }
-            DesktopTrace.Log("PERF","ECC Updates","Background release check and staging",Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+            DesktopTrace.Log("PERF",area,"Background release check and staging",Stopwatch.GetElapsedTime(start).TotalMilliseconds);
         }
     }
 }

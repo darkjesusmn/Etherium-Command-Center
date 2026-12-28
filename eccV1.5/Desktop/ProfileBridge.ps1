@@ -258,7 +258,7 @@ function ReadProfiles {
     if($Target -and $matchesTarget -gt 1){Fail 'Duplicate profile prefix. Resolve the conflict before saving.'}
     $rows.psbase.Values
 
-    }catch{$eccFailed=$true;throw}
+    }catch{$eccFailed=$_;throw}
     finally{
         if($script:eccWork){Complete-EccSpan 'ReadProfiles' $eccSpan $eccFailed}
     }
@@ -374,7 +374,7 @@ function Invoke-Recovery($request){
         return @{ok=$true;profile=$row}
     }finally{$lock.Dispose()}
 
-    }catch{$eccFailed=$true;throw}
+    }catch{$eccFailed=$_;throw}
     finally{
         if($script:eccWork){Complete-EccSpan 'Invoke-Recovery' $eccSpan $eccFailed}
     }
@@ -461,8 +461,28 @@ function CreateProfile($d){
         if($protocol){$p[$protocol+'Host']=$d.address;$p[$protocol+'Port']=$d.remote}
         $p.EccDesktop=@{argsVisible=($explicitArgs -or $p.LaunchArgs -ceq $d.args)}
         foreach($field in $extras){$p.EccDesktop[$field]=$d[$field]}
+        if($key -eq 'Palworld' -and !$explicitArgs){
+            Sync-PalworldArguments $p
+        }
         CommitProfile $p
     }finally{$lock.Dispose()}
+}
+function Get-PalArgumentHash([string]$line){
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try{return [Convert]::ToBase64String($sha.ComputeHash($utf8.GetBytes($line)))}
+    finally{$sha.Dispose()}
+}
+function Sync-PalworldArguments($p){
+    # Only follow the shipped switches while ECC still owns this argument line.
+    $state=$p.EccDesktop
+    $line=[string]$p.LaunchArgs
+    $line=$line -replace '(?<!\S)-port=\d+(?=\s|$)',("-port="+$state.port)
+    $line=$line -replace '(?<!\S)-publicport=\d+(?=\s|$)',("-publicport="+$state.port)
+    $line=$line -replace '(?<!\S)-players=\d+(?=\s|$)',("-players="+$state.capacity)
+    $p.LaunchArgs=$line
+    $p.LaunchArgState=Build-LaunchArgState -GameName Palworld -LaunchArgs $line
+    $state.argsVisible=$true
+    $state.autoPalArgs=Get-PalArgumentHash $line
 }
 function Assert-DesktopRestPolicy($p){
     if($p.RestPollOnlyWhenRunning -ne $false -and (!$p.RestProtocol -or $p.RestProtocol -in 'http','https')){return}
@@ -506,15 +526,28 @@ function CommitProfile($p,$Source){
         [IO.Directory]::Delete($stage)
     }
 
-    }catch{$eccFailed=$true;throw}
+    }catch{$eccFailed=$_;throw}
     finally{
         if($script:eccWork){Complete-EccSpan 'CommitProfile' $eccSpan $eccFailed}
     }
 }
+# Verify and Join share the profile revision lock, but neither should return a
+# stack trace, a filename from an exception or a parser excerpt. Carry the
+# worker's own code through the existing exception boundary instead of guessing
+# the cause later from translated text. One process handles one request.
+function Stop-ProfileRead([string]$code,[string]$message){
+    $failure=[IO.InvalidDataException]::new($message)
+    $failure.Data['profileReason']=$code
+    throw $failure
+}
 function Read-SptJoinConfig($p){
-    $cause='Check the local server and config folder permissions.'
+    $stage='folder'
     try{
         $root=LocalPath $p.FolderPath
+        if(!(Test-EccLocalEntry $root -Directory)){
+            Stop-ProfileRead profile_folder_missing 'Join lookup failed. The SPT server folder is missing. Check the installation in Profiles.'
+        }
+        $stage='join_config'
         $folders=@(
             if($p.ConfigRoot){LocalPath $p.ConfigRoot}
             if([string]$p.ExePath -match '(^|[\\/])SPT_Runtime[\\/]'){ "$root\SPT_Runtime\SPT_Data\configs" }
@@ -527,30 +560,40 @@ function Read-SptJoinConfig($p){
         )
         foreach($folder in $folders){
             $file=LocalPath "$folder\http.json"
-            if(![IO.File]::Exists($file)){continue}
-            $cause='Cannot read http.json. Check permissions and file locks.'
+            # Only a missing candidate allows trying another layout. Never
+            # silently replace a locked or denied active config with a stale copy.
+            if(!(Test-EccLocalEntry $file)){continue}
             $raw=[Ecc.ConfigFiles]::Read($file,$null).Text
-            $cause='Invalid http.json. Check JSON syntax and the game port.'
+            $stage='parse'
             $cfg=ConvertFrom-Json -InputObject $raw -ErrorAction Stop
             if($cfg -isnot [pscustomobject] -or "$($cfg.port)" -notmatch '^[0-9]{1,5}$' -or [int]$cfg.port -lt 1 -or [int]$cfg.port -gt 65535){throw 'port'}
             $bind=([string]$cfg.ip).Trim().Trim('[',']')
             $ip=$null
             if($bind -eq 'localhost' -or ([Net.IPAddress]::TryParse($bind,[ref]$ip) -and [Net.IPAddress]::IsLoopback($ip))){
-                $cause='Local connections only. Review the bind address in http.json before LAN use.'
-                throw 'loopback'
+                return @{port=[int]$cfg.port;ip=$bind;localOnly=$true}
             }
             return @{port=[int]$cfg.port;ip=$bind}
         }
-        $cause='Missing http.json. Check the server folder and config path.'
-    }catch{}
-    Fail "Join lookup failed. $cause"
+    }catch{
+        if($_.Exception.Data['profileReason']){throw}
+        if($stage -eq 'parse'){
+            Stop-ProfileRead profile_join_config_invalid 'Join lookup failed. Invalid http.json. Check JSON syntax and the game port.'
+        }
+        $kind=Get-EccLocalFailureKind $_.Exception
+        $cause=if($stage -eq 'folder'){'Check the SPT server folder on a fixed local drive and confirm read access.'}
+            elseif($kind -eq 'unsafe'){'Choose a local http.json without links or junctions in the SPT installation.'}
+            elseif($kind -eq 'denied'){'Windows denied read access to http.json. Check the account running ECC.'}
+            else{'Cannot read http.json. Check permissions and file locks.'}
+        Stop-ProfileRead "profile_$($stage)_$kind" "Join lookup failed. $cause"
+    }
+    Stop-ProfileRead profile_join_config_missing 'Join lookup failed. Missing http.json. Check the server folder and config path.'
 }
 function Get-PlayerJoinInfo($p,$row){
     $game=$games[$row.id]
     $port=@{mc=25565;pz=16261;hy=5520;vh=2456;pw=8211;sf=7777;dz=26900;spt=6969}[$row.id]
-    $source='Game default'
+    $source='Game default (unverified)'
     foreach($value in $p.ServerPort,$p.GamePort,$p.EccDesktop.port){
-        if("$value" -match '^\d{1,5}$' -and [int]$value -ge 1 -and [int]$value -le 65535){$port=[int]$value;$source='Profile'}
+        if("$value" -match '^\d{1,5}$' -and [int]$value -ge 1 -and [int]$value -le 65535){$port=[int]$value;$source='Profile (unverified)'}
     }
     $join=$p.ServerPassword
     $bind=''
@@ -558,16 +601,28 @@ function Get-PlayerJoinInfo($p,$row){
     $outside=$p.PublicPort
     if($row.id -eq 'spt'){
         $cfg=Read-SptJoinConfig $p
-        $bind=$cfg.ip
-        $port=$cfg.port
-        $source='SPT http.json'
+        $status=if($cfg.localOnly){'Local connections only. Review the bind address in http.json before LAN use.'}
+            else{'Check the multiplayer mod for player connection details.'}
+        return @{status=$status;apiOnly=$true;localOnly=$cfg.localOnly;addresses=@();port=$cfg.port
+            source='SPT http.json API only. No player endpoint verified.';publicHost='';publicPort=$null;joinPassword='Unknown'}
     }
+    # Other games can still supply a profile or launch port. Preserve that
+    # fallback, but make incomplete config evidence visible even if a later
+    # command-line option replaces the displayed source.
+    $configHint=''
+    $configRead=$false
     try{
         if($row.id -in 'mc','pz','dz','pw','hy'){
             if($row.id -eq 'hy'){
-                $file=[Ecc.ConfigFiles]::PathFor((LocalPath $p.FolderPath),'config.json')
+                $base=LocalPath $p.FolderPath
+                if($p.ConfigRoot){$base=LocalPath $p.ConfigRoot}
+                $file=[Ecc.ConfigFiles]::PathFor($base,'config.json')
+                if(![IO.File]::Exists($file) -and $base -eq $p.FolderPath){
+                    $file=[Ecc.ConfigFiles]::PathFor((LocalPath "$base\Server"),'config.json')
+                }
             }else{$file=Resolve-CredentialConfig $p $game}
             $raw=[Ecc.ConfigFiles]::Read($file,$null).Text
+            $configRead=$true
             $configured=$null
             switch($row.id){
                 mc {
@@ -592,11 +647,38 @@ function Get-PlayerJoinInfo($p,$row){
             }
             if($configured){$port=$configured;$source='Server config'}
         }
-    }catch{$source+=" · config unavailable"}
+    }catch{
+        $configHint=if($configRead){'Game config could not be parsed. Check its syntax in Config Editor.'}
+            else{switch(Get-EccLocalFailureKind $_.Exception){
+                'missing' {'Game config missing. Verify the saved location after first launch.'}
+                'denied' {'Game config access denied. Check read permissions for the account running ECC.'}
+                'unsafe' {'Game config path rejected. Select a local folder without links or wildcards.'}
+                default {'Game config unreadable. Check file locks and verify the active config.'}
+            }}
+    }
     $launch=[string]$p.LaunchArgs
-    if($launch -match '(?:^|\s)--?(?:port|server-port)(?:=|\s+)"?(\d{1,5})\b'){$port=$Matches[1];$source='Launch options'}
+    $launchSource='Launch options'
+    if($row.id -in 'vh','pw','rust' -and $p.Executable -match '\.(bat|cmd)$' -and $p.EccDesktop.launch -ne 'Managed copy'){
+        # Only inspect a single literal server command. Never execute a script or expand variables.
+        $launch=''
+        $join=$port=$outside=$null
+        $source='Original script unresolved. Check the actual server command.'
+        try{
+            $path=[Ecc.ConfigFiles]::PathFor((LocalPath $p.FolderPath),$p.Executable)
+            $scriptText=[Ecc.ConfigFiles]::Read($path,$null).Text -replace '[ \t]+\^\r?\n[ \t]*',' '
+            $program=@{vh='valheim_server';pw='PalServer';rust='RustDedicated'}[$row.id]
+            $commands=[regex]::Matches($scriptText,'(?im)^[ \t]*@?(?:start[ \t]+(?:"[^"]*"[ \t]+)?(?:/[\w]+[ \t]+)*)?"?(?:\.\\)?'+$program+'(?:\.exe)?"?[ \t]+([^\r\n]*)')
+            if($commands.Count -eq 1 -and $commands[0].Groups[1].Value -notmatch '[%!^&|<>]'){
+                $launch=$commands[0].Groups[1].Value
+                $launchSource='Original script (unverified)'
+            }
+        }catch{ $source='Original script unreadable. Check the launcher path and permissions.' }
+    }
+    $portOption=if($row.id -eq 'rust'){'\+server\.port'}else{'--?(?:port|server-port)'}
+    if($launch -match ('(?:^|\s)'+$portOption+'(?:=|\s+)"?(\d{1,5})"?(?=\s|$)')){$port=$Matches[1];$source=$launchSource}
     if($row.id -eq 'hy' -and $launch -match '(?:^|\s)--bind(?:=|\s+)"?([\d.]+):(\d{1,5})\b'){$bind=$Matches[1];$port=$Matches[2];$source='Launch options'}
     if($row.id -eq 'vh' -and $launch -match '(?:^|\s)-password(?:=|\s+)(?:"([^"]*)"|(\S+))'){$join=$Matches[1]+$Matches[2]}
+    if($configHint){$source+=" - $configHint"}
     if("$port" -notmatch '^\d{1,5}$' -or [int]$port -gt 65535 -or [int]$port -lt 1){$port=$null}
     if("$outside" -notmatch '^\d{1,5}$' -or [int]$outside -gt 65535 -or [int]$outside -lt 1){$outside=$port}
     if("$external" -notmatch '^[a-z0-9][a-z0-9.-]{0,252}$' -or $external -in 'localhost','0.0.0.0','127.0.0.1'){$external=''}
@@ -616,14 +698,38 @@ function UpdateProfile($request){
        $patch -isnot [Collections.IDictionary] -or !$patch.Count){Fail 'Expected a saved profile and edited fields.'}
     $target=@{Prefix=$request.prefix}
     if(![IO.Directory]::Exists($dir)){Fail 'Profile folder missing. Reload profiles.'}
-    $lock=[IO.File]::Open((Join-Path $dir '.ecc-create.lock'),'OpenOrCreate','ReadWrite','None')
+    try{$lock=[IO.File]::Open((Join-Path $dir '.ecc-create.lock'),'OpenOrCreate','ReadWrite','None')}
+    catch{
+        # Sharing and lock violations are transient. Do not advise waiting for
+        # permanent failures such as denied access or a missing profile store.
+        if($Action -in 'Verify','Join' -and ($_.Exception.GetBaseException().HResult -band 0xffff) -in 32,33){
+            Stop-ProfileRead profile_busy 'The profile reader is busy. Wait for the current profile operation to finish and retry.'
+        }
+        throw
+    }
     try{
         $issues=[Collections.Generic.List[object]]::new()
         $rows=@(ReadProfiles $target $issues)
         $row=$target.Row
         if(!$row -or $row.id -cne $request.id -or $row.revision -cne $request.revision){
-            if($Action -eq 'Join'){Fail 'Join lookup failed. Profile changed or disappeared. Reload profiles before retrying.'}
+            if($Action -eq 'Join'){Stop-ProfileRead profile_changed 'Join lookup failed. Profile changed or disappeared. Reload profiles before retrying.'}
+            if($Action -eq 'Verify'){Stop-ProfileRead profile_changed 'Profile changed or disappeared. Reload profiles before verifying.'}
             Fail 'Profile changed or disappeared. Reload profiles before saving.'
+        }
+        # An imported profile can name a client even if no launcher field is being edited.
+        # Keep Remove and the corrective Update available for a bad selection.
+        if($Action -in 'Join','Verify' -or ($Action -in 'Launcher','Credentials' -and $request.mode -in 'apply','rescan')){
+            $saved=$target.Profile
+            if($saved.FolderPath -and $saved.Executable){
+                try{Assert-EccDesktopServerFiles (LocalPath $saved.FolderPath) $saved.Executable $saved.KnownGame {param($path) LocalPath $path}}
+                catch [IO.InvalidDataException]{
+                    if($Action -eq 'Verify'){
+                        $finding=@{severity='blocked';action='launcher';message=$_.Exception.Message}
+                        return @{ok=$true;profile=$row;detail=@{severity='blocked';status='blocked';message=$finding.message;findings=@($finding);notes=@()}}
+                    }
+                    throw
+                }
+            }
         }
         if($Action -eq 'Join'){
             $lock.Dispose()
@@ -635,7 +741,16 @@ function UpdateProfile($request){
             $lock.Dispose()
             . "$PSScriptRoot\LocalGuards.ps1"
             . "$PSScriptRoot\ProfileVerification.ps1"
-            return @{ok=$true;profile=$row;detail=(Invoke-DesktopVerification $target.Profile $row $request.mode)}
+            $detail=Invoke-DesktopVerification $target.Profile $row $request.mode
+            $result=@{ok=$true;profile=$row;detail=$detail}
+            # Verification itself finished. Keep every repair in the UI and
+            # promote only the first blocked path to one correlated incident.
+            # Expected first-run files, optional routes and mismatches are not
+            # failed worker calls and must not generate Program errors.
+            foreach($item in $detail.findings){
+                if($item.severity -eq 'blocked' -and $item.reason){$result.profileReason=$item.reason;break}
+            }
+            return $result
         }
         if($Action -in 'Remove','Rename'){
             . "$PSScriptRoot\ProfileIdentity.ps1"
@@ -739,7 +854,7 @@ function UpdateProfile($request){
             if(!$patch.executable.Trim()){Fail 'Enter a launch file.'}
             $p.Executable=$patch.executable
         }
-        if($patch.ContainsKey('executable') -or $patch.ContainsKey('directory')){
+        if($p.FolderPath -and $p.Executable){
             Assert-EccDesktopServerFiles (LocalPath $p.FolderPath) $p.Executable $p.KnownGame {param($path) LocalPath $path}
         }
         if($patch.ContainsKey('args')){
@@ -764,6 +879,13 @@ function UpdateProfile($request){
             if($patch.ContainsKey($field)){$p.EccDesktop[$field]=$patch[$field]}
         }
         $state=$p.EccDesktop
+        if($row.id -eq 'pw' -and $state.autoPalArgs){
+            if($patch.ContainsKey('args') -or (Get-PalArgumentHash $p.LaunchArgs) -cne $state.autoPalArgs){
+                $state.Remove('autoPalArgs')
+            }elseif($patch.ContainsKey('port') -or $patch.ContainsKey('capacity')){
+                Sync-PalworldArguments $p
+            }
+        }
         if($p.EnableAutoRestart -and $null -ne $state.restart -and $state.warning -ge $state.restart){Fail 'Warning must be shorter than the restart interval.'}
         if($patch.ContainsKey('protocol') -or $patch.ContainsKey('address') -or $patch.ContainsKey('remote')){
             # Classic imports have no desktop metadata. Keep the displayed endpoint on partial edits.
@@ -841,11 +963,20 @@ try{
         }
     }
 }catch{
-    $message=if($_.Exception -is [IO.InvalidDataException]){$_.Exception.Message}else{
-        $lines=([regex]::Matches($_.ScriptStackTrace,'line (\d+)')|ForEach-Object {$_.Groups[1].Value}) -join '/'
-        "Profile $Action failed. Check the profile files and folder permissions. ($($_.Exception.GetBaseException().GetType().Name), lines $lines)"
+    if($Action -in 'Verify','Join'){
+        $code=$_.Exception.Data['profileReason']
+        if($code){
+            $reply=@{ok=$false;profileReason=$code;error=$_.Exception.Message}
+        }else{
+            $reply=@{ok=$false;profileReason='profile_unavailable';error='The profile could not be read. Check the profile files and folder permissions, then refresh Profiles.'}
+        }
+    }else{
+        $message=if($_.Exception -is [IO.InvalidDataException]){$_.Exception.Message}else{
+            $lines=([regex]::Matches($_.ScriptStackTrace,'line (\d+)')|ForEach-Object {$_.Groups[1].Value}) -join '/'
+            "Profile $Action failed. Check the profile files and folder permissions. ($($_.Exception.GetBaseException().GetType().Name), lines $lines)"
+        }
+        $reply=@{ok=$false;error=$message}
     }
-    $reply=@{ok=$false;error=$message}
 }
 $reply.work=$script:eccWork
 $reply.workerMs=$eccWorkerClock.Elapsed.TotalMilliseconds

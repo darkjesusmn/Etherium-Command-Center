@@ -40,6 +40,9 @@ function Read-PzSteam {
         }
         $failed=$false
         return $text
+    }catch{
+        $failed=$_
+        throw
     }finally{
         if($client){$client.Dispose()}
         if($script:eccWork){Complete-EccSpan 'Read-PzSteam' $clock $failed}
@@ -104,7 +107,8 @@ function Search-PzMarket {
         }
         $failed=$false
         return @{items=$items.ToArray();more=($data.total_pages -gt $page);page=$page;total=[int]$data.total_count}
-    }finally{if($script:eccWork){Complete-EccSpan 'Search-PzMarket' $clock $failed}}
+    }catch{$failed=$_;throw}
+    finally{if($script:eccWork){Complete-EccSpan 'Search-PzMarket' $clock $failed}}
 }
 
 function Get-PzMarketItem {
@@ -155,5 +159,6 @@ function Get-PzMarketItem {
         $failed=$false
         return @{workshopId=$WorkshopId;name=[string]$entry.title;description=$description;tags=$tags;mods=$mods.ToArray();dependencies=$deps.ToArray();warnings=$warnings.ToArray()
             artwork=(Get-PzArtwork $entry);updated=[string]$entry.time_updated;subscriptions=[string]$entry.subscriptions;bytes=[string]$entry.file_size}
-    }finally{if($script:eccWork){Complete-EccSpan 'Get-PzMarketItem' $clock $failed}}
+    }catch{$failed=$_;throw}
+    finally{if($script:eccWork){Complete-EccSpan 'Get-PzMarketItem' $clock $failed}}
 }

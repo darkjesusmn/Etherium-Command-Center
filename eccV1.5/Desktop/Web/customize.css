@@ -4,6 +4,9 @@
 #shortcuts.customizable button{position:absolute;width:var(--tile-width);height:var(--tile-height);touch-action:none;font-size:min(.92rem,14px);gap:5px;padding:4px 2px;overflow-wrap:anywhere}
 #shortcuts.customizable button[hidden]{display:none}
 #shortcuts.customizable button span{width:var(--tile-size);flex:none}
+#desk.compact-grid #gameTitle{inset:6px calc(max(308px,25vw) + 16px) auto 8px;font-size:clamp(18px,1.8vw,24px)}
+#desk.compact-grid #shortcuts.customizable{top:40px}
+#shortcuts.customizable.tight-labels button{font-size:11px;line-height:1.1;padding:2px 1px;gap:3px}
 #shortcuts.customizable button.moving{cursor:grabbing;transition:none;will-change:translate;z-index:100000;outline:1px dashed var(--cyan);background:#091c3bcc}
 #shortcuts.customizable button.moving span{box-shadow:0 0 18px var(--ink);transform:scale(1.04)}
 .shortcutMenu{position:fixed;inset:auto;width:min(19rem,96vw);max-height:calc(100dvh - 16px);overflow:auto;padding:.85rem;color:#eff7ff;background:linear-gradient(150deg,#0b2140,#080e21 50%,#180f30);border-radius:.85rem;box-shadow:0 12px 36px #000b,0 0 18px #00d8ff22}

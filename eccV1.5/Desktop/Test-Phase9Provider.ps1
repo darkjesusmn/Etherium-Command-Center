@@ -50,13 +50,17 @@ $policy=@{
         return [IO.MemoryStream]::new($blob)
     }
 }
-function Add-Release([int]$Project,[int]$Number,[string]$Name,[string]$Entry='fabric.mod.json',[int]$GameId=432,[int]$ClassId=6,[string]$Body=''){
+function Add-Release([int]$Project,[int]$Number,[string]$Name,[string]$Entry='fabric.mod.json',[int]$GameId=432,[int]$ClassId=6,[string]$Body='',[hashtable]$Extra=@{}){
     if(!$Body){$Body='{"id":"fixture'+$Project+'","version":"1"}'}
     $buffer=[IO.MemoryStream]::new()
     $zip=[IO.Compression.ZipArchive]::new($buffer,'Create',$true)
     $writer=[IO.StreamWriter]::new($zip.CreateEntry($Entry).Open())
     $writer.Write($Body)
     $writer.Dispose()
+    foreach($path in $Extra.Keys){
+        $stream=$zip.CreateEntry($path).Open()
+        try{$stream.Write($Extra[$path],0,$Extra[$path].Length)}finally{$stream.Dispose()}
+    }
     $zip.Dispose()
     $bytes=$buffer.ToArray()
     $buffer.Dispose()
@@ -88,6 +92,33 @@ try{
     $definition=@{Prefix='MC';KnownGame='Minecraft';GameName='Minecraft';FolderPath=$gameDir;ProcessName='java';ExePath='java.exe'}
     [IO.File]::WriteAllText("$base\Profiles\MC.json",($definition|ConvertTo-Json),[Text.UTF8Encoding]::new($false))
     $policy.Revision=Get-EccModHash "$base\Profiles\MC.json"
+    $example="$base\Games\Server Pack Sample"
+    $null=[IO.Directory]::CreateDirectory("$example\mods")
+    [IO.File]::WriteAllText("$example\mods\example.jar","a b`tc`nd`refg")
+    [IO.File]::WriteAllText("$example\mods\other.jar.disabled",'abcdefg')
+    $digest=(Get-FileHash "$example\mods\example.jar" -Algorithm SHA1).Hash
+    $lookup=$policy.Clone()
+    $lookup.ApiFixture={
+        param($route,$payload)
+        if($route -eq "fingerprints/$gameNumber" -and $payload.fingerprints.Count -eq 1 -and $payload.fingerprints[0] -eq 184182053){
+            return @{data=@{exactMatches=@(@{file=@{gameId=$gameNumber;modId=200;id=301;fileFingerprint=184182053
+                displayName='Example 1';fileDate='2025-02-01';hashes=@(@{algo=1;value=$digest})}})}}
+        }
+        if($route -eq 'mods' -and $payload.modIds[0] -eq 200){
+            return @{data=@(@{id=200;name='Example';gameId=$gameNumber;classId=$classNumber;latestFiles=@(
+                @{gameId=$gameNumber;modId=200;id=302;fileName='Example.jar';fileDate='2025-02-02'
+                  gameVersions=@('Fabric','1.20');isAvailable=$true;releaseType=1}
+            )})}
+        }
+        throw 'Unexpected fingerprint or bulk request'
+    }
+    foreach($kind in 'Minecraft','Hytale'){
+        $gameNumber,$classNumber=if($kind -eq 'Minecraft'){432,6}else{70216,9137}
+        $scan=Invoke-EccModProvider @{op='Identify';loader='Fabric';gameVersion='1.20'} $lookup $kind $example $definition
+        if($scan.items.Count -ne 2 -or $scan.items[0].latestId -ne '302' -or !$scan.items[0].update -or
+           !$scan.items[1].disabled -or $scan.items[1].projectId -or (Get-FileHash "$example\mods\example.jar" -Algorithm SHA1).Hash -ne $digest){throw "Identify failed for $kind"}
+    }
+    'PASS protected Minecraft and Hytale fingerprint matching, checksum collision refusal and compatible update.'
     foreach($url in 'https://edge.forgecdn.net.invalid/','http://mediafilez.forgecdn.net/','https://name@edge.forgecdn.net/','https://localhost:8080/test'){
         Assert-Failure {Resolve-ModDownloadUri $url} 'approved'
     }
@@ -204,8 +235,15 @@ try{
         $script:files['41'].isServerPack=$false
         if($title -eq 'Minecraft'){
             $instance=Join-Path $gameDir 'minecraftinstance.json'
-            [IO.File]::WriteAllText($instance,'{"installedModpack":{"name":"Demo","addonID":4,"fileID":41,"version":"1.0"}}')
-            Add-Release 4 43 newer.zip 'config/server.properties' 432 4471
+            [IO.File]::WriteAllText($instance,'{"gameVersion":"1.21.1","installedModpack":{"name":"Demo","addonID":4,"fileID":41,"version":"1.0"}}')
+            Add-Release 7 71 launcher.jar 'META-INF/MANIFEST.MF' -Body 'Main-Class: net.fabricmc.loader.impl.launch.server.FabricServerLauncher'
+            [IO.File]::WriteAllBytes("$gameDir\fabric-server-launch.jar",$script:binary['71'])
+            $defaults=[Text.Encoding]::UTF8.GetBytes('enabled=true')
+            Add-Release 4 43 newer.zip 'config/server.properties' 432 4471 -Extra @{
+                'mods/extra.jar'=$script:binary['31']
+                'config/new.toml'=$defaults
+                'world/level.dat'=$defaults
+            }
             $script:files['43'].isServerPack=$true
             $script:files['43'].fileDate='2025-03-01'
             $compare=@{op='Versions';projectId=4;packs=$true}
@@ -215,6 +253,33 @@ try{
             $script:files['43'].isAvailable=$false
             if((Run-ModFixture $compare).comparison -match 'Newer stable'){throw 'Unavailable update was advertised.'}
             $script:files['43'].isAvailable=$true
+            $null=[IO.Directory]::CreateDirectory("$gameDir\config")
+            $null=[IO.Directory]::CreateDirectory("$gameDir\world")
+            $config="$gameDir\config\server.properties"
+            $world="$gameDir\world\level.dat"
+            [IO.File]::WriteAllText($config,'custom')
+            [IO.File]::WriteAllText($world,'save')
+            $prior=Get-EccModHash $manual
+            $priorLib=Get-EccModHash "$gameDir\mods\lib.jar"
+            $update=@{op='Plan';packs=$true;updatePack=$true;targets=@(@{projectId=4;fileId=43});gameVersion='1.21.1';loader='Fabric'}
+            $preview=(Run-ModFixture $update).plan
+            if(!$preview.ok -or !$preview.token -or (Get-EccModHash $manual) -ne $prior -or (Test-Path "$gameDir\mods\extra.jar")){throw "Active pack preview failed. $($preview.issues)"}
+            $update.op='Apply'
+            $update.token=$preview.token
+            $active=Run-ModFixture $update
+            if(!$active.transactionId -or (Test-Path $manual) -or (Test-Path "$gameDir\mods\lib.jar") -or
+                (Test-Path "$gameDir\ECC-ServerPacks\4") -or [IO.File]::ReadAllText("$gameDir\config\new.toml") -ne 'enabled=true' -or
+                [Convert]::ToBase64String([IO.File]::ReadAllBytes("$gameDir\mods\extra.jar")) -ne [Convert]::ToBase64String($script:binary['31'])){throw 'Active modpack was not applied to the server.'}
+            if([IO.File]::ReadAllText($config) -ne 'custom' -or [IO.File]::ReadAllText($world) -ne 'save'){throw 'Pack update replaced operator data.'}
+            $current=Get-MinecraftLayout $gameDir
+            if(!$current.protectedPack -or $current.packConflict -or $current.packProjectId -ne '4' -or $current.packFileId -ne '43' -or
+                $current.packVersionSource -ne 'ECC-Pack.json'){throw 'Updated pack receipt was not detected.'}
+            $null=Run-ModFixture @{op='Restore';transactionId=$active.transactionId}
+            $restored=Get-MinecraftLayout $gameDir
+            if((Test-Path "$gameDir\ECC-Pack.json") -or $restored.packConflict -or $restored.packFileId -ne '41'){throw 'Pack identity did not roll back.'}
+            if((Get-EccModHash $manual) -ne $prior -or (Get-EccModHash "$gameDir\mods\lib.jar") -ne $priorLib -or (Test-Path "$gameDir\mods\extra.jar") -or
+                (Test-Path "$gameDir\config\new.toml") -or [IO.File]::ReadAllText($config) -ne 'custom' -or [IO.File]::ReadAllText($world) -ne 'save'){throw 'Active pack undo failed.'}
+            'PASS active Minecraft server pack preview, mod replacement, configuration and world preservation, and undo.'
             $script:files['43'].releaseType=2
             if((Run-ModFixture $compare).comparison -match 'Newer stable'){throw 'Beta advertised as stable.'}
             [IO.File]::WriteAllText($instance,'{"installedModpack":{"name":"Demo","addonID":99,"fileID":41}}')

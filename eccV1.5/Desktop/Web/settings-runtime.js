@@ -72,7 +72,9 @@
       log('CONTEXT','Applied theme and motion preferences to the workspace.')
       return result
     }catch(error){
-      log('ERROR','Could not retrieve or apply global preferences.')
+      // The host already attached the specific refusal to this request. A second
+      // alert here would replace its remedy with a misleading display error.
+      log('CONTEXT','ECC could not confirm that global preferences were applied to this desktop.');if(!error?.reported)log('ERROR','Could not retrieve or apply global preferences. Reopen Settings and compare the saved theme and motion options.')
       throw error
     }finally{log('PERF','Settings request and UI application.',performance.now()-started)}
   }
@@ -103,9 +105,9 @@
       if(location.hash||!home.hasAttribute('aria-current')||document.querySelector('dialog[open]'))return
       if(values.DesktopLogsCollapsed&&!document.body.classList.contains('collapsed'))document.getElementById('collapse').click()
       if(values.DesktopStartup!=='Dashboard')Array.from(document.querySelectorAll('nav button')).find(b=>b.dataset.tip===values.DesktopStartup)?.click()
-    }catch{
-      window.eccDiagnostic('ERROR','Global Settings','Settings were unavailable. Desktop defaults remain active.')
-      record('Could not load global settings. Open Settings to retry.','ERROR','Program')
+    }catch(error){
+      window.eccDiagnostic('CONTEXT','Global Settings','Startup could not load preferences. The desktop remains usable with default settings.')
+      if(!error?.reported)record('ECC opened with default preferences. Reopen Settings to check the stored revision before saving.','ERROR','Program')
     }
   })()
 })()

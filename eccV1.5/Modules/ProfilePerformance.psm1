@@ -57,120 +57,133 @@ function _AddEccProfileReading {
 function ConvertTo-EccProfilePerformanceSamples {
     param([Parameter(Mandatory=$true)][hashtable]$Collector,[Parameter(Mandatory=$true)][hashtable]$Roots,
         [object[]]$Processes=@(),[Parameter(Mandatory=$true)][double]$Seconds,[datetime]$Utc=[datetime]::UtcNow,[switch]$TopologyUnavailable)
-    if($Collector.LogicalProcessors -le 0){throw 'Logical processor count must be positive.'}
-    $byPid=@{};$duplicate=@{}
-    foreach($process in $Processes){
-        if($process.Pid -le 0 -or $process.StartedUtc -le 0){continue}
-        if($byPid.ContainsKey([int]$process.Pid)){$duplicate[[int]$process.Pid]=$true}
-        $byPid[[int]$process.Pid]=$process
-    }
-    $sets=@{};$qualities=@{};$claims=@{};$signatures=@{}
-    foreach($prefix in $Roots.Keys){
-        $rootList=$Roots[$prefix]
-        $signature=(@($rootList|ForEach-Object {([string]$_.Pid)+':'+$_.StartedUtc+':'+$_.Kind}|Sort-Object) -join '|')
-        $signatures[$prefix]=$signature
-        $old=$Collector.Profiles[$prefix]
-        if(-not $old -or $old.Signature -ne $signature){
-            $old=@{Signature=$signature;Generation=[guid]::NewGuid().ToString('N');Owned=@{};Baselines=@{};LastSeen=$Seconds}
-            $Collector.Profiles[$prefix]=$old
+    # Keep the operation result and original exception independent of REC.
+    $classicStart=[Diagnostics.Stopwatch]::GetTimestamp()
+    $classicOutcome='completed'
+    try{
+        if($Collector.LogicalProcessors -le 0){throw 'Logical processor count must be positive.'}
+        $byPid=@{};$duplicate=@{}
+        foreach($process in $Processes){
+            if($process.Pid -le 0 -or $process.StartedUtc -le 0){continue}
+            if($byPid.ContainsKey([int]$process.Pid)){$duplicate[[int]$process.Pid]=$true}
+            $byPid[[int]$process.Pid]=$process
         }
-        $old.LastSeen=$Seconds
-        $owned=@{};$quality=[Ecc.ReadingQuality]::Valid;$invalidRoot=$false
-        if($rootList.Count -eq 0){$quality=[Ecc.ReadingQuality]::Stopped}
-        elseif($TopologyUnavailable){$quality=[Ecc.ReadingQuality]::Unavailable}
-        else{
-            foreach($root in $rootList){
-                $process=$byPid[[int]$root.Pid]
-                if($root.StartedUtc -le 0){$invalidRoot=$true;continue}
-                if($process -and $process.StartedUtc -eq $root.StartedUtc -and -not $duplicate.ContainsKey([int]$root.Pid)){$owned[[int]$process.Pid]=$process}
-                elseif($process){$invalidRoot=$true}
+        $sets=@{};$qualities=@{};$claims=@{};$signatures=@{}
+        foreach($prefix in $Roots.Keys){
+            $rootList=$Roots[$prefix]
+            $signature=(@($rootList|ForEach-Object {([string]$_.Pid)+':'+$_.StartedUtc+':'+$_.Kind}|Sort-Object) -join '|')
+            $signatures[$prefix]=$signature
+            $old=$Collector.Profiles[$prefix]
+            if(-not $old -or $old.Signature -ne $signature){
+                $old=@{Signature=$signature;Generation=[guid]::NewGuid().ToString('N');Owned=@{};Baselines=@{};LastSeen=$Seconds}
+                $Collector.Profiles[$prefix]=$old
             }
-            # Keep verified descendants after a wrapper exits, but never across a
-            # changed root signature or PID creation-identity change.
-            foreach($processId in $old.Owned.Keys){
-                $process=$byPid[[int]$processId]
-                if($process -and $process.StartedUtc -eq $old.Owned[$processId] -and -not $duplicate.ContainsKey([int]$processId)){$owned[[int]$processId]=$process}
-            }
-            $changed=$true
-            while($changed){
-                $changed=$false
-                foreach($process in $byPid.Values){
-                    if($owned.ContainsKey([int]$process.Pid) -or $duplicate.ContainsKey([int]$process.Pid)){continue}
-                    $parent=$owned[[int]$process.ParentPid]
-                    if($parent -and $process.StartedUtc -ge $parent.StartedUtc){$owned[[int]$process.Pid]=$process;$changed=$true}
+            $old.LastSeen=$Seconds
+            $owned=@{};$quality=[Ecc.ReadingQuality]::Valid;$invalidRoot=$false
+            if($rootList.Count -eq 0){$quality=[Ecc.ReadingQuality]::Stopped}
+            elseif($TopologyUnavailable){$quality=[Ecc.ReadingQuality]::Unavailable}
+            else{
+                foreach($root in $rootList){
+                    $process=$byPid[[int]$root.Pid]
+                    if($root.StartedUtc -le 0){$invalidRoot=$true;continue}
+                    if($process -and $process.StartedUtc -eq $root.StartedUtc -and -not $duplicate.ContainsKey([int]$root.Pid)){$owned[[int]$process.Pid]=$process}
+                    elseif($process){$invalidRoot=$true}
                 }
-            }
-            if($invalidRoot -or $owned.Count -eq 0){$quality=[Ecc.ReadingQuality]::Unavailable}
-        }
-        $sets[$prefix]=$owned;$qualities[$prefix]=$quality
-        foreach($processId in $owned.Keys){if(-not $claims.ContainsKey($processId)){$claims[$processId]=[Collections.Generic.List[string]]::new()};$claims[$processId].Add([string]$prefix)}
-    }
-    foreach($claim in $claims.Values){if($claim.Count -gt 1){foreach($prefix in $claim){$qualities[$prefix]=[Ecc.ReadingQuality]::Ambiguous}}}
-    $results=@{}
-    foreach($prefix in $Roots.Keys){
-        $old=$Collector.Profiles[$prefix];$owned=$sets[$prefix];$quality=$qualities[$prefix]
-        $cpu=0.0;$working=0.0;$private=0.0;$read=0.0;$write=0.0
-        $cpuQuality=$quality;$memoryQuality=$quality;$privateQuality=$quality;$ioReadQuality=$quality;$ioWriteQuality=$quality
-        $nextOwned=@{};$nextBaselines=@{}
-        if($quality -eq [Ecc.ReadingQuality]::Valid){
-            foreach($processId in $owned.Keys){
-                $process=$owned[$processId];$identity=([string]$processId)+':'+$process.StartedUtc
-                $nextOwned[$processId]=$process.StartedUtc
-                $previous=$old.Baselines[$identity];$elapsed=if($previous){$Seconds-$previous.Seconds}else{0}
-                $sanitized=@{}
-                foreach($counter in @('CpuSeconds','WorkingSetBytes','PrivateBytes','ReadBytes','WriteBytes')){
-                    $value=$process.$counter
-                    if($null -ne $value -and ([double]::IsNaN([double]$value) -or [double]::IsInfinity([double]$value) -or [double]$value -lt 0)){$value=$null}
-                    $sanitized[$counter]=$value
-                    switch($counter){
-                        CpuSeconds {
-                            if($null -eq $value){$cpuQuality=[Ecc.ReadingQuality]::Unavailable}
-                            elseif(-not $previous -or $null -eq $previous.Cpu -or $elapsed -le 0 -or $value -lt $previous.Cpu){if($cpuQuality -ne [Ecc.ReadingQuality]::Unavailable){$cpuQuality=[Ecc.ReadingQuality]::Baseline}}
-                            else{$cpu+=100.0*([double]$value-$previous.Cpu)/$elapsed/$Collector.LogicalProcessors}
-                        }
-                        WorkingSetBytes {if($null -eq $value){$memoryQuality=[Ecc.ReadingQuality]::Unavailable}else{$working+=[double]$value}}
-                        PrivateBytes {if($null -eq $value){$privateQuality=[Ecc.ReadingQuality]::Unavailable}else{$private+=[double]$value}}
-                        ReadBytes {
-                            if($null -eq $value){$ioReadQuality=[Ecc.ReadingQuality]::Unavailable}
-                            elseif(-not $previous -or $null -eq $previous.Read -or $elapsed -le 0 -or $value -lt $previous.Read){if($ioReadQuality -ne [Ecc.ReadingQuality]::Unavailable){$ioReadQuality=[Ecc.ReadingQuality]::Baseline}}
-                            else{$read+=([double]$value-$previous.Read)/$elapsed}
-                        }
-                        WriteBytes {
-                            if($null -eq $value){$ioWriteQuality=[Ecc.ReadingQuality]::Unavailable}
-                            elseif(-not $previous -or $null -eq $previous.Write -or $elapsed -le 0 -or $value -lt $previous.Write){if($ioWriteQuality -ne [Ecc.ReadingQuality]::Unavailable){$ioWriteQuality=[Ecc.ReadingQuality]::Baseline}}
-                            else{$write+=([double]$value-$previous.Write)/$elapsed}
-                        }
+                # Keep verified descendants after a wrapper exits, but never across a
+                # changed root signature or PID creation-identity change.
+                foreach($processId in $old.Owned.Keys){
+                    $process=$byPid[[int]$processId]
+                    if($process -and $process.StartedUtc -eq $old.Owned[$processId] -and -not $duplicate.ContainsKey([int]$processId)){$owned[[int]$processId]=$process}
+                }
+                $changed=$true
+                while($changed){
+                    $changed=$false
+                    foreach($process in $byPid.Values){
+                        if($owned.ContainsKey([int]$process.Pid) -or $duplicate.ContainsKey([int]$process.Pid)){continue}
+                        $parent=$owned[[int]$process.ParentPid]
+                        if($parent -and $process.StartedUtc -ge $parent.StartedUtc){$owned[[int]$process.Pid]=$process;$changed=$true}
                     }
                 }
-                $nextBaselines[$identity]=@{Seconds=$Seconds;Cpu=$sanitized.CpuSeconds;Read=$sanitized.ReadBytes;Write=$sanitized.WriteBytes}
+                if($invalidRoot -or $owned.Count -eq 0){$quality=[Ecc.ReadingQuality]::Unavailable}
             }
-            # A disappearing child means its final CPU/I/O delta is unknown. Start a
-            # fresh interval rather than presenting a silently partial total as exact.
-            foreach($processId in $old.Owned.Keys){if(-not $nextOwned.ContainsKey($processId)){
-                if($cpuQuality -eq [Ecc.ReadingQuality]::Valid){$cpuQuality=[Ecc.ReadingQuality]::Baseline}
-                if($ioReadQuality -eq [Ecc.ReadingQuality]::Valid){$ioReadQuality=[Ecc.ReadingQuality]::Baseline}
-                if($ioWriteQuality -eq [Ecc.ReadingQuality]::Valid){$ioWriteQuality=[Ecc.ReadingQuality]::Baseline}
-            }}
-        }elseif($TopologyUnavailable -and $rootList.Count -gt 0){
-            # Keep only previous numeric identities during a temporary topology failure;
-            # clear deltas so recovery cannot bridge an unobserved interval.
-            $nextOwned=$old.Owned
+            $sets[$prefix]=$owned;$qualities[$prefix]=$quality
+            foreach($processId in $owned.Keys){if(-not $claims.ContainsKey($processId)){$claims[$processId]=[Collections.Generic.List[string]]::new()};$claims[$processId].Add([string]$prefix)}
         }
-        $old.Owned=$nextOwned;$old.Baselines=$nextBaselines
-        if($cpu -gt 100.01 -or $Collector.LogicalProcessors -le 0){$cpuQuality=[Ecc.ReadingQuality]::Unavailable}
-        $readings=[Collections.Generic.List[Ecc.MetricReading]]::new()
-        _AddEccProfileReading $readings 'cpu.percent' $cpu $cpuQuality $Seconds
-        _AddEccProfileReading $readings 'ram.working_set.bytes' $working $memoryQuality $Seconds
-        _AddEccProfileReading $readings 'ram.private.bytes' $private $privateQuality $Seconds
-        _AddEccProfileReading $readings 'io.read.bytes_per_second' $read $ioReadQuality $Seconds
-        _AddEccProfileReading $readings 'io.write.bytes_per_second' $write $ioWriteQuality $Seconds
-        $diskQuality=if($quality -eq [Ecc.ReadingQuality]::Stopped){$quality}else{[Ecc.ReadingQuality]::Unavailable}
-        _AddEccProfileReading $readings 'disk.read.bytes_per_second' $null $diskQuality $Seconds
-        _AddEccProfileReading $readings 'disk.write.bytes_per_second' $null $diskQuality $Seconds
-        $results[$prefix]=[Ecc.PerformanceSample]::new($Utc,$Seconds,($Collector.Session+':'+$old.Generation),$readings.ToArray())
+        foreach($claim in $claims.Values){if($claim.Count -gt 1){foreach($prefix in $claim){$qualities[$prefix]=[Ecc.ReadingQuality]::Ambiguous}}}
+        $results=@{}
+        foreach($prefix in $Roots.Keys){
+            $old=$Collector.Profiles[$prefix];$owned=$sets[$prefix];$quality=$qualities[$prefix]
+            $cpu=0.0;$working=0.0;$private=0.0;$read=0.0;$write=0.0
+            $cpuQuality=$quality;$memoryQuality=$quality;$privateQuality=$quality;$ioReadQuality=$quality;$ioWriteQuality=$quality
+            $nextOwned=@{};$nextBaselines=@{}
+            if($quality -eq [Ecc.ReadingQuality]::Valid){
+                foreach($processId in $owned.Keys){
+                    $process=$owned[$processId];$identity=([string]$processId)+':'+$process.StartedUtc
+                    $nextOwned[$processId]=$process.StartedUtc
+                    $previous=$old.Baselines[$identity];$elapsed=if($previous){$Seconds-$previous.Seconds}else{0}
+                    $sanitized=@{}
+                    foreach($counter in @('CpuSeconds','WorkingSetBytes','PrivateBytes','ReadBytes','WriteBytes')){
+                        $value=$process.$counter
+                        if($null -ne $value -and ([double]::IsNaN([double]$value) -or [double]::IsInfinity([double]$value) -or [double]$value -lt 0)){$value=$null}
+                        $sanitized[$counter]=$value
+                        switch($counter){
+                            CpuSeconds {
+                                if($null -eq $value){$cpuQuality=[Ecc.ReadingQuality]::Unavailable}
+                                elseif(-not $previous -or $null -eq $previous.Cpu -or $elapsed -le 0 -or $value -lt $previous.Cpu){if($cpuQuality -ne [Ecc.ReadingQuality]::Unavailable){$cpuQuality=[Ecc.ReadingQuality]::Baseline}}
+                                else{$cpu+=100.0*([double]$value-$previous.Cpu)/$elapsed/$Collector.LogicalProcessors}
+                            }
+                            WorkingSetBytes {if($null -eq $value){$memoryQuality=[Ecc.ReadingQuality]::Unavailable}else{$working+=[double]$value}}
+                            PrivateBytes {if($null -eq $value){$privateQuality=[Ecc.ReadingQuality]::Unavailable}else{$private+=[double]$value}}
+                            ReadBytes {
+                                if($null -eq $value){$ioReadQuality=[Ecc.ReadingQuality]::Unavailable}
+                                elseif(-not $previous -or $null -eq $previous.Read -or $elapsed -le 0 -or $value -lt $previous.Read){if($ioReadQuality -ne [Ecc.ReadingQuality]::Unavailable){$ioReadQuality=[Ecc.ReadingQuality]::Baseline}}
+                                else{$read+=([double]$value-$previous.Read)/$elapsed}
+                            }
+                            WriteBytes {
+                                if($null -eq $value){$ioWriteQuality=[Ecc.ReadingQuality]::Unavailable}
+                                elseif(-not $previous -or $null -eq $previous.Write -or $elapsed -le 0 -or $value -lt $previous.Write){if($ioWriteQuality -ne [Ecc.ReadingQuality]::Unavailable){$ioWriteQuality=[Ecc.ReadingQuality]::Baseline}}
+                                else{$write+=([double]$value-$previous.Write)/$elapsed}
+                            }
+                        }
+                    }
+                    $nextBaselines[$identity]=@{Seconds=$Seconds;Cpu=$sanitized.CpuSeconds;Read=$sanitized.ReadBytes;Write=$sanitized.WriteBytes}
+                }
+                # A disappearing child means its final CPU/I/O delta is unknown. Start a
+                # fresh interval rather than presenting a silently partial total as exact.
+                foreach($processId in $old.Owned.Keys){if(-not $nextOwned.ContainsKey($processId)){
+                    if($cpuQuality -eq [Ecc.ReadingQuality]::Valid){$cpuQuality=[Ecc.ReadingQuality]::Baseline}
+                    if($ioReadQuality -eq [Ecc.ReadingQuality]::Valid){$ioReadQuality=[Ecc.ReadingQuality]::Baseline}
+                    if($ioWriteQuality -eq [Ecc.ReadingQuality]::Valid){$ioWriteQuality=[Ecc.ReadingQuality]::Baseline}
+                }}
+            }elseif($TopologyUnavailable -and $rootList.Count -gt 0){
+                # Keep only previous numeric identities during a temporary topology failure;
+                # clear deltas so recovery cannot bridge an unobserved interval.
+                $nextOwned=$old.Owned
+            }
+            $old.Owned=$nextOwned;$old.Baselines=$nextBaselines
+            if($cpu -gt 100.01 -or $Collector.LogicalProcessors -le 0){$cpuQuality=[Ecc.ReadingQuality]::Unavailable}
+            $readings=[Collections.Generic.List[Ecc.MetricReading]]::new()
+            _AddEccProfileReading $readings 'cpu.percent' $cpu $cpuQuality $Seconds
+            _AddEccProfileReading $readings 'ram.working_set.bytes' $working $memoryQuality $Seconds
+            _AddEccProfileReading $readings 'ram.private.bytes' $private $privateQuality $Seconds
+            _AddEccProfileReading $readings 'io.read.bytes_per_second' $read $ioReadQuality $Seconds
+            _AddEccProfileReading $readings 'io.write.bytes_per_second' $write $ioWriteQuality $Seconds
+            $diskQuality=if($quality -eq [Ecc.ReadingQuality]::Stopped){$quality}else{[Ecc.ReadingQuality]::Unavailable}
+            _AddEccProfileReading $readings 'disk.read.bytes_per_second' $null $diskQuality $Seconds
+            _AddEccProfileReading $readings 'disk.write.bytes_per_second' $null $diskQuality $Seconds
+            $results[$prefix]=[Ecc.PerformanceSample]::new($Utc,$Seconds,($Collector.Session+':'+$old.Generation),$readings.ToArray())
+        }
+        foreach($prefix in @($Collector.Profiles.Keys)){if(-not $Roots.ContainsKey($prefix)){$Collector.Profiles.Remove($prefix)}}
+        return $results
+    }catch{
+        $classicOutcome=if($_.Exception.GetBaseException() -is [OperationCanceledException]){'cancelled'}else{'failed'}
+        throw
+    }finally{
+        try{
+            $classicSink=[AppDomain]::CurrentDomain.GetData('Ecc.ClassicOperation')
+            if($classicSink){$classicSink.Invoke('ProfilePerformance.psm1','Convert the process snapshot to per-server performance samples','The collector could not produce a profile sample. Verify a positive processor count and current process identities. Wait for a fresh sample instead of reporting zero.',$classicStart,$classicOutcome)}
+        }catch{}
     }
-    foreach($prefix in @($Collector.Profiles.Keys)){if(-not $Roots.ContainsKey($prefix)){$Collector.Profiles.Remove($prefix)}}
-    return $results
 }
 function Invoke-EccProfilePerformanceSample {
     param([Parameter(Mandatory=$true)][hashtable]$SharedState,[Parameter(Mandatory=$true)][hashtable]$Collector)

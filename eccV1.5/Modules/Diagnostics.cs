@@ -480,6 +480,7 @@ namespace Ecc {
         }
         static string StartCore(string directory,int sampleMs,int fileMb,int segments,bool requireEmpty) {
             lock (lifecycle) {
+                ConnectClassicOperations();
                 if(storageMaintenance!=null)throw new InvalidOperationException("REC storage maintenance is still owned.");
                 if (enabled) return LogPath;
                 if (recorder != null && recorder.IsAlive) throw new InvalidOperationException("Previous REC session is still draining.");
@@ -778,8 +779,90 @@ namespace Ecc {
                 }
             }
         }
+        // Classic loads its C# files as independent assemblies in several runspaces.
+        // A CLR delegate avoids PowerShell callbacks on worker threads. Only fixed
+        // descriptions belong here, never arguments, pasted commands or exception text.
+        static readonly Action<string,string,string,long,string> classicSink=RecordClassicOperation;
+        static void ConnectClassicOperations(){
+            try{ AppDomain.CurrentDomain.SetData("Ecc.ClassicOperation",classicSink); }catch{}
+        }
+        sealed class ClassicObservation {
+            internal string Outcome, Session, Detail;
+            internal long At, Skipped;
+        }
+        static readonly ConcurrentDictionary<string,ClassicObservation> classicRecent=new ConcurrentDictionary<string,ClassicObservation>();
+        static void RecordClassicOperation(string source,string action,string remedy,long started,string outcome){
+            try{
+                bool error=outcome=="failed" || outcome=="refused";
+                if(!enabled && !error){
+                    if(classicHasErrors){
+                        ClassicObservation previous;
+                        if(classicRecent.TryGetValue(source+"|"+action,out previous)){
+                            lock(previous){previous.Outcome=outcome;}
+                        }
+                    }
+                    return;
+                }
+                if(!error && outcome!="completed" && outcome!="cancelled")return;
+                if(error)classicHasErrors=true;
+                long now=Stopwatch.GetTimestamp();
+                if(started>now || started<=0 || String.IsNullOrEmpty(source) || String.IsNullOrEmpty(action))return;
+                string parent=CurrentId;
+                long skipped=0;
+                // Collapse only anonymous repeated samples. Never merge distinct
+                // requests, a changed reason or the first recovery after a fault.
+                if(String.IsNullOrEmpty(parent)){
+                    var recent=classicRecent.GetOrAdd(source+"|"+action,k=>new ClassicObservation());
+                    lock(recent){
+                        if(recent.Session==sessionId && recent.Outcome==outcome && (!error || recent.Detail==remedy)
+                           && now-recent.At<Stopwatch.Frequency){recent.Skipped++;return;}
+                        if(recent.Session==sessionId)skipped=recent.Skipped;
+                        recent.Skipped=0;recent.At=now;recent.Outcome=outcome;recent.Detail=remedy;recent.Session=sessionId;
+                    }
+                }
+                string id=Interlocked.Increment(ref sequence).ToString();
+                // Emit the whole observation in a single queue slot. Even under
+                // backpressure the writer cannot separate a failure from its timing.
+                if(enabled){
+                    var entry=new Dictionary<string,object>{
+                        {"source",source},{"id",id},{"parentId",parent},{"action",action},{"outcome",outcome},
+                        {"DEBUG",source+" | "+action+" | terminal | attempt 1 | "+outcome},
+                        {"CONTEXT",action+". "+(error?"ECC could not confirm completion.":outcome=="cancelled"?"The operation was cancelled.":"The operation completed.")},
+                        {"PERF",new Dictionary<string,object>{{"executionMs",Ms(now-started)},{"skipped",skipped},{"queueFullDrops",Interlocked.Read(ref queueFullDrops)},{"programDrops",Interlocked.Read(ref classicProgramDrops)}}}
+                    };
+                    if(error)entry["ERROR"]=remedy;
+                    Event("classic_operation",entry);
+                }
+                // An operator still needs the corrective step when REC is off.
+                // Never re-enter the file writer or wait on a synchronized state.
+                if(error){
+                    var output=classicProgramLog;
+                    if(output!=null && output.Count<4096)
+                        output.Enqueue("["+DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")+"][ERROR]["+source+" #"+id+"] "+action+". "+remedy);
+                    else Interlocked.Increment(ref classicProgramDrops);
+                }
+            }catch{} // A damaged or closing recorder must never replace the result.
+        }
+        static long classicProgramDrops;
+        static volatile bool classicHasErrors;
+        static volatile ConcurrentQueue<string> classicProgramLog;
+        public static bool OwnsClassicLog(object candidate){
+            return candidate!=null && Object.ReferenceEquals(classicProgramLog,candidate);
+        }
+
         // Called by the Settings worker. Read only this session's counters, never a prior file.
         public static string ActiveCaptureSummary(string directory) {
+            long at=Stopwatch.GetTimestamp();
+            try{
+                var summary=ReadActiveSummary(directory);
+                if(summary!=null)RecordClassicOperation("Diagnostics.cs","Read the active recording summary","",at,"completed");
+                return summary;
+            }catch{
+                RecordClassicOperation("Diagnostics.cs","Read the active recording summary","Settings could not read counters for the recording directory. Check the local Logs folder and reopen Recording to verify the current session.",at,"failed");
+                throw;
+            }
+        }
+        static string ReadActiveSummary(string directory) {
             lock(lifecycle) {
                 if(!enabled || basePath==null || !String.Equals(Path.GetDirectoryName(basePath),Path.GetFullPath(directory),StringComparison.OrdinalIgnoreCase)) return null;
                 SampleProgress samples=sampleProgress;
@@ -811,6 +894,8 @@ namespace Ecc {
         }
 
         public static void BindState(IDictionary state) {
+            ConnectClassicOperations();
+            try{classicProgramLog=state==null?null:state["LogQueue"] as ConcurrentQueue<string>;}catch{classicProgramLog=null;}
             lock(pendingRecorderNotices){
                 shared = state;
                 try{PublishRecorderNotices();}catch{ } // Logging cannot prevent startup.
@@ -971,6 +1056,9 @@ namespace Ecc {
             ManagedOperation(operationId,parentId,state,null);
         }
         public static void ManagedOperation(string operationId, string parentId, string state, string pendingCleanupType) {
+            ManagedOperation(operationId,parentId,state,pendingCleanupType,null,null,null);
+        }
+        public static void ManagedOperation(string operationId,string parentId,string state,string pendingCleanupType,string workerState,double? queueWaitMs,double? totalMs) {
             if (!enabled) return;
             try {
                 Guid parsed;
@@ -979,6 +1067,33 @@ namespace Ecc {
                 long parent;
                 if (!String.IsNullOrEmpty(parentId) && (!Int64.TryParse(parentId, out parent) || parent <= 0)) parentId = null;
                 var fields=new Dictionary<string, object>{{"operationId", operationId}, {"parentId", parentId}, {"state", state}};
+                // A callback can turn a successful write into a failed display.
+                // Keep both outcomes on the one terminal row, even if the UI
+                // observer failed. Never attach the operation's private payload.
+                fields["source"]="Operations.psm1";
+                fields["stage"]=state=="Queued"?"admission":"terminal";
+                fields["attempt"]=1;
+                fields["DEBUG"]="Operation manager";
+                if(state=="Queued")fields["CONTEXT"]="ECC accepted the work. It is waiting for a worker.";
+                else {
+                    if(workerState!="Succeeded" && workerState!="Completed" && workerState!="Failed" && workerState!="Cancelled")workerState=null;
+                    fields["workerState"]=workerState;
+                    fields["CONTEXT"]=state=="Cancelled"?"ECC recorded cancellation. Check for partial changes before retrying.":
+                        state=="Completed"?"The worker returned without confirming success.":
+                        state=="Succeeded"?"The worker reported success. Display delivery is recorded separately.":
+                        workerState=="Succeeded" || workerState=="Completed"?"The worker returned before result handling failed. Earlier changes may remain.":
+                        "The operation failed. ECC has not verified a rollback.";
+                    if(state=="Failed")fields["ERROR"]=workerState=="Succeeded" || workerState=="Completed"?
+                        "Result handling failed after the worker returned. Open Operations and check the affected item before repeating the action.":
+                        "The operation did not confirm success. Open Operations and check the last completed step and current state before retrying.";
+                    // The stopwatch stops before UI delivery. A service failure
+                    // before dispatch can leave the queue boundary unknown.
+                    if(totalMs.HasValue && totalMs.Value>=0 && !Double.IsInfinity(totalMs.Value)){
+                        if(!queueWaitMs.HasValue || !(queueWaitMs.Value>=0 && queueWaitMs.Value<=totalMs.Value))queueWaitMs=null;
+                        fields["PERF"]=new Dictionary<string,object>{{"scope","admission_to_worker_finish"},{"queueWaitMs",queueWaitMs},
+                            {"executionMs",totalMs-queueWaitMs},{"totalMs",totalMs},{"dispatchRetries",0}};
+                    }
+                }
                 // Snapshot cleanup uncertainty on the same terminal row. A later
                 // release attempt must never publish a second worker result.
                 if(state!="Queued" && !String.IsNullOrEmpty(pendingCleanupType)){
@@ -1003,7 +1118,31 @@ namespace Ecc {
                 // Fixed outcome/type only: never repeat callback errors, command text,
                 // profile data or worker payloads into REC. This measures callback
                 // execution/cleanup, not queue wait, disk work or native painting.
-                Event("managed_operation_ui",new Dictionary<string,object>{{"operationId",operationId},{"parentId",parentId},{"workerState",workerState},{"outcome",outcome},{"startedAtUtc",startedUtc.ToUniversalTime().ToString("o")},{"elapsedMs",Math.Round(elapsed,3)},{"errorType",errorType}});
+                bool failed=outcome=="apply_failed" || outcome=="discard_failed";
+                switch(errorType){
+                    case "System.IO.IOException":case "System.InvalidOperationException":case "System.ObjectDisposedException":
+                    case "System.UnauthorizedAccessException":case "System.OperationCanceledException":
+                    case "System.Management.Automation.RuntimeException":case "System.Management.Automation.MethodInvocationException":
+                    case "System.Management.Automation.CmdletInvocationException":break;
+                    default:errorType="other";break;
+                }
+                string context;
+                switch(outcome){
+                    case "apply_failed":context="ECC consumed the worker result. Display changes may be partial. The callback will not run again.";break;
+                    case "discard_failed":context="The view closed. ECC tried to release the discarded result. Release remains unconfirmed.";break;
+                    case "discard_returned":context="The view closed. The cleanup callback returned without displaying the result.";break;
+                    case "owner_closed":context="The view closed before ECC could display the worker result.";break;
+                    case "no_apply_callback":context="No display callback was registered for this result.";break;
+                    default:context="The display callback returned. Screen painting remains unverified.";break;
+                }
+                var fields=new Dictionary<string,object>{{"operationId",operationId},{"parentId",parentId},{"workerState",workerState},{"outcome",outcome},
+                    {"startedAtUtc",startedUtc.ToUniversalTime().ToString("o")},{"elapsedMs",Math.Round(elapsed,3)},{"errorType",failed?errorType:null},
+                    {"DEBUG","Operations.psm1:Update-EccOperations"},{"stage","result_delivery"},{"attempt",1},{"CONTEXT",context},
+                    {"PERF",new Dictionary<string,object>{{"executionMs",Math.Round(elapsed,3)},{"callbackRetries",0}}}};
+                if(failed)fields["ERROR"]=outcome=="apply_failed"?
+                    "The display callback threw before returning. Open Operations, select this result and verify the affected item before repeating any action.":
+                    "Cleanup threw before returning. Open Operations and check for pending cleanup before starting another operation.";
+                Event("managed_operation_ui",fields);
             }catch{}
         }
         public static LogDeliveryTrace BeginLogDelivery() {

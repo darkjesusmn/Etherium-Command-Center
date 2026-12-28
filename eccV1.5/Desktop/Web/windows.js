@@ -15,7 +15,7 @@
       apply()
       trace('CONTEXT','Updated the desktop window arrangement.')
     }catch(error){
-      trace('ERROR','Window placement failed. Review the current desktop arrangement.')
+      trace('CONTEXT','ECC could not confirm the requested window arrangement. Some windows may have moved.');trace('ERROR','Window placement failed. Review the current desktop arrangement before moving any window again.')
       throw error
     }finally{trace('PERF','Applied window placement.',performance.now()-started)}
   }

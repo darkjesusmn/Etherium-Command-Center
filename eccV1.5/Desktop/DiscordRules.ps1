@@ -202,7 +202,7 @@ function Resolve-DesktopDiscordMessage($message,$settings,$profiles,[string]$bot
         return $action
     }
 
-    }catch{$eccFailed=$true;throw}
+    }catch{$eccFailed=$_;throw}
     finally{
         if($script:eccWork){Complete-EccSpan 'Resolve-DesktopDiscordMessage' $eccSpan $eccFailed}
     }

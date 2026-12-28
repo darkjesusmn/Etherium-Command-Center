@@ -940,6 +940,7 @@ function Find-ServerExecutable {
         if ($null -eq $File) { return }
         $relativePath = _GetRelativeExecutablePath -BaseFolder $FolderPath -TargetPath $File.FullName
         if ([string]::IsNullOrWhiteSpace($relativePath)) { return }
+        if ($relativePath -match '(?:^|[\\/])(?:backups?|archives?|archived|old|\.bak)(?:[ _.-][^\\/]*)?[\\/]') { return }
         if (-not $seenPaths.Add($relativePath)) { return }
 
         $score = _GetExecutableCandidateScore -File $File -BaseFolder $FolderPath -Hint $HintValue -HintOrder $HintIndex
@@ -951,6 +952,14 @@ function Find-ServerExecutable {
         }) | Out-Null
     }
 
+    # Avoid using filesystem enumeration order to choose between installations.
+    $selectCandidate = {
+        $ranked = @($candidates | Sort-Object @{ Expression = 'Score'; Descending = $true }, Depth, Name | Select-Object -First 2)
+        if ($ranked.Count -gt 1 -and $ranked[0].Score -eq $ranked[1].Score -and $ranked[0].Depth -eq $ranked[1].Depth) {
+            throw [IO.InvalidDataException]::new('Several launch files match equally. Choose the specific server folder and launch file.')
+        }
+        return $ranked[0].RelativePath
+    }
     # Try hints first (in order given by template)
     for ($i = 0; $i -lt $hintList.Count; $i++) {
         $hint = $hintList[$i]
@@ -959,7 +968,7 @@ function Find-ServerExecutable {
         }
     }
     if ($candidates.Count -gt 0) {
-        return ($candidates | Sort-Object @{ Expression = 'Score'; Descending = $true }, @{ Expression = 'Depth'; Descending = $false }, 'Name' | Select-Object -First 1).RelativePath
+        return (& $selectCandidate)
     }
 
     for ($i = 0; $i -lt $hintList.Count; $i++) {
@@ -969,7 +978,7 @@ function Find-ServerExecutable {
         }
     }
     if ($candidates.Count -gt 0) {
-        return ($candidates | Sort-Object @{ Expression = 'Score'; Descending = $true }, @{ Expression = 'Depth'; Descending = $false }, 'Name' | Select-Object -First 1).RelativePath
+        return (& $selectCandidate)
     }
 
     # Fallback: gather both top-level and nested candidates, then choose the
@@ -986,7 +995,7 @@ function Find-ServerExecutable {
         }
     }
     if ($candidates.Count -gt 0) {
-        return ($candidates | Sort-Object @{ Expression = 'Score'; Descending = $true }, @{ Expression = 'Depth'; Descending = $false }, 'Name' | Select-Object -First 1).RelativePath
+        return (& $selectCandidate)
     }
 
     return $null
@@ -1301,13 +1310,18 @@ function Assert-EccDesktopServerFiles {
     )
     $file=[IO.Path]::GetFileName($Executable.Trim().Trim('"').TrimEnd(' ','.'))
     $root=$Folder.TrimEnd('\','/')
+    # Imported launch paths bypass the picker. Never accept a recovery copy as a server.
+    $inactive='(?:^|[\\/])(?:backups?|archives?|archived|old|\.bak)(?:[ _.-][^\\/]*)?(?:[\\/]|$)'
+    if($root -match $inactive -or ($Executable -and [IO.Path]::GetDirectoryName($Executable) -match $inactive)){
+        throw [IO.InvalidDataException]::new('Select the active server installation and launcher outside backup or archive folders.')
+    }
     $batch=''
-    if($file -like '*.bat' -and $root -and $LocalPath){
+    if($file -match '\.(bat|cmd)$' -and $root -and $LocalPath){
         $path=& $LocalPath ([IO.Path]::Combine($root,$Executable))
         if(!$path.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase)){throw [IO.InvalidDataException]::new('Choose a server launcher inside the selected server folder.')}
         if([IO.File]::Exists($path)){
             if(([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) -or [IO.FileInfo]::new($path).Length -gt 1MB){
-                throw [IO.InvalidDataException]::new('Choose a local server BAT file under 1 MB without links.')
+                throw [IO.InvalidDataException]::new('Choose a local server BAT or CMD file under 1 MB without links.')
             }
             # Inspect literal launch commands only. Never run a script or echo its arguments.
             $batch=([Ecc.ConfigFiles]::Read($path,$null).Text -split '\r?\n' | Where-Object {
@@ -1330,7 +1344,7 @@ function Assert-EccDesktopServerFiles {
         $hasServer=$false
         foreach($server in $game.Servers){if([IO.File]::Exists([IO.Path]::Combine($root,$server))){$hasServer=$true;break}}
         if(!$hasServer -and $game.Name -eq 'Minecraft' -and [IO.Directory]::Exists($root) -and
-            @([IO.Directory]::EnumerateFiles($root,'*.jar')|Select-Object -First 1).Count){$hasServer=$true}
+            @([IO.Directory]::EnumerateFiles($root,'*.jar')|Where-Object {[IO.Path]::GetFileName($_) -match '^(minecraft[_-]server|paper|spigot|purpur|fabric-server-launch|forge-server)([._-][a-z0-9.+_-]+)?\.jar$'}|Select-Object -First 1).Count){$hasServer=$true}
         if(!$hasServer){throw [IO.InvalidDataException]::new("This looks like the $($game.Name) player client folder. $suggestion")}
     }
 }
@@ -1757,7 +1771,8 @@ function New-GameProfile {
         throw "Folder not found: $FolderPath"
     }
 
-    if (-not $ForceGeneric) {
+    $operatorSelected = ![string]::IsNullOrWhiteSpace($Executable)
+    if (-not $ForceGeneric -and !$operatorSelected) {
         $originalFolderPath = $FolderPath
         $resolvedSourceFolder = Resolve-ProfileSourceFolder -FolderPath $FolderPath -PreferredGameName $KnownGame -DisplayName $GameName -Operation $Operation
         if ($resolvedSourceFolder -and -not [string]::IsNullOrWhiteSpace($resolvedSourceFolder.FolderPath)) {
@@ -1822,7 +1837,9 @@ function New-GameProfile {
     $explicitLaunchArgs = $LaunchArgs
 
     $minecraftLaunchProfile = $null
-    if ($knownKey -eq 'Minecraft') {
+    # An explicit executable belongs to the operator. Do not borrow a different
+    # wrapper's options or attach Java arguments to Bedrock.
+    if ($knownKey -eq 'Minecraft' -and $Executable -notmatch '(^|[\\/])bedrock_server\.exe$' -and !$operatorSelected -and !$preserveLaunchArgs) {
         $minecraftLaunchProfile = Resolve-MinecraftLaunchProfile -FolderPath $FolderPath -DetectedExecutable $Executable -CurrentLaunchArgs $LaunchArgs -Operation $Operation
         if ($minecraftLaunchProfile) {
             $Executable = [string]$minecraftLaunchProfile.Executable
@@ -2135,6 +2152,13 @@ function New-GameProfile {
         }
     }
 
+    # Bedrock is a native server. Do not carry Java flags or the Java process name
+    # from the Java Edition defaults into its saved launch instructions.
+    if ($knownKey -eq 'Minecraft' -and [IO.Path]::GetFileName($resolvedExecutable) -eq 'bedrock_server.exe') {
+        $profile.ProcessName='bedrock_server'
+        $profile.LaunchArgs=[string]$explicitLaunchArgs
+        $profile.LaunchArgState=$null
+    }
     _NormalizeProfileSchema -Profile $profile
 
     [void](Update-EccFikaAutoEnable $profile)

@@ -116,7 +116,14 @@ internal sealed class DiagnosticExports(string root)
         if(!Directory.Exists(source))return Reply(false,"No desktop recordings found.");
         string lockPath=Path.Combine(source,".ecc-recording.lock");
         Check(lockPath);
-        using var lease=new FileStream(lockPath,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
+        FileStream recordingLock;
+        try{recordingLock=new FileStream(lockPath,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);}
+        catch(IOException ex) when(original && (ex.HResult&0xffff) is 32 or 33){
+            // Only a sharing violation on this lock proves the recording store is busy.
+            DesktopTrace.Log("ERROR","Private REC archive","Recording lock in use (IOException). No archive created. Originals retained. Retry after recording and other exports finish.");
+            return Reply(false,"Stop REC, save settings and wait for other recording operations to finish before retrying the private archive.");
+        }
+        using var lease=recordingLock;
         var segments=Directory.EnumerateFiles(source).Where(file=>{
             token.ThrowIfCancellationRequested();
             return Segment.IsMatch(Path.GetFileName(file));
@@ -185,7 +192,7 @@ internal sealed class DiagnosticExports(string root)
     private sealed class Summary
     {
         private readonly Dictionary<string,(long count,double sum)> stats=new();
-        private long samples;
+        private long samples,diagnosticEvents;
         internal void Read(Stream input,CancellationToken token,Action<long> report)
         {
             using var reader=new StreamReader(input,new UTF8Encoding(false,true),leaveOpen:true);
@@ -213,6 +220,17 @@ internal sealed class DiagnosticExports(string root)
                 var obj=document.RootElement;
                 if(obj.ValueKind!=JsonValueKind.Object||!obj.TryGetProperty("utc",out var stamp)||
                    stamp.ValueKind!=JsonValueKind.String||!stamp.TryGetDateTime(out _))throw new InvalidDataException();
+                // A short session may end before a hardware sample. Count verified
+                // event shapes without copying any names, messages or identifiers.
+                if(obj.TryGetProperty("journal.events",out var events)&&events.ValueKind==JsonValueKind.Array){
+                    foreach(var item in events.EnumerateArray()){
+                        if(item.ValueKind==JsonValueKind.Object&&item.TryGetProperty("level",out var level)&&
+                           level.ValueKind==JsonValueKind.String&&level.GetString() is "DEBUG" or "CONTEXT" or "PERF" or "WARN" or "ERROR" &&
+                           item.TryGetProperty("time",out var time)&&time.ValueKind==JsonValueKind.Number&&time.TryGetInt64(out _)&&
+                           item.TryGetProperty("detail",out var detail)&&detail.ValueKind==JsonValueKind.String)diagnosticEvents++;
+                    }
+                }
+                bool measured=false;
                 foreach(var value in obj.EnumerateObject()){
                     var name=value.Name;
                     if(ProfileMetric.IsMatch(name)||DriveMetric.IsMatch(name)){
@@ -224,15 +242,16 @@ internal sealed class DiagnosticExports(string root)
                        !double.IsFinite(number)||number is <-273 or >1048576)throw new InvalidDataException();
                     var old=stats.GetValueOrDefault(name);
                     stats[name]=(old.count+1,old.sum+number);
+                    measured=true;
                 }
-                samples++;
+                if(measured)samples++;
             }
         }
         internal void Save(Stream output,int segments)
         {
-            if(stats.Count==0)throw new InvalidDataException();
+            if(stats.Count==0&&diagnosticEvents==0)throw new InvalidDataException();
             var metrics=stats.ToDictionary(item=>item.Key,item=>new{samples=item.Value.count,average=Math.Round(item.Value.sum/item.Value.count,1)});
-            JsonSerializer.Serialize(output,new{segments,samples,metrics,units="CPU/GPU percent, RAM/VRAM GiB, temperatures Celsius, drive and profile MiB/s per available reading"});
+            JsonSerializer.Serialize(output,new{segments,samples,diagnosticEvents,metrics,units="CPU/GPU percent, RAM/VRAM GiB, temperatures Celsius, drive and profile MiB/s per available reading"});
         }
     }
 

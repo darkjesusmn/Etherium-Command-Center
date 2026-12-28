@@ -52,15 +52,15 @@ internal sealed partial class DesktopWindow
                 area=DesktopTrace.Context("Global Settings",requestId,default);
 
                 if(op is "InstallUpdate" or "RollbackUpdate"){
-                    area="ECC Updates";
+                    area=DesktopTrace.Context("ECC Updates · "+op,requestId,default);
                     if(pickingUpdate)throw new InvalidOperationException();
                     pickingUpdate=true;
                     string? reason;
-                    try{reason=await RequestUpdateAsync(updater,input,op=="RollbackUpdate",token);}
+                    try{reason=await RequestUpdateAsync(updater,input,op=="RollbackUpdate",token,area);}
                     finally{pickingUpdate=false;}
                     if(reason!=null){
                         DesktopTrace.Log("CONTEXT",area,"Update postponed. "+reason);
-                        if(!token.IsCancellationRequested&&page==generation)core.PostWebMessageAsJson(JsonSerializer.Serialize(new{requestId,ok=false,error=reason}));
+                        if(!token.IsCancellationRequested&&page==generation)core.PostWebMessageAsJson(JsonSerializer.Serialize(new{requestId,ok=false,error=reason,reported=true}));
                     }
                     return;
                 }
@@ -97,8 +97,8 @@ internal sealed partial class DesktopWindow
                 if(op is "CheckRelease" or "UpdateStatus" or "CancelUpdate" or "SaveUpdatePreferences" or "DownloadRelease" or "LaterRelease"){
                     area="ECC Updates";
                     health=op=="UpdateStatus";
-                    if(op=="CheckRelease") _=updater.Check();
-                    if(op=="DownloadRelease") _=updater.Download();
+                    if(op=="CheckRelease") _=updater.Check(requestId:requestId);
+                    if(op=="DownloadRelease") _=updater.Download(requestId);
                     if(op=="LaterRelease") updater.Later();
                     if(op=="CancelUpdate") updater.Cancel();
                     if(op=="SaveUpdatePreferences")
@@ -205,21 +205,32 @@ internal sealed partial class DesktopWindow
                 }
                 if (op is not ("Get" or "Save")) throw new InvalidDataException();
                 var payload = input.GetRawText();
-                DesktopTrace.Log("DEBUG", area, op == "Get" ? "Queued local settings load." : "Queued validated settings update.");
+                // Tie queue, validation, replacement and readback to a single operator action.
+                // Never log the draft. Even an unsuccessful save can contain credentials.
+                area=DesktopTrace.Context("Global Settings · "+op,requestId,default);
+                DesktopTrace.Log("DEBUG", area, op == "Get" ? "Queued local settings load." : "Queued settings draft for validation.");
+                DesktopTrace.Log("CONTEXT", area, op == "Get"
+                    ? "Reading the saved settings so this page shows current values."
+                    : "Waiting for exclusive access to compare the saved revision before replacing any settings.");
                 if(op=="Save"){pendingWrites++;write=true;}
                 await gate.WaitAsync(token);
                 try
                 {
-                    if (page != generation || updateClosing) return;
+                    DesktopTrace.Log("PERF",area,"Time in the settings queue before dispatch",timer.Elapsed.TotalMilliseconds);
+                    if (page != generation || updateClosing) {
+                        DesktopTrace.Log("CONTEXT",area,"The page closed or an update started while waiting. ECC cancelled before launching the settings worker.");
+                        return;
+                    }
 
                     var reply = await Task.Run(() => RunSettingsWorker(dataRoot, payload, token), token);
-                    DesktopTrace.Worker(reply,area,"SettingsBridge.ps1");
+                    // The worker owns the terminal diagnosis. Returning it to the editor
+                    // must not raise another incident when recording is enabled.
+                    var diagnosis=DesktopTrace.Worker(reply,area,"SettingsBridge.ps1");
                     if (token.IsCancellationRequested || page != generation) return;
                     if (!reply.GetProperty("ok").GetBoolean())
                     {
-                        var error = reply.GetProperty("error").GetString();
-                        DesktopTrace.Log("ERROR", area, error ?? "Settings worker rejected the request.");
-                        response = JsonSerializer.Serialize(new { requestId, ok=false, error });
+                        var error = diagnosis ?? DesktopTrace.FailureMessage("settings.unknown");
+                        response = JsonSerializer.Serialize(new { requestId, ok=false, error, reported=true });
                     }
                     else
                     {
@@ -236,9 +247,28 @@ internal sealed partial class DesktopWindow
             }
             catch (Exception ex)
             {
-                if (token.IsCancellationRequested) return;
-                DesktopTrace.Log("ERROR", area, $"Local settings request interrupted ({ex.GetType().Name}). Check package files and Config permissions.");
-                response = JsonSerializer.Serialize(new { requestId, ok=false, error="Settings request interrupted. Reload to check the saved version before retrying." });
+                if (token.IsCancellationRequested) {
+                    DesktopTrace.Log("CONTEXT",area,"ECC closed before receiving the settings result. Check the saved revision next time ECC opens.");
+                    return;
+                }
+                if(area.StartsWith("Global Settings · Get ·",StringComparison.Ordinal) ||
+                   area.StartsWith("Global Settings · Save ·",StringComparison.Ordinal)){
+                    // No worker reply means a write may already have committed. Never retry it here.
+                    var code=ex switch {
+                        OperationCanceledException => "settings.timeout",
+                        InvalidDataException => "settings.exit",
+                        System.ComponentModel.Win32Exception => "settings.spawn",
+                        IOException => "settings.io",
+                        UnauthorizedAccessException => "settings.denied",
+                        JsonException or KeyNotFoundException => "settings.response",
+                        _ => "settings.unknown"
+                    };
+                    response=JsonSerializer.Serialize(new {requestId,ok=false,reported=true,error=DesktopTrace.TransportFailure(
+                        area,code,timer.Elapsed.TotalMilliseconds,ex.Data["settingsExit"] as int?,ex as JsonException)});
+                }else{
+                    DesktopTrace.Log("ERROR", area, $"Local settings request interrupted ({ex.GetType().Name}). Check package files and Config permissions.");
+                    response = JsonSerializer.Serialize(new { requestId, ok=false, error="Settings request interrupted. Reload to check the saved version before retrying." });
+                }
             }
             finally { if(write)pendingWrites--; if(!health)DesktopTrace.Log("PERF", area, "Settings worker and queue duration", timer.Elapsed.TotalMilliseconds); }
             if (!token.IsCancellationRequested && page == generation) core.PostWebMessageAsJson(response);
@@ -270,7 +300,11 @@ internal sealed partial class DesktopWindow
             process.StandardInput.Close();
             await process.WaitForExitAsync(timeout.Token);
             await discard;
-            if (process.ExitCode != 0) throw new InvalidDataException();
+            if (process.ExitCode != 0) {
+                var failure=new InvalidDataException();
+                failure.Data["settingsExit"]=process.ExitCode;
+                throw failure;
+            }
             using var result = JsonDocument.Parse(await output);
             return result.RootElement.Clone();
         }

@@ -15,24 +15,28 @@ function Get-ModText($Value,[int]$Limit=180){
     $plain=([string]$Value -replace '[\x00-\x1f]',' ').Trim()
     $plain.Substring(0,[Math]::Min($Limit,$plain.Length))
 }
-function Read-ModApi($Context,[string]$Route){
+function Read-ModApi($Context,[string]$Route,$Payload=$null){
     Assert-ModJob $Context.Policy
-    if($Context.Cache.ContainsKey($Route)){return $Context.Cache[$Route]}
+    if(!$Payload -and $Context.Cache.ContainsKey($Route)){return $Context.Cache[$Route]}
     if($Context.Cache.Count -ge 300){Refuse 'Too many provider requests. Review a smaller batch.'}
     $timer=[Diagnostics.Stopwatch]::StartNew()
     $failed=$true
     try{
         if($Context.Policy.ApiFixture -is [scriptblock]){
-            $value=& $Context.Policy.ApiFixture $Route
+            $value=& $Context.Policy.ApiFixture $Route $Payload
         }else{
             $key=$Context.Policy.Api.ApiKey
             if(!$key){Refuse 'Configure CurseForge access before browsing.'}
-            $response=Invoke-WebRequest -Uri ("https://api.curseforge.com/v1/"+$Route) -Headers @{'x-api-key'=$key;Accept='application/json'} -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 25 -ErrorAction Stop
+            $options=@{TimeoutSec=25}
+            if($Payload){
+                $options=@{Method='Post';Body=($Payload|ConvertTo-Json -Compress);ContentType='application/json';TimeoutSec=10}
+            }
+            $response=Invoke-WebRequest -Uri ("https://api.curseforge.com/v1/"+$Route) -Headers @{'x-api-key'=$key;Accept='application/json'} -UseBasicParsing -MaximumRedirection 0 @options -ErrorAction Stop
             if($response.StatusCode -ne 200 -or $response.RawContentLength -gt 8MB){Refuse 'Unexpected catalog response. Try a narrower search.'}
             $value=$response.Content | ConvertFrom-Json -ErrorAction Stop
         }
         if($null -eq $value.data){Refuse 'CurseForge did not return the requested data. Check distribution permissions.'}
-        $Context.Cache[$Route]=$value
+        if(!$Payload){$Context.Cache[$Route]=$value}
         $failed=$false
         return $value
     }catch [IO.InvalidDataException]{throw}
@@ -46,6 +50,152 @@ function Read-ModApi($Context,[string]$Route){
         }
     }finally{if($script:eccWork){Complete-EccSpan 'Read-ModApi' $timer $failed}}
 }
+function Initialize-ModFileIdentity {
+    if('Ecc.ModFileIdentity' -as [type]){return}
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Security.Cryptography;
+namespace Ecc {
+ public sealed class ModFileIdentity {
+    public readonly uint Fingerprint;
+    public readonly string Sha1;
+    public ModFileIdentity(string path) {
+        // CurseForge uses MurmurHash2 (seed 1) over bytes excluding TAB, LF, CR and space.
+        // Count first so large files never need to be buffered in memory.
+        using(var stream=File.OpenRead(path))
+        using(var sha=SHA1.Create()) {
+            byte[] buf=new byte[65536];
+            uint count=0;
+            int n;
+            while((n=stream.Read(buf,0,buf.Length))>0) {
+                sha.TransformBlock(buf,0,n,buf,0);
+                for(int i=0;i<n;i++) if(Keep(buf[i])) count++;
+            }
+            sha.TransformFinalBlock(buf,0,0);
+            Sha1=BitConverter.ToString(sha.Hash).Replace("-","");
+            stream.Position=0;
+            unchecked {
+                const uint m=0x5bd1e995;
+                uint h=count^1u, k=0;
+                int shift=0;
+                while((n=stream.Read(buf,0,buf.Length))>0) {
+                    for(int i=0;i<n;i++) {
+                        if(!Keep(buf[i])) continue;
+                        k|=(uint)buf[i]<<shift;
+                        shift+=8;
+                        if(shift==32) {
+                            k*=m; k^=k>>24; k*=m;
+                            h=h*m^k;
+                            k=0; shift=0;
+                        }
+                    }
+                }
+                if(shift!=0) h=(h^k)*m;
+                h^=h>>13; h*=m; Fingerprint=h^(h>>15);
+            }
+        }
+    }
+    static bool Keep(byte b) { return b!=9 && b!=10 && b!=13 && b!=32; }
+ }
+}
+'@
+}
+
+function Resolve-ModMatchBatch($Context,$Batch){
+    $ids=@($Batch|ForEach-Object {$_.identity.Fingerprint}|Sort-Object -Unique)
+    $data=(Read-ModApi $Context "fingerprints/$($Context.GameId)" @{fingerprints=$ids}).data
+    $matched=@(foreach($entry in $Batch){
+        $row=$entry.row
+        $exact=@(foreach($hit in $data.exactMatches){
+            $file=$hit.file
+            if($file.gameId -ne $Context.GameId -or $file.isServerPack -or $file.fileFingerprint -ne $entry.identity.Fingerprint){continue}
+            $sha=@($file.hashes|Where-Object {$_.algo -eq 1})
+            if($sha.Count -eq 1 -and $sha[0].value -eq $entry.identity.Sha1){$hit}
+        })
+        if($exact.Count -ne 1){
+            if(!$exact.Count -and $entry.identity.Fingerprint -in $data.unmatchedFingerprints){$row.status='Unmatched'}
+            continue
+        }
+        $file=$exact[0].file
+        $row.projectId=Get-ModNumber $file.modId
+        $row.fileId=Get-ModNumber $file.id
+        $row.current=$row.release=Get-ModText $file.displayName
+        if(!$row.current){$row.current=$row.release=Get-ModText $file.fileName}
+        @{row=$row;hit=$exact[0]}
+    })
+    if(!$matched.Count){return}
+    $projects=@{}
+    $body=@{modIds=@($matched|ForEach-Object {[int]$_.row.projectId}|Sort-Object -Unique)}
+    foreach($project in (Read-ModApi $Context 'mods' $body).data){
+        if($project.gameId -eq $Context.GameId -and $project.classId -in $Context.Classes){$projects["$($project.id)"]=$project}
+    }
+    foreach($entry in $matched){
+        $row=$entry.row
+        $project=$projects[$row.projectId]
+        if(!$project){continue}
+        $row.displayName=Get-ModText $project.name
+        $row.author=Get-ModText ($project.authors|Select-Object -First 1).name
+        $row.description=Get-ModText $project.summary 750
+        $installed=$entry.hit.file
+        $loader=$Context.Loader
+        $version=$Context.Version
+        if($Context.Game -eq 'Minecraft'){
+            if($loader -notin 'NeoForge','Forge','Fabric','Quilt' -or !$version){continue}
+        }
+        $latest=@($project.latestFiles)+@($entry.hit.latestFiles) | Where-Object {
+            $_.gameId -eq $Context.GameId -and "$($_.modId)" -eq $row.projectId -and $_.fileName -match '\.jar\z' -and
+            $_.isAvailable -eq $true -and !$_.isEarlyAccessContent -and !$_.isServerPack -and $_.releaseType -eq 1 -and
+            (Get-ModSide $_.gameVersions) -ne 'Client' -and (!$version -or $version -in $_.gameVersions) -and
+            ($Context.Game -eq 'Hytale' -or $loader -in $_.gameVersions) -and $_.fileDate
+        } | Sort-Object {[datetimeoffset]$_.fileDate},{[int]$_.id} -Descending | Select-Object -First 1
+        if(!$latest){continue}
+        $row.latestId=Get-ModNumber $latest.id
+        $row.latest=Get-ModText $latest.displayName
+        if(!$row.latest){$row.latest=Get-ModText $latest.fileName}
+        if($row.latestId -eq $row.fileId){$row.status='Current'}
+        elseif($installed.fileDate -and [datetimeoffset]$latest.fileDate -gt [datetimeoffset]$installed.fileDate){
+            $row.update=$true
+            $row.status='Update available'
+        }
+    }
+}
+
+function Get-InstalledModMatches($Context){
+    if(!$Context.Policy.ApiFixture -and !$Context.Policy.Api.ApiKey){return @{items=@();needsKey=$true;message='Configure CurseForge access to identify installed mods.'}}
+    Initialize-ModFileIdentity
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    $folders=@('mods')
+    if($Context.Game -eq 'Hytale'){$folders+='mods_disabled'}
+    else{
+        $layout=Get-MinecraftLayout $Context.Folder
+        if($layout.version){$Context.Version=$layout.version}
+        if($layout.loader -ne 'Unknown'){$Context.Loader=$layout.loader}
+    }
+    $items=[Collections.Generic.List[object]]::new()
+    $batch=[Collections.Generic.List[object]]::new()
+    $message='Checked installed JARs against CurseForge stable releases.'
+    try{
+        foreach($folder in $folders){
+            $dir=LocalPath "$($Context.Folder)\$folder"
+            if(![IO.Directory]::Exists($dir)){continue}
+            foreach($file in Get-ChildItem -LiteralPath $dir -File -ErrorAction Stop){
+                if($file.Name -notmatch '\.jar(?:\.disabled)?\z' -or $file.LinkType -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)){continue}
+                Assert-ModJob $Context.Policy
+                if($items.Count -ge 2000 -or $clock.Elapsed.TotalSeconds -ge 75){Refuse 'Partial CurseForge results. Inventory or time limit reached.'}
+                $row=@{name=$file.Name;disabled=($folder -eq 'mods_disabled' -or $file.Extension -eq '.disabled');status='Unchecked';update=$false}
+                $items.Add($row)
+                if(!$file.Length -or $file.Length -gt 1GB){continue}
+                try{$identity=[Ecc.ModFileIdentity]::new($file.FullName)}catch{continue}
+                $batch.Add(@{row=$row;identity=$identity})
+                if($batch.Count -eq 32){Resolve-ModMatchBatch $Context $batch;$batch.Clear()}
+            }
+        }
+        if($batch.Count){Resolve-ModMatchBatch $Context $batch}
+    }catch [IO.InvalidDataException]{$message=$_.Exception.Message}
+    @{items=$items.ToArray();message=$message}
+}
+
 function Get-ModProject($Context,$Id){
     $number=Get-ModNumber $Id
     $project=(Read-ModApi $Context "mods/$number").data
@@ -130,7 +280,9 @@ function Get-ModReleases($Context,$Project){
         foreach($file in $page.data){
             if($file.gameId -ne $Context.GameId -or $file.modId -ne $Project.id){Refuse 'Unexpected release identity.'}
             if($Context.Packs){
-                if($file.isServerPack -ne $true -and !$file.serverPackFileId){continue}
+                if($file.isServerPack -is [bool] -and $file.isServerPack){
+                    if($file.fileName -notmatch '\.zip\z' -or (Get-ModSide $file.gameVersions) -eq 'Client'){continue}
+                }elseif(!$file.serverPackFileId){continue}
             }elseif($file.isServerPack -or $file.fileName -notmatch '\.jar\z'){continue}
             if(!$Context.Packs -and (($Context.Version -and $Context.Version -notin $file.gameVersions) -or
                 ($Context.Game -eq 'Minecraft' -and $Context.Loader -and $Context.Loader -notin $file.gameVersions))){continue}
@@ -189,7 +341,7 @@ function Get-ModRelease($Context,$Project,[string]$FileId){
     for($pass=0;$pass -lt 2;$pass++){
         $file=(Read-ModApi $Context "mods/$number/files/$fileId").data
         if($file.gameId -ne $Context.GameId -or "$($file.modId)" -ne $number -or "$($file.id)" -ne $fileId){Refuse 'Release belongs to another project or game.'}
-        if(!$Context.Packs -or $file.isServerPack -eq $true){break}
+        if(!$Context.Packs -or ($file.isServerPack -is [bool] -and $file.isServerPack)){break}
         if(!$file.serverPackFileId){Refuse 'No publisher-designated server pack exists for this release. A client pack cannot be used.'}
         $fileId=Get-ModNumber $file.serverPackFileId
     }
@@ -201,7 +353,8 @@ function Get-ModRelease($Context,$Project,[string]$FileId){
     $name=Resolve-EccModRelativePath $file.fileName
     if($name.Contains('\') -or $file.fileLength -le 0 -or $file.fileLength -gt 1GB){Refuse 'Unsupported release name or size. Select a single package up to 1 GiB.'}
     if($Context.Packs){
-        if($file.isServerPack -ne $true -or $name -notmatch '\.zip\z'){Refuse 'Select an explicitly identified server ZIP.'}
+        if($file.isServerPack -isnot [bool] -or !$file.isServerPack -or $name -notmatch '\.zip\z' -or
+           (Get-ModSide $file.gameVersions) -eq 'Client'){Refuse 'Select an explicitly identified server ZIP.'}
     }elseif($file.isServerPack -or $name -notmatch '\.jar\z' -or $Context.Version -notin $file.gameVersions -or
         ($Context.Game -eq 'Minecraft' -and $Context.Loader -notin $file.gameVersions) -or
         'Client' -in $file.gameVersions -and 'Server' -notin $file.gameVersions){
@@ -260,7 +413,16 @@ function Resolve-ModDependency($Context,[string]$Id){
         }
     }
     $Context.Stack.Remove($Id)
-    if($Context.Packs){
+    if($Context.UpdatePack){
+        $layout=$Context.Layout
+        $loaders=@(Get-ModLoaders $file.gameVersions)
+        if(!$layout.version -or $layout.loader -notin 'Forge','NeoForge','Fabric','Quilt'){
+            Refuse 'Verify the installed Minecraft game version and loader before updating this pack.'
+        }
+        if($layout.version -notin $file.gameVersions -or $layout.loader -notin $loaders){
+            Refuse 'The server archive does not match this Minecraft version or loader.'
+        }
+    }elseif($Context.Packs){
         $target=Get-EccModTarget $Context.Policy.EccRoot $Context.Folder $Context.Kind $Id
         if([IO.Directory]::Exists($target) -or [IO.File]::Exists($target)){Refuse 'This server pack already has a folder. ECC will not merge or replace it.'}
     }else{
@@ -283,7 +445,7 @@ function Resolve-ModDependency($Context,[string]$Id){
         }
         $Context.Names[$name]=$true
     }
-    $action=if($existing){'update'}else{'install'}
+    $action=if($existing -or $Context.UpdatePack){'update'}else{'install'}
     $manual=$Id -eq $Context.ManualProject
     $change=[ordered]@{projectId=$Id;fileId="$($file.id)";name=(Get-ModText $project.name)
         version=(Get-ModText $file.displayName);action=$action;path=$file.fileName;bytes=[long]$file.fileLength
@@ -310,6 +472,73 @@ function Get-ModReleaseNotes($Context,$Change){
     }catch [OperationCanceledException]{throw}
     catch{return ''}
 }
+function Get-ActivePackHashes($Context){
+    $paths=[Collections.Generic.Stack[string]]::new()
+    foreach($dir in 'mods','kubejs','scripts','resourcepacks','global_packs','patchouli_books'){
+        if([IO.Directory]::Exists((LocalPath "$($Context.Folder)\$dir"))){$paths.Push($dir)}
+    }
+    $hashes=[ordered]@{}
+    $marker=LocalPath "$($Context.Folder)\ECC-Pack.json"
+    if([IO.File]::Exists($marker)){$hashes['ECC-Pack.json']=Get-EccModHash $marker}
+    $count=0
+    while($paths.Count){
+        $dir=$paths.Pop()
+        foreach($entry in [IO.Directory]::EnumerateFileSystemEntries((LocalPath "$($Context.Folder)\$dir"))){
+            Assert-ModJob $Context.Policy
+            if(++$count -gt 30000){Refuse 'Too many pack files to review safely.'}
+            $rel="$dir\$([IO.Path]::GetFileName($entry))"
+            if($dir -eq 'mods' -and $rel -notmatch '\.jar\z'){continue}
+            $path=LocalPath $entry
+            if([IO.Directory]::Exists($path)){
+                if($dir -ne 'mods'){$paths.Push($rel)}
+            }elseif(!(Test-EccModConfig $rel)){
+                $hashes[$rel]=Get-EccModHash $path
+            }
+        }
+    }
+    return $hashes
+}
+function Select-ActivePackFiles($Context,$Stage,$Change){
+    $files=[Collections.Generic.List[object]]::new()
+    $mods=LocalPath "$($Context.Folder)\mods"
+    if([IO.Directory]::Exists($mods)){
+        foreach($path in [IO.Directory]::EnumerateFiles($mods,'*.jar')){
+            if($path -match '\.jar\z' -and !$Context.ActiveHashes.Contains("mods\$([IO.Path]::GetFileName($path))")){
+                Refuse 'A new mod appeared during download. Review the pack again.'
+            }
+        }
+    }
+    foreach($rel in $Context.ActiveHashes.Keys){
+        if($rel -match '^mods\\'){$Context.Remove[$rel]=$Context.ActiveHashes[$rel]}
+    }
+    $jars=0
+    foreach($file in $Stage.Files){
+        $rel=$file.RelativePath
+        if($rel -notmatch '^(mods\\[^\\]+\.jar\z|(?:config|defaultconfigs|kubejs|scripts|resourcepacks|global_packs|patchouli_books)\\)'){continue}
+        $null=Assert-EccModFile MinecraftPack $rel -ActivePack
+        if($rel -match '^mods\\'){
+            $jars++
+            $Context.Remove.Remove($rel)
+            if([IO.File]::Exists((LocalPath "$($Context.Folder)\$rel.disabled"))){Refuse 'A disabled JAR conflicts with the server pack.'}
+        }
+        if($Context.ActiveHashes.Contains($rel)){$Context.Expected[$rel]=$Context.ActiveHashes[$rel]}
+        elseif([IO.File]::Exists((LocalPath "$($Context.Folder)\$rel")) -and (Test-EccModConfig $rel)){continue}
+        $files.Add($file)
+    }
+    if(!$jars){Refuse 'Choose a ready-to-use server archive with JARs directly in mods. Installer-only archives cannot update this profile.'}
+    $marker=LocalPath "$($Stage.StageRoot)\ECC-Pack.json"
+    $exclude=@($Context.Chosen[$Change.projectId].gameVersions)+@($Context.Layout.loaderVersion)
+    $version=(Get-MinecraftPackLabel $Change.path -ExcludedVersions $exclude).version
+    if(!$version){$version=(Get-MinecraftPackLabel $Change.version -ExcludedVersions $exclude).version}
+    if(!$version){$version=$Change.version}
+    $json=ConvertTo-Json -Compress -InputObject ([ordered]@{projectId=$Change.projectId;fileId=$Change.fileId;name=$Change.name;version=$version})
+    $bytes=[Text.Encoding]::UTF8.GetBytes($json)
+    $stream=[IO.File]::Open($marker,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write)
+    try{$stream.Write($bytes,0,$bytes.Length)}finally{$stream.Dispose()}
+    if($Context.ActiveHashes.Contains('ECC-Pack.json')){$Context.Expected['ECC-Pack.json']=$Context.ActiveHashes['ECC-Pack.json']}
+    $files.Add([pscustomobject]@{RelativePath='ECC-Pack.json';Sha256=(Get-EccModHash $marker);Bytes=$bytes.Length;IsConfig=$false})
+    $Stage.Files=$files.ToArray()
+}
 function New-ModPlan($Context,$InputData){
     Assert-MinecraftLayout $Context
     $roots=$Context.Roots
@@ -329,12 +558,23 @@ function New-ModPlan($Context,$InputData){
         }
         $Context.ManualProject=$id
     }
-    $destination=if($Context.Packs){"ECC-ServerPacks\$id"}else{'mods'}
+    $oldJarCount=0
+    $destination=if($Context.UpdatePack){
+        $layout=Get-MinecraftLayout $Context.Folder
+        if(!$layout.protectedPack -or $layout.packConflict -or ($layout.packProjectId -and $layout.packProjectId -ne $id)){
+            Refuse 'Choose the matching CurseForge project for this existing Minecraft pack.'
+        }
+        $Context.Layout=$layout
+        $Context.ActiveHashes=Get-ActivePackHashes $Context
+        $oldJarCount=@($Context.ActiveHashes.Keys -match '^mods\\').Count
+        'Active Minecraft server folder'
+    }elseif($Context.Packs){"ECC-ServerPacks\$id"}else{'mods'}
     $receipts=@(Get-EccModHistory -EccRoot $Context.Policy.EccRoot -GameRoot $Context.Folder -Prefix $Context.Policy.Prefix -Revision $Context.Policy.Revision)
     $seen=@{}
     foreach($receipt in $receipts){
         if($receipt.Status -eq 'Interrupted'){Refuse 'Finish recovery in Downloads before installing mods.'}
         if($receipt.Status -ne 'Installed' -or $receipt.Kind -ne $Context.Kind){continue}
+        if($Context.Packs -and ($Context.UpdatePack -ne ($receipt.PackId -like 'active-*'))){continue}
         foreach($item in $receipt.Packages){
             $key=[string]$item.ProjectId
             if(!$key -or $seen.ContainsKey($key)){continue}
@@ -361,6 +601,10 @@ function New-ModPlan($Context,$InputData){
     }
     $identity=[ordered]@{game=$Context.Kind;prefix=$Context.Policy.Prefix;revision=$Context.Policy.Revision
         version=$Context.Version;loader=$Context.Loader;changes=$Context.Changes.ToArray();history=@($receipts|ForEach-Object {"$($_.Id)/$($_.Status)"})}
+    if($Context.UpdatePack){
+        $identity.active=@($Context.Folder,$layout.packName,$layout.packProjectId,$layout.packFileId,$layout.packVersion,$layout.version,$layout.loader,$layout.loaderVersion)
+        $identity.files=@($Context.ActiveHashes.Keys | Sort-Object | ForEach-Object {"$_/$($Context.ActiveHashes[$_])"})
+    }
     $token=Get-ModFingerprint (ConvertTo-Json -InputObject $identity -Depth 6 -Compress)
     # Notes are advisory. Their availability cannot invalidate a confirmed release or authorize a new one.
     if($InputData.op -eq 'Plan'){
@@ -371,7 +615,7 @@ function New-ModPlan($Context,$InputData){
             $budget--
         }
     }
-    @{ok=$Context.Changes.Count -gt 0;changes=$Context.Changes.ToArray();optional=@($Context.Optional.Values)
+    @{ok=$Context.Changes.Count -gt 0;changes=$Context.Changes.ToArray();optional=@($Context.Optional.Values);oldJarCount=$oldJarCount
       issues=@(if(!$Context.Changes.Count){'All selected releases are already installed.'});destination=$destination;token=$token}
 }
 
@@ -505,8 +749,8 @@ function Assert-ModJar($Path,$Context){
             }
         }
         $failed=$false
-    }catch [IO.InvalidDataException]{throw}
-    catch{Refuse 'Could not verify the mod archive or descriptor checksum. Select another release.'}
+    }catch [IO.InvalidDataException]{$failed=$_;throw}
+    catch{$failed=$_;Refuse 'Could not verify the mod archive or descriptor checksum. Select another release.'}
     finally{
         if($zip){$zip.Dispose()}
         if($stream){$stream.Dispose()}
@@ -518,6 +762,12 @@ function Assert-ModInstallState($Context){
     $failed=$true
     try{
         Assert-MinecraftLayout $Context
+        if($Context.UpdatePack){
+            $current=Get-MinecraftLayout $Context.Folder
+            foreach($field in 'protectedPack','packConflict','packName','packProjectId','packFileId','packVersion','version','loader','loaderVersion'){
+                if($current.$field -cne $Context.Layout.$field){Refuse 'Minecraft server details changed during download. Review the pack again.'}
+            }
+        }
         if(!$Context.Packs){
             # The transfer can outlive a manual change to a previously verified dependency.
             foreach($id in $Context.Chosen.Keys){
@@ -540,9 +790,11 @@ function Assert-ModInstallState($Context){
         $failed=$false
     }finally{if($script:eccWork){Complete-EccSpan 'Assert-ModInstallState' $clock $failed}}
 }
-function Install-ModPlan($Context,$Plan){
+function Install-ModPlan($Context,$Plan,[switch]$PreviewPack,[string]$ReviewedToken){
     $policy=$Context.Policy
-    Assert-EccModLease $policy.CanApply
+    if($PreviewPack){
+        if(!$Context.UpdatePack){Refuse 'Only Minecraft server pack updates support archive preview.'}
+    }else{Assert-EccModLease $policy.CanApply}
     $stages=[Collections.Generic.List[object]]::new()
     $root=LocalPath "$($policy.EccRoot)\Requirements\Downloads\ModStaging"
     $null=[IO.Directory]::CreateDirectory($root)
@@ -568,11 +820,39 @@ function Install-ModPlan($Context,$Plan){
             if($Context.Packs -and ($staged.Files.RelativePath -match '^(?:[^\\]+\\)?(?:manifest\.json$|overrides\\|\.minecraft\\|instance\.cfg$)')){
                 Refuse 'This archive has a client pack layout. No server folder was created.'
             }
+            if($Context.UpdatePack){Select-ActivePackFiles $Context $staged $change}
             [IO.File]::Delete((LocalPath $temp))
+        }
+        if($Context.UpdatePack){
+            # The catalog has no file inventory. Compare the verified ZIP with the
+            # local JARs and bind the review to its bytes and exact removal list.
+            $names=[Collections.Generic.List[string]]::new()
+            $length=0
+            foreach($relative in ($Context.Remove.Keys | Sort-Object)){
+                $safe=Assert-EccModFile MinecraftPack $relative -ActivePack
+                $name=[IO.Path]::GetFileName($safe)
+                if($safe -cne "mods\$name" -or $name -match '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]'){
+                    Refuse 'A local JAR name cannot be shown safely. Review the mods folder before updating.'
+                }
+                $length+=$name.Length
+                if($names.Count -ge 1024 -or $length -gt 49152){Refuse 'Too many JAR removals for one review. Check the server pack manually.'}
+                $names.Add($name)
+            }
+            $bound=Get-ModFingerprint (ConvertTo-Json -Compress -InputObject @($Plan.token,$hash,$names.ToArray()) -Depth 3)
+            if($PreviewPack){
+                $Plan.token=$bound
+                $Plan.removedJars=$names.ToArray()
+                $Plan.packGameVersion=$Context.Layout.version
+                $Plan.packLoader=$Context.Layout.loader
+                $Plan.requiresProjectConfirmation=!$Context.Layout.packProjectId
+                return
+            }
+            if($ReviewedToken -cne $bound){Refuse 'The server pack or removal list changed. Review the plan again.'}
         }
         $argsTx=@{GameRoot=$Context.Folder;Kind=$Context.Kind;Stage=$stages.ToArray();Expected=$Context.Expected;RemoveExpected=$Context.Remove
             EccRoot=$policy.EccRoot;Prefix=$policy.Prefix;Revision=$policy.Revision;CanApply=$policy.CanApply;Cancelled=$policy.Cancelled}
         if($Context.Packs){$argsTx.PackId=$Plan.changes[0].projectId}
+        if($Context.UpdatePack){$argsTx.PackId="active-$($argsTx.PackId)"}
         if($policy.Progress){
             $last=[Diagnostics.Stopwatch]::StartNew()
             $argsTx.Progress={param($n,$total) if($n -eq 1 -or $n -eq $total -or $last.ElapsedMilliseconds -gt 300){
@@ -582,7 +862,8 @@ function Install-ModPlan($Context,$Plan){
         }
         Assert-ModInstallState $Context
         $tx=Invoke-EccModTransaction @argsTx
-        $message=if($Context.Packs){"Server pack installed in $($Plan.destination). Review its setup instructions before using it. No scripts ran and the active profile was not replaced."}
+        $message=if($Context.UpdatePack){"Updated the active pack and removed $($Context.Remove.Count) obsolete JARs. Existing configuration was preserved. Check loader requirements before starting."}
+        elseif($Context.Packs){"Server pack installed in $($Plan.destination). Review its setup instructions before using it. No scripts ran and the active profile was not replaced."}
         else{"Installed $($Plan.changes.Count) verified releases. Start the server to load them."}
         @{transactionId=$tx.Id;message=$message;restartRequired=$true}
     }finally{
@@ -612,6 +893,7 @@ function Invoke-ModHistoryAction($InputData,$Policy,$Game,$Folder,$SavedProfile)
         if($entry.Status -ne 'Installed'){continue}
         foreach($package in $entry.Packages){
             $key="$($entry.Kind)/$($package.ProjectId)"
+            if($entry.Kind -eq 'MinecraftPack' -and $entry.PackId -like 'active-*'){$key='MinecraftPack/active'}
             if($active.ContainsKey($key)){$entry.CanRestore=$false}else{$active[$key]=$package}
         }
     }
@@ -657,6 +939,8 @@ function Invoke-EccModProvider($InputData,$Policy,[string]$Game,[string]$Folder,
                 Selection=@($InputData.optional);Roots=[ordered]@{};Stack=@{};Chosen=@{};Installed=@{};Names=@{}
                 Expected=@{};Remove=@{};Optional=@{};Conflicts=@{};Changes=[Collections.Generic.List[object]]::new()}
             if($packs){$ctx.Kind+='Pack';$ctx.Version='';$ctx.Loader='';$ctx.Selection=@()}
+            $ctx.UpdatePack=$InputData.updatePack -is [bool] -and $InputData.updatePack
+            if($ctx.UpdatePack -and $ctx.Kind -ne 'MinecraftPack'){Refuse 'Active pack updates require a Minecraft server pack.'}
             if($Game -eq 'Minecraft'){
                 $ctx.GameId=432
                 $ctx.Classes=@(if($packs){4471}else{6})
@@ -670,6 +954,7 @@ function Invoke-EccModProvider($InputData,$Policy,[string]$Game,[string]$Folder,
                 }
             }else{Refuse 'Select Minecraft or Hytale for CurseForge.'}
             switch($InputData.op){
+                Identify {$reply=Get-InstalledModMatches $ctx}
                 Search {$reply=Find-ModProjects $ctx $InputData}
                 Versions {
                     $project=Get-ModProject $ctx $InputData.projectId
@@ -714,15 +999,23 @@ function Invoke-EccModProvider($InputData,$Policy,[string]$Game,[string]$Folder,
                     }
                 }
                 {$_ -in 'Plan','Apply'} {
-                    try{$plan=New-ModPlan $ctx $InputData}
+                    try{
+                        $plan=New-ModPlan $ctx $InputData
+                        if($ctx.UpdatePack -and $plan.ok -and $InputData.op -eq 'Plan'){
+                            Install-ModPlan $ctx $plan -PreviewPack
+                        }
+                    }
                     catch [IO.InvalidDataException]{
                         if($InputData.op -ne 'Plan'){throw}
                         $plan=@{ok=$false;issues=@($_.Exception.Message);changes=@();optional=@();token='';destination=''}
                     }
                     if($InputData.op -eq 'Plan'){$reply=@{plan=$plan;message='Reviewed proposed changes. No files were installed.'}}
                     else{
-                        if(!$plan.ok -or $InputData.token -isnot [string] -or $plan.token -cne $InputData.token){Refuse 'The release or inventory changed. Review the plan again.'}
-                        $reply=Install-ModPlan $ctx $plan
+                        if(!$plan.ok -or $InputData.token -isnot [string] -or $InputData.token -cnotmatch '\A[A-F0-9]{64}\z' -or
+                           (!$ctx.UpdatePack -and $plan.token -cne $InputData.token)){Refuse 'The release or inventory changed. Review the plan again.'}
+                        if($ctx.UpdatePack -and !$ctx.Layout.packProjectId -and ($InputData.confirmedProjectId -isnot [string] -or
+                           $InputData.confirmedProjectId -cne $plan.changes[0].projectId)){Refuse 'Confirm the matching CurseForge project for this local pack before updating.'}
+                        $reply=Install-ModPlan $ctx $plan -ReviewedToken $InputData.token
                     }
                 }
                 default {Refuse 'Unsupported mod operation.'}

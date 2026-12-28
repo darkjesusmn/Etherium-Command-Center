@@ -29,7 +29,17 @@ try {
     $automation=Get-ChildItem -LiteralPath "$env:windir\Microsoft.NET\assembly\GAC_MSIL\System.Management.Automation" -Filter System.Management.Automation.dll -File -Recurse | Select-Object -First 1
     if(!$automation){throw 'Missing Windows PowerShell assembly.'}
     $sources='Diagnostics','ConfigFiles','LaunchTokens','UiTheme','Operations','PriorityLaunchJob','ManagedOutputCapture','BoundedLogReader' | ForEach-Object {Join-Path $root "Modules/$_.cs"}
-    & "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:library /optimize+ "/out:$scratch/host/Ecc.ProfileTypes.dll" "/reference:$($automation.FullName)" /reference:System.Windows.Forms.dll,System.Web.Extensions.dll,System.Core.dll,System.Drawing.dll $sources
+    # Use the build SDK's deterministic compiler with the same .NET Framework
+    # runtime references as Windows PowerShell 5.1. ECC users need no compiler.
+    $sdkVersion=(& dotnet --version).Trim()
+    $sdkLocation=@(& dotnet --list-sdks | Where-Object { $_.StartsWith($sdkVersion+' [') })
+    if($sdkLocation.Count -ne 1 -or $sdkLocation[0] -notmatch '\[(.+)\]$'){throw 'Cannot locate the selected .NET build SDK.'}
+    $compiler=Join-Path $Matches[1] "$sdkVersion/Roslyn/bincore/csc.dll"
+    if(!(Test-Path -LiteralPath $compiler -PathType Leaf)){throw 'Repair the .NET build SDK. Its C# compiler is missing.'}
+    $framework="$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319"
+    $references='mscorlib','System','System.Core','System.Windows.Forms','System.Web.Extensions','System.Drawing','System.Xml','System.Data' |
+        ForEach-Object {"/reference:$framework\$_.dll"}
+    & dotnet $compiler /nologo /noconfig /nostdlib+ /target:library /optimize+ /deterministic+ /warnaserror+ "/out:$scratch/host/Ecc.ProfileTypes.dll" "/reference:$($automation.FullName)" $references $sources
     if($LASTEXITCODE){throw 'Desktop profile types build failed.'}
     $props=& dotnet msbuild $project -nologo -getProperty:Version,PackageVersion,EccManifestVersion,EccReleaseTag | ConvertFrom-Json
     $v=$props.Properties

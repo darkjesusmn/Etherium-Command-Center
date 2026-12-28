@@ -52,6 +52,8 @@ const draw=new Function('Path2D','metrics',`
   const blank=()=>{},ctx={setTransform:blank,clearRect:blank,createLinearGradient:()=>({addColorStop:blank}),fill:blank,stroke:blank,beginPath:blank,arc:blank}
   const value={},other={},summary={},note={},topLabel={},ago={},mid={},older={},empty={},sendLimit={}
   const proposedCurve=false,temperature=null,reduced={matches:false}
+  const thermal=false,gpu=false,memory=null
+  ${section('const hasReading=r=>','const vramLabel=')}
   let preview=false
   const box={style:{setProperty:blank}},canvas={setAttribute:blank},devicePixelRatio=1
   const title='Network',key='rx',second=['tx',violet,'In','Out'],unit='',scale=100,color=cyan,network=true

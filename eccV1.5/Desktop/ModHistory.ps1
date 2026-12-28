@@ -124,6 +124,7 @@ function Get-EccModHistory {
         Write-EccModEvent $Trace CONTEXT 'Read verified mod history for this game installation.'
         $failed=$false
     }catch{
+        $failed=$_
         Write-EccModEvent $Trace ERROR 'Mod history could not be verified or is in use.'
         if($_.Exception -is [IO.InvalidDataException]){throw}
         Refuse 'Mod history is busy or inaccessible. Check permissions and try again.'

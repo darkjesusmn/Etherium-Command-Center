@@ -9,7 +9,8 @@ function Read-MinecraftMarker($Path,[switch]$PlainText){
             $text=$reader.ReadToEnd()
             if($PlainText){return $text}
             if($text -notmatch '^\s*\{'){return}
-            return ($text|ConvertFrom-Json -ErrorAction Stop)
+            try{return ($text|ConvertFrom-Json -ErrorAction Stop)}
+            catch [ArgumentException]{throw [IO.InvalidDataException]::new('Invalid Minecraft pack manifest JSON.')}
         }finally{$reader.Dispose()}
     }finally{$file.Dispose()}
 }
@@ -110,12 +111,12 @@ function Get-MinecraftLayout($Folder){
             $result.protectedPack=$true
             if($marker -notmatch '\.json$'){continue}
             $markerClock=[Diagnostics.Stopwatch]::StartNew()
-            $markerFailed=$true
+            $markerFailed=$false
             try{
                 $data=Read-MinecraftMarker $path
-                if($data -isnot [pscustomobject]){continue}
-                $markerFailed=$false
-            }catch{continue}finally{if($script:eccWork){Complete-EccSpan 'Read-MinecraftMarker' $markerClock $markerFailed}}
+                if($null -eq $data -or $data -isnot [pscustomobject]){throw [IO.InvalidDataException]::new('Expected a Minecraft pack manifest object.')}
+            }catch{$markerFailed=$_;continue}
+            finally{if($script:eccWork){Complete-EccSpan 'Read-MinecraftMarker' $markerClock $markerFailed}}
             $name=$data.name
             $packVersion=$data.version
             if($marker -eq 'minecraftinstance.json'){
@@ -185,6 +186,24 @@ function Get-MinecraftLayout($Folder){
         elseif($loaders.Count){$result.loader=@($loaders.Keys)[0]}
         elseif($vanilla){$result.loader='Vanilla'}
         if($versions.Count -eq 1){$result.version=@($versions.Keys)[0]}
+        $receipt=LocalPath "$Folder\ECC-Pack.json"
+        if([IO.File]::Exists($receipt)){
+            $result.protectedPack=$true
+            try{
+                $pack=Read-MinecraftMarker $receipt
+                if("$($pack.projectId)" -notmatch '^[1-9][0-9]{0,9}\z' -or "$($pack.fileId)" -notmatch '^[1-9][0-9]{0,9}\z' -or
+                    !$pack.name -or !$pack.version -or $pack.name -isnot [string] -or $pack.version -isnot [string] -or
+                    $pack.name.Length -gt 200 -or $pack.version.Length -gt 200 -or ($pack.name+$pack.version) -match '[\p{Cc}\p{Cf}]' -or
+                    ($result.packProjectId -and $result.packProjectId -ne "$($pack.projectId)")){
+                    throw 'Check the recorded Minecraft pack identity.'
+                }
+                $result.packName=$pack.name
+                $result.packVersion=$pack.version
+                $result.packProjectId="$($pack.projectId)"
+                $result.packFileId="$($pack.fileId)"
+                $result.packNameSource=$result.packVersionSource='ECC-Pack.json'
+            }catch{$result.packConflict=$true}
+        }
         if($result.protectedPack){
             $label=Get-MinecraftPackLabel $leaf -ExcludedVersions (@($versions.Keys)+@($loaderVersions.Keys)+@($vars.MODLOADER_VERSION))
             if(!$result.packName){$result.packName=$label.name;$result.packNameSource='folder'}
@@ -195,7 +214,8 @@ function Get-MinecraftLayout($Folder){
         }
         $failed=$false
         return $result
-    }finally{if($script:eccWork){Complete-EccSpan 'Get-MinecraftLayout' $timer $failed}}
+    }catch{$failed=$_;throw}
+    finally{if($script:eccWork){Complete-EccSpan 'Get-MinecraftLayout' $timer $failed}}
 }
 function Assert-MinecraftLayout($Context){
     if($Context.Game -ne 'Minecraft' -or $Context.Packs){return}

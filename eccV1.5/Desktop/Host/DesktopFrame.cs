@@ -6,6 +6,70 @@ namespace Ecc.Desktop;
 
 internal sealed partial class DesktopWindow
 {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FrameLimits
+    {
+        public Point Reserved,MaxSize,MaxPosition,MinTrack,MaxTrack;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct AppBarQuery
+    {
+        public uint Size;
+        public nint Window;
+        public uint Callback,Edge;
+        public int Left,Top,Right,Bottom;
+        public nint Param;
+    }
+
+    [DllImport("shell32.dll")]
+    private static extern nuint SHAppBarMessage(uint message,ref AppBarQuery query);
+
+    internal static Rectangle MaximizeArea(Rectangle monitor,Rectangle work,int hiddenEdge)
+    {
+        // Leave Explorer's reveal strip exposed without doubling a visible taskbar inset.
+        const int strip=2;
+        return Rectangle.FromLTRB(
+            work.Left-monitor.Left+(hiddenEdge==0&&work.Left==monitor.Left?strip:0),
+            work.Top-monitor.Top+(hiddenEdge==1&&work.Top==monitor.Top?strip:0),
+            work.Right-monitor.Left-(hiddenEdge==2&&work.Right==monitor.Right?strip:0),
+            work.Bottom-monitor.Top-(hiddenEdge==3&&work.Bottom==monitor.Bottom?strip:0));
+    }
+
+    private Rectangle? lastMonitor,lastWork;
+    private Rectangle maximizeArea;
+    protected override void WndProc(ref Message m)
+    {
+        const int WM_GETMINMAXINFO=0x24, WM_SETTINGCHANGE=0x1a, WM_DISPLAYCHANGE=0x7e, WM_DPICHANGED=0x02E0;
+        if(m.Msg is WM_SETTINGCHANGE or WM_DISPLAYCHANGE or WM_DPICHANGED)lastMonitor=null;
+        base.WndProc(ref m);
+        if(m.Msg!=WM_GETMINMAXINFO||m.LParam==0)return;
+        var screen=Screen.FromHandle(m.HWnd);
+        var monitor=screen.Bounds;
+        var work=screen.WorkingArea;
+        if(lastMonitor!=monitor||lastWork!=work){
+            var start=Stopwatch.GetTimestamp();
+            var query=new AppBarQuery{Size=(uint)Marshal.SizeOf<AppBarQuery>(),Left=monitor.Left,
+                Top=monitor.Top,Right=monitor.Right,Bottom=monitor.Bottom};
+            const uint ABM_GETAUTOHIDEBAREX=0x0b;
+            int hiddenEdge=-1;
+            for(int edge=3;edge>=0;edge--){
+                query.Edge=(uint)edge;
+                if(SHAppBarMessage(ABM_GETAUTOHIDEBAREX,ref query)!=0){hiddenEdge=edge;break;}
+            }
+            maximizeArea=MaximizeArea(monitor,work,hiddenEdge);
+            lastMonitor=monitor;
+            lastWork=work;
+            DesktopTrace.Log("DEBUG","Window",$"Maximize area {maximizeArea.Width} x {maximizeArea.Height}, auto-hide edge {hiddenEdge}.");
+            DesktopTrace.Log("PERF","Window","Read Windows taskbar and work area",Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+        }
+        var limits=Marshal.PtrToStructure<FrameLimits>(m.LParam);
+        limits.MaxPosition=maximizeArea.Location;
+        limits.MaxSize=new Point(maximizeArea.Width,maximizeArea.Height);
+        Marshal.StructureToPtr(limits,m.LParam,false);
+        m.Result=0;
+    }
+
     // Keep WS_THICKFRAME and the system commands so Windows owns native
     // resizing, monitor work areas, snapping and keyboard shortcuts.
     protected override CreateParams CreateParams
@@ -65,7 +129,9 @@ internal sealed partial class DesktopWindow
                     DesktopTrace.Log("CONTEXT","Window",command=="\"frame.close\""
                         ?"Requested the normal ECC shutdown review.":"Window state is now "+WindowState+".");
                 }catch(Exception ex){
-                    DesktopTrace.Log("ERROR","Window","Window command failed ("+ex.GetType().Name+").");
+                    DesktopTrace.Log("ERROR","Window","Window command failed ("+ex.GetType().Name+"). "+
+                        (command=="\"frame.close\""?"Check for an open shutdown review before retrying Exit ECC from the tray.":
+                            "Use Recover window in the ECC tray menu, then retry the window control."));
                 }finally{
                     DesktopTrace.Log("PERF","Window","Handled the header command",Stopwatch.GetElapsedTime(start).TotalMilliseconds);
                 }

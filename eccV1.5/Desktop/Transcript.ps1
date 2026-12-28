@@ -5,7 +5,7 @@ function New-EccDesktopTranscript([string]$Root) {
     return @{
         Root=$Root;Id=[guid]::NewGuid().ToString('N');Clock=[Diagnostics.Stopwatch]::StartNew()
         Lease=$null;Writer=$null;Path=$null;Failed=$false;Skipped=0;Recovered=0
-        LastProgress=-1;Closed=$false
+        LastProgress=-1;Closed=$false;Parent=if($startupRequest -cmatch '\A[a-f0-9]{32}\z'){$startupRequest}else{'none'}
     }
 }
 function Move-EccDesktopTranscript($Session) {
@@ -59,11 +59,13 @@ function Write-EccDesktopTranscript($Session,[string]$Event,[int]$Value=0) {
                 $Session.Writer.AutoFlush=$true
             } catch { $stream.Dispose();throw }
             $Session.Writer.WriteLine(('{0:o} [CONTEXT] Launcher session {1}.' -f [datetime]::UtcNow,$Session.Id))
+            $Session.Writer.WriteLine("[DEBUG] Transcript.ps1 request=$($Session.Id) parent=$($Session.Parent) stage=acquire attempt=$($Session.Skipped+1) target=console.log")
             if ($prior) {$Session.Writer.WriteLine('[WARN] Archived a previous transcript without a confirmed close.')}
             if ($Session.Failed) {
                 $Session.Writer.WriteLine("[WARN] Recovered transcript storage. $($Session.Skipped) entries could not be confirmed.")
                 $Session.Failed=$false
                 $Session.Recovered++
+                $Session.Writer.WriteLine("[ERROR] Earlier console.log writes were unconfirmed. Storage recovered. Check this transcript for gaps.")
             }
         }
         $level=if ($Event -eq 'failed' -or ($Event -eq 'exit' -and $Value)) {'ERROR'} else {'CONTEXT'}
@@ -71,7 +73,11 @@ function Write-EccDesktopTranscript($Session,[string]$Event,[int]$Value=0) {
     } catch {
         Close-EccDesktopTranscriptHandles $Session
         $Session.Skipped++
-        if (!$Session.Failed) {[Console]::Error.WriteLine('ECC launcher transcript is unavailable or already owned. Startup can continue.')}
+        if (!$Session.Failed) {
+            $notice="[ERROR] Transcript.ps1 request=$($Session.Id) console.log unavailable or already owned. Startup can continue. Check for another launcher and verify write access to Logs\Desktop\Transcripts."
+            if(Get-Command Write-SetupLog -CommandType Function -ErrorAction SilentlyContinue){Write-SetupLog $notice}
+            else{[Console]::Error.WriteLine($notice)}
+        }
         $Session.Failed=$true
     }
 }
@@ -80,12 +86,15 @@ function Stop-EccDesktopTranscript($Session) {
     try {
         Write-EccDesktopTranscript $Session close
         if ($Session.Writer) {
+            $Session.Writer.WriteLine("[PERF] Transcript.ps1 request=$($Session.Id) sessionMs=$($Session.Clock.ElapsedMilliseconds) drops=$($Session.Skipped) recovered=$($Session.Recovered)")
             $Session.Writer.Dispose()
             $Session.Writer=$null
             Move-EccDesktopTranscript $Session
         }
     } catch {
-        [Console]::Error.WriteLine('ECC could not finish archiving the launcher transcript. The next launch will retry.')
+        $notice="[ERROR] Transcript.ps1 request=$($Session.Id) archive unconfirmed. Verify write access to Logs\Desktop\Transcripts. The next launch will retry."
+        if(Get-Command Write-SetupLog -CommandType Function -ErrorAction SilentlyContinue){Write-SetupLog $notice}
+        else{[Console]::Error.WriteLine($notice)}
     } finally {
         $Session.Closed=$true
         Close-EccDesktopTranscriptHandles $Session

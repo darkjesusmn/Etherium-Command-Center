@@ -116,5 +116,12 @@ sealed class FeedHandler(string version, HttpStatusCode? status, string payload)
 $options=if($CheckGitHub){'--github'}else{'--offline'}
 dotnet run --project "$test/Test.csproj" -- $options
 if($LASTEXITCODE){throw 'Release feed fixtures failed'}
-dotnet run --project "$test/Test.csproj" --property:Version=1.5.0 -- --stable-fixture
+# Give the Stable simulation its own intermediate files and assembly. A quick
+# incremental rebuild can otherwise execute the candidate from the previous run.
+$stable=$test+'-stable'
+New-Item -ItemType Directory -Path $stable -ErrorAction Stop | Out-Null
+foreach($name in 'Test.csproj','Program.cs','Ecc.Version.props','EccReleaseFeed.cs'){
+    Copy-Item -LiteralPath "$test/$name" -Destination $stable -ErrorAction Stop
+}
+dotnet run --project "$stable/Test.csproj" --property:Version=1.5.0 -- --stable-fixture
 if($LASTEXITCODE){throw 'Stable client release feed fixtures failed'}

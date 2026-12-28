@@ -296,6 +296,7 @@ function Update-EccOperations {
         # Claim delivery before consuming the payload. A modal callback can
         # pump another tick while its final outcome is still undecided.
         $state.Reported[$record.Id]=$true
+        $uiOutcome=$null
         $data=if($operation){$operation.TakeResult()}else{$null}
         if($state.Callbacks.ContainsKey($record.Id)){
             $callback=$state.Callbacks[$record.Id];$state.Callbacks.Remove($record.Id)
@@ -323,17 +324,25 @@ function Update-EccOperations {
         $parentSpan=if($operation){$operation.DiagnosticParentId}else{''}
         try{
             if('Ecc.Diagnostics' -as [type]){
-                if($record.PipelineReleasePending){[Ecc.Diagnostics]::ManagedOperation($record.Id,$parentSpan,$record.State,$record.PipelineCleanupErrorType)}
-                else{[Ecc.Diagnostics]::ManagedOperation($record.Id,$parentSpan,$record.State)}
+                $pendingType=if($record.PipelineReleasePending){$record.PipelineCleanupErrorType}
+                [Ecc.Diagnostics]::ManagedOperation($record.Id,$parentSpan,$record.State,$pendingType,$record.WorkerState,$record.QueueWaitMs,($record.ElapsedSeconds*1000.0))
             }
         }
         catch{$state.LastCompletionObserverFailureType=$_.Exception.GetBaseException().GetType().FullName}
-        $details=if($state.Manager.DebugEnabled){" in $([math]::Round($record.ElapsedSeconds,1))s. $($record.Message) operation=$($record.Id) parentSpan=$parentSpan"}else{". $($record.Message)"}
+        # The private completion error can contain file names or credentials.
+        # Report the callback boundary without replaying an already consumed result.
+        $notice=$record.Message
+        if($record.CompletionError){
+            $notice=if($uiOutcome -eq 'discard_failed'){'Cleanup failed after the view closed. Open Operations and check for pending cleanup before starting another operation.'}
+                    else{'ECC could not finish displaying the result. Open Operations and check the affected item before repeating the action.'}
+            $notice="Worker outcome: $($record.WorkerState). $notice"
+        }
+        $details=if($state.Manager.DebugEnabled){" in $([math]::Round($record.ElapsedSeconds,1))s. $notice operation=$($record.Id) parentSpan=$parentSpan"}else{". $notice"}
         Write-EccOperationLog "$($record.Name): $($record.State)$details" $level -DebugOnly:$record.DebugOnlyLog
         if($record.CompletionError -and $record.WorkerState -in @('Failed','Cancelled')){Write-EccOperationLog 'ECC also could not finish the result display or discarded-result cleanup. The original worker outcome is retained; resource release may need attention.' WARN}
         if($record.PipelineReleasePending){Write-EccOperationLog 'ECC retained an operation resource because pipeline cleanup is unconfirmed. Shutdown will retry release. The worker result is unchanged.' WARN}
         if($record.State -eq 'Failed' -and $state.View -and -not $state.View.IsDisposed){
-            try{Show-EccOperations;$state.View.SelectOperation($record.Id);$state.View.SetNotice("$($record.Name) failed: $($record.Message)")}
+            try{Show-EccOperations;$state.View.SelectOperation($record.Id);$state.View.SetNotice("$($record.Name) failed: $notice")}
             catch{$state.LastCompletionObserverFailureType=$_.Exception.GetBaseException().GetType().FullName}
         }
     }

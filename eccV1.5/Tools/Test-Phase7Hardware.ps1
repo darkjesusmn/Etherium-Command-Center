@@ -6,6 +6,9 @@ try{
         $script:identityQueries=0
         $script:restricted=$false
         $script:speeds=@(5600,5600)
+        $script:timings=foreach($name in 'CL','tRCD','tRP','tRAS'){
+            [pscustomobject]@{Parent='/ram/0';SensorType='Factor';Name=$name;Value=@{CL=18;tRCD=21;tRP=22;tRAS=42}[$name]}
+        }
         $script:clock=1880
         $script:nvidiaRow=$null
         function Get-ItemProperty {
@@ -18,6 +21,7 @@ try{
             if($OperationTimeoutSec -ne 1){throw 'Unbounded CIM read'}
             if($ClassName -eq 'Sensor'){
                 if($Namespace -eq 'root\LibreHardwareMonitor'){
+                    $script:timings
                     [pscustomobject]@{Parent='/intelcpu/0';SensorType='Temperature';Name='CPU Package';Value=62}
                 }else{
                     [pscustomobject]@{Parent='/gpu-b/0';SensorType='Clock';Name='GPU Core';Value=900}
@@ -31,7 +35,7 @@ try{
             if($script:restricted){throw 'CIM access denied'}
             switch($ClassName){
                 Win32_Processor { @{Name='  Fixture   CPU '}; @{Name='Fixture CPU'} }
-                Win32_PhysicalMemory { foreach($speed in $script:speeds){@{ConfiguredClockSpeed=$speed;Speed=6400}} }
+                Win32_PhysicalMemory { foreach($speed in $script:speeds){@{ConfiguredClockSpeed=$speed;Speed=6400;SMBIOSMemoryType=34}} }
                 MSFT_PhysicalDisk {
                     @{UniqueId='private-2';MediaType=3}
                     @{UniqueId='private-1';MediaType=4}
@@ -75,6 +79,18 @@ try{
 
         $first=Read-Fixture
         $labels=$first.Labels
+        if($labels.RamType -ne 'DDR5' -or $labels.RamSpeedSource -ne 'Configured' -or $labels.RamTimings -ne '18-21-22-42'){throw 'RAM metadata'}
+        $script:timings[0].Value=18.5
+        if(Get-EccRamTimings $script:timings){throw 'Fractional timing'}
+        $script:timings[0].Value=18
+        $script:timings[0].Parent='/ram/1'
+        if((Read-Fixture).Labels.RamTimings){throw 'Cross-parent or stale timings'}
+        $ram=@{}
+        Set-EccRamLabels $ram @(@{ConfiguredClockSpeed=65535;Speed=3733;SMBIOSMemoryType=26},@{ConfiguredClockSpeed=0;Speed=3733;MemoryType=24})
+        if($ram.RamType -ne 'Mixed' -or $ram.RamSpeedSource -ne 'Rated' -or $ram.RamSpeedMts -ne 3733){throw 'Rated RAM fallback'}
+        $ram=@{}
+        Set-EccRamLabels $ram @(@{ConfiguredClockSpeed=0;Speed=65535;SMBIOSMemoryType=2})
+        if($ram.Count){throw 'Unknown RAM'}
         if($labels.FailedQueries -or $labels.CpuName -cne 'Fixture CPU' -or $labels.RamSpeedMts -ne 5600){throw 'Configured CPU/RAM labels'}
         $drives=$labels.Drives
         if($drives.Count -ne 5 -or $drives['C:'].BusType -ne 'NVMe' -or $drives['C:'].MediaType -ne 'SSD' -or
@@ -88,6 +104,7 @@ try{
         $script:LabelsExpire=0
         $script:speeds=@(5600,5200)
         $next=Read-Fixture
+        if($next.Labels.RamSpeedSource -ne 'Mixed'){throw 'Mixed configured rates'}
         if($null -ne $next.GpuClockMhz -or $null -ne $next.Labels.RamSpeedMts -or $script:identityQueries -ne 10){throw 'Invalid clock, mixed RAM or expiry'}
         $script:restricted=$true
         $script:LabelsExpire=0

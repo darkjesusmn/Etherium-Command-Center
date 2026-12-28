@@ -7,6 +7,11 @@ function section(start,end){
 }
 class Element{
   children=[]
+  dataset={}
+  attributes=new Map()
+  hasAttribute(name){return name==='data-journal-request'?'journalRequest' in this.dataset:this.attributes.has(name)}
+  setAttribute(name,value){this.attributes.set(name,value)}
+  removeAttribute(name){if(name==='data-journal-request')delete this.dataset.journalRequest;this.attributes.delete(name)}
   classList={contains:name=>name===this.className}
   append(...items){for(const item of items){item.remove();this.children.push(item);item.parentElement=this}}
   remove(){if(this.parentElement){const list=this.parentElement.children;list.splice(list.indexOf(this),1);this.parentElement=null}}

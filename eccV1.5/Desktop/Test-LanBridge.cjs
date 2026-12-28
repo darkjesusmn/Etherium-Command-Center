@@ -3,6 +3,20 @@ const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/st
 const read=name=>fs.readFileSync(__dirname+'/Web/'+name+'.js','utf8')
 const source=read('desktop')
 const part=(a,b)=>source.slice(source.indexOf(a),source.indexOf(b,source.indexOf(a)))
+{
+  const queuedRows=[],logs=[]
+  const receiveLogs=new Function('queuedRows','logs',`
+    const byPrefix=new Map()
+    let previousLogs=new Map()
+    return data=>{
+      ${part('const received=new Map(),freshLines=[]','if(queuedRows.length)schedulePendingLogs()')}
+    }`)(queuedRows,logs)
+  const first={source:'Program',id:'notice-1',level:'ERROR',text:'Join lookup failed',stamp:1}
+  const bucket={source:'MC',id:'game-1',level:'INFO',text:'Lines 1',stamp:2}
+  receiveLogs({logs:[bucket,first]})
+  receiveLogs({logs:[first,{...first,id:'notice-2',stamp:3},{...bucket,text:'Lines 2'}]})
+  assert.deepEqual(queuedRows.map(l=>l.text),['Join lookup failed','Lines 2','Join lookup failed'])
+}
 const p={prefix:'MC',profile:'Test',name:'Minecraft',players:1,capacity:8,pid:123,started:Date.now()-1000,
   checked:true,observedAt:Date.now(),online:true,setup:{revision:'private-revision',directory:'private-path'}}
 let receive,out,calls=[],modal=false
@@ -17,7 +31,7 @@ vm.runInNewContext(read('header').split('// Keep the card')[0].replace(/;globalT
   part('function serverLocked','if(nativeProfiles&&window.chrome?.webview)attachLanControls')+
   part('function serverExclusion','function confirmServers')+';attachLanControls(host)',context)
 function send(action='status',revision='',expires=Date.now()+5000){
-  receive({data:{type:'lan.dispatch',id:'fixture',action,revision,prefix:'MC',peer:'fixture',expires}})
+  receive({data:{type:'lan.dispatch',id:'fixture',action,revision,prefix:'MC',peer:'fixture',device:'device-a',expires}})
   return out.result
 }
 const t=p.observedAt
@@ -84,6 +98,21 @@ assert.deepEqual(calls,[['Stop',124]])
 console.log('PASS LAN snapshot filtering, stale and duplicate actions, operation eligibility, confirmation conflict and process identity')
 async function testWorkspace(){
   p.observedAt=t
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(send().servers[0].outcome.state,'completed')
+  const originalRun=context.runServers
+  for(const state of ['cancelled','skipped','unconfirmed']){
+    let settle
+    context.runServers=()=>new Promise(resolve=>settle=resolve)
+    const revision=send().servers[0].revision
+    assert.equal(send('stop',revision).ok,true)
+    assert.notEqual(send().servers[0].outcome.revision,revision)
+    settle({[state]:1})
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.deepEqual(send().servers[0].outcome,{action:'stop',state,device:'device-a',revision})
+  }
+  context.runServers=originalRun
+  console.log('PASS post-ack outcomes are distinct from queue acceptance and bound to request revision and device')
   p.id='mc'
   p.setup={revision:'A'.repeat(64),protocol:'STDIN',auto:true,password:'private-secret'}
   context.gameTools=()=>({'Item Spawner':'pack'})
@@ -146,6 +175,33 @@ async function testWorkspace(){
   assert.equal(mods.items[0].name,'Example.jar')
   assert.equal(mods.editable,false)
   assert.equal((await task('mods','install',{version:mods.version,confirmed:true},'MC')).ok,false)
+  p.online=false
+  let applied=0
+  context.window.toolRequest=async(_,server,q)=>{
+    assert.equal(server,p)
+    if(q.operation==='Inspect')return {result:{minecraft:{mods:[],protectedPack:true,packName:'Fixture',packVersion:'1.0'}}}
+    if(q.op==='Search'&&q.packs)return {result:{items:[{id:10,name:'Fixture'}]}}
+    if(q.op==='Versions'&&q.packs&&q.projectId==='10')return {result:{versions:[{id:50,name:'Pack 2',available:true}]}}
+    assert(q.updatePack&&q.packs&&q.targets[0].fileId==='50')
+    if(q.op==='Plan')return {result:{plan:{ok:true,changes:[{projectId:'10',fileId:'51'}],removedJars:['custom.jar'],packGameVersion:'1.20.1',packLoader:'Forge',requiresProjectConfirmation:true,oldJarCount:2,token:'private-plan'}}}
+    assert(q.op==='Apply'&&q.token==='private-plan'&&q.confirmedProjectId==='10')
+    applied++
+    return {result:{transactionId:'private-transaction'}}
+  }
+  const pack={version:(await task('mods','list',{},'MC')).view.version,section:'ServerPack'}
+  const listing=(await task('mods','search',{...pack,query:'Fixture',packs:true},'MC')).view.items[0].key
+  const release=(await task('mods','details',{...pack,listing},'MC')).view.items[0]
+  const plan=(await task('mods','details',{...pack,key:release.key},'MC')).view
+  assert.equal(plan.oldJarCount,2)
+  assert.equal(plan.zip,51)
+  assert.equal(plan.removedJars.join(','),'custom.jar')
+  const apply={...pack,key:plan.key,confirmed:true}
+  assert.equal((await task('mods','install',apply,'MC','two')).ok,false)
+  assert.equal((await task('mods','install',{...apply,confirmed:false},'MC')).ok,false)
+  assert.equal((await task('mods','install',apply,'MC')).view.updated,true)
+  assert.equal((await task('mods','install',apply,'MC')).ok,false)
+  assert.equal(applied,1)
+  p.online=previous.online
   p.id='pz'
   context.window.toolRequest=async()=>({result:{pz:{mods:[]},market:{items:[]}}})
   const a=(await task('mods','list',{},'MC')).view.version

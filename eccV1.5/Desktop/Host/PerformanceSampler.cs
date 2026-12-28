@@ -20,6 +20,8 @@ internal sealed class PerformanceSampler(string root) : IDisposable
     private Task<string?>? pending;
     private long requested,refreshAfter,received;
     private Hardware? hardware;
+    private static int sensorRequest;
+    private string sensorArea="";
 
     private void Report(string area,string state,bool error=false)
     {
@@ -142,9 +144,10 @@ internal sealed class PerformanceSampler(string root) : IDisposable
         var cpu=Processor(cpuCounter);
         return new {
             cpu,cpuName=h?.Labels?.CpuName,cpuSource=cpuCounter.HasValue?"Windows PDH":cpu.HasValue?"Windows GetSystemTimes":"Unavailable",
-            cpuTemp=h?.CpuTemperature,cpuTempStatus=h?.CpuStatus,cpuTempSource=h?.CpuSource,cpuDetail=h?.CpuDetail,
-            hardwareAgeMs=h==null?(long?)null:now-received,
-            ramSpeedMts=h?.Labels?.RamSpeedMts,ramAvailable=valid?memory.Available/GiB:(double?)null,
+            cpuTemp=h?.CpuTemperature,cpuTempStatus=h==null && hardware!=null?"Stale":h?.CpuStatus,cpuTempSource=h?.CpuSource,cpuDetail=h?.CpuDetail,
+            hardwareAgeMs=hardware==null?(long?)null:now-received,
+            ramSpeedMts=h?.Labels?.RamSpeedMts,ramType=h?.Labels?.RamType,ramSpeedSource=h?.Labels?.RamSpeedSource,
+            ramTimings=h?.Labels?.RamTimings,ramAvailable=valid?memory.Available/GiB:(double?)null,
             ram=valid?(memory.Total-memory.Available)/GiB:(double?)null,ramTotal=valid?memory.Total/GiB:(double?)null,
             gpu=h?.GpuUsage,gpuTemp=h?.GpuTemperature,gpuName=h?.GpuName,gpuSource=h?.Source,
             gpuClockMhz=h?.GpuClockMhz,vramClockMhz=h?.VramClockMhz,
@@ -153,10 +156,11 @@ internal sealed class PerformanceSampler(string root) : IDisposable
     }
 
     private sealed record DiskLabel(string? MediaType,string? BusType);
-    private sealed record HardwareLabels(string? CpuName,int? RamSpeedMts,Dictionary<string,DiskLabel?>? Drives,int FailedQueries);
+    private sealed record HardwareLabels(string? CpuName,int? RamSpeedMts,Dictionary<string,DiskLabel?>? Drives,int FailedQueries,
+        string? RamType=null,string? RamSpeedSource=null,string? RamTimings=null);
     private sealed record Hardware(double? CpuTemperature,double? GpuUsage,double? GpuTemperature,
         double? VramUsedGB,double? VramTotalGB,string? GpuName,string? CpuStatus,string? CpuSource,string? Source,string? CpuDetail,
-        HardwareLabels? Labels,double? GpuClockMhz,double? VramClockMhz);
+        HardwareLabels? Labels,double? GpuClockMhz,double? VramClockMhz,string? MonitorRead);
 
     // Keep the native sensor wrappers on one PowerShell owner. The only input is a
     // sample trigger. Never pass paths, user commands or driver setup requests over stdin.
@@ -169,9 +173,11 @@ internal sealed class PerformanceSampler(string root) : IDisposable
         Import-Module (Join-Path $env:ECC_SENSOR_ROOT 'Modules\HardwareMetrics.psm1') -DisableNameChecking
         try {
             while($null -ne [Console]::ReadLine()){
-                $cpu=if($env:ECC_METRICS_KEY){Read-EccMonitorCpu $env:ECC_METRICS_KEY}
+                $readState=$null
+                $cpu=if($env:ECC_METRICS_KEY){Read-EccMonitorCpu $env:ECC_METRICS_KEY ([ref]$readState)}
                 $sample=Get-EccHardwareSnapshot -MonitorCpu $cpu -IncludeLabels | Select-Object CpuTemperature,GpuUsage,GpuTemperature,VramUsedGB,VramTotalGB,GpuName,CpuStatus,CpuSource,Source,CpuDetail,Labels,GpuClockMhz,VramClockMhz
                 if($script:eccWork.Count){Add-Member -InputObject $sample -MemberType NoteProperty -Name work -Value $script:eccWork}
+                if($readState){Add-Member -InputObject $sample NoteProperty MonitorRead $readState}
                 [Console]::WriteLine((ConvertTo-Json -Depth 5 -Compress -InputObject $sample))
                 $script:eccWork.Clear()
             }
@@ -206,7 +212,20 @@ internal sealed class PerformanceSampler(string root) : IDisposable
                 hardware=JsonSerializer.Deserialize<Hardware>(line)??throw new InvalidDataException();
                 if(line.Contains("\"work\"",StringComparison.Ordinal)){
                     using var packet=JsonDocument.Parse(line);
-                    DesktopTrace.Spans(packet.RootElement,"Performance · Sensors",false);
+                    DesktopTrace.Spans(packet.RootElement,sensorArea,false);
+                }
+                if(hardware.MonitorRead is {} state){
+                    // The elevated monitor is optional. Retain the local provider's
+                    // result and report a corrupt publication once per episode.
+                    bool repeat=health.GetValueOrDefault("Monitor")==state;
+                    health["Monitor"]=state;
+                    DesktopTrace.Known("CONTEXT",sensorArea,state switch {
+                        "read"=>"PerformanceBridge.ps1 read the published CPU sensor snapshot. The hardware worker checked local readings.",
+                        "invalid"=>"PerformanceBridge.ps1 rejected an invalid CPU snapshot. Only local readings can be used.",
+                        _=>"No fresh monitor snapshot was available. The hardware worker checked local readings."
+                    });
+                    if(!repeat && state=="invalid")DesktopTrace.MonitorError(sensorArea,
+                        "PerformanceBridge.ps1 expected a CPU sensor record and received invalid data. Open Performance and check CPU temperature after the next refresh. If it stays unavailable, run Check CPU Sensors.bat on the host.");
                 }
                 received=requested;
                 string guidance=hardware.CpuStatus switch{
@@ -221,27 +240,40 @@ internal sealed class PerformanceSampler(string root) : IDisposable
                 var labels=hardware.Labels;
                 var identified=volumes.Count(d=>labels?.Drives?.GetValueOrDefault(d.Name[..2]) is { MediaType:not null, BusType:not null });
                 static string State(bool known)=>known?"available":"unavailable";
-                Report("Hardware details",$"Processor model {State(labels?.CpuName!=null)}, configured RAM speed {State(labels?.RamSpeedMts!=null)}. "+
+                Report("Hardware details",$"Processor model {State(labels?.CpuName!=null)}, RAM type {State(labels?.RamType!=null)}, RAM speed {State(labels?.RamSpeedMts!=null)}, timings {State(labels?.RamTimings!=null)}. "+
                     $"Media and interface identified for {identified} of {volumes.Length} volumes. "+
                     $"GPU clock {State(hardware.GpuClockMhz!=null)}, VRAM clock {State(hardware.VramClockMhz!=null)}. "+
                     $"{labels?.FailedQueries??0} hardware identification queries failed.",labels?.FailedQueries>0);
-                DesktopTrace.Log("PERF","Performance · Sensors","ECC hardware probe completed on the isolated worker, including time to collect the result.",now-requested);
+                DesktopTrace.Known("PERF",sensorArea,"Hardware probe and collection including the wait for the next sampler poll. No retries.",now-requested);
             }
             if(now<refreshAfter)return;
+            sensorArea=$"Performance · Sensors · request {Interlocked.Increment(ref sensorRequest)}";
+            requested=now;
+            DesktopTrace.Known("DEBUG",sensorArea,"Attempt 1. Requested a CPU and GPU snapshot on the isolated hardware worker.");
             if(sensors==null){
                 DesktopTrace.Log("DEBUG","Performance · Sensors","Starting the hardware worker. Refreshing clocks and temperatures every five seconds and hardware labels every minute.");
                 sensors=OpenSensors();
             }
             sensors.StandardInput.WriteLine("sample");
             pending=sensors.StandardOutput.ReadLineAsync();
-            requested=now;
             refreshAfter=now+5000;
         }
         catch(Exception e)
         {
             hardware=null;
             refreshAfter=now+30000;
-            Report("Sensors",$"Hardware worker failed ({e.GetType().Name}). Retrying in 30 seconds.",true);
+            var reason=e switch {
+                TimeoutException=>"No reply within 12 seconds.",
+                JsonException or InvalidDataException=>"Invalid snapshot reply.",
+                EndOfStreamException=>"The worker closed before its reply.",
+                _ when sensors==null=>"Could not start the hardware worker.",
+                _=>"Hardware worker communication failed."
+            };
+            DesktopTrace.Known("CONTEXT",sensorArea,"Discarded the unconfirmed snapshot. Retrying in 30 seconds.");
+            if(health.GetValueOrDefault("Sensors")!=reason)
+                DesktopTrace.MonitorError(sensorArea,reason+" Open Performance and check the next sensor refresh in 30 seconds. Run Check CPU Sensors.bat if readings stay unavailable.");
+            health["Sensors"]=reason;
+            DesktopTrace.Known("PERF",sensorArea,"Failed hardware probe including wait for reply. One snapshot skipped.",Math.Max(0,now-requested));
             CloseSensors();
         }
     }

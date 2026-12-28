@@ -413,7 +413,10 @@ function Set-SptReceiptLinks($installed,$roots,$policy){
             else{$unit.review=($unit.review+' Entry points changed or exceeded the scan budget. Verify the installed release manually.').Trim()}
         }
         $failed=$false
-    }catch{Write-Verbose "SPT receipt comparison unavailable ($($_.Exception.GetType().Name))."}
+    }catch{
+        $failed=$_
+        Write-Verbose "SPT receipt comparison unavailable ($($_.Exception.GetType().Name))."
+    }
     finally{
         if($lock){$lock.Dispose()}
         if($sha){$sha.Dispose()}
@@ -455,6 +458,7 @@ function Invoke-SptMods($request,$profile,$cacheRoot,$Policy){
             Assert-EccModLease $Policy.CanApply
             if($request.op -eq 'Disable'){Assert-SptCanDisable $roots $policy $scope $folder}
             Assert-EccSptStopped $roots
+            if($request.reviewHash){[void](Get-ReviewedModContent $source $request.reviewHash)}
             [void][IO.Directory]::CreateDirectory($to)
             if($dir){[IO.Directory]::Move($source,$target)}else{[IO.File]::Move($source,$target)}
             $message="$($request.op)d $folder."
@@ -488,6 +492,15 @@ function Invoke-SptMods($request,$profile,$cacheRoot,$Policy){
                 scope='Headless';folder='FikaHeadlessManager.exe';target=$manager;enabled=$true;canToggle=$false
                 warning='Protected Fika headless manager. Presence does not indicate a running process.'
             } )
+        }
+    }
+    if($request.op -eq 'List' -and $request.reviewPage){
+        $start=60*([int]$request.reviewPage-1)
+        for($i=$start;$i -ge 0 -and $i -lt [math]::Min($installed.Count,$start+60);$i++){
+            $unit=$installed[$i]
+            if($unit.scope -eq 'Server' -and $unit.canToggle){
+                $unit.reviewHash=Get-ReviewedModContent $unit.target
+            }
         }
     }
     Set-SptReceiptLinks $installed $roots $Policy

@@ -3,6 +3,10 @@ const assert=require('node:assert/strict')
 const fs=require('node:fs'),path=require('node:path')
 const {chromium}=require('playwright')
 const source=name=>fs.readFileSync(path.join(__dirname,'Web',name),'utf8')
+const desktop=source('index.html').replace(/<script defer src="(?:browser|settings)-preview.js"><\/script>/g,'')
+  .replace('<script defer src="diagnostics.js">','<script defer src="lan-session.js"></script><script defer src="diagnostics.js">')
+  .replace('</body>','<template id="lanControls">'+source('remote.html').split('<body>')[1].split('</body>')[0]+'</template></body>')
+const assets=new Set([...desktop.matchAll(/(?:href|src)="([\w-]+\.(?:css|js|svg))"/g)].map(m=>m[1]))
 async function reconnect(browser,png){
   const page=await browser.newPage({viewport:{width:1440,height:960}})
   const errors=[],sends=[]
@@ -12,16 +16,21 @@ async function reconnect(browser,png){
   await page.route('**/*',async route=>{
     const request=route.request(),url=new URL(request.url()),name=url.pathname.slice(1)
     if(url.origin!=='https://fixture.invalid'){errors.push('Unexpected origin');return route.abort()}
-    if(name==='patch.png')return route.fulfill({contentType:'image/png',body:Buffer.from(png,'base64')})
+    if(name==='desktop')return route.fulfill({contentType:'text/html',body:desktop})
+    if(name==='lan-session.js')return route.fulfill({contentType:'application/javascript',body:source('remote.js')})
+    if(assets.has(name))return route.fulfill({path:path.join(__dirname,'Web',name)})
+    if(name.endsWith('.png'))return route.fulfill({contentType:'image/png',body:Buffer.from(png,'base64')})
     if(name==='ecc'||/^[a-z-]+\.(js|css|svg)$/.test(name))
       return route.fulfill({path:path.join(__dirname,'Web',name==='ecc'?'remote.html':name)})
     if(name==='api/status'){
       if(revoked)return route.fulfill({status:401})
       if(offline)return route.fulfill({status:503})
-      return route.fulfill({json:{ok:true,username,role:'Owner',workspaceDevice:'session-'+username,servers:[],logs:[]}})
+      return route.fulfill({json:{ok:true,ecc:true,metrics:{samples:[]},showLogs:true,canJournal:true,username,role:'Owner',workspaceDevice:'session-'+username,servers:[],logs:[]}})
     }
+    if(name==='api/journal')return route.fulfill({json:{ok:true,events:[{stamp:Date.now(),level:'ERROR',text:'Join lookup failed.'}]}})
     if(name==='api/workspace'){
       const {family,op,args,device}=request.postDataJSON()
+      if(family==='social')return route.fulfill({json:{ok:true,view:{connected:true,targets:[],messages:[]}}})
       if(family==='integration'&&op==='embeds')return route.fulfill({json:{ok:true,view:{connected:true,revision:'fixture',
         botName:'Fixture bot',targets:[{name:'Fixture channel',id:'123456789012345678'}]}}})
       if(family==='integration'&&op==='embed-send'){
@@ -29,22 +38,28 @@ async function reconnect(browser,png){
         return route.fulfill({status:503})
       }
     }
-    if(name==='api/timing')return route.fulfill({status:204})
-    errors.push('Unexpected path '+name)
-    return route.abort()
+    // Other desktop widgets are offline in this fixture.
+    return route.fulfill({status:204})
   })
-  await page.goto('https://fixture.invalid/ecc')
-  const open=page.locator('#workspaceBar [data-view=embeds]')
+  await page.goto('https://fixture.invalid/desktop')
+  await page.click('#openJournal',{timeout:5000})
+  await page.locator('.ej-list').getByText('Join lookup failed.').waitFor({timeout:5000})
+  await page.keyboard.press('Escape')
+  const open={click:async()=>{
+    await page.click('main>nav button[data-tip=Discord]')
+    await page.locator('#discord .edc-tabs').getByText('Send embed').click()
+  }}
   await open.click()
-  const win=page.locator('.appWindow[data-app=embeds]')
+  const win=page.locator('#discord .edc-embed-editor')
   const title=win.locator('[name=title]')
   await title.fill('Private first draft')
+  assert(await win.locator('.ee-shell').evaluate(n=>n.clientWidth>400&&n.querySelector('.ee-count').clientHeight<35),'Full LAN editor collapsed')
   await win.getByRole('button',{name:'Thumbnail',exact:true}).click()
   await win.locator('.ee-thumbnail-controls input[type=file]').setInputFiles({name:'fixture.png',mimeType:'image/png',buffer:Buffer.from(png,'base64')})
   const img=win.locator('.ee-thumbnail img')
   await img.waitFor()
-  for(const name of ['Reload','Close']){
-    await win.getByRole('button',{name,exact:true}).click()
+  {
+    await win.getByRole('button',{name:'Reload',exact:true}).click()
     await page.click('#toolCancel')
     assert.equal(await title.inputValue(),'Private first draft')
     assert.equal(await img.getAttribute('src'),'data:image/png;base64,'+png)
@@ -61,14 +76,14 @@ async function reconnect(browser,png){
   assert.equal(sends[0].args.confirmed,true)
   assert.deepEqual(sends[0].args.attachments,{thumbnail:png})
   offline=true
-  await page.waitForFunction(()=>document.querySelector('#link').textContent.includes('Reconnecting'))
-  assert(!await win.isVisible())
+  await page.waitForResponse(r=>r.url().endsWith('/api/status')&&r.status()===503)
+  assert.equal(sends.length,1)
   offline=false
   await title.waitFor()
   assert.equal(await title.inputValue(),'Private first draft')
   assert.equal(await img.getAttribute('src'),'data:image/png;base64,'+png)
   username='second'
-  await page.waitForFunction(()=>document.querySelector('#link').textContent.includes('second'))
+  await page.waitForEvent('load')
   assert.equal(await win.count(),0)
   await open.click()
   await title.waitFor()
@@ -119,15 +134,15 @@ async function test(){
         const part=(a,b)=>{const i=src.indexOf(a),j=src.indexOf(b,i);assert(i>=0&&j>i);return src.slice(i,j)}
         await p.addScriptTag({content:`
           const add=(tag,parent,label='')=>{const n=document.createElement(tag);n.textContent=label;parent.append(n);return n}
-          const text=(n,v)=>n.textContent=v,app='embeds'
+          const text=(n,v)=>n.textContent=v,app='embeds',compose=null
           ${part('    const status=add(\'div\',body),panel=add(\'div\',body)','    async function run(op,args={},review=')}
           const run=(op,args)=>calls.push({op,args})
           ${part('    function editor(data,rule){','    run(app)\n')}
           editor(data,${rule?'rule':'null'})
         `})
       }else{
-        await p.addScriptTag({content:source('discord.js').replace('return {mount,update,',
-          'return {showRule(r){root=document.body;editor(r);root=null},mount,update,')})
+        await p.addScriptTag({content:source('discord.js').replace('return {mount,mountLan,update,',
+          'return {showRule(r){root=document.body;editor(r);root=null},mount,mountLan,update,')})
         await p.evaluate(isRule=>{
           eccDiscord.update(data)
           if(isRule){data.settings.replies=[rule];eccDiscord.showRule(rule)}
@@ -217,6 +232,18 @@ async function test(){
     assert.deepEqual(await desktop.evaluate(()=>[...new Set(logs.map(v=>v[0]))].sort()),['CONTEXT','DEBUG','ERROR','PERF'])
     assert.doesNotMatch(await desktop.evaluate(()=>JSON.stringify(logs)),/Fixture announcement|private-file|base64/)
     const lan=await open(true)
+    const shared=await open(true)
+    await shared.evaluate(()=>{document.querySelector('main').className='edc-card edc-embed-editor'})
+    for(const name of ['desktop','discord','remote','embed-editor','personalize'])
+      await shared.addStyleTag({content:source(name+'.css')})
+    for(const width of [893,360,1366]){
+      await shared.setViewportSize({width,height:600})
+      assert(await shared.locator('.ee-shell').evaluate(n=>{
+        const count=n.querySelector('.ee-count')
+        return n.clientWidth>250&&n.scrollWidth<=n.clientWidth+1&&count.clientHeight<35
+      }),'Collapsed Send embed editor at '+width)
+    }
+    await shared.close()
     if(process.argv.includes('--capture'))await lan.screenshot({path:path.join(__dirname,'Host','obj','Phase11Embed-narrow.png'),fullPage:true})
     await lan.locator('[name=title]').fill('LAN draft')
     await btn(lan,'Send embed').tap()

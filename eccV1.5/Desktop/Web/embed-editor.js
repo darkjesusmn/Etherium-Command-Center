@@ -227,7 +227,7 @@ window.eccEmbedEditor=(()=>{
           pending=false
           paint()
           error.textContent='Could not replace '+key+'. Choose one valid PNG or JPEG up to 2 MiB and 4096 × 4096. Your draft is unchanged.'
-          log('ERROR','Rejected an invalid or unreadable embed image.')
+          log('CONTEXT','The replacement image was rejected. Your current embed draft is unchanged.');log('ERROR','Rejected an invalid or unreadable embed image. Choose one PNG or JPEG up to 2 MiB and 4096 × 4096 pixels.')
         }finally{log('PERF','Checked local embed image',start)}
       }
       paint()

@@ -157,7 +157,7 @@ internal static class EccUpdateDownload
                 continue;
             }
             if (response.StatusCode != HttpStatusCode.OK)
-                throw new HttpRequestException($"ECC release asset unavailable (HTTP {(int)response.StatusCode}).");
+                throw new HttpRequestException($"ECC release asset unavailable (HTTP {(int)response.StatusCode}).",null,response.StatusCode);
             if (response.Content.Headers.ContentLength is long length &&
                 (length > limit || progress != null && length != limit))
                 throw new InvalidDataException("Unexpected ECC asset length.");
@@ -166,6 +166,7 @@ internal static class EccUpdateDownload
             await using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 8192, true);
             var buffer = new byte[81920];
             long total = 0, last = 0;
+            var timer = System.Diagnostics.Stopwatch.StartNew();
             int read;
             while ((read = await source.ReadAsync(buffer, token)) > 0)
             {
@@ -175,7 +176,10 @@ internal static class EccUpdateDownload
                 if (progress != null && (total == limit || total * 100 / limit >= last + 5))
                 {
                     last = total * 100 / limit;
-                    progress.Report($"Downloading ECC update ({last}%, {total} of {limit} bytes)");
+                    var rate = total / Math.Max(timer.Elapsed.TotalSeconds, 0.001);
+                    var estimate = timer.ElapsedMilliseconds < 500 || total == limit ? "" :
+                        $" · {rate / 1048576:F2} MiB/s · about {Math.Ceiling((limit - total) / rate)} s left";
+                    progress.Report($"Downloading ECC update ({last}%, {total} of {limit} bytes) · {Path.GetFileName(url)}{estimate}");
                 }
             }
             if (total == 0 || progress != null && total != limit)

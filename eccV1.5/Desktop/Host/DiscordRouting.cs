@@ -10,12 +10,12 @@ internal sealed partial class DiscordChannel
     private readonly HttpClient aiClient=new(aiTestHandler??new SocketsHttpHandler{
         AllowAutoRedirect=false,UseCookies=false,UseProxy=false,ConnectTimeout=TimeSpan.FromSeconds(2)
     }){BaseAddress=new Uri("http://127.0.0.1:11434/"),MaxResponseContentBufferSize=4*1024*1024};
-    private readonly Queue<(string channel,string text,Embed? embed)> outbox=new();
+    private readonly Queue<(string channel,string text,Embed? embed,string[]? botChannels)> outbox=new();
     private int routeIndex,session;
     private long nextPoll;
     private CancellationTokenSource? aiStop;
 
-    private bool QueueDelivery(string channel,string text,Embed? card=null){
+    private bool QueueDelivery(string channel,string text,Embed? card=null,string[]? botChannels=null){
         if(disposed||drainClosed||shutdown.IsCancellationRequested){
             DesktopTrace.Log("ERROR","Discord","Shutdown closed the outgoing queue. One unsent response could not be queued.");
             return false;
@@ -24,7 +24,7 @@ internal sealed partial class DiscordChannel
             DesktopTrace.Log("ERROR","Discord","Outgoing queue full. Dropped one unsent response.");
             return false;
         }
-        outbox.Enqueue((channel,text,card));
+        outbox.Enqueue((channel,text,card,botChannels));
         return true;
     }
 
@@ -38,18 +38,20 @@ internal sealed partial class DiscordChannel
             var original=item.GetProperty("text").GetString()!;
             if(item.TryGetProperty("parts",out var parts))original=RenderVariant(template,original,parts);
             var text=RenderReply(template,original,key,kind.ToLowerInvariant());
-            if((account.webhookNotices||fallback&&Routes(account.settings).Any(r=>r.notices&&Applies(r,key)))&&account.revisions.TryGetValue(key,out var approved)&&approved==item.GetProperty("profileRevision").GetString())
-                QueueDelivery("webhook",text);
-            if(!connected||disconnectRequested)continue;
-            foreach(var route in Routes(account.settings)){
-                if(!route.notices||!Applies(route,key))continue;
-                if(!account.revisions.TryGetValue(key,out var revision)||revision!=item.GetProperty("profileRevision").GetString()){
-                    DesktopTrace.Log("WARN","Discord","Skipped a notification for a new or changed profile. Review Discord routing.");
-                    continue;
-                }
-                if(QueueDelivery(route.id,text))
+            var routes=Routes(account.settings).Where(r=>r.notices&&Applies(r,key)).ToArray();
+            if(!account.revisions.TryGetValue(key,out var revision)||revision!=item.GetProperty("profileRevision").GetString()){
+                DesktopTrace.Log("WARN","Discord","Skipped a notification for a new or changed profile. Review Discord routing.");
+                continue;
+            }
+            var destinations=connected&&!disconnectRequested?routes.Select(r=>r.id).ToArray():[];
+            foreach(var id in destinations){
+                if(QueueDelivery(id,text))
                     DesktopTrace.Log("CONTEXT","Discord","Queued an ECC server lifecycle notification for an approved channel.");
             }
+            // One notice per destination. Channel metadata may still be loading
+            // during startup, so carry the bot destinations until dispatch.
+            if((account.webhookNotices||fallback&&routes.Length>0)&&!destinations.Contains(webhookChannelId))
+                QueueDelivery("webhook",text,botChannels:webhookChannelId.Length==0?destinations:null);
         }
     }
 

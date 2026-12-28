@@ -146,7 +146,7 @@ function Send-DesktopServerMessage($key,$request){
     }
     return @{route=$route;reply=$message;outcome='adapter_returned';elapsedMs=$timer.ElapsedMilliseconds;detail=$detail}
 
-    }catch{$eccFailed=$true;throw}
+    }catch{$eccFailed=$_;throw}
     finally{
         if($script:eccWork){Complete-EccSpan 'Send-DesktopServerMessage' $eccSpan $eccFailed}
     }

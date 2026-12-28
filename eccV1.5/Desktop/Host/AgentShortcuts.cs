@@ -33,14 +33,14 @@ internal sealed partial class DesktopWindow
         finally{CryptographicOperations.ZeroMemory(plain);}
     }
 
-    private static Dictionary<string,string> AgentAppNames(string settings)
+    private static Dictionary<string,string> AgentAppNames(string settings,string requestArea)
     {
         var names=new Dictionary<string,string>();
         foreach(var id in AgentIds){
             try{names[id]=ReadShortcut(settings,id)?.Name??"";}
             catch(Exception ex) when(ex is IOException or InvalidDataException or CryptographicException or JsonException or UnauthorizedAccessException){
                 names[id]="";
-                DesktopTrace.Log("ERROR","AI Agents","Relink the "+id+" application for this Windows account.");
+                DesktopTrace.Log("ERROR",requestArea,"Relink the "+id+" application for this Windows account.");
             }
         }
         return names;

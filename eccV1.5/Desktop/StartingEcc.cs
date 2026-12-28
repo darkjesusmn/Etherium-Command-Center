@@ -32,13 +32,15 @@ namespace Ecc {
         public Action<string> StartupLog { get; set; }
         private void Note(string level,string detail) {
             var sink=StartupLog;
-            if(sink!=null)sink("["+level+"] StartingEcc.cs | "+detail);
+            if(sink==null)return;
+            try { sink("["+level+"] StartingEcc.cs | "+detail); }
+            catch(Exception) { Console.Error.WriteLine("ECC startup screen log unavailable."); }
         }
         public void Start() {
             var watch=System.Diagnostics.Stopwatch.StartNew();
             try {
-                if (thread != null || closing) throw new InvalidOperationException("Splash already started.");
                 Note("DEBUG","Creating the dedicated startup screen thread.");
+                if (thread != null || closing) throw new InvalidOperationException("Splash already started.");
                 thread = new Thread(Run) { IsBackground = true, Name = "ECC portable startup" };
                 thread.SetApartmentState(ApartmentState.STA);
                 thread.Start();
@@ -47,7 +49,9 @@ namespace Ecc {
                 if (Artwork != "rack") Note("ERROR","Startup artwork unavailable. Restore Config/Branding from the release.");
                 Note("CONTEXT","Startup screen ready for prerequisite checks. Artwork="+Artwork);
             } catch(Exception ex) {
-                Note("ERROR","Startup screen unavailable ("+ex.GetBaseException().GetType().Name+").");
+                Note("ERROR",ex is TimeoutException ? "Startup screen did not signal readiness in 15 seconds. Check Task Manager for a stalled ECC process." :
+                    "Startup screen unavailable. Verify StartingEcc.cs in the extracted package before reopening ECC.");
+                Note("CONTEXT","Startup screen readiness unconfirmed. Prerequisite checks have not started.");
                 throw;
             } finally { Note("PERF","Startup screen initialization took "+watch.ElapsedMilliseconds+" ms."); }
         }
@@ -67,6 +71,9 @@ namespace Ecc {
             current = new Stage(percent, detail);
         }
         public bool Retry(string error) {
+            var watch=System.Diagnostics.Stopwatch.StartNew();
+            Note("DEBUG","Waiting for Retry or Exit after failed startup checks.");
+            try {
             retry = false;
             answered.Reset();
             var screen = form;
@@ -74,6 +81,13 @@ namespace Ecc {
             screen.Invoke((MethodInvoker)delegate { screen.ShowError(error); });
             answered.WaitOne();
             return retry && !closing;
+            } catch(Exception) {
+                Note("ERROR","Retry prompt failed. Check for an existing desktop before opening ECC again.");
+                throw;
+            } finally {
+                Note("CONTEXT",retry && !closing ? "Retry requested." : "No retry confirmed.");
+                Note("PERF","Retry prompt elapsedMs="+watch.ElapsedMilliseconds);
+            }
         }
         public void Capture(string path) {
             var screen = form;

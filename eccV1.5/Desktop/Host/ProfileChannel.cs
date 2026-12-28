@@ -260,6 +260,7 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
             int requestId = 0;
             bool config = false;
             bool joinRead = false;
+            bool verifyRead = false;
             var timer=Stopwatch.StartNew();
             string area="Desktop request";
             string response;
@@ -274,6 +275,7 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
                 if(body.ValueKind!=JsonValueKind.Object)return;
                 var type = body.GetProperty("type").GetString()!;
                 joinRead = type == "profiles.join";
+                verifyRead = type == "profiles.verify";
                 if(type is "lan.settings" or "lan.result")return;
                 if (type.StartsWith("server.", StringComparison.Ordinal) || type.StartsWith("tools.",StringComparison.Ordinal) || type is "discord.request" or "agent.request" or "agent.layout" or "settings.request" or "settings.draft" or "lifetime.request") return;
                 if(type=="desktop.diagnostic"){
@@ -380,17 +382,24 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
             catch (Exception ex)
             {
                 if (token.IsCancellationRequested) return;
-                var cause=joinRead?ex switch {
-                    TimeoutException=>"Join lookup timed out. The profile reader is busy. Retry the read.",
-                    OperationCanceledException=>"Join lookup timed out. Retry the read.",
-                    _=>"Join lookup failed. Check the desktop package and profile permissions."
-                }:null;
-                DesktopTrace.Log("ERROR",area,cause??("Local request failed ("+ex.GetType().Name+"). Check worker availability and folder permissions."),timer.Elapsed.TotalMilliseconds);
-                if(joinRead)DesktopTrace.Log("PERF",area,"Time until connection lookup was interrupted",timer.Elapsed.TotalMilliseconds);
-                response = JsonSerializer.Serialize(new { requestId, ok=false, error=cause??(config ?
-                    "Config request interrupted. Check the file on disk before retrying." : ex is OperationCanceledException ?
-                    "Profile operation timed out. Reload to check saved profiles." :
-                    "Could not read the ECC profile service response. Check the desktop package and profile permissions.") });
+                if(joinRead || verifyRead){
+                    // The queue deadline expires before dispatch. Cancellation here
+                    // comes from the isolated worker deadline, after dispatch. Neither
+                    // case has a worker result we could safely report as verified.
+                    var code=ex switch {
+                        TimeoutException=>"profile_busy",
+                        OperationCanceledException=>"profile_timeout",
+                        _=>"profile_unavailable"
+                    };
+                    var guidance=DesktopTrace.Failure(area,code,timer.Elapsed.TotalMilliseconds);
+                    response=ReadFailure(requestId,joinRead,guidance,code is "profile_busy" or "profile_timeout");
+                }else{
+                    DesktopTrace.Log("ERROR",area,"Local request failed ("+ex.GetType().Name+"). Check worker availability and folder permissions.",timer.Elapsed.TotalMilliseconds);
+                    response = JsonSerializer.Serialize(new { requestId, ok=false, error=config ?
+                        "Config request interrupted. Check the file on disk before retrying." : ex is OperationCanceledException ?
+                        "Profile operation timed out. Reload to check saved profiles." :
+                        "Could not read the ECC profile service response. Check the desktop package and profile permissions." });
+                }
             }
             finally{requests--;}
             if (!token.IsCancellationRequested && page == generation)
@@ -459,10 +468,14 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
             throw;
         }finally{DesktopTrace.Log("PERF",area,"Worker launch through module readiness",clock.Elapsed.TotalMilliseconds);}
     }
-    private async Task<string> RunEditor(string action,string input){
+    private async Task<string> RunEditor(string action,string input,Func<bool>? authorized){
         PrepareEditor();
         var session=editor??throw new OperationCanceledException();
         var worker=await session;
+        // A cold start can outlast the browser grant. Refuse before writing
+        // anything to the shared worker and keep it available for other users.
+        token.ThrowIfCancellationRequested();
+        if(authorized!=null&&!authorized())throw new LanAccountException("Config access ended while the editor was starting. Nothing was sent. Sign in again and reopen the file.");
         try{
             using var deadline=CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(TimeSpan.FromSeconds(65));
@@ -482,11 +495,27 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
         await gate.WaitAsync(cancel).ConfigureAwait(false);
         try{
             token.ThrowIfCancellationRequested();
-            if(!current())throw new OperationCanceledException();
-            return await Run(true,operation,input,0,"Browser Config Editor · "+operation).ConfigureAwait(false);
+            bool Authorized()=>!cancel.IsCancellationRequested&&current();
+            var area="Browser Config Editor · "+operation;
+            var start=Stopwatch.GetTimestamp();
+            DesktopTrace.Log("DEBUG",area,"Checking the signed-in account before preparing the config worker.");
+            try{
+                if(!Authorized())throw new LanAccountException("Config permission or session expired in the editor queue. Sign in and check access before retrying.");
+                DesktopTrace.Log("CONTEXT",area,"The queued request is allowed. ECC will check access again when the worker is ready.");
+                return await Run(true,operation,input,0,area,Authorized).ConfigureAwait(false);
+            }catch(LanAccountException e){
+                DesktopTrace.Log("ERROR",area,e.Message);
+                throw;
+            }finally{DesktopTrace.Log("PERF",area,"Browser config dispatch and response",Stopwatch.GetElapsedTime(start).TotalMilliseconds);}
         }finally{gate.Release();}
     }
-    private async Task<string> Run(bool config, string action, string input, int requestId,string area)
+    // The connection card only renders messages with one of these two prefixes.
+    // Supply the host's fixed explanation, never a worker exception or file path.
+    private static string ReadFailure(int requestId,bool join,string guidance,bool timedOut=false){
+        string prefix=join?(timedOut?"Join lookup timed out. ":"Join lookup failed. "):"";
+        return JsonSerializer.Serialize(new {requestId,ok=false,reported=true,error=prefix+guidance});
+    }
+    private async Task<string> Run(bool config, string action, string input, int requestId,string area,Func<bool>? authorized=null)
     {
         string? stamp=null;
         if(!config && action=="List"){
@@ -495,15 +524,21 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
         }
         bool refresh=stamp!=null && stamp==catalogStamp && defaults.ValueKind==JsonValueKind.Array;
         if(refresh)DesktopTrace.Log("DEBUG",area,"Reusing unchanged game defaults. Reading every saved profile from disk.");
-        string output=config?await RunEditor(action,input):await RunProfile(refresh?"Refresh":action,input);
+        string output=config?await RunEditor(action,input,authorized):await RunProfile(refresh?"Refresh":action,input);
         using var result=JsonDocument.Parse(output);
         var reply=result.RootElement;
-        DesktopTrace.Worker(reply,area,config?"ConfigBridge.ps1":"ProfileBridge.ps1");
+        var guidance=DesktopTrace.Worker(reply,area,config?"ConfigBridge.ps1":"ProfileBridge.ps1");
         if (!reply.GetProperty("ok").GetBoolean()){
-            if(action=="Join")
-                return JsonSerializer.Serialize(new {requestId,ok=false,error=DesktopTrace.JoinFailure(reply.GetProperty("error").GetString())});
-            DesktopTrace.Log("ERROR",area,reply.GetProperty("error").GetString()??"Worker rejected the request.");
-            return JsonSerializer.Serialize(new { requestId, ok=false, error=reply.GetProperty("error").GetString() });
+            // Worker already recorded the correlated ERROR and timing. Re-logging
+            // the raw response here would both duplicate it and lose the field.
+            if(!config && action is ("Join" or "Verify")){
+                if(guidance==null && action=="Join")
+                    return JsonSerializer.Serialize(new {requestId,ok=false,reported=true,error=DesktopTrace.JoinFailure(reply.TryGetProperty("error",out var old)&&old.ValueKind==JsonValueKind.String?old.GetString():null)});
+                return ReadFailure(requestId,action=="Join",guidance??DesktopTrace.FailureMessage("profile_unavailable"));
+            }
+            // The UI keeps its field-level guidance. The safe host diagnosis
+            // has already reached the journal and is the only Program alert.
+            return JsonSerializer.Serialize(new { requestId, ok=false,reported=true,error=reply.GetProperty("error").GetString()??guidance });
         }
         if(!config&&(action=="Create"||action=="List"&&reply.GetProperty("profiles").GetArrayLength()>0))PrepareEditor();
         return BuildResponse(config,action,requestId,area,reply,refresh,stamp);

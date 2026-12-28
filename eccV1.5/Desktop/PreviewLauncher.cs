@@ -5,6 +5,9 @@ using System.Windows.Forms;
 
 internal static class PreviewLauncher {
     private static string log;
+    private static readonly string request = Guid.NewGuid().ToString("N");
+    private static string stage = "package";
+    private static string outcome = "failed";
     private static void WriteStartup(string level, string text) {
         if (log == null) return;
         try {
@@ -18,7 +21,11 @@ internal static class PreviewLauncher {
                     (File.GetAttributes(part) & FileAttributes.ReparsePoint) != 0) return;
             }
             Directory.CreateDirectory(Path.GetDirectoryName(log));
-            File.AppendAllText(log, DateTime.Now.ToString("s")+"  ["+level+"] PreviewLauncher.cs | "+text+Environment.NewLine);
+            Guid parent;
+            string origin = Guid.TryParseExact(Environment.GetEnvironmentVariable("ECC_UPDATE_REQUEST"),"N",out parent)
+                ? parent.ToString("N") : "none";
+            File.AppendAllText(log, DateTime.Now.ToString("s")+"  ["+level+"] PreviewLauncher.cs | request="+request+
+                " parent="+origin+" stage="+stage+" attempt=1 target=Start-Preview.ps1 "+text+Environment.NewLine);
         } catch (Exception) { Console.Error.WriteLine("ECC bootstrap log unavailable."); }
     }
     [STAThread]
@@ -36,33 +43,57 @@ internal static class PreviewLauncher {
                 folder = location.Parent.FullName;
             }
             log = Path.Combine(folder, "Logs", "Startup", "Preview.log");
+            WriteStartup("DEBUG", "Checking the startup script before launching Windows PowerShell.");
             WriteStartup("CONTEXT", smoke ? "Starting local desktop checks." : "Starting the portable desktop.");
             if (args.Length != 0 && !smoke) {
-                WriteStartup("ERROR", "Unsupported launch arguments. Start ECC without arguments.");
+                outcome = "refused";
+                WriteStartup("ERROR", "Unsupported launch arguments. No process started. Double-click Start ECC Preview.exe without arguments and check for the dashboard.");
                 return 2;
             }
-            WriteStartup("DEBUG", "Checking the startup script before launching Windows PowerShell.");
-            if (!File.Exists(script)) throw new FileNotFoundException("Extract the entire ECC preview ZIP before starting.");
+            File.GetAttributes(script);
+            stage = "spawn";
             string shell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
             var start = new ProcessStartInfo(shell, "-NoProfile -STA -ExecutionPolicy Bypass -File \""+script+"\"" + (smoke ? " -Smoke" : "")) {
                 WorkingDirectory = folder, UseShellExecute = false, CreateNoWindow = true,
                 RedirectStandardError = true
             };
+            start.EnvironmentVariables["ECC_BOOTSTRAP_REQUEST"]=request;
             using(var process = Process.Start(start)) {
+                stage = "worker-exit";
+                outcome = "unknown-delivery";
                 WriteStartup("PERF", "Created the startup worker after "+clock.ElapsedMilliseconds+" ms.");
-                string error = process.StandardError.ReadToEnd();
+                // A dismissed splash can exit nonzero without a second error.
+                // Preserve that boundary without retaining or displaying stderr.
+                Stream errorPipe = process.StandardError.BaseStream;
+                bool hasWorkerError = errorPipe.ReadByte() >= 0;
+                if (hasWorkerError) errorPipe.CopyTo(Stream.Null);
                 process.WaitForExit();
-                WriteStartup(process.ExitCode == 0 ? "CONTEXT" : "ERROR", "Startup worker exited with code "+process.ExitCode+".");
-                if (smoke) Console.Error.Write(error);
-                else if (process.ExitCode != 0 && !String.IsNullOrWhiteSpace(error))
-                    MessageBox.Show(error, "Starting ECC", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                outcome = process.ExitCode == 0 ? "completed" : "failed";
+                string status = "Startup worker exited with code "+process.ExitCode+".";
+                if (process.ExitCode != 0) {
+                    status += " Open Logs\\Startup\\Preview.log and check the last startup attempt before reopening ECC.";
+                    WriteStartup("ERROR",status);
+                    if (smoke) Console.Error.WriteLine(status);
+                    else if (hasWorkerError && String.IsNullOrEmpty(Environment.GetEnvironmentVariable("ECC_UPDATE_TOKEN")))
+                        MessageBox.Show(status, "Starting ECC", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
                 return process.ExitCode;
             }
         } catch(Exception ex) {
-            WriteStartup("ERROR", "Launch failed ("+ex.GetType().Name+"). Check package and folder access.");
-            if (smoke) Console.Error.WriteLine(ex.Message);
-            else MessageBox.Show(ex.Message, "Starting ECC", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            string reason = stage=="package" ?
+                (ex is UnauthorizedAccessException ? "Access denied to Desktop\\Start-Preview.ps1. Check Read permission in Properties." :
+                ex is FileNotFoundException || ex is DirectoryNotFoundException ? "Desktop\\Start-Preview.ps1 is missing. Extract the complete ECC ZIP." :
+                "Check that the extracted ECC folder is on a readable local drive.") :
+                stage=="spawn" ? "Windows PowerShell did not start. Check Windows PowerShell access." :
+                "Windows PowerShell started but its exit is unconfirmed. Check Task Manager before reopening ECC.";
+            WriteStartup("ERROR",reason);
+            if (smoke) Console.Error.WriteLine(reason);
+            else if (String.IsNullOrEmpty(Environment.GetEnvironmentVariable("ECC_UPDATE_TOKEN")))
+                MessageBox.Show(reason, "Starting ECC", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
-        } finally { WriteStartup("PERF", "Launcher lifetime including the desktop session was "+clock.ElapsedMilliseconds+" ms."); }
+        } finally {
+            WriteStartup("CONTEXT","Portable startup result="+outcome+". Check Preview.log for desktop readiness.");
+            WriteStartup("PERF","totalMs="+clock.ElapsedMilliseconds+" queueMs=0 retries=0 skipped=0 drops=0 including desktop session.");
+        }
     }
 }

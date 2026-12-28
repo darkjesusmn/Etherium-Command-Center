@@ -7,7 +7,8 @@ using Microsoft.Web.WebView2.Core;
 namespace Ecc.Desktop;
 
 internal sealed partial class DiscordChannel(string root,string dataRoot,CancellationToken shutdown,
-    Func<string,string,string,string,Action<string>,Task<string>> command,System.Net.Http.HttpMessageHandler? aiTestHandler) : IDisposable
+    Func<string,string,string,string,Action<string>,Task<string>> command,System.Net.Http.HttpMessageHandler? aiTestHandler,
+    System.Net.Http.HttpMessageHandler? webhookTestHandler=null) : IDisposable
 {
     private readonly SemaphoreSlim gate=new(1);
     private readonly List<JsonElement> messages=[];
@@ -23,7 +24,9 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
     private long retryAt,lastPerf;
     private int page;
     private Action<string>? post;
-    private sealed class Notice(string reason):Exception(reason);
+    private sealed class Notice(string reason,bool safeToRetry=false):Exception(reason){
+        internal bool SafeToRetry=>safeToRetry;
+    }
 
     internal void Attach(CoreWebView2 core,Uri home){
         bool Local(string url)=>Uri.TryCreate(url,UriKind.Absolute,out var u)&&u.GetLeftPart(UriPartial.Path)==home.GetLeftPart(UriPartial.Path);
@@ -178,6 +181,7 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
     private async Task EndShift(int timeoutMs){
         var text=offShift;
         offShift=null;
+        if(!Routes(account.settings).Any(r=>r.id==account.settings.channelId&&r.notices))return;
         await AnnounceShift(text==null?null:RenderVariant("offline",text,offlineParts),false,timeoutMs);
     }
     internal async Task DrainAsync(){
@@ -286,6 +290,7 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
                             channelIds=Routes(account.settings).Select(r=>r.id).ToArray()});
                         botName=info.GetProperty("botName").GetString()!;
                         botId=info.GetProperty("botId").GetString()!;
+                        channelNames=new();webhookChannelId="";
                         messages.Clear();
                         foreach(var row in info.GetProperty("messages").EnumerateArray())Add(row);
                         connected=true;status="Connected";routeIndex=0;nextPoll=0;
@@ -319,11 +324,21 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
                     case "Outbox":
                         if(!outbox.TryPeek(out var queued))return;
                         if(queued.channel=="webhook"){
-                            if(Environment.TickCount64<webhookRetry){outbox.Enqueue(outbox.Dequeue());return;}
+                            bool checkDestination=queued.botChannels is {Length:>0};
+                            if(Environment.TickCount64<webhookRetry||checkDestination&&resolvingWebhook){
+                                outbox.Enqueue(outbox.Dequeue());return;
+                            }
                             outbox.Dequeue();
+                            if(checkDestination){
+                                if(queued.botChannels!.Contains(webhookChannelId))return;
+                                if(webhookChannelId.Length==0){
+                                    DesktopTrace.Log("ERROR",area,"Skipped a second lifecycle post because the webhook destination could not be checked against the bot channels. Review webhook access.");
+                                    return;
+                                }
+                            }
                             try{await SendWebhook(queued.text);}
                             catch(Notice) when(Environment.TickCount64<webhookRetry){
-                                if(QueueDelivery(queued.channel,queued.text))
+                                if(QueueDelivery(queued.channel,queued.text,botChannels:queued.botChannels))
                                     DesktopTrace.Log("CONTEXT",area,"Webhook rate limited. Delivery deferred.");
                             }
                             break;
@@ -332,7 +347,7 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
                         if(Environment.TickCount64<retryAt){outbox.Enqueue(outbox.Dequeue());return;}
                         outbox.Dequeue();
                         try{await Send(queued.channel,queued.text,queued.embed);}
-                        catch(Notice) when(connected&&Environment.TickCount64<retryAt){
+                        catch(Notice ex) when(connected&&ex.SafeToRetry){
                             if(QueueDelivery(queued.channel,queued.text,queued.embed))
                                 DesktopTrace.Log("CONTEXT",area,"Bot rate limited. Delivery deferred.");
                         }
@@ -348,9 +363,11 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
                         var batch=await PollWithSettings(route.id);
                         if(failedPolls.Remove(pollingRoute))
                             DesktopTrace.Log("DEBUG",area,$"Polling recovered for configured channel {pollingRoute}.");
-                        pollingRoute=0;
                         status=ListenerStatus();
                         foreach(var row in batch.GetProperty("messages").EnumerateArray())changed|=Add(row);
+                        if(newRows.Count>0)
+                            DesktopTrace.Log("CONTEXT",area,$"Received {newRows.Count} new chat rows for configured channel {pollingRoute}. Message content omitted.");
+                        pollingRoute=0;
                         if(changed)await PushChanges(generation);
                         foreach(var action in batch.GetProperty("actions").EnumerateArray().Take(10)){
                             if(draining||disposed||disconnectRequested||shutdown.IsCancellationRequested)break;
@@ -390,7 +407,7 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
                             if(disposed||disconnectRequested||shutdown.IsCancellationRequested)break;
                             if(!connected){DesktopTrace.Log("ERROR",area,"Final delivery blocked after bot disconnect.");break;}
                             try{await Send(route.id,text,card);}
-                            catch(Notice) when(connected&&Environment.TickCount64<retryAt){
+                            catch(Notice ex) when(connected&&ex.SafeToRetry){
                                 if(QueueDelivery(route.id,text,card))
                                     DesktopTrace.Log("CONTEXT",area,"Final response queued during a Discord rate limit.");
                                 break;
@@ -430,7 +447,7 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
                 var snapshot=new {connected,botName,botId,status,channelNames,webhookChannelId,webhookId,hasToken=account.token.Length!=0,hasWebhook=!string.IsNullOrEmpty(account.webhook),account.webhookNotices,settingsRevision,settings=account.settings,messages};
                 var json=await Task.Run(()=>JsonSerializer.Serialize(new {type="discord.state",requestId=poll?(int?)null:id,error,result=snapshot}));
                 if(page==generation)post!(json);
-                if(connected&&aiTestHandler==null&&(op=="Connect"&&before!=status||op=="Save"&&error==null&&channelNames.Count==0))_=ResolveChannelNames(account,session);
+                if(connected&&aiTestHandler==null&&(op=="Connect"&&before!=status||op=="Save"&&error==null&&channelNames.Count==0&&!resolvingWebhook))_=ResolveChannelNames(account,session);
             }
         }finally{
             if(!poll||changed||Environment.TickCount64-lastPerf>30000){
@@ -456,11 +473,11 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
     }
     private bool Add(JsonElement row){
         string id=row.GetProperty("id").GetString()!;
-        if(messages.Any(m=>m.GetProperty("id").GetString()==id))return false;
-        messages.Add(row.Clone());
-        newRows.Add(messages[^1]);
         var idChannel=row.GetProperty("channelId").GetString();
         bool Same(JsonElement m)=>m.GetProperty("channelId").GetString()==idChannel;
+        if(messages.Any(m=>m.GetProperty("id").GetString()==id&&Same(m)))return false;
+        messages.Add(row.Clone());
+        newRows.Add(messages[^1]);
         if(messages.Count(Same)>100)messages.RemoveAt(messages.FindIndex(Same));
         return true;
     }
@@ -553,12 +570,24 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
                 candidate.botName=info.GetProperty("botName").GetString()!;
                 candidate.botId=info.GetProperty("botId").GetString()!;
                 foreach(var row in info.GetProperty("messages").EnumerateArray())candidate.Add(row);
+                // A replacement fetches only the newest page. Retain older rows
+                // for still-authorized destinations under the same credentials.
+                if(next.token==account.token&&botId==candidate.botId){
+                    var merged=await Task.Run(()=>messages.Where(m=>ids.Contains(m.GetProperty("channelId").GetString()))
+                        .Concat(candidate.messages)
+                        .GroupBy(m=>m.GetProperty("channelId").GetString())
+                        .SelectMany(rows=>rows.GroupBy(m=>m.GetProperty("id").GetString()).Select(group=>group.Last())
+                            .OrderBy(m=>m.GetProperty("time").GetInt64()).TakeLast(100))
+                        .OrderBy(m=>m.GetProperty("time").GetInt64()).ToArray(),shutdown);
+                    candidate.messages.Clear();
+                    candidate.messages.AddRange(merged);
+                }
                 if(info.TryGetProperty("shifts",out var desk)&&desk.ValueKind==JsonValueKind.Object){
                     candidate.offShift=desk.GetProperty("offline").GetString();
                     candidate.offlineParts=desk.TryGetProperty("off",out var off)?off:default;
                 }
-            }catch(Exception){
-                retryAt=Math.Max(retryAt,candidate.retryAt);
+            }catch(Exception ex){
+                if(ex is Notice {SafeToRetry:true})retryAt=Math.Max(retryAt,candidate.retryAt);
                 throw new Notice("Could not verify the new bot and channels. The previous connection and settings are unchanged.");
             }
         }
@@ -569,9 +598,10 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
             // Game notices can arrive during validation. Recheck immediately
             // before the atomic file replacement and worker swap on the UI thread.
             CheckQueue();
+            bool refreshNames=reload||!connected||next.webhook!=account.webhook;
             CommitAccount(next,temp,path,keepChat:connected&&!reload);
             commandSettings=catalog;
-            channelNames=new();webhookChannelId="";
+            if(refreshNames){channelNames=new();webhookChannelId="";resolvingWebhook=false;}
             if(candidate!=null){
                 (process,candidate.process)=(candidate.process,process);
                 botName=candidate.botName;botId=candidate.botId;
@@ -589,7 +619,7 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
         DesktopTrace.Log("CONTEXT","Discord","Discord confirmed delivery to the configured channel.");
     }
     private async Task<JsonElement> Exchange(object request,int timeoutMs=30000,bool uploading=false){
-        if(Environment.TickCount64<retryAt)throw new Notice("Discord requested a pause. Wait before trying again.");
+        if(Environment.TickCount64<retryAt)throw new Notice("Discord requested a pause. Wait before trying again.",safeToRetry:true);
         var response=await Task.Run(async ()=>{
             using var timeout=CancellationTokenSource.CreateLinkedTokenSource(shutdown);
             timeout.CancelAfter(timeoutMs);
@@ -620,12 +650,15 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
             if(code==401||(code==404||code==403&&!uploading)&&Routes(account.settings).Length==1)connected=false;
             if(response.TryGetProperty("retryAfterMs",out var delay)&&delay.TryGetInt64(out var ms))
                 retryAt=Environment.TickCount64+Math.Clamp(ms,1000,86400000);
-            throw new Notice(response.GetProperty("error").GetString()!);
+            // A timeout or unreadable receipt can follow a successful POST. The
+            // worker's backoff protects the next request, never replays that POST.
+            throw new Notice(response.GetProperty("error").GetString()!,safeToRetry:code==429);
         }
         return response;
     }
     private void CloseWorker(){
         pollSettings=null;
+        resolvingWebhook=false;
         offShift=null;
         session++;
         failedPolls.Clear();

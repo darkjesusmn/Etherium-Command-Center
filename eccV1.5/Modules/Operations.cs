@@ -18,6 +18,7 @@ namespace Ecc {
         public string PipelineCleanupErrorType;
         public int Percent;
         public double ElapsedSeconds;
+        public double? QueueWaitMs;
         public DateTime FinishedAtUtc;
         public bool CanCancel, DebugOnlyLog;
         public override string ToString() { return Name + " — " + State; }
@@ -38,6 +39,7 @@ namespace Ecc {
         internal string workerState = "", workerMessage = "", completionError = "";
         internal DateTime finishedAtUtc;
         internal double QueueWaitMs;
+        internal bool QueueWaitMeasured;
         internal readonly Action<Operation,string> Trace;
         public readonly string Id = Guid.NewGuid().ToString("N"), Name, ResourceKey, DiagnosticParentId;
         public readonly bool SupportsCancellation;
@@ -124,7 +126,7 @@ namespace Ecc {
         }
         internal static string Limit(string s,int n) { return String.IsNullOrEmpty(s) ? "" : s.Substring(0,Math.Min(n,s.Length)); }
         internal void Finish(string state,string message) { lock(Gate) { State=state;Message=Limit(message,2048);workerState=State;workerMessage=Message;Stage=state;Percent=state=="Succeeded"||state=="Completed"?100:-1;Clock.Stop();finishedAtUtc=DateTime.UtcNow; } }
-        public OperationSnapshot Snapshot() { lock(Gate) { return new OperationSnapshot { Id=Id,Name=Name,ResourceKey=ResourceKey,State=State,Stage=Stage,Message=Message,WorkerState=workerState,WorkerMessage=workerMessage,CompletionError=completionError,PipelineReleasePending=PipelineReleasePending,PipelineCleanupErrorType=PipelineCleanupErrorType,Percent=Percent,ElapsedSeconds=Clock.Elapsed.TotalSeconds,FinishedAtUtc=finishedAtUtc,DebugOnlyLog=DebugOnlyLog,CanCancel=!CancelRequested&&(State=="Queued"||(State=="Running"&&SupportsCancellation)) }; } }
+        public OperationSnapshot Snapshot() { lock(Gate) { return new OperationSnapshot { Id=Id,Name=Name,ResourceKey=ResourceKey,State=State,Stage=Stage,Message=Message,WorkerState=workerState,WorkerMessage=workerMessage,CompletionError=completionError,PipelineReleasePending=PipelineReleasePending,PipelineCleanupErrorType=PipelineCleanupErrorType,Percent=Percent,ElapsedSeconds=Clock.Elapsed.TotalSeconds,QueueWaitMs=QueueWaitMeasured?(double?)QueueWaitMs:null,FinishedAtUtc=finishedAtUtc,DebugOnlyLog=DebugOnlyLog,CanCancel=!CancelRequested&&(State=="Queued"||(State=="Running"&&SupportsCancellation)) }; } }
     }
     public sealed class OperationAdmission {
         public bool Accepted;
@@ -266,6 +268,29 @@ namespace Ecc {
         public bool CanAccept { get {lock(gate){return accepting&&pending.Count<queueLimit&&resources.Count<queueLimit+concurrency;}} }
         public bool IsFinished { get { lock(gate) { return finished; } } }
         public OperationAdmission Submit(string name,string key,string work,IDictionary args,bool cancel,string parent) {
+            long started=System.Diagnostics.Stopwatch.GetTimestamp();
+            string outcome="failed";
+            string remedy="The scheduler could not reserve a task. Check that the task has a name, resource and worker before submitting again.";
+            try {
+                var result=SubmitCore(name, key, work, args, cancel, parent);
+                outcome=result.Accepted?"completed":"refused";
+                // Report only the known admission decision. A service failure can
+                // contain private exception text, so never forward its raw reason.
+                if(!result.Accepted){
+                    if(result.Operation!=null)remedy="This resource already has an active or queued operation. Check Operations for its result before submitting another request.";
+                    else if(result.Reason=="The operation queue is full. Wait for current work to finish.")
+                        remedy="No operation slot is free. Open Operations and wait for a task to finish before retrying.";
+                    else remedy="The operation service is no longer accepting work. Check shutdown and worker status before restarting ECC.";
+                }
+                return result;
+            } finally {
+                try {
+                    var report=System.AppDomain.CurrentDomain.GetData("Ecc.ClassicOperation") as System.Action<string,string,string,long,string>;
+                    if(report!=null)report("Operations.cs","Queue a background operation and reserve its resource",remedy,started,outcome);
+                } catch { }
+            }
+        }
+        private OperationAdmission SubmitCore(string name,string key,string work,IDictionary args,bool cancel,string parent) {
             if(String.IsNullOrWhiteSpace(name)||String.IsNullOrWhiteSpace(key)||String.IsNullOrWhiteSpace(work)) throw new ArgumentException("An operation needs a name, resource key and worker script.");
             lock(gate) {
                 if(!accepting) {DebugTrace(null,"admission-refused-closing");return new OperationAdmission { Reason=String.IsNullOrEmpty(Failure)?"ECC is closing; new work cannot be started.":"Operation service unavailable: "+Failure };}
@@ -355,7 +380,7 @@ finally { if($span){try{[Ecc.Diagnostics]::End($span)}catch{}} }";
                         int waiting=pending.Count;
                         for(int i=0;i<waiting;i++) {
                             Operation op=pending.Dequeue();
-                            if(op.CancelRequested) {op.QueueWaitMs=op.Clock.Elapsed.TotalMilliseconds;op.Finish("Cancelled","Cancelled before work started.");op.Arguments.Clear();DebugTrace(op,"cancelled-before-dispatch");Archive(op);}
+                            if(op.CancelRequested) {op.QueueWaitMs=op.Clock.Elapsed.TotalMilliseconds;op.QueueWaitMeasured=true;op.Finish("Cancelled","Cancelled before work started.");op.Arguments.Clear();DebugTrace(op,"cancelled-before-dispatch");Archive(op);}
                             else pending.Enqueue(op);
                         }
                         for(int i=active.Count-1;i>=0;i--) if(active[i].Async.IsCompleted) {
@@ -386,7 +411,7 @@ finally { if($span){try{[Ecc.Diagnostics]::End($span)}catch{}} }";
                         while(active.Count<concurrency&&pending.Count>0) {
                             Operation op=pending.Dequeue();
                             try {
-                                lock(op.Gate) {op.QueueWaitMs=op.Clock.Elapsed.TotalMilliseconds;op.State="Running";op.Stage="Preparing operation";}
+                                lock(op.Gate) {op.QueueWaitMs=op.Clock.Elapsed.TotalMilliseconds;op.QueueWaitMeasured=true;op.State="Running";op.Stage="Preparing operation";}
                                 op.Pipeline=PowerShell.Create();op.Pipeline.RunspacePool=pool;
                                 op.Pipeline.AddScript(Wrapper).AddArgument(op).AddArgument(op.Arguments).AddArgument(op.Work);
                                 op.Async=op.Pipeline.BeginInvoke();active.Add(op);

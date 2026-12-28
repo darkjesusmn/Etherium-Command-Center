@@ -100,7 +100,8 @@ function Set-PzMod {
         }
         $failed=$false
         return @{message=$message;configHash=$saved.Hash;backupName=[IO.Path]::GetFileName($saved.Backup)}
-    }finally{
+    }catch{$failed=$_;throw}
+    finally{
         if($script:eccWork){Complete-EccSpan 'Set-PzMod' $watch $failed}
     }
 }
@@ -212,7 +213,8 @@ function Add-PzSelection($Inventory,$Request,$Rows,[string]$WorkshopId){
         $failed=$false
         $message=if(!$saved){'Selected IDs are already configured.'}elseif($WorkshopId){'Added to the server INI. Project Zomboid will request the Workshop files on the next Steam-enabled start.'}else{'Added local mods to the server INI.'}
         return @{message=$message;backupName=[IO.Path]::GetFileName($saved.Backup)}
-    }finally{
+    }catch{$failed=$_;throw}
+    finally{
         if($script:eccWork){Complete-EccSpan 'Add-PzSelection' $watch $failed}
     }
 }

@@ -15,7 +15,7 @@ internal sealed partial class ServerChannel
         host.Controls.Add(view);
         int result=1;
         host.Shown+=async (_,_)=>{
-            try{await Measure(view,args[0],args[1],resize,args.Length>3&&args[3]=="True").WaitAsync(TimeSpan.FromSeconds(75));result=0;}
+            try{await Measure(view,args[0],args[1],resize,args.Length>3&&args[3]=="True",!args.Contains("rec-off")).WaitAsync(TimeSpan.FromSeconds(75));result=0;}
             catch(Exception e){Console.Error.WriteLine(e);}
             finally{host.Close();}
         };
@@ -94,9 +94,10 @@ internal sealed partial class ServerChannel
         """);
     }
 
-    static async Task Measure(WebView2 view,string fixture,string runtime,bool resize,bool traceFrames)
+    static async Task Measure(WebView2 view,string fixture,string runtime,bool resize,bool traceFrames,bool record)
     {
-        DesktopPreferences.Recording=DesktopTrace.DebugEnabled=true;
+        DesktopPreferences.Recording=record;
+        DesktopTrace.DebugEnabled=true;
         using var trace=new DesktopTrace(fixture,true);
         var rec=new DesktopRecording(fixture);
         var env=await CoreWebView2Environment.CreateAsync(runtime,Path.Combine(fixture,"Browser"),DesktopWindow.DesktopBrowserOptions());
@@ -115,6 +116,24 @@ internal sealed partial class ServerChannel
         double load=Stopwatch.GetElapsedTime(start).TotalMilliseconds;
         var process=Process.GetCurrentProcess();
         var before=process.WorkingSet64;
+        // Snapshot only this environment's processes outside the timed loop.
+        // CPU on the GPU process is not GPU utilization.
+        object Snapshot(){
+            var rows=new List<object>();
+            void Capture(string role,int id){
+                try{
+                    using var p=Process.GetProcessById(id);
+                    rows.Add(new {role,id,start=p.StartTime.ToUniversalTime(),cpuMs=p.TotalProcessorTime.TotalMilliseconds,
+                        workingBytes=p.WorkingSet64,privateBytes=p.PrivateMemorySize64,handles=p.HandleCount});
+                }catch(Exception e) when(e is InvalidOperationException or ArgumentException or System.ComponentModel.Win32Exception){
+                    rows.Add(new {role,id,missing=e.GetType().Name});
+                }
+            }
+            Capture("Host",Environment.ProcessId);
+            foreach(var child in env.GetProcessInfos())Capture(child.Kind.ToString(),child.ProcessId);
+            return new {utc=DateTime.UtcNow,rows};
+        }
+        var initial=Snapshot();
         // Offline trace. Only retain numerical timing and work categories.
         var spans=new List<(string Name,long At,long Duration,int Thread)>();
         var finished=new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -140,8 +159,8 @@ internal sealed partial class ServerChannel
             var started=resize?"true":await core.ExecuteScriptAsync($$$"""
             (()=>{
               if(nativeProfiles||profiles.length!==8)return false
-              const intervals=[],latency=[],samples=[],begin=performance.now()
-              let prev=begin,action=begin,logs=begin,step=0,lines=0
+              const intervals=[],latency=[],samples=[],late=[],begin=performance.now()
+              let prev=begin,action=begin,logs=begin,step=0,lines=0,afterClick=0
               const stats=a=>{
                 a.sort((x,y)=>x-y)
                 const p=q=>+a[Math.floor((a.length-1)*q)].toFixed(2)
@@ -150,13 +169,20 @@ internal sealed partial class ServerChannel
               function frame(){
                 try{
                   const now=performance.now()
-                  intervals.push(now-prev);prev=now
+                  const gap=now-prev
+                  intervals.push(gap)
+                  prev=now
+                  // Attribute an interval to its position in the sequence, not a
+                  // presumed root cause. No profile text or log contents are stored.
+                  if(step)afterClick++
+                  if(gap>1000/60)late.push({ms:gap,step,frameAfterClick:step?afterClick:null,ageMs:now-action})
                   if(now-logs>=100){
                     for(let i=0;i<5;i++)record('Fixture event '+ ++lines,'INFO','Program')
                     logs=now
                   }
                   if(now-action>=450){
                     action=now
+                    afterClick=0
                     const label=step%2?'Dashboard':profiles[(step/2)%8].prefix
                     if({{{(traceFrames?"true":"false")}}})performance.mark("ECC_NAV")
                     const at=performance.now()
@@ -167,12 +193,26 @@ internal sealed partial class ServerChannel
                     requestAnimationFrame(()=>{
                       const elapsed=performance.now()-at
                       latency.push(performance.now()-now)
-                      samples.push({label,handler,elapsed,priorWork:at-now})
+                      const sample={label,handler,elapsed,priorWork:at-now}
+                      samples.push(sample)
+                      // Include the frame that paints the shortcuts and log history.
+                      // Sample inline state only, without forcing layout in the timing loop.
+                      requestAnimationFrame(()=>{
+                        sample.followUp=performance.now()-at-elapsed
+                        sample.restored=!document.querySelector('#shortcuts').style.contentVisibility&&
+                          !document.querySelector('#readings').style.contentVisibility&&
+                          !logLines.style.contentVisibility&&feed.firstElementChild===logLines&&
+                          (label==='Dashboard'?!dashboard.hidden&&channel==='Program':!desk.hidden&&sim.prefix===label)
+                        requestAnimationFrame(()=>{
+                          sample.historyAttached=!logLines.firstChild||logLines.firstChild.nodeType!==Node.COMMENT_NODE
+                        })
+                      })
                     })
                   }
                   if(now-begin<12500)requestAnimationFrame(frame)
                   else requestAnimationFrame(()=>window.probe={elapsed:now-begin,frames:stats(intervals),actionToNextFrame:stats(latency),
-                    clickToNextFrame:stats(samples.map(s=>s.elapsed)),handlers:stats(samples.map(s=>s.handler)),samples,lines,step})
+                    clickToNextFrame:stats(samples.map(s=>s.elapsed)),followUp:stats(samples.map(s=>s.followUp)),
+                    handlers:stats(samples.map(s=>s.handler)),samples,late,lines,step})
                 }catch(e){window.probe={failure:String(e)}}
               }
               requestAnimationFrame(frame)
@@ -221,10 +261,14 @@ internal sealed partial class ServerChannel
         }
         process.Refresh();
         var recording=JsonSerializer.SerializeToElement(rec.Status(false));
-        Console.WriteLine(JsonSerializer.Serialize(new{load,logicalCpu=Environment.ProcessorCount,
+        Console.WriteLine(JsonSerializer.Serialize(new{load,record,initial,final=Snapshot(),logicalCpu=Environment.ProcessorCount,
             hostBytesBefore=before,hostBytesAfter=process.WorkingSet64,batches,data,journal=DesktopTrace.Health(),
             written=recording.GetProperty("written"),dropped=recording.GetProperty("dropped")}));
-        if(!data.TryGetProperty(resize?"intervals":"step",out var n)||n.GetInt32()<(resize?100:16)||recording.GetProperty("written").GetInt64()==0)
+        if(!data.TryGetProperty(resize?"intervals":"step",out var n)||n.GetInt32()<(resize?100:16)||(recording.GetProperty("written").GetInt64()>0)!=record)
             throw new Exception("Incomplete navigation or recording");
+        if(!resize&&(data.GetProperty("samples").GetArrayLength()!=n.GetInt32()||
+            data.GetProperty("samples").EnumerateArray().Any(s=>!s.TryGetProperty("restored",out var ready)||!ready.GetBoolean()||
+                !s.TryGetProperty("historyAttached",out var history)||!history.GetBoolean())))
+            throw new Exception("Navigation did not restore its destination, shortcuts, readings and active log by the second frame callback or history by the third.");
     }
 }

@@ -32,21 +32,25 @@ internal sealed partial class ServerChannel
         string area=$"DesktopOwner/{scope.Agent}/Administrator [{prefix}]";
         var current=taskReview;
         bool offline=ReferenceEquals(scope,fileGrant);
+        bool Expired(AdminReview review)=>updateClock.GetElapsedTime(review.At)>=TimeSpan.FromSeconds(60);
         async Task<MaintenanceTarget> Target(string action,string hash){
-            if(!offline)return (await MaintenanceTargets(shutdown,prefix)).Single();
+            if(!offline)return AgentTarget(await MaintenanceRequest(new{action="Status",prefix,profileRevision=hash,agentReview=true},
+                shutdown,beforeDispatch:Dispatch),prefix);
             if(hash.Length!=64||!hash.All(char.IsAsciiHexDigitUpper)||InUse(prefix))throw new InvalidDataException("Review the offline profile.");
             var game=FileActionGame(action)??throw new InvalidDataException("Choose a supported offline action.");
-            await MaintenanceRequest(new{action="Preflight",prefix,profileRevision=hash,requiredGame=game},shutdown,beforeDispatch:Check);
+            await MaintenanceRequest(new{action="Preflight",prefix,profileRevision=hash,requiredGame=game},shutdown,beforeDispatch:Dispatch);
             if(InUse(prefix))throw new InvalidDataException("The server is no longer offline.");
             return new(prefix,hash,0,0);
         }
-        void Check(){
+        void Dispatch()=>Check(true);
+        void Check(bool dispatch=false){
             if(!ReferenceEquals(scope,delegated)||MaintenanceHeld||PausedForRecovery||LostWorker||Exiting||UpdateClosing||
-                planningClosed||recoveryKeys.Length>0||stagedUpdates.Count>0||analyzing)
+                planningClosed||recoveryKeys.Length>0||stagedUpdates.Count>0||analyzing||shutdown.IsCancellationRequested||
+                (dispatch?pending!=1:Working||CheckMaintenanceAccess()!=MaintenanceReadiness.Ready))
                 throw new InvalidDataException("Resolve current server operations first.");
             Require(delegation.Read(scope));
         }
-        if(operation=="DismissTask"&&current!=null&&current.Owner==scope&&current.Id==id){
+        if(operation=="DismissTask"&&current!=null&&ReferenceEquals(current.Owner,scope)&&current.Id==id){
             taskReview=null;
             DesktopTrace.Log("CONTEXT",area,"Owner dismissed "+current.Kind+" "+id);
             return new{status="cancelled"};
@@ -57,15 +61,17 @@ internal sealed partial class ServerChannel
                 :kind is not ("EnableAutoRestart" or "DisableAutoRestart" or "ScheduleRestart" or "DiscordNotice")||
                 (kind=="DiscordNotice"?!System.Text.RegularExpressions.Regex.IsMatch(destination,@"\A[0-9]{15,20}\z"):destination!=""))
                 throw new InvalidDataException("Choose a supported operation and destination.");
-            while(taskAttempts.TryPeek(out var at)&&Stopwatch.GetElapsedTime(at)>=TimeSpan.FromMinutes(1))taskAttempts.Dequeue();
+            if(current!=null&&!Expired(current))throw new InvalidDataException("Approve or dismiss the current request before requesting another review.");
+            while(taskAttempts.TryPeek(out var at)&&updateClock.GetElapsedTime(at)>=TimeSpan.FromMinutes(1))taskAttempts.Dequeue();
             if(taskAttempts.Count>=5)throw new InvalidDataException("Wait a minute before requesting another review.");
-            taskAttempts.Enqueue(Stopwatch.GetTimestamp());
+            taskAttempts.Enqueue(updateClock.GetTimestamp());
             taskReview=null;
             DesktopTrace.Log("DEBUG",area,"Review requested for "+kind);
-            var before=await Target(kind,revision);
-            Check();
+            MaintenanceTarget? before=null;
             string response;
             if(offline){
+                before=await Target(kind,revision);
+                Check();
                 using var call=CancellationTokenSource.CreateLinkedTokenSource(shutdown);
                 providerCall=call;
                 call.CancelAfter(TimeSpan.FromSeconds(60));
@@ -74,8 +80,10 @@ internal sealed partial class ServerChannel
                     call.Token.ThrowIfCancellationRequested();
                 }finally{providerCall=null;}
             }else{
+                // Bind approval to the exact worker snapshot summarized for the provider.
                 var review=JsonSerializer.SerializeToElement(await AgentTool(agent,prefix,"Analyze","",(summary,ct)=>
-                    ask(summary+" For this summary review "+kind+" for the owner. ScheduleRestart means one restart in 30 minutes. DiscordNotice announces a maintenance review. Instead of prose return only PROPOSE or HOLD.",ct)));
+                    ask(summary+" For this summary review "+kind+" for the owner. ScheduleRestart means one restart in 30 minutes. DiscordNotice announces a maintenance review. Instead of prose return only PROPOSE or HOLD.",ct),
+                    reviewed:target=>before=target));
                 response=review.GetProperty("text").GetString()??"";
             }
             Check();
@@ -83,21 +91,26 @@ internal sealed partial class ServerChannel
                 DesktopTrace.Log("CONTEXT",area,"Provider did not propose "+kind);
                 return new{status="hold"};
             }
-            var pendingTask=new AdminReview(scope,before,Guid.NewGuid().ToString("N"),kind,Stopwatch.GetTimestamp(),destination);
+            if(before==null)throw new InvalidDataException("Review the current server again.");
+            var pendingTask=new AdminReview(scope,before,Guid.NewGuid().ToString("N"),kind,updateClock.GetTimestamp(),destination);
             taskReview=pendingTask;
             DesktopTrace.Log("CONTEXT",area,"Owner review required for "+kind+" "+pendingTask.Id);
             return new{status="pending",id=pendingTask.Id,prefix,kind,destination,expiresInSeconds=60};
         }
-        if(operation!="ApproveTask"||current==null||id!=current.Id||!ReferenceEquals(scope,current.Owner)||
-            Stopwatch.GetElapsedTime(current.At)>=TimeSpan.FromSeconds(60))
+        if(operation!="ApproveTask"||current==null||id!=current.Id||!ReferenceEquals(scope,current.Owner))
             throw new InvalidDataException("Review the current action again.");
         taskReview=null;
+        if(Expired(current))throw new InvalidDataException("Approval expired. Review the current action again.");
         var latest=await Target(current.Kind,current.Target.Revision);
         Check();
-        if(latest!=current.Target||Stopwatch.GetElapsedTime(current.At)>=TimeSpan.FromSeconds(60))
+        var utc=updateClock.GetUtcNow().ToUnixTimeMilliseconds();
+        var remaining=(long)Math.Min(delegation.Remaining(scope).TotalMilliseconds,
+            (TimeSpan.FromSeconds(60)-updateClock.GetElapsedTime(current.At)).TotalMilliseconds);
+        if(latest!=current.Target||remaining<=0)
             throw new InvalidDataException("The target changed or approval expired.");
         DesktopTrace.Log("CONTEXT",area,"Owner authorized one "+current.Kind+" "+id+". Awaiting desktop result.");
-        return new{status="authorized",prefix,id,kind=current.Kind,destination=current.Destination,revision=latest.Revision};
+        return new{status="authorized",prefix,id,kind=current.Kind,destination=current.Destination,revision=latest.Revision,
+            pid=latest.Pid,started=latest.Started,expires=utc+remaining};
     }
 
     // A review can open an editor only after the owner chooses to follow up.
@@ -222,6 +235,9 @@ internal sealed partial class DesktopWindow
                     var prefix=Read("prefix");
                     if(prefix.Length is >0 and <=32&&prefix.All(c=>char.IsAsciiLetterUpper(c)||char.IsAsciiDigit(c)||c is '_' or '-'))
                         area+=" · DesktopOwner ["+prefix+"]";
+                    area=DesktopTrace.Context(area,requestId,default);
+                    DesktopTrace.Log("DEBUG",area,"Checking the provider grant and profile before dispatch. Attempt 1.");
+                    DesktopTrace.Log("CONTEXT",area,"ECC is checking whether this desktop request is allowed. No action has run yet.");
                     if(op is not ("CancelStop" or "CancelUpdate")){
                         if(!busy.Add(id))throw new InvalidDataException("Wait for this provider's current request.");
                         locked=id;
@@ -249,7 +265,7 @@ internal sealed partial class DesktopWindow
                             args.TryGetProperty("allowUpdate",out var update)&&update.ValueKind==JsonValueKind.True,
                             args.TryGetProperty("allowFiles",out var files)&&files.ValueKind==JsonValueKind.True,
                             args.TryGetProperty("allowRecording",out var rec)&&rec.ValueKind==JsonValueKind.True)
-                        :await owner.AgentTool(id,prefix,op,Read("id"),Ask,op=="InspectActivity"?args.GetProperty("page").GetInt32():1);
+                        :await owner.AgentTool(id,prefix,op,Read("id"),Ask,op=="InspectActivity"?args.GetProperty("page").GetInt32():1,area);
                     Reply(new{requestId,ok=true,result=outcome});
                     return;
                 }
@@ -325,7 +341,7 @@ internal sealed partial class DesktopWindow
                     if(text.Length>32000)text=text[..32000]+"\n[Response truncated]";
                     verified[id]=Stopwatch.GetTimestamp();
                 }
-                var apps=await Task.Run(()=>AgentAppNames(path),token);
+                var apps=await Task.Run(()=>AgentAppNames(path,area),token);
                 var providers=configs.Where(a=>op=="Get"||id==a.provider).Select(a=>new{
                     a.provider,a.endpoint,a.webUrl,a.model,hasKey=a.key!="",revision=observed[a.provider],appName=apps[a.provider],
                     status=verified.TryGetValue(a.provider,out var at)?
@@ -336,8 +352,8 @@ internal sealed partial class DesktopWindow
                 DesktopTrace.Log("CONTEXT",area,"Completed desktop request. Message content and credentials excluded.");
             }catch(Exception ex)when(!token.IsCancellationRequested){
                 var error=ex is InvalidDataException?ex.Message:"Could not complete the agent request. Check the connection and Windows account.";
-                DesktopTrace.Log("ERROR",area,$"Request failed ({ex.GetType().Name}). "+error);
-                Reply(new{requestId,ok=false,error});
+                if(!AgentProviders.Reported(ex))DesktopTrace.Log("ERROR",area,$"Request failed ({ex.GetType().Name}). "+error);
+                Reply(new{requestId,ok=false,error,reported=true});
             }catch(Exception)when(token.IsCancellationRequested){}
             finally{
                 if(locked!=null)busy.Remove(locked);
