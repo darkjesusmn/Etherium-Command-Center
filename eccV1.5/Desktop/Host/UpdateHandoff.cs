@@ -171,7 +171,61 @@ internal sealed record UpdateHandoff(string Version,string Channel,bool Rollback
         }
     }
 
-    internal sealed record Ledger(string rollbackVersion,JsonElement[] transactions);
+    internal sealed record Ledger(string rollbackVersion,Transaction[] transactions);
+    // The ledger is local input. Only these display fields cross the browser boundary.
+    internal sealed record Transaction(string timestamp,string actor,string version,string level,string outcome,string message,long? elapsedMs){
+        internal string? Request {get;init;}
+    }
+    private static Transaction? ReadTransaction(JsonElement row){
+        if(row.ValueKind!=JsonValueKind.Object)return null;
+        string? Field(string key)=>row.TryGetProperty(key,out var value)&&value.ValueKind==JsonValueKind.String?value.GetString():null;
+        string? level=Field("level"),outcome=Field("outcome");
+        if(level==null||outcome==null)return null;
+        var operation=Field("action") switch {"Recover"=>"Recovery","Rollback"=>"Rollback",_=>"Update"};
+        bool Starts(string prefix)=>Field("message")?.StartsWith(prefix,StringComparison.Ordinal)==true;
+        var message=(level,outcome) switch {
+            ("DEBUG","Started")=>operation+" worker acquired the offline handoff.",
+            ("DEBUG","Checking")=>Field("stage") switch {
+                "Preparing ECC" or "Checking installation" or "Verifying update" or "Installing update" or
+                "Restarting ECC" or "Preparing rollback" or "Preparing backup" or "Verifying backup" or
+                "Checking rollback" or "Checking write access" or "Testing backup restore" or
+                "Checking restored files" or "Restoring backup"=>Field("stage")+".",
+                _=>operation+" worker entered the next stage."
+            },
+            ("CONTEXT","Started")=>operation+" requested. Waiting for exclusive access.",
+            ("CONTEXT","Offline")=>"Desktop closed and portable installation checked.",
+            ("CONTEXT","Verified")=>"Package verified by the installed desktop.",
+            ("CONTEXT","Rejected")=>"Startup checks failed. Waiting for ECC to exit before restoring files.",
+            ("CONTEXT","Committed")=>"Update committed.",
+            ("CONTEXT","Restored")=>"Previous files restored.",
+            ("DEBUG","Restored")=>"Reopening ECC after the restore.",
+            ("CONTEXT","RelaunchFailed")=>"The restore completed. No automatic retry is scheduled.",
+            ("ERROR","RelaunchFailed")=>"Previous files restored, but ECC did not reopen. Check launcher permissions and open Start ECC Preview.exe manually.",
+            ("CONTEXT","Failed" or "TimedOut")=>operation+" stopped. No automatic retry.",
+            ("ERROR","Display")=>"Progress display unavailable. The worker continued independently.",
+            ("ERROR","Restored")=>"Update rejected and previous files restored. Verify the previous version opens before retrying.",
+            ("ERROR","Committed")=>"Update committed, but startup confirmation failed. Reopen ECC and verify the installed version.",
+            ("ERROR","TimedOut") when Starts("The rejected launcher")=>"The launcher did not exit. Keep the backup and Pending.txt. Close ECC and its launcher before running Tools/Recover-EccUpdate.ps1.",
+            ("ERROR","TimedOut")=>operation+" timed out waiting for exclusive access. Confirm ECC has exited and review recovery status.",
+            ("ERROR","Failed") when Starts("Recovery blocked by a file in use.")=>"Recovery is blocked by an open file. Close applications using the ECC folder and run Tools/Recover-EccUpdate.ps1 after ECC exits.",
+            ("ERROR","Failed") when Starts("Recovery access denied.")=>"Recovery needs write access. Check permissions and read-only files. Keep the backup and Pending.txt.",
+            ("ERROR","Failed") when Starts("Snapshot verification failed.") || Starts("Pending.txt has invalid metadata.")=>"Recovery data failed verification. Keep ECC closed and preserve the snapshot and Pending.txt for inspection.",
+            ("ERROR","Failed") when Starts("The temporary restore failed")=>"Backup rehearsal failed before installation. Check free space and folder permissions.",
+            ("ERROR","Failed") when Starts("Update interrupted.")=>
+                "Update interrupted. Keep Pending.txt and the backup. After ECC exits, review Tools/Recover-EccUpdate.ps1.",
+            ("ERROR","Failed")=>operation+" failed. Review update history and the installed version before retrying.",
+            ("PERF","Committed" or "Restored" or "Failed" or "TimedOut" or "RelaunchFailed")=>operation+" worker elapsed time.",
+            _=>null
+        };
+        if(message==null)return null;
+        string timestamp=row.TryGetProperty("timestamp",out var date)&&date.ValueKind==JsonValueKind.String&&
+            date.TryGetDateTimeOffset(out var when)?when.UtcDateTime.ToString("O"):"";
+        long? elapsed=row.TryGetProperty("elapsedMs",out var ms)&&ms.ValueKind==JsonValueKind.Number&&
+            ms.TryGetInt64(out var n)&&n>=0&&n<=TimeSpan.MaxValue.Ticks/TimeSpan.TicksPerMillisecond?n:null;
+        string version=Field("version")??"";
+        return new(timestamp,Field("actor")=="Worker"?"Worker":"Unknown",Valid(version)?version:"",
+            level,outcome,message,elapsed){Request=Field("request")};
+    }
     internal static Ledger ReadState(string root){
         var store=Storage(root);
         if(!Directory.Exists(store))return new("",[]);
@@ -187,13 +241,13 @@ internal sealed record UpdateHandoff(string Version,string Channel,bool Rollback
         }
         var history=Path.Combine(store,"History.jsonl");
         Local(history);
-        var rows=new List<JsonElement>();
+        var rows=new List<Transaction>();
         if(File.Exists(history)){
             using var file=File.Open(history,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
             if(file.Length>65536)file.Seek(-65536,SeekOrigin.End);
             using var reader=new StreamReader(file);
             while(reader.ReadLine() is {} line){
-                try{var entry=JsonSerializer.Deserialize<JsonElement>(line);if(entry.ValueKind==JsonValueKind.Object)rows.Add(entry);}
+                try{if(ReadTransaction(JsonSerializer.Deserialize<JsonElement>(line)) is {} entry)rows.Add(entry);}
                 catch(JsonException){continue;}
             }
         }
@@ -237,12 +291,27 @@ internal sealed partial class DesktopWindow
     private async Task LoadUpdateLedger(CancellationToken token){
         try{
             ledger=await Task.Run(()=>UpdateHandoff.ReadState(root),token);
-            foreach(var item in ledger.transactions.Take(12).Reverse()){
-                if(!item.TryGetProperty("message",out var msg)||msg.ValueKind!=JsonValueKind.String)continue;
-                var level=item.TryGetProperty("level",out var l)?l.GetString():"CONTEXT";
-                DesktopTrace.Log(level is "ERROR" or "DEBUG" or "PERF"?level:"CONTEXT","ECC Updates","Previous update · "+msg.GetString());
+            // History stays intact in Settings. Only replay the newest worker request at startup.
+            var rows=ledger.transactions;
+            if(rows.Length==0)return;
+            var request=rows[0].Request;
+            int count=0;
+            while(count<rows.Length){
+                var row=rows[count];
+                if(row.Request!=request)break;
+                // Older workers had no request ID. PERF ends an attempt and DEBUG Started opens it.
+                if(request==null && count>0 && row.level=="PERF")break;
+                count++;
+                if(request==null && row.level=="DEBUG" && row.outcome=="Started")break;
             }
-        }catch(Exception ex){DesktopTrace.Log("ERROR","ECC Updates",$"Cannot load update history ({ex.GetType().Name}).");}
+            for(int i=count-1;i>=0;i--){
+                var row=rows[i];
+                string detail="Previous update · "+row.message;
+                if(row.level=="ERROR" && row.outcome!="Display")DesktopTrace.MonitorError("ECC Updates",detail);
+                else DesktopTrace.Known(row.level,"ECC Updates",detail,row.level=="PERF"?row.elapsedMs:null);
+            }
+        }catch(OperationCanceledException) when(token.IsCancellationRequested){}
+        catch(Exception){DesktopTrace.MonitorError("ECC Updates","Cannot read update history. Check access to Backups/EccUpdates and verify the installed version.");}
     }
 
     private object UpdateView(EccUpdates updater){
