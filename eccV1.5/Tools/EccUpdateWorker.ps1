@@ -15,6 +15,8 @@ $script:workerStage='admission'
 $script:workerDrops=0
 $script:workerWaitMs=0
 $script:healthReason=''
+$script:healthLauncher=$null
+$script:EccBackupRetries=0
 $script:lastConfirmed='request-received'
 # A refusal before lock ownership must never write the installation ledger.
 try{
@@ -54,13 +56,21 @@ $handoff=[IO.File]::Open("$store\Handoff.lock",'OpenOrCreate','ReadWrite','None'
 }
 
 function Write-WorkerEvent([string]$Level,[string]$Outcome,[string]$Message){
+    $reportLock=$null
     try{
     Write-Verbose "[$Level] request=$request stage=$script:workerStage $Message"
+    # Relaunch and its terminal progress occur after releasing the handoff.
+    # Skip the ledger write if another worker now owns the installation.
+    if(!$handoff.CanRead){
+        Assert-EccBackupPath "$store\Handoff.lock"
+        $reportLock=[IO.File]::Open("$store\Handoff.lock",'Open','ReadWrite','None')
+    }
     $event=[ordered]@{timestamp=[DateTime]::UtcNow.ToString('o');actor='Worker';version=$Version
         # A backup callback has its own Action. Keep the original handoff action in every ledger row.
         message=$Message;outcome=$Outcome;elapsedMs=$timer.ElapsedMilliseconds;level=$Level;action=$script:Action
         request=$request;source='EccUpdateWorker.ps1';stage=$script:workerStage;attempt=1;lastConfirmed=$script:lastConfirmed
-        queueMs=$script:workerWaitMs;executionMs=($timer.ElapsedMilliseconds-$script:workerWaitMs);drops=$script:workerDrops;retries=0;skipped=0}
+        queueMs=$script:workerWaitMs;executionMs=($timer.ElapsedMilliseconds-$script:workerWaitMs);drops=$script:workerDrops;retries=$script:EccBackupRetries;skipped=0
+        healthReason=$script:healthReason}
     $line=($event | ConvertTo-Json -Compress)+[Environment]::NewLine
     Assert-EccBackupPath $history
     $tmp="$store\$([IO.Path]::GetRandomFileName())"
@@ -80,13 +90,13 @@ function Write-WorkerEvent([string]$Level,[string]$Outcome,[string]$Message){
         # Diagnostic storage must not abort a transaction or suppress a restart.
         $script:workerDrops++
         [Console]::Error.WriteLine('Update history unavailable. Check Backups\EccUpdates permissions after the operation.')
-    }
+    }finally{if($reportLock){$reportLock.Dispose()}}
 }
 
 function Send-EccProgress([string]$Stage,[int]$Percent,[string]$Message,[string]$FileName='',[string]$Detail='',[switch]$Done,[switch]$Failed){
     # Status is advisory. A closed or slow viewer must never interrupt recovery.
     try {
-        if(!$Done -and $Stage -ne $script:workerStage -and $Stage -in @('Preparing ECC','Checking installation','Verifying update','Installing update','Restarting ECC','Preparing rollback','Preparing backup','Verifying backup','Checking rollback','Checking write access','Testing backup restore','Checking restored files')){
+        if(!$Done -and $Stage -ne $script:workerStage -and $Stage -in @('Preparing ECC','Checking installation','Verifying update','Installing update','Restarting ECC','Preparing rollback','Preparing backup','Verifying backup','Checking rollback','Checking write access','Testing backup restore','Checking restored files','Restoring backup')){
             $script:workerStage=$Stage
             Write-WorkerEvent DEBUG Checking "Entered $Stage."
         }
@@ -94,9 +104,25 @@ function Send-EccProgress([string]$Stage,[int]$Percent,[string]$Message,[string]
         $tmp="$session\$([IO.Path]::GetRandomFileName())"
         $data=[ordered]@{stage=$Stage;percent=$Percent;message=$Message;file=$FileName;detail=$Detail
             workerPid=$PID;request=$request;done=[bool]$Done;error=[bool]$Failed}
-        [IO.File]::WriteAllText($tmp,($data|ConvertTo-Json -Compress))
-        if([IO.File]::Exists($statusPath)){[IO.File]::Replace($tmp,$statusPath,[NullString]::Value)}
-        else{[IO.File]::Move($tmp,$statusPath)}
+        $bytes=[Text.Encoding]::UTF8.GetBytes(($data|ConvertTo-Json -Compress))
+        $stream=[IO.File]::Open($tmp,'CreateNew','Write','None')
+        try{
+            try{$stream.Write($bytes,0,$bytes.Length)}finally{$stream.Dispose()}
+            for($retry=0;;$retry++){
+                try{
+                    if([IO.File]::Exists($statusPath)){[IO.File]::Replace($tmp,$statusPath,[NullString]::Value)}
+                    else{[IO.File]::Move($tmp,$statusPath)}
+                    $tmp=$null
+                    break
+                }catch [IO.IOException]{
+                    if(!$Done -or $retry -ge 3 -or ($_.Exception.GetBaseException().HResult -band 65535) -notin 32,33){throw}
+                    Write-Verbose "[DEBUG] request=$request terminal progress busy retry=$($retry+1)"
+                    Start-Sleep -Milliseconds (20 -shl $retry)
+                }
+            }
+        }finally{
+            if($tmp){Assert-EccBackupPath $tmp; [IO.File]::Delete($tmp)}
+        }
     } catch {
         if(!$script:progressWarning){
             $script:progressWarning=$true
@@ -122,7 +148,10 @@ function Open-HostLease([int]$Seconds){
     do {
         Assert-EccBackupPath $hostLock
         try{return [IO.File]::Open($hostLock,'OpenOrCreate','ReadWrite','None')}
-        catch [IO.IOException]{Start-Sleep -Milliseconds 200}
+        catch [IO.IOException]{
+            if(($_.Exception.GetBaseException().HResult -band 65535) -ne 32){throw}
+            Start-Sleep -Milliseconds 200
+        }
     }while($wait.Elapsed.TotalSeconds -lt $Seconds)
     throw 'ECC is still running. Recovery must wait for shutdown.'
 }
@@ -134,7 +163,9 @@ function Start-WorkerDesktop([string]$SessionToken){
     $start.EnvironmentVariables['ECC_UPDATE_REQUEST']=$request
     $start.EnvironmentVariables.Remove('ECC_UPDATE_TOKEN')
     if ($SessionToken){$start.EnvironmentVariables['ECC_UPDATE_TOKEN']=$SessionToken}
-    [Diagnostics.Process]::Start($start).Dispose()
+    $process=[Diagnostics.Process]::Start($start)
+    if($SessionToken){return $process}
+    $process.Dispose()
 }
 function New-WorkerSignal([string]$Name){
     Assert-EccBackupPath "$session\$Name"
@@ -143,16 +174,28 @@ function New-WorkerSignal([string]$Name){
 function Test-WorkerHealth([string]$Snapshot){
     $script:lease.Dispose()
     $script:lease=$null
-    Start-WorkerDesktop $Token
+    $script:healthLauncher=Start-WorkerDesktop $Token
     $wait=[Diagnostics.Stopwatch]::StartNew()
+    $signal="$session\Healthy.txt"
     while($wait.Elapsed.TotalSeconds -lt 60){
-        Start-Sleep -Milliseconds 250
-        $signal="$session\Healthy.txt"
+        # The packaged launcher waits for the startup script and desktop to exit.
+        if($script:healthLauncher){
+            if($script:healthLauncher.WaitForExit(250)){
+                $script:healthReason="launcher-exited-$($script:healthLauncher.ExitCode)"
+                return $false
+            }
+        }else{Start-Sleep -Milliseconds 250}
         Assert-EccBackupPath $signal
         if(![IO.File]::Exists($signal)){continue}
         Assert-EccBackupPath "$session\HostPid.txt"
         if(([IO.FileInfo]$signal).Length -gt 128 -or [IO.File]::ReadAllText($signal) -cne $Version){$script:healthReason='health-version-mismatch';return $false}
-        $child=[int][IO.File]::ReadAllText("$session\HostPid.txt")
+        $child=0
+        if(([IO.FileInfo]"$session\HostPid.txt").Length -gt 32 -or
+            ![int]::TryParse([IO.File]::ReadAllText("$session\HostPid.txt"),[Globalization.NumberStyles]::None,
+                [Globalization.CultureInfo]::InvariantCulture,[ref]$child) -or $child -le 0){
+            $script:healthReason='invalid-host-pid'
+            return $false
+        }
         Assert-EccUserData $Root $Snapshot
         Assert-EccBackupPath $hostLock
         try{
@@ -160,11 +203,12 @@ function Test-WorkerHealth([string]$Snapshot){
             $script:healthReason='host-lock-released'
             return $false
         } catch [IO.IOException] {
-            if(($_.Exception.HResult -band 65535) -ne 32){throw}
+            if(($_.Exception.GetBaseException().HResult -band 65535) -ne 32){throw}
         }
-        $running=($child -gt 0 -and $null -ne (Get-Process -Id $child -ErrorAction SilentlyContinue))
-        if(!$running){$script:healthReason='host-exited'}
-        return $running
+        $running=Get-Process -Id $child -ErrorAction SilentlyContinue
+        if(!$running){$script:healthReason='host-exited';return $false}
+        $running.Dispose()
+        return $true
     }
     $script:healthReason='health-timeout-60s'
     return $false
@@ -188,7 +232,10 @@ try{
     try{
     if($HostPid){
         $old=Get-Process -Id $HostPid -ErrorAction SilentlyContinue
-        if($old -and !$old.WaitForExit(90000)){throw 'Previous ECC host is still running.'}
+        if($old){
+            try{if(!$old.WaitForExit(90000)){throw 'Previous ECC host is still running.'}}
+            finally{$old.Dispose()}
+        }
     }
     $script:lease=Open-HostLease 5
     }finally{$script:workerWaitMs=$timer.ElapsedMilliseconds-$waitStart}
@@ -229,7 +276,18 @@ try{
         $beforeRestore={
             if(!$script:lease){
                 New-WorkerSignal 'Rejected.txt'
-                $script:lease=Open-HostLease 40
+                $script:lastConfirmed='startup-rejected'
+                Write-WorkerEvent CONTEXT Rejected "Startup rejected ($script:healthReason). Waiting for the launcher and desktop to exit before restoring files."
+                # The launcher can still be preparing the host without owning Host.lock.
+                # Wait for both under Handoff.lock. Leave Pending.txt intact on timeout.
+                $shutdown=[Diagnostics.Stopwatch]::StartNew()
+                try{
+                    if($script:healthLauncher -and !$script:healthLauncher.WaitForExit(40000)){
+                        throw 'Rejected ECC launcher is still running.'
+                    }
+                    $script:lease=Open-HostLease ([Math]::Max(0,40-[int]$shutdown.Elapsed.TotalSeconds))
+                    $script:lastConfirmed='rejected-desktop-closed'
+                }finally{$script:workerWaitMs+=$shutdown.ElapsedMilliseconds}
             }
         }
         try{
@@ -251,8 +309,9 @@ try{
             }
             throw
         }
-        New-WorkerSignal 'Accepted.txt'
         $outcome='Committed'
+        $script:lastConfirmed='update-committed'
+        New-WorkerSignal 'Accepted.txt'
     }else{
         if($Action -eq 'Recover'){
             if(![IO.File]::Exists("$store\Pending.txt")){throw 'No pending update.'}
@@ -265,37 +324,92 @@ try{
     }
     $script:lastConfirmed=$outcome
     Write-WorkerEvent CONTEXT $outcome 'Offline operation completed.'
-    if($restart){Send-EccProgress 'Restored' 100 'Previous files restored. Reopening ECC.' -Done}
-    else{Send-EccProgress 'Update complete' 100 "ECC $Version passed startup checks." -Done}
+    if(!$restart){Send-EccProgress 'Update complete' 100 "ECC $Version passed startup checks." -Done}
 }catch{
     $cause=$_.Exception.GetBaseException()
+    $failure=$_.Exception.Message
+    $hasPending=[IO.File]::Exists("$store\Pending.txt")
+    $recovery='Keep Pending.txt and the backup. After ECC and its launcher exit, run Tools\Recover-EccUpdate.ps1.'
+    # Manifest verification can fail before BeforeRestore is called. A waiting
+    # desktop must still be told to close, without authorizing an unsafe restore.
+    if($hasPending -and $script:healthLauncher -and !$script:lease -and ![IO.File]::Exists("$session\Rejected.txt")){
+        try{New-WorkerSignal 'Rejected.txt'}
+        catch{Write-WorkerEvent CONTEXT Failed 'Unable to signal startup rejection. Confirm desktop shutdown before recovery.'}
+    }
+    $detail=''
+    $backupReason=''
+    if($failure -cmatch '\APortable backup (?:Verify|Restore) failed at line [0-9]+\. (category=(?:application|configuration|profiles|logs|manifest|other) operation=(?:verify|read|copy|replace|validate) retries=([0-9]{1,6}) reason=(access-denied|file-in-use|check-incomplete|inventory-mismatch|cancelled))\z'){
+        $detail=$Matches[1]
+        $backupReason=$Matches[3]
+        $script:EccBackupRetries=[Math]::Max($script:EccBackupRetries,[int]$Matches[2])
+    }
     $message=if($outcome -eq 'Restored'){"Update rejected and previous files restored. $script:healthReason Check the previous version opens before another update."}
-        elseif($_.Exception.Message -eq 'Invalid recovery record.'){'Pending.txt has invalid metadata. Keep ECC closed and compare the record with a known good backup.'}
-        elseif($_.Exception.Message -eq 'Backup inventory changed.' -or $_.Exception.Message -like 'Portable backup * reason=inventory-mismatch'){'Snapshot verification failed. Keep ECC closed and compare Manifest.txt with a known good backup.'}
-        elseif([IO.File]::Exists("$store\Pending.txt")){'Update interrupted. Close ECC and run Tools\Recover-EccUpdate.ps1.'}
+        elseif($outcome -eq 'Committed'){'The update was committed but ECC did not receive the startup confirmation. Wait for the desktop to exit, then reopen ECC and verify the version.'}
+        elseif($failure -eq 'Invalid recovery record.'){'Pending.txt has invalid metadata. Keep ECC closed and compare the record with a known good backup.'}
+        elseif($failure -eq 'Backup inventory changed.' -or $failure -like 'Portable backup * reason=inventory-mismatch'){'Snapshot verification failed. Keep ECC closed and compare Manifest.txt with a known good backup.'}
+        elseif($failure -in 'Previous ECC host is still running.','ECC is still running. Recovery must wait for shutdown.','Rejected ECC launcher is still running.'){
+            $outcome='TimedOut'
+            $reason=switch -Exact ($failure){
+                'Previous ECC host is still running.' {'Desktop did not exit within 90 seconds.'}
+                'Rejected ECC launcher is still running.' {'The rejected launcher did not exit within 40 seconds. Restore has not started.'}
+                default {'Host lock timed out.'}
+            }
+            if($hasPending){"$reason $recovery"}else{"$reason Close ECC and confirm exit in Task Manager."}
+        }
+        elseif($hasPending -and ($backupReason -eq 'file-in-use' -or ($cause.HResult -band 65535) -in 32,33)){
+            "Recovery blocked by a file in use. Close other applications using this folder. $recovery"
+        }
+        elseif($hasPending -and ($backupReason -eq 'access-denied' -or $cause -is [UnauthorizedAccessException])){
+            "Recovery access denied. Check read-only attributes and Modify permission on the portable folder. $recovery"
+        }
+        elseif($hasPending){"Update interrupted. $recovery"}
+        elseif($backupReason -eq 'file-in-use'){'Rollback stopped before changing files. Close programs using the backup and retry Rollback.'}
+        elseif($backupReason -eq 'access-denied'){'Rollback stopped before changing files. Check read access to the backup and retry Rollback.'}
         elseif($script:workerStage -in 'Testing backup restore','Checking restored files'){'The temporary restore failed verification. No application files changed. Check available space, the backup manifest and folder permissions before retrying.'}
         elseif($cause -is [UnauthorizedAccessException]){'Access denied. Check Properties > Security for Modify access to the portable ECC folder.'}
         elseif(($cause.HResult -band 65535) -eq 32){'A file is locked. Close other ECC windows and programs using this folder before retrying.'}
-        else{switch -Exact ($_.Exception.Message){
+        else{switch -Exact ($failure){
             'Installed verifier rejected the package.' {"Package verification failed (exit $LASTEXITCODE). Download the matching signed release again."}
             'Insufficient space for backup and update.' {'Free space on the ECC drive for the update, a complete backup and a temporary restore copy before retrying.'}
             'Update target is read-only.' {'ECC cannot replace a read-only application file. Check the installation folder attributes and Modify permissions before retrying.'}
             'Installed application is incomplete.' {'A required ECC application file is missing. Repair the installation from a verified full package before updating.'}
             'No pending update.' {'No pending recovery record. Open ECC and review update history.'}
             'Rollback selection changed.' {'Rollback version changed. Reopen update history and verify the previous version before selecting Rollback.'}
-            'Previous ECC host is still running.' {$outcome='TimedOut';'Desktop did not exit within 90 seconds. Close ECC and confirm exit in Task Manager.'}
-            'ECC is still running. Recovery must wait for shutdown.' {$outcome='TimedOut';'Host lock timed out. Close ECC and confirm exit in Task Manager.'}
             default {"Stopped during $script:workerStage. Last confirmed $script:lastConfirmed. Check update history and folder access before retrying."}
         }}
-    Send-EccProgress 'Update stopped' 0 $message -Done -Failed
+    if($detail){$message+=" $detail"}
+    if($hasPending -and $script:healthReason){$message+=" Startup rejection=$script:healthReason."}
+    if(!$restart){Send-EccProgress 'Update stopped' 0 $message -Done -Failed}
     Write-WorkerEvent ERROR $outcome $message
     Write-WorkerEvent CONTEXT $outcome "Last confirmed $script:lastConfirmed. No automatic update retry."
     throw
 }finally{
-    try{Write-WorkerEvent PERF $outcome 'Offline operation elapsed time.'}
+    try{
+        if($restart){
+            $script:workerStage='Reopening ECC'
+            Write-WorkerEvent DEBUG Restored 'Starting the previous desktop after releasing the handoff.'
+            Send-EccProgress 'Reopening ECC' 99 'Previous files restored. Reopening ECC.'
+        }
+        Write-WorkerEvent PERF $outcome 'Offline operation elapsed time.'
+    }
     finally{
+        if($script:healthLauncher){$script:healthLauncher.Dispose()}
         if($script:lease){$script:lease.Dispose()}
         $handoff.Dispose()
-        if($restart){Start-WorkerDesktop ''}
+        if($restart){
+            # A normal desktop requires both leases to be free.
+            try{Start-WorkerDesktop ''}
+            catch{
+                $reason=if($_.Exception.GetBaseException() -is [ComponentModel.Win32Exception]){"win32-$($_.Exception.GetBaseException().NativeErrorCode)"}else{'launch-failed'}
+                $remedy="Previous files restored. ECC could not reopen ($reason). Check launcher permissions and open Start ECC Preview.exe manually."
+                Send-EccProgress 'Reopen failed' 100 $remedy -Done -Failed
+                Write-WorkerEvent ERROR RelaunchFailed $remedy
+                Write-WorkerEvent CONTEXT RelaunchFailed 'Restore completed. No further launch attempts scheduled.'
+                Write-WorkerEvent PERF RelaunchFailed 'Elapsed time including desktop launch attempt.'
+                throw $remedy
+            }
+            if($Action -eq 'Apply'){Send-EccProgress 'Update stopped' 0 $message -Done -Failed}
+            else{Send-EccProgress 'Restored' 100 'Previous files restored. ECC launcher started.' -Done}
+        }
     }
 }

@@ -96,7 +96,15 @@ function Read-EccUpdateProgress {
     try {
         $stamp=[IO.File]::GetLastWriteTimeUtc($path).Ticks
         if ($stamp -ne $state.stamp -and [IO.File]::Exists($path)){
-            $record=[IO.File]::ReadAllText($path) | ConvertFrom-Json
+            # The worker atomically replaces this file, including its final report.
+            # Hold the old snapshot only for the read and never block replacement.
+            $stream=[IO.File]::Open($path,'Open','Read',([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+            try {
+                if ($stream.Length -gt 65536) { throw 'Unexpected progress size' }
+                $reader=[IO.StreamReader]::new($stream)
+                try { $json=$reader.ReadToEnd() } finally { $reader.Dispose() }
+            } finally { $stream.Dispose() }
+            $record=$json | ConvertFrom-Json
             # Ignore stale or unrelated snapshots before changing the PID, silence clock or display.
             if($viewerParent -ne 'none' -and ($record.request -isnot [string] -or $record.request -cne $viewerParent)){throw 'Unexpected progress request'}
             if ($record.done -isnot [bool] -or $record.error -isnot [bool]){throw 'Incomplete record'}

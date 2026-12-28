@@ -383,3 +383,7 @@ Tools/DiskCaptureFixture.cs
 Tools/Prepare-EccRelease.ps1
 Tools/Sign-EccManifest.ps1
 Tools/Test-EccSigning.ps1
+Desktop/Test-UpdateHistory.ps1
+Desktop/Test-PhaseLUpdateLaunch.ps1
+Tools/Test-EccUpdateRestoreLocks.ps1
+Recover ECC.cmd

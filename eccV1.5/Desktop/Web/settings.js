@@ -332,7 +332,11 @@ window.eccSettings=(()=>{
         const result=await window.diagnosticsRequest(op,{source,version})
         output(result.message)
       }catch(e){
-        trace('ERROR','Update could not proceed.')
+        // The host already logged the specific safety decision. Avoid turning
+        // an intentional pause or cancelled prompt into a second error.
+        if(e?.reported)trace('CONTEXT','The host postponed this request. Review the reason in Updates & files.')
+        else if(start===undefined)trace('CONTEXT','Desktop review stopped before contacting the installer. Check the displayed requirements.')
+        else trace('ERROR','No confirmed installer response. Check the installed version and update history before trying again.')
         output(e.message||'Update failed. Review update history.',true)
       }finally{
         if(start!==undefined)trace('PERF','Host request duration.',performance.now()-start)

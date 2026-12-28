@@ -129,6 +129,7 @@ function Invoke-EccOfflineTransaction {
     $ErrorActionPreference='Stop'
     $clock=[Diagnostics.Stopwatch]::StartNew()
     $offlineTransactionId=[guid]::NewGuid().ToString('N')
+    $script:EccBackupRetries=0
     $parent=if($ParentRequest){$ParentRequest}else{'none'}
     $tag="source=EccUpdateTransaction.ps1 request=$offlineTransactionId parent=$parent action=$($PSCmdlet.ParameterSetName) attempt=1"
     $stage='admission'
@@ -297,6 +298,6 @@ function Invoke-EccOfflineTransaction {
         throw
     } finally {
         if ($lock) { $lock.Dispose() }
-        Write-Verbose "[PERF] Offline transaction elapsed_ms=$($clock.ElapsedMilliseconds) $tag stage=$stage result=$result queueMs=0 retries=0 skipped=0"
+        Write-Verbose "[PERF] Offline transaction elapsed_ms=$($clock.ElapsedMilliseconds) $tag stage=$stage result=$result queueMs=0 retries=$script:EccBackupRetries skipped=0"
     }
 }

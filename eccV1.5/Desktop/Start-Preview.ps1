@@ -28,6 +28,35 @@ function Write-SetupLog([string]$Text) {
         [IO.File]::AppendAllText($safeLog,([DateTime]::Now.ToString('s')+'  '+$Text+$link+[Environment]::NewLine))
     } catch {$script:startupDrops++;[Console]::Error.WriteLine('ECC startup log unavailable. Check folder access.')}
 }
+function Protect-EccLauncherPipe {
+    # The packaged launcher reads this process's stderr until EOF. A replacement
+    # desktop must not inherit the old writer and keep the previous EXE alive.
+    if (![Console]::IsErrorRedirected) { return }
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    try {
+        Write-SetupLog '[DEBUG] Checking ownership of the launcher error pipe.'
+        if (!('Ecc.LaunchPipe' -as [type])) {
+            Add-Type -Namespace Ecc -Name LaunchPipe -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)]
+static extern System.IntPtr GetStdHandle(int stream);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)]
+static extern bool SetHandleInformation(System.IntPtr handle, uint mask, uint flags);
+public static void KeepWriterLocal() {
+    const int StdError = -12;
+    const uint Inherit = 1;
+    if (!SetHandleInformation(GetStdHandle(StdError), Inherit, 0))
+        throw new System.ComponentModel.Win32Exception();
+}
+'@
+        }
+        [Ecc.LaunchPipe]::KeepWriterLocal()
+        Write-SetupLog '[CONTEXT] Only this startup process retains the launcher error pipe. An update can restart ECC independently.'
+    } catch {
+        Write-SetupLog "[ERROR] Could not isolate the launcher error pipe ($($_.Exception.GetBaseException().GetType().Name)). An earlier launcher may remain until ECC exits. Check Task Manager before recovery."
+    } finally {
+        Write-SetupLog "[PERF] Launcher pipe check took $($clock.ElapsedMilliseconds) ms."
+    }
+}
 function Assert-StartupAsset([string]$Base,[string]$Asset){
     $path=Join-Path $Base $Asset
     try{
@@ -53,6 +82,21 @@ try {
         if ([IO.File]::Exists("$store\Pending.txt")) {
             $startupResult='refused'
             $startupRemedy='Update pending. Wait for the updater to finish. If interrupted, close ECC and run Tools\Recover-EccUpdate.ps1.'
+            # A packaged launcher hides the console. Explain the block before the splash exists.
+            if ([Environment]::UserInteractive -and [IO.File]::Exists("$root\Start ECC Preview.exe")) {
+                Write-SetupLog "[ERROR] Start-Preview.ps1 | $startupRemedy"
+                Add-Type -AssemblyName System.Windows.Forms
+                $help=@'
+ECC found an unfinished update. If the updater is running, let it finish.
+
+If it stopped, close ECC and all game servers. In the local ECC folder, open PowerShell and run
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Tools\Recover-EccUpdate.ps1 -Verbose
+
+Recovery checks the backup, restores the previous files and reopens ECC. Changes since the backup may be overwritten. Keep Pending.txt in place.
+'@
+                [void][Windows.Forms.MessageBox]::Show($help,'ECC update pending','OK','Warning')
+                exit 1
+            }
             throw $startupRemedy
         }
         if ([IO.File]::Exists("$store\Handoff.lock")) {
@@ -65,6 +109,7 @@ try {
         }
     }
     $startupStage='splash'
+    if (!$Smoke) { Protect-EccLauncherPipe }
     [AppDomain]::CurrentDomain.SetData('Ecc.ModuleTiming',{
         param($name,$clock,$failed)
         if($name -notmatch '^Import\.[A-Za-z0-9]+$'){return}
@@ -162,7 +207,13 @@ try {
                     $watch=[Diagnostics.Stopwatch]::StartNew()
                     try {
                         . (LocalPath (Join-Path $PSScriptRoot 'PerformanceBridge.ps1'))
-                        if (!(Test-EccMonitorAdmin)) {
+                        # The installed updater starts its deadline before we can ask for consent.
+                        # Never spend that time waiting for an optional hardware monitor prompt.
+                        $alreadyAdmin=Test-EccMonitorAdmin
+                        if ($env:ECC_UPDATE_TOKEN -and !$alreadyAdmin) {
+                            Write-SetupLog '[DEBUG] Update health launch detected. Skipping the optional monitor elevation prompt.'
+                            Write-SetupLog '[CONTEXT] ECC must confirm startup before the updater times out. Basic counters remain available. Reopen ECC normally after the update to enable CPU temperature and per-server disk tracing.'
+                        } elseif (!$alreadyAdmin) {
                             $null=LocalPath (Join-Path $PSScriptRoot 'WorkerTiming.ps1')
                             foreach($folder in 'Modules','Modules\HardwareSensors'){
                                 $dir=LocalPath (Join-Path $root $folder)

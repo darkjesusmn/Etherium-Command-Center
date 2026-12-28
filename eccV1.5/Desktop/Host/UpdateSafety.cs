@@ -12,15 +12,41 @@ internal sealed partial class ServerChannel
 {
     internal bool UpdateClosing { get; set; }
 
+    // Status refreshes share the command gate. Give an in-flight read time to
+    // release it after admission closes, then repeat every normal safety check.
+    // Never wait through a mutation, a queued restart or a recovery decision.
+    internal async Task<bool> WaitForUpdateReadAsync(CancellationToken token)
+    {
+        if(!Exiting || gate.CurrentCount!=0 || Working || active || running.Count!=0 ||
+           manualTargets.Count!=0 || LostWorker || PausedForRecovery || detached)return false;
+        var wait=System.Diagnostics.Stopwatch.StartNew();
+        DesktopTrace.Log("DEBUG","ECC Updates","Server Control was reading status during update review.");
+        try{
+            if(await gate.WaitAsync(1200,token)){
+                gate.Release();
+                DesktopTrace.Log("CONTEXT","ECC Updates","Status read finished. Rechecking all server and update restrictions.");
+                return true;
+            }else{
+                DesktopTrace.Log("CONTEXT","ECC Updates","Server Control is still occupied. The idle check must pass before installation.");
+                return false;
+            }
+        }finally{DesktopTrace.Log("PERF","ECC Updates","Server Control idle review wait",wait.Elapsed.TotalMilliseconds);}
+    }
+
     internal string? UpdateBlocker()
     {
         if(LostWorker || PausedForRecovery || detached)
             return "Resolve server recovery and confirm Server Control is connected.";
         if(active || running.Count!=0 || watching || observedLaunches.Length!=0 || recoveryKeys.Length!=0)
             return "Check players, stop the servers yourself and resolve pending restarts before updating.";
-        if(Working || gate.CurrentCount!=1 || manualTargets.Count!=0 || hytaleJobs.Count!=0 ||
-           stagedUpdates.Count!=0 || toolSlots.CurrentCount!=3 || discord?.UpdateIdle==false)
-            return "Wait for server commands, game tools, Discord and profile jobs to finish.";
+        if(Working || manualTargets.Count!=0)
+            return "Wait for server commands, maintenance or profile changes to finish in Operations.";
+        if(hytaleJobs.Count!=0 || stagedUpdates.Count!=0 || toolSlots.CurrentCount!=3)
+            return "Wait for game tools and staged server updates to finish.";
+        if(discord?.UpdateIdle==false)
+            return "Wait for the current Discord request to finish before updating.";
+        if(gate.CurrentCount!=1)
+            return "Server Control is still checking status. Wait for the refresh to finish and retry.";
         return null;
     }
 
@@ -67,13 +93,23 @@ internal sealed partial class DesktopWindow
             return "Finish the current shutdown or update review first.";
         updateReview=owner.Exiting=true;
         bool restoreRecording=false;
+        async Task<bool> ViewIsIdle(){
+            // The initial cold worker check can queue a periodic refresh while
+            // we wait for WebView. Repeat UI validation after any such wait.
+            for(int attempt=0;attempt<2;attempt++){
+                var safe=await view.CoreWebView2.ExecuteScriptAsync("window.eccSafeToUpdate?.() === true")
+                    .WaitAsync(TimeSpan.FromSeconds(5),shutdown.Token);
+                if(safe!="true")return false;
+                if(attempt!=0 || !await owner.WaitForUpdateReadAsync(shutdown.Token))return true;
+            }
+            return false;
+        }
         try{
+            await owner.WaitForUpdateReadAsync(shutdown.Token);
             if(UpdateBlocker(owner,lanGateHeld) is {} first)return first;
             if(!await owner.ConfirmUpdateIdleAsync())
                 return "Server Control could not confirm an empty server and restart list. Check Live Logs.";
-            var safe=await view.CoreWebView2.ExecuteScriptAsync("window.eccSafeToUpdate?.() === true")
-                .WaitAsync(TimeSpan.FromSeconds(5),shutdown.Token);
-            if(safe!="true")return "Check for active players, unsaved edits or pending jobs and retry when idle.";
+            if(!await ViewIsIdle())return "Check for active players, unsaved edits or pending jobs and retry when idle.";
             if(UpdateBlocker(owner,lanGateHeld) is {} last)return last;
             if(telemetry is not {} feed)return "Monitoring is unavailable.";
             // A REC toggle can show idle while the sampler still holds an admitted row.
@@ -84,11 +120,10 @@ internal sealed partial class DesktopWindow
                 return "ECC could not confirm REC was saved. Check recording storage and Live Logs.";
             }
             DesktopTrace.Log("CONTEXT","ECC Updates","REC stopped and flushed.");
+            await owner.WaitForUpdateReadAsync(shutdown.Token);
             if(!await owner.ConfirmUpdateIdleAsync())
                 return "Server Control could not confirm an empty server and restart list after REC stopped.";
-            safe=await view.CoreWebView2.ExecuteScriptAsync("window.eccSafeToUpdate?.() === true")
-                .WaitAsync(TimeSpan.FromSeconds(5),shutdown.Token);
-            if(safe!="true" || !feed.RecordingIdle)return "Activity changed while saving REC. Review and retry.";
+            if(!await ViewIsIdle() || !feed.RecordingIdle)return "Activity changed while saving REC. Review and retry.";
             if(UpdateBlocker(owner,lanGateHeld) is {} changed)return changed;
 
 
