@@ -230,6 +230,22 @@ function Invoke-DesktopSchedule($request,[switch]$Manual,[switch]$Succeeded,[swi
             $data.history=@(($skipped+$data.history) | Select-Object -First 512)
         }elseif($item -and $op -in 'Run','Tick'){
             if(!$item.enabled){Refuse 'Resume this operation before running it.'}
+            $actionTarget=@{action=$op;prefix=$item.prefix;profileRevision=$item.profileRevision;kind=$item.kind;enqueued=$item.due}
+            if($op -eq 'Run'){
+                $actionTarget.enqueued=if($request.enqueued){$request.enqueued}else{$now}
+                if($item.kind -ne 'Start'){
+                    # Refuse stale reviews before advancing a one-time schedule or writing history.
+                    if($item.prefix -cne $request.prefix -or $item.kind -cne $request.kind -or $item.profileRevision -cne $request.profileRevision){
+                        Refuse 'Run now refused. The reviewed schedule target changed. Refresh Operations and review it again.'
+                    }
+                    Assert-DesktopScheduleProfile $item
+                    $actionTarget.pid=$request.pid
+                    $actionTarget.started=$request.started
+                    $actionTarget.gameIdentity=$request.gameIdentity
+                    $null=Invoke-ScheduledServerAction $actionTarget -ReviewOnly
+                    $actionTarget.dispatchAttempted=$false
+                }
+            }
             $event=[pscustomobject]@{id=$item.id;prefix=$item.prefix;kind=$item.kind;time=$now;due=$item.due;
                 status='Interrupted';message='ECC did not record the final result. Check the server before retrying.'}
             $data.history=@($event)+@($data.history | Select-Object -First 511)
@@ -251,8 +267,7 @@ function Invoke-DesktopSchedule($request,[switch]$Manual,[switch]$Succeeded,[swi
                     Save-DesktopScheduleStore $store
                     try{
                         $null=Write-DesktopScheduleProgress $item
-                        $stamp=if($op -eq 'Tick'){$event.due}elseif($request.enqueued){$request.enqueued}else{$now}
-                        $null=Invoke-ScheduledServerAction @{prefix=$item.prefix;profileRevision=$item.profileRevision;kind=$item.kind;enqueued=$stamp}
+                        $null=Invoke-ScheduledServerAction $actionTarget
                         if($reply.deferred){
                             $script:deferredRestarts[$item.prefix].Event=$event
                             $event.message='Stop confirmed. Waiting for replacement launch. Check status if ECC exits.'
@@ -263,6 +278,14 @@ function Invoke-DesktopSchedule($request,[switch]$Manual,[switch]$Succeeded,[swi
                     }catch{
                         $event.status='Failed'
                         $event.message='Server Control could not confirm the action. Check server status and Live Logs.'
+                        # A second identity check can refuse after durable claim.
+                        # Restore only an undispatched one-time task. An uncertain
+                        # command must stay consumed so it cannot replay.
+                        if($actionTarget.ContainsKey('dispatchAttempted') -and !$actionTarget.dispatchAttempted -and
+                           $_.Exception -is [IO.InvalidDataException]){
+                            if($item.repeat -eq 'Once'){$item.enabled=$true}
+                            $event.message='Server identity changed before dispatch. No command was sent. Review the schedule and Server Control again.'
+                        }
                     }
                 }
             }

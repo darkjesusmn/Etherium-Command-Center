@@ -563,6 +563,11 @@ function Snapshot {
         }
         $row.readyExpired=[bool]($entry.DesktopReadyReported -and !$entry.DesktopReadyConfirmed)
         $row.gamePids=@($entry.DesktopRoleView.Games|ForEach-Object {$_.Pid})
+        # Launchers can outlive the game. Preserve exact child birth ticks as
+        # text so JavaScript never rounds them during a confirmation.
+        $members=[string[]]@(foreach($game in $roles.Games){"$($game.Pid):$($game.StartedUtc)"})
+        if($members.Length -gt 1){[Array]::Sort($members)}
+        $row.gameIdentity=$members -join ','
         if($entry.ShutdownIssue){$row.shutdown=$entry.ShutdownIssue}
         if($entry.ServerLogPath -and $state.Profiles[$key].KnownGame -eq 'Minecraft'){$row.observationPath=$entry.ServerLogPath}
         if($entry.DesktopRoster -and $entry.DesktopRoster.Observed -ge $entry.StartTime -and
@@ -676,6 +681,9 @@ function Execute($request){
         if($current.Count -ne 1 -or $current[0].pid -ne $request.pid -or $current[0].started -ne $request.started){
             Refuse 'Server process changed. Refresh its status before trying again.'
         }
+        if($request.action -in 'Stop','Restart' -and $null -ne $request.gameIdentity -and $request.gameIdentity -cne $current[0].gameIdentity){
+            Refuse 'The game under this launcher changed. Refresh Server Control and confirm the new game before stopping it.'
+        }
     }
     if($request.action -eq 'Priority'){
         $saved=LoadProfile $key $request.profileRevision
@@ -729,6 +737,9 @@ function Execute($request){
         if($state.PriorityLaunchJobs[$key+':Fika']){[void](Invoke-DesktopFika $key 'Stop')}
         Suspend-DesktopCrashWatch $key
         $ownedEntry=$state.RunningServers[$key]
+        # Test-EccDesktopShutdownTarget compares this again before the save and
+        # after its wait. Never replace a prior stop's identity on a retry.
+        if(!$ownedEntry.DesktopStopIdentity -and $current[0].gameIdentity){$ownedEntry.DesktopStopIdentity=$current[0].gameIdentity}
         $script:stopRows[$key]=$current[0].Clone()
         try{
             if($request.maintenance){$stopped=Stop-GameServer -Prefix $key -Maintenance}
@@ -1047,13 +1058,23 @@ function Assert-MaintenanceStep($request){
         $reply.noSaveCommand=[string]::IsNullOrWhiteSpace($profile.SaveMethod) -or $profile.SaveMethod -eq 'none'
     }
 }
-function Invoke-ScheduledServerAction($item,$decision=$null){
+function Invoke-ScheduledServerAction($item,$decision=$null,[switch]$ReviewOnly){
     $key=[string]$item.prefix
     if($key -notmatch '^[A-Z0-9_-]{1,32}$' -or $item.kind -notin 'Start','Stop','Restart'){Refuse 'Invalid scheduled operation.'}
     $target=@(Snapshot | Where-Object prefix -eq $key)
     $command=@{action=$item.kind;prefix=$key;profileRevision=$item.profileRevision}
     if($item.kind -ne 'Start'){
         if($target.Count -ne 1){Refuse 'No running server owned by this desktop session.'}
+        # Only timers and authenticated Discord requests use their own time cutoffs.
+        # A manual review must match the exact process shown when it opened.
+        if(!$decision -and $item.action -notin 'Tick','Discord'){
+            if(($item.pid -isnot [int] -and $item.pid -isnot [long]) -or $item.pid -le 0 -or
+               ($item.started -isnot [int] -and $item.started -isnot [long]) -or $item.started -le 0 -or
+               !$target[0].online -or $target[0].pid -ne $item.pid -or $target[0].started -ne $item.started -or
+               ($target[0].gameIdentity -and $target[0].gameIdentity -cne $item.gameIdentity)){
+                Refuse 'Run now refused because the reviewed server changed or its identity is missing. Close this dialog and review the running server again.'
+            }
+        }
         if($decision){
             if(!$target[0].online -or $decision.pid -ne $target[0].pid -or $decision.started -ne $target[0].started){
                 Refuse 'The running game changed during the automatic check. No stop or restart was sent. Refresh Server Control.'
@@ -1067,7 +1088,10 @@ function Invoke-ScheduledServerAction($item,$decision=$null){
         if($state.RunningServers[$key].DesktopRevision -cne $item.profileRevision){Refuse 'The running process uses a different profile revision.'}
         $command.pid=$target[0].pid
         $command.started=$target[0].started
+        $command.gameIdentity=$target[0].gameIdentity
     }
+    if($ReviewOnly){return}
+    if($item.action -eq 'Run'){$item.dispatchAttempted=$true}
     Invoke-GuardedServerAction $command
 }
 function Invoke-GuardedServerAction($request){
@@ -1157,12 +1181,22 @@ function Invoke-DesktopWorkerRequest([string]$line){
                $request.prefix -cnotmatch '\A[A-Z0-9_-]{1,32}\z'){Refuse 'Unsupported Discord action.'}
             $discordAction=@{remote=$true;prefix=$request.prefix;kind=$request.kind}
             $identity=Assert-DesktopScheduleProfile $request -PublicIdentity
+            # The listener may have waited for earlier actions or for this worker.
+            # Never refresh the original message time on admission.
+            $now=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+            if($request.messageId -isnot [string] -or $request.messageId -cnotmatch '\A[0-9]{1,20}\z' -or
+               $request.enqueued -isnot [long] -or $request.enqueued -lt ($now-60000) -or $request.enqueued -gt ($now+5000)){
+                Refuse 'The Discord message is missing its identity or outside the allowed time window. Check the server before trying again.'
+            }
+            $owned=$state.RunningServers[$request.prefix]
+            if($owned -and (!$owned.StartTime -or ([DateTimeOffset]$owned.StartTime).ToUnixTimeMilliseconds() -ge $request.enqueued)){
+                Refuse 'The server started after this Discord message. Check Server Control before sending a new command.'
+            }
             $discordAction.reviewed=$true
             if($request.acknowledge -eq $true){
                 Write-DiscordAcknowledgement $request $identity
             }
             if($request.kind -in 'Status','Players','Save','Info','Version'){
-                $owned=$state.RunningServers[$request.prefix]
                 if($owned -and $owned.DesktopRevision -cne $request.profileRevision){Refuse 'Running profile changed.'}
                 if($request.kind -in 'Info','Version'){
                     $discordAction.detail=Invoke-DesktopDiscordQuery $request.prefix $request.kind

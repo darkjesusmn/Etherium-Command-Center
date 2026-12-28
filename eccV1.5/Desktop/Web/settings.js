@@ -292,20 +292,31 @@ window.eccSettings=(()=>{
       lock(true)
       clearTimeout(timer)
       ++sequence
-      if(lan){
-        try{
-          const password=await confirmHost(panel,'Install ECC '+version+' and restart the host? All browsers will disconnect. Reconnection requires browser access to start automatically.')
-          if(!password)return
-          status.textContent='Requesting installation…'
-          const result=await lan.host('InstallUpdate',{version,password})
-          status.textContent=result.message
-        }catch(error){status.textContent=error.message}
-        finally{timer=setTimeout(()=>request('UpdateStatus'),5000)}
-        return
-      }
       const rollback=source==='rollback'
       const op=rollback?'RollbackUpdate':'InstallUpdate'
       const trace=(level,text,ms)=>window.eccDiagnostic?.(level,'ECC updates',op+' · '+source+' · '+text,ms)
+      const reviewStart=performance.now()
+      if(lan){
+        try{
+          trace('DEBUG','Checking browser approval.')
+          const password=await confirmHost(panel,'Install ECC '+version+' and restart the host? All browsers will disconnect. Reconnection requires browser access to start automatically.')
+          if(!password){
+            trace('CONTEXT','Cancelled before submitting.')
+            return
+          }
+          trace('CONTEXT','Requested installation from the host.')
+          status.textContent='Requesting installation…'
+          const result=await lan.host('InstallUpdate',{version,password})
+          status.textContent=result.message
+        }catch(error){
+          trace('ERROR','Browser installation was not confirmed. Check host status and update history.')
+          status.textContent=error.message
+        }finally{
+          trace('PERF','Browser review including approval.',performance.now()-reviewStart)
+          timer=setTimeout(()=>request('UpdateStatus'),5000)
+        }
+        return
+      }
       const output=(text,error=false)=>{
         verification.dataset.kind=error?'error':''
         verification.textContent=text
@@ -340,6 +351,7 @@ window.eccSettings=(()=>{
         output(e.message||'Update failed. Review update history.',true)
       }finally{
         if(start!==undefined)trace('PERF','Host request duration.',performance.now()-start)
+        else trace('PERF','Desktop review before submission.',performance.now()-reviewStart)
         if(panel.isConnected&&current==='updates')request('UpdateStatus')
       }
     }

@@ -1568,7 +1568,7 @@ function attachLanControls(host){
     logServer(p,'LAN browser · '+localText,level)
   }
   function version(p){
-    const key=JSON.stringify([p.setup?.revision,p.pid,p.started,p.online,p.players])
+    const key=JSON.stringify([p.setup?.revision,p.pid,p.started,p.gameIdentity,p.online,p.players])
     if(versions.get(p)?.key!==key)versions.set(p,{key,id:crypto.randomUUID().replaceAll('-','')})
     return versions.get(p).id
   }
@@ -1615,7 +1615,7 @@ function attachLanControls(host){
     }
     versions.delete(p)
     event(p,action+' requested from LAN browser.','QUEUE',action+' requested by '+data.peer)
-    runServers(action,[{p,pid:p.pid,started:p.started,revision:p.setup.revision,lanTicket:data.id}]).then(counts=>{
+    runServers(action,[{p,pid:p.pid,started:p.started,gameIdentity:p.gameIdentity,revision:p.setup.revision,lanTicket:data.id}]).then(counts=>{
       const state=counts.completed?'completed':counts.cancelled?'cancelled':counts.skipped?'skipped':'unconfirmed'
       p.lanOutcome={device:data.device,action:data.action,revision:data.revision,state}
       if(counts.completed)event(p,action+' completed.')
@@ -1748,8 +1748,10 @@ function attachLanControls(host){
       const connect=op==='discord-connect'
       const before=await window.discordRequest('Get')
       if(before.connected===connect)throw Error()
+      if(!await stillAuthorized())throw Error()
       await window.discordRequest(connect?'Connect':'Disconnect')
-      return socialTask('discord-list','',{})
+      if(!await stillAuthorized())throw Error()
+      return socialTask('discord-list','',{},device,stillAuthorized)
     }
     const discord=op==='discord-list'||op==='discord-send'
     const send=op==='discord-send'||op==='agents-chat'
@@ -1768,7 +1770,7 @@ function attachLanControls(host){
         if(state.hasWebhook)targets.push({id:'webhook',name:'Webhook'})
         if(send){
           if(!targets.some(t=>t.id===args.id)||(args.id!=='webhook'&&!state.connected))fail()
-          if(stillAuthorized&&!stillAuthorized())fail()
+          if(!await stillAuthorized())fail()
           await window.discordRequest('Send',{channelId:args.id,text:args.text.trim(),expectedRevision:state.settingsRevision})
           return {sent:true}
         }
@@ -1783,6 +1785,7 @@ function attachLanControls(host){
         .map(p=>({id:p.provider,name:names.get(p.provider)}))
       if(!send)return {targets}
       if(!targets.some(t=>t.id===args.id))fail()
+      if(!await stillAuthorized())fail()
       const reply=await window.agentRequest('Chat',{provider:args.id,prompt:args.text.trim()})
       if(!reply?.text||typeof reply.text!=='string')fail()
       return {text:clean(reply.text,24000)}
@@ -1852,7 +1855,7 @@ function attachLanControls(host){
     if(!duplicate&&p?.prefix===prefix&&/^[a-f0-9]{64}$/i.test(p.setup?.revision))return p
   }
   const modStopped=p=>fresh(p)&&!p.online&&!p.launcherPending&&!serverBatch&&!serverLocked(p)
-  async function modsTask(op,prefix,args={},device){
+  async function modsTask(op,prefix,args={},device,stillAuthorized){
     const reject=()=>{throw Error('Refresh Mods and review the selected server.')}
     const p=modTarget(prefix)
     if(!p||typeof device!=='string'||!device||!args||typeof args!=='object'||Array.isArray(args)||modBusy.has(p))reject()
@@ -1884,6 +1887,7 @@ function attachLanControls(host){
     const project=x=>number(x)&&Number(x)<=2147483647?Number(x):null
     const operation={pz:'PzMod',hy:'Hytale',spt:'SptMod',mc:'Mod'}[game]
     async function request(action,params={}){
+      if(stillAuthorized&&!await stillAuthorized())reject()
       if(!valid()||write&&!modStopped(p))reject()
       const payload=action==='Inspect'?{operation:'Inspect'}:{operation:action==='History'||action==='Identify'||(game==='hy'&&action==='Search'&&params.automatic)?'Mod':operation,op:action,...params}
       const {result}=await window.toolRequest('game',p,payload)
@@ -1916,7 +1920,7 @@ function attachLanControls(host){
           more:Math.max(s.items.length,s.downloads.length)>start+60})
         if(view)return listing(view)
         const delegated=device==='desktop-agent'&&(game==='hy'||game==='spt')
-        const r=await request(game==='spt'?'List':game==='hy'?'Files':'Inspect',delegated?{reviewPage:page}:{})
+        const r=await request(game==='spt'?'List':game==='hy'?'Files':'Inspect',delegated?{reviewPage:page}:game==='hy'?{reviewUpdates:true}:{})
         const rows=game==='mc'?r.minecraft?.mods:game==='pz'?r.pz?.mods:game==='spt'?r.inventory?.installed:r.files.filter(m=>m.kind==='mod')
         if(!Array.isArray(rows))reject()
         const editable=game!=='mc'&&modStopped(p)&&(game!=='pz'||!!r.pz.configHash)
@@ -1967,7 +1971,8 @@ function attachLanControls(host){
               row.projectId=project(m.projectId)
               row.current=m.current===true
               row.failed=m.link==='Check failed'
-              if(row.projectId&&!row.current&&!row.failed)target.update={fileId:m.fileId,projectId:row.projectId}
+              if(row.projectId&&!row.current&&!row.failed&&/^[A-F0-9]{64}$/.test(m.reviewHash))
+                target.update={fileId:m.fileId,projectId:row.projectId,reviewHash:m.reviewHash}
             }
             // Keep reviewed bytes private to the local worker. No digest goes to a model or a LAN listing.
             if(delegated&&target.toggle){
@@ -2175,7 +2180,7 @@ function attachLanControls(host){
     }finally{busy.delete(p)}
   }
 
-  async function launchTask(op,prefix,args){
+  async function launchTask(op,prefix,args,device,stillAuthorized){
     const check=ok=>{if(!ok)throw Error('Refresh the saved launcher settings.')}
     const record=v=>v&&typeof v==='object'&&Object.getPrototypeOf(v)===Object.prototype
     const revision=v=>typeof v==='string'&&/^[a-f0-9]{64}$/i.test(v)
@@ -2225,7 +2230,7 @@ function attachLanControls(host){
       }else{
         check(batch())
         const before=await inspect()
-        check(before[op==='apply'?'canApply':'canRestore']===true&&editable())
+        check(await stillAuthorized()&&current(rev)&&before[op==='apply'?'canApply':'canRestore']===true&&editable())
       }
       editor.saving=true
       try{
@@ -2235,6 +2240,7 @@ function attachLanControls(host){
           p.setup=next
           for(const key of Object.keys(changes))editor.s[key]=next[key]
           if('capacity' in changes)p.capacity=next.capacity
+          check(await stillAuthorized()&&current(next.revision))
           detail=await inspect()
         }else{
           detail=await window.profileMaintenance(p,'launcher',op)
@@ -2265,7 +2271,7 @@ function attachLanControls(host){
   }
 
 
-  async function integrationTask(op,prefix,args){
+  async function integrationTask(op,prefix,args,device,stillAuthorized){
     const check=ok=>{if(!ok)throw Error('Reload the integration settings and review the request.')}
     const fields=(obj,...keys)=>check(obj&&typeof obj==='object'&&!Array.isArray(obj)&&Object.keys(obj).length===keys.length&&keys.every(k=>Object.hasOwn(obj,k)))
     const safe=(s,max)=>typeof s==='string'&&s.length<=max&&!/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|\/api\/(?:v\d+\/)?webhooks\/|\bsk-[\w-]{16,}|\b[\w-]{23,28}\.[\w-]{6}\.[\w-]{25,}|\b(?:bearer|password|token|secret|api[_ -]?key)\s*[:= ]\s*\S+|(?:[a-z]:\\|\\\\|file:\/\/)|https?:\/\/[^/\s]*@/i.test(s)
@@ -2302,6 +2308,7 @@ function attachLanControls(host){
           check(dest.protocol==='https:'||/^(?:localhost|127\.|\[::1\])/i.test(dest.hostname))
         }
       }
+      check(await stillAuthorized())
       await window.agentRequest('Save',{provider,model,endpoint,key,clearKey,expectedRevision:old.revision})
       return {saved:true}
     }
@@ -2352,6 +2359,7 @@ function attachLanControls(host){
           check(typeof content==='string'&&content.length>0&&content.length<=2796204&&content.length%4===0)
         }
       }
+      check(await stillAuthorized())
       await window.discordRequest('Send',{channelId:args.channelId,text:args.text,embed,expectedRevision:revision,...(hasMedia?{attachments:args.attachments}:{})})
       return {sent:true}
     }
@@ -2393,6 +2401,7 @@ function attachLanControls(host){
       }
       for(const r of s.replies)if(touched.has(window.eccReplies.keyOf(r.id)))rule(r,false)
       const replies=window.eccReplies.merge(s.replies,change)
+      check(await stillAuthorized())
       await window.discordRequest('Save',{replyRules:true,expectedRevision:revision,settings:{...s,replies}})
       return {saved:true}
     }
@@ -2410,6 +2419,7 @@ function attachLanControls(host){
       if(deleting)replies.splice(index,1)
       else replies[index]=next
     }
+    check(await stillAuthorized())
     await window.discordRequest('Save',{replyRules:true,expectedRevision:revision,settings:{...s,replies}})
     return {saved:true}
   }
@@ -2537,13 +2547,21 @@ function attachLanControls(host){
     const start=performance.now()
     let result={ok:false}
     try{
-      if(data.expires<Date.now())throw Error()
+      if(!Number.isSafeInteger(data.expires)||data.expires<=Date.now())throw Error()
       const {family,op,args,device}=JSON.parse(data.revision)
       // Never turn a browser operation name into a native message type.
       const run=family==='performance'?performanceTask:family==='game'?gameTask:family==='social'?socialTask:family==='manage'?manageTask:
         family==='mods'?modsTask:family==='launcher'?launchTask:family==='integration'?integrationTask:null
       if(!run||!args||Array.isArray(args)||typeof args!=='object')throw Error()
-      const view=await run(op,data.prefix,args,device)
+      // The host retains the original session and scope. A reply authorizes
+      // only the next step, never a send after another asynchronous lookup.
+      const stillAuthorized=async()=>{
+        const until=Date.now()+5000
+        const reply=await window.eccLanRequest('CheckWorkspace','',{workspace:data.id})
+        return reply?.allowed===true&&Date.now()<until
+      }
+      if(!await stillAuthorized()||data.expires<=Date.now())throw Error()
+      const view=await run(op,data.prefix,args,device,stillAuthorized)
       result={ok:true,view:view??{}}
     }catch(error){
       result.reported=error?.reported===true
@@ -2685,6 +2703,7 @@ function acceptServers(servers){
     p.launcherPending=!!s?.launcherPending
     p.launcherPids=s?.launcherPids||[]
     p.gamePids=s?.gamePids||[]
+    p.gameIdentity=s?.gameIdentity
     p.online=!!s?.online&&!p.launcherPending
     p.shutdown=p.launcherPending?{phase:'launcher',message:s.launcherMessage||'Game exited. Check the remaining launcher before starting again.'}:s?.shutdown||null
     p.logAvailable=s?.logAvailable
@@ -2777,7 +2796,7 @@ function confirmServers(action,targets,bulk=false){
     if(reason)skipped.push({p,reason})
     return !reason
   })
-  const selected=targets.map(p=>({p,pid:p.pid,started:p.started,revision:p.setup.revision}))
+  const selected=targets.map(p=>({p,pid:p.pid,started:p.started,gameIdentity:p.gameIdentity,revision:p.setup.revision}))
   $('dialog h2').textContent=action+' '+(targets.length===1?targets[0].name:targets.length+' servers')+'?'
   const notice=action==='Start'?(window.eccLan?'This launches the saved programs on the ECC host.':'This launches the saved programs on this computer. Check that these servers are not already running elsewhere.'):
     'Connected players will be disconnected. Unsaved progress may be lost.'+(action==='Restart'?' ECC will relaunch the saved programs.':'')
@@ -2826,7 +2845,7 @@ async function runServers(action,selected,skipped=[],bulk=false){
       const {p,pid,started,revision,job}=item
       let dispatched=false
       const changed=()=>serverStatusError||p.unknown||!p.checked||!profiles.includes(p)||pid!==p.pid||started!==p.started||
-        revision!==p.setup.revision||p.editor?.saving||(action==='Start')===p.online
+        (action!=='Start'&&item.gameIdentity!==p.gameIdentity)||revision!==p.setup.revision||p.editor?.saving||(action==='Start')===p.online
       try{
         // Classic batches pace dispatch, not completion. Long stops have already
         // consumed the interval. Never hold the browser thread while waiting.
@@ -2858,7 +2877,7 @@ async function runServers(action,selected,skipped=[],bulk=false){
           logServer(p,action+' queued by ECC. Waiting for the server result.','QUEUE')
           continue
         }
-        const reply=await window.serverRequest(action,p,{lanTicket:item.lanTicket})
+        const reply=await window.serverRequest(action,p,{lanTicket:item.lanTicket,gameIdentity:item.gameIdentity})
         // The worker may already have changed the process. A broken refresh
         // must never tell the operator to send that same command again.
         try{acceptServers(reply.servers)}

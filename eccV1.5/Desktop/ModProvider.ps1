@@ -293,26 +293,55 @@ function Get-ModReleases($Context,$Project){
     }while($offset -lt $page.pagination.totalCount)
 }
 function Compare-EccPackReleases($Layout,$Project,$Releases,$Rows){
-    # Only compare publication dates within the publisher's recorded project.
-    # A client release and its paired server ZIP represent the same release.
+    # Resolve pairs from this listing only. Review fetches the exact ZIP if
+    # pagination omitted it, but a client alone cannot establish availability.
+    $servers=@{}
+    $targets=[string[]]::new($Releases.Count)
+    $exact=[Collections.Generic.List[int]]::new()
+    $paired=[Collections.Generic.List[int]]::new()
+    for($i=0;$i -lt $Releases.Count;$i++){
+        $file=$Releases[$i]
+        $id="$($file.id)"
+        if($id -eq $Layout.packFileId){$exact.Add($i)}
+        if($file.isServerPack -is [bool] -and $file.isServerPack){
+            $targets[$i]=$id
+            $servers[$id]=if($servers.ContainsKey($id)){$null}else{$i}
+        }else{
+            $targets[$i]="$($file.serverPackFileId)"
+            $archiveNumber=0
+            if($targets[$i] -notmatch '\A[1-9][0-9]{0,9}\z' -or ![int]::TryParse($targets[$i],[ref]$archiveNumber)){
+                Refuse 'CurseForge returned an invalid server archive ID. Refresh the release list or check the project on CurseForge before updating. No files were changed.'
+            }
+            if($targets[$i] -eq $Layout.packFileId){$paired.Add($i)}
+        }
+    }
+    for($i=0;$i -lt $Releases.Count;$i++){
+        $id=$targets[$i]
+        if(!$servers.ContainsKey($id)){$Rows[$i].comparison='Check server archive'}
+        elseif($null -eq $servers[$id] -or !$Rows[$servers[$id]].available){$Rows[$i].available=$false}
+    }
+    # ECC records the server ZIP. A publisher listing may only include its
+    # paired client release. Prefer an exact ID and reject ambiguous fallbacks.
     if(!$Layout.packProjectId -or !$Layout.packFileId){return 'No saved CurseForge release ID. Compare project and version labels manually.'}
     if($Layout.packConflict){return 'The pack manifest and saved CurseForge instance disagree. Confirm the installed release manually.'}
     if("$($Project.id)" -ne $Layout.packProjectId){return 'Different CurseForge project. This list cannot establish an update.'}
-    $installed=@($Releases | Where-Object {"$($_.id)" -eq $Layout.packFileId})
-    if($installed.Count -ne 1){return 'Recorded release missing or ambiguous in the returned files. Check the publisher listing.'}
-    $known=$installed[0]
+    if(!$exact.Count){$exact=$paired}
+    if($exact.Count -ne 1){return 'Recorded release missing or ambiguous in the returned files. Check the publisher listing.'}
+    $known=$Releases[$exact[0]]
     $baseline=[DateTimeOffset]::MinValue
     $dated=[DateTimeOffset]::TryParse([string]$known.fileDate,[ref]$baseline)
-    $archive=if($known.isServerPack){"$($known.id)"}else{"$($known.serverPackFileId)"}
+    $archive=$targets[$exact[0]]
     $newer=$false
     for($i=0;$i -lt $Releases.Count;$i++){
         $release=$Releases[$i]
         $row=$Rows[$i]
-        $target=if($release.isServerPack){"$($release.id)"}else{"$($release.serverPackFileId)"}
+        $target=$targets[$i]
         if($target -eq $archive){$row.comparison='Recorded release';continue}
+        if(!$row.available -or $null -eq $servers[$target]){continue}
+        $server=$Releases[$servers[$target]]
         $stamp=[DateTimeOffset]::MinValue
-        if(!$dated -or ![DateTimeOffset]::TryParse([string]$release.fileDate,[ref]$stamp)){continue}
-        if($stamp -gt $baseline -and $release.releaseType -eq 1 -and $row.available){
+        if(!$dated -or ![DateTimeOffset]::TryParse([string]$server.fileDate,[ref]$stamp)){continue}
+        if($stamp -gt $baseline -and $release.releaseType -eq 1 -and $server.releaseType -eq 1){
             $row.comparison='Newer release'
             $newer=$true
         }
@@ -520,9 +549,12 @@ function Select-ActivePackFiles($Context,$Stage,$Change){
             $jars++
             $Context.Remove.Remove($rel)
             if([IO.File]::Exists((LocalPath "$($Context.Folder)\$rel.disabled"))){Refuse 'A disabled JAR conflicts with the server pack.'}
+            if($Context.ActiveHashes.Contains($rel)){$Context.Expected[$rel]=$Context.ActiveHashes[$rel]}
+        }elseif($Context.ActiveHashes.Contains($rel) -or [IO.File]::Exists((LocalPath "$($Context.Folder)\$rel"))){
+            # The review authorizes JAR replacement only. Keep existing scripts,
+            # resources and settings out of both the write set and its undo record.
+            continue
         }
-        if($Context.ActiveHashes.Contains($rel)){$Context.Expected[$rel]=$Context.ActiveHashes[$rel]}
-        elseif([IO.File]::Exists((LocalPath "$($Context.Folder)\$rel")) -and (Test-EccModConfig $rel)){continue}
         $files.Add($file)
     }
     if(!$jars){Refuse 'Choose a ready-to-use server archive with JARs directly in mods. Installer-only archives cannot update this profile.'}
@@ -862,7 +894,7 @@ function Install-ModPlan($Context,$Plan,[switch]$PreviewPack,[string]$ReviewedTo
         }
         Assert-ModInstallState $Context
         $tx=Invoke-EccModTransaction @argsTx
-        $message=if($Context.UpdatePack){"Updated the active pack and removed $($Context.Remove.Count) obsolete JARs. Existing configuration was preserved. Check loader requirements before starting."}
+        $message=if($Context.UpdatePack){"Updated the active pack and removed $($Context.Remove.Count) obsolete JARs. Kept existing configuration, scripts and resources. Check these files and loader requirements before starting."}
         elseif($Context.Packs){"Server pack installed in $($Plan.destination). Review its setup instructions before using it. No scripts ran and the active profile was not replaced."}
         else{"Installed $($Plan.changes.Count) verified releases. Start the server to load them."}
         @{transactionId=$tx.Id;message=$message;restartRequired=$true}
@@ -994,8 +1026,10 @@ function Invoke-EccModProvider($InputData,$Policy,[string]$Game,[string]$Folder,
                     $reply=@{versions=$versions;name=(Get-ModText $project.name);message='Read publisher releases.'}
                     if($localPack -and $localPack.protectedPack){
                         $comparisonClock=[Diagnostics.Stopwatch]::StartNew()
+                        $comparisonError=$null
                         try{$reply.comparison=Compare-EccPackReleases $localPack $project $releases $versions}
-                        finally{if($script:eccWork){Complete-EccSpan 'Compare-EccPackReleases' $comparisonClock (!$reply.comparison)}}
+                        catch{$comparisonError=$_;throw}
+                        finally{if($script:eccWork){Complete-EccSpan 'Compare-EccPackReleases' $comparisonClock $comparisonError}}
                     }
                 }
                 {$_ -in 'Plan','Apply'} {

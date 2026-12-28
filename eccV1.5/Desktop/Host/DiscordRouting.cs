@@ -10,12 +10,17 @@ internal sealed partial class DiscordChannel
     private readonly HttpClient aiClient=new(aiTestHandler??new SocketsHttpHandler{
         AllowAutoRedirect=false,UseCookies=false,UseProxy=false,ConnectTimeout=TimeSpan.FromSeconds(2)
     }){BaseAddress=new Uri("http://127.0.0.1:11434/"),MaxResponseContentBufferSize=4*1024*1024};
-    private readonly Queue<(string channel,string text,Embed? embed,string[]? botChannels)> outbox=new();
+    private sealed record NoticeGrant(string Prefix,string Revision,string WebhookId="",string Destination="",bool Fallback=false);
+    private sealed record Delivery(string channel,string text,Embed? embed,string[]? botChannels,NoticeGrant? grant);
+    private readonly Queue<Delivery> outbox=new();
     private int routeIndex,session;
     private long nextPoll;
     private CancellationTokenSource? aiStop;
 
-    private bool QueueDelivery(string channel,string text,Embed? card=null,string[]? botChannels=null){
+    private bool QueueDelivery(string channel,string text,Embed? card=null,string[]? botChannels=null,NoticeGrant? grant=null)
+        =>QueueDelivery(new Delivery(channel,text,card,botChannels,grant));
+
+    private bool QueueDelivery(Delivery item){
         if(disposed||drainClosed||shutdown.IsCancellationRequested){
             DesktopTrace.Log("ERROR","Discord","Shutdown closed the outgoing queue. One unsent response could not be queued.");
             return false;
@@ -24,8 +29,21 @@ internal sealed partial class DiscordChannel
             DesktopTrace.Log("ERROR","Discord","Outgoing queue full. Dropped one unsent response.");
             return false;
         }
-        outbox.Enqueue((channel,text,card,botChannels));
+        outbox.Enqueue(item);
         return true;
+    }
+
+    private bool NoticeAllowed(Delivery item){
+        if(item.grant is not {} grant)return true;
+        if(!account.revisions.TryGetValue(grant.Prefix,out var revision)||revision!=grant.Revision)return false;
+        bool Approved(Route route)=>route.notices&&Applies(route,grant.Prefix);
+        var routes=Routes(account.settings);
+        if(item.channel!="webhook")return routes.Any(r=>r.id==item.channel&&Approved(r));
+        if(account.webhook.Length==0||new Uri(account.webhook).Segments[3]!=grant.WebhookId||
+           grant.Destination.Length>0&&grant.Destination!=webhookChannelId)return false;
+        return grant.Fallback?
+            !connected&&!disconnectRequested&&account.settings.connectOnStartup&&account.settings.webhookFallback&&routes.Any(Approved):
+            account.webhookNotices;
     }
 
     internal void RouteEvents(JsonElement events){
@@ -44,14 +62,16 @@ internal sealed partial class DiscordChannel
                 continue;
             }
             var destinations=connected&&!disconnectRequested?routes.Select(r=>r.id).ToArray():[];
+            var grant=new NoticeGrant(key,revision);
             foreach(var id in destinations){
-                if(QueueDelivery(id,text))
+                if(QueueDelivery(id,text,grant:grant))
                     DesktopTrace.Log("CONTEXT","Discord","Queued an ECC server lifecycle notification for an approved channel.");
             }
             // One notice per destination. Channel metadata may still be loading
             // during startup, so carry the bot destinations until dispatch.
-            if((account.webhookNotices||fallback&&routes.Length>0)&&!destinations.Contains(webhookChannelId))
-                QueueDelivery("webhook",text,botChannels:webhookChannelId.Length==0?destinations:null);
+            if(account.webhook.Length>0&&(account.webhookNotices||fallback&&routes.Length>0)&&!destinations.Contains(webhookChannelId))
+                QueueDelivery("webhook",text,botChannels:destinations,
+                    grant:grant with {WebhookId=new Uri(account.webhook).Segments[3],Destination=webhookChannelId,Fallback=!account.webhookNotices});
         }
     }
 

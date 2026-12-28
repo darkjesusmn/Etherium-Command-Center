@@ -15,7 +15,9 @@ const ctx={performance,setTimeout:(fn,ms)=>{deadline=ms;return setTimeout(fn,ms)
     echoes.push(...incoming.map(row=>row.id))
   }}
 const start=source.indexOf('let nextRequest=0'),end=source.indexOf('if(nativeProfiles)',start)
-const discord=source.indexOf('window.discordRequest=async'),ready=source.indexOf("window.discordRequest('Get')",discord)
+// Exclude the whole guarded startup request. The test drives the first request itself.
+const discord=source.indexOf('window.discordRequest=async'),startup=source.indexOf("window.discordRequest('Get')",discord)
+const ready=source.lastIndexOf('\n',startup)
 assert.ok(start>=0&&start<end&&end<discord&&discord<ready)
 vm.runInNewContext(source.slice(start,end)+source.slice(discord,ready),ctx)
 const receive=data=>{for(const listener of [...listeners])listener({data})}

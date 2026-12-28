@@ -20,8 +20,14 @@ const part=(a,b)=>source.slice(source.indexOf(a),source.indexOf(b,source.indexOf
 const p={prefix:'MC',profile:'Test',name:'Minecraft',players:1,capacity:8,pid:123,started:Date.now()-1000,
   checked:true,observedAt:Date.now(),online:true,setup:{revision:'private-revision',directory:'private-path'}}
 let receive,out,calls=[],modal=false
-const host={postMessage:m=>{out=structuredClone(m)},addEventListener:(type,fn)=>{receive=fn}}
-const context={host,performance,profiles:[p],sim:null,nativeProfiles:true,origin:Date.now(),logs:[],queuedRows:[],schedulePendingLogs(){},
+let authorized=true
+const host={postMessage:m=>{
+  if(m.op==='CheckWorkspace'){
+    assert.equal(m.workspace,'test')
+    receive({data:{type:'lan.settings',id:m.id,result:{allowed:authorized}}})
+  }else out=structuredClone(m)
+},addEventListener:(type,fn)=>{receive=fn}}
+const context={host,performance,setTimeout,clearTimeout,profiles:[p],sim:null,nativeProfiles:true,origin:Date.now(),logs:[],queuedRows:[],schedulePendingLogs(){},
   crypto:require('node:crypto').webcrypto,serverBatch:0,serverStatusError:'',serverLost:false,
   window:{serverRequest:true,eccPerformance:{hostSummary:()=>({cpu:3})},eccDiagnostic(){}},
   document:{querySelector:()=>modal},logServer(){},duration:()=> '00:00:01',
@@ -135,6 +141,32 @@ async function testWorkspace(){
     assert(!JSON.stringify(out).includes('private-'))
     return out.result
   }
+  // Revoke while a provider lookup is suspended. Neither a queued nor a
+  // resumed request may send, and a subsequent active session must work.
+  const priorDiscord=context.window.discordRequest,priorAgent=context.window.agentRequest
+  for(const discord of [true,false]){
+    const sends=[],lookup=Promise.withResolvers(),entered=Promise.withResolvers()
+    const key=discord?'discordRequest':'agentRequest'
+    context.window[key]=async op=>{
+      if(op==='Get'){entered.resolve();return lookup.promise}
+      sends.push(op)
+      return {text:'ok'}
+    }
+    const request=()=>task('social',discord?'discord-send':'agents-chat',{id:discord?'123456789012345678':'local',text:'hello'})
+    const delayed=request()
+    await entered.promise
+    authorized=false
+    lookup.resolve(discord?{connected:true,settings:{channelId:'123456789012345678'}}:{providers:[{provider:'local',endpoint:'host',model:'demo'}]})
+    assert.equal((await delayed).ok,false)
+    assert.equal((await request()).ok,false)
+    assert.deepEqual(sends,[])
+    authorized=true
+    assert.equal((await request()).ok,true)
+    assert.deepEqual(sends,[discord?'Send':'Chat'])
+  }
+  context.window.discordRequest=priorDiscord
+  context.window.agentRequest=priorAgent
+  console.log('PASS delayed Discord and AI revocation blocked all sends, authorized controls sent once each')
   const previous={...p}
   p.setup={revision:'a'.repeat(64)}
   context.window.planningRequest=async(op,args)=>({op,count:args.targets?.length,prefix:args.prefix})

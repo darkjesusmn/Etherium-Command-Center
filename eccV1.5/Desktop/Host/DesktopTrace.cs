@@ -449,6 +449,7 @@ internal sealed class DesktopTrace : IDisposable
             "profile.launcher" => "The profile requires a dedicated server launch file. Open Launcher and select the installed server executable or script.",
             "profile.review" => "The profile worker did not confirm this operation. Check the field message in Profile Editor and refresh Profiles to verify the saved revision before resubmitting.",
             "config.stale" => "The file changed on disk after the editor opened it. ECC refused to overwrite the newer revision. Keep a copy of your draft, reload the file and compare your edits.",
+            "config.shared" => "Another running or recovering server shares this file. Stop all servers using it and finish recovery before restoring the configuration.",
             "config.syntax" => "The draft failed JSON or XML validation. Inspect brackets, quotes and closing tags in Raw and validate again before saving.",
             "config.size" => "The file exceeds the 1 MiB editor limit. Preserve the original and check the selected file and size before editing outside ECC.",
             "config.missing" => "The editor could not find the selected local configuration. Check Config Root in Server Manager and whether the server must first generate its files, then refresh the config list.",
@@ -757,6 +758,10 @@ internal sealed class DesktopTrace : IDisposable
             "Navigation" when detail=="Navigation animation unavailable. The selected page remains open."=>detail,
             "Appearance" when detail=="Unable to apply the palette preview."=>detail,
             "Performance" when detail=="Performance chart refresh failed"=>"A chart could not refresh. Check the last sample and reopen Performance.",
+            "Performance" when detail is
+                "Could not draw the current performance chart. Reopen Performance to rebuild its drawing surface. Sampling continues." or
+                "Could not prepare the selected performance history. Check the latest reading and reopen Performance to retry." or
+                "Missing performance sample time. Skipped this reading and kept the previous history. Check the sampler if the graph stops updating."=>detail,
             _ when detail.StartsWith("Shutdown still pending after ",StringComparison.Ordinal)=>
                 "Shutdown is still pending. Check the game log for saves or backups. ECC did not force a stop. Wait for exit before restarting.",
             _ when detail.StartsWith("Stop delivery was not confirmed.",StringComparison.Ordinal)=>
@@ -792,7 +797,12 @@ internal sealed class DesktopTrace : IDisposable
                 "The local model list timed out. Check whether Ollama is running and reachable.",
             "Server Control" when detail.StartsWith("Invalid worker reply",StringComparison.Ordinal)=>
                 "Unreadable worker reply. ECC is checking server ownership. Wait for status before retrying.",
+            _ when detail is "The game under this launcher changed. Refresh Server Control and confirm the new game before stopping it." or
+                "Server identity changed before dispatch. No command was sent. Review the schedule and Server Control again." or
+                "The Hytale downloader changed after approval. No update started. Request a new review."=>detail,
             "Server Control"=>"ECC could not confirm server status. Check the server process before retrying.",
+            _ when detail is "Run now refused because the reviewed server changed or its identity is missing. Close this dialog and review the running server again." or
+                "Run now refused. The reviewed schedule target changed. Refresh Operations and review it again."=>detail,
             "Operations"=>"Check Operations history before repeating a scheduled action.",
             _ when safeArea.StartsWith("AI Agents",StringComparison.Ordinal)&&
                 (safeArea.EndsWith("App",StringComparison.Ordinal)||safeArea.EndsWith("Website",StringComparison.Ordinal))=>
@@ -812,6 +822,7 @@ internal sealed class DesktopTrace : IDisposable
                 "ECC could not parse saved browser settings. Check Config/LanEndpoint.json and the account store, then refresh Settings > Browser access.",
             "Resource planning" when detail.Contains("InvalidDataException")=>
                 "ECC rejected the history range or profile selection. Reopen Performance, select each current profile once and retry the estimate.",
+            _ when detail=="Server Control returned failed or incomplete status. Check Live Logs before updating."=>detail,
             "ECC Updates" when detail.StartsWith("GitHub refused access (HTTP 403)")=>"GitHub refused access (HTTP 403). Check release visibility or rate limits before retrying Updates.",
             "ECC Updates" when detail.StartsWith("GitHub limited this request (HTTP 429)")=>"GitHub limited this request (HTTP 429). Wait before checking Updates again.",
             "ECC Updates" when detail.StartsWith("GitHub could not find the release")=>"GitHub could not find the release or asset (HTTP 404). Refresh the release in Updates.",
@@ -1014,6 +1025,9 @@ internal sealed class DesktopTrace : IDisposable
                         "Paused graph display while collecting samples" or "Resumed live graph display"=>detail,
                     "PERF" when area=="Performance" && detail.StartsWith("Rendered performance charts",StringComparison.Ordinal)=>
                         "Total drawing time for the visible charts, excluding waits between frames.",
+                    "PERF" when area=="Performance" && detail is
+                        "Wait for the browser to present the shell before drawing charts" or
+                        "Prepared performance readings before the first browser paint"=>detail,
                     "PERF" when area=="LAN console" && detail.EndsWith("Longest interval",StringComparison.Ordinal)=>
                         "Longest interval between browser frame callbacks in this sample.",
                     "DEBUG" when area=="LAN console" && detail.StartsWith("Browser device ",StringComparison.Ordinal)=>
@@ -1198,6 +1212,11 @@ internal sealed class DesktopTrace : IDisposable
         "Read-DesktopLogs"=>("ServerBridge.ps1","Read new server output"),
         "Send-DesktopServerMessage"=>("ServerMessages.ps1","Processed a server message or command"),
         "Invoke-SettingsRequest"=>("SettingsBridge.ps1","Processed local ECC settings"),
+        "MonitorStopped"=>("PerformanceBridge.ps1","The privileged monitor was stopped"),
+        "MonitorOwnerLost"=>("PerformanceBridge.ps1","The launcher exited or could not be checked while waiting for Windows approval"),
+        "MonitorIdentity"=>("PerformanceBridge.ps1","The launcher identity changed while awaiting Windows approval"),
+        "MonitorTimeout"=>("PerformanceBridge.ps1","No fresh matching monitor sample arrived within 12 seconds"),
+        "MonitorUnavailable"=>("PerformanceBridge.ps1","The private monitoring channel could not be opened or read"),
         "InstrumentationFailure"=>("WorkerTiming.ps1","Collected script timings"),
         _=>("","")
     };
@@ -1219,7 +1238,7 @@ internal sealed class DesktopTrace : IDisposable
             }
             long count=calls;
             double peak=ms;
-            if(background&&errors==0&&ms<100){
+            if(background&&errors==0&&ms<100&&entry.Name!="MonitorStopped"){
                 lock(totals){
                     long now=Environment.TickCount64;
                     if(!totals.TryGetValue(entry.Name,out var total))total=(now-30000,0,0,0);
@@ -1237,6 +1256,7 @@ internal sealed class DesktopTrace : IDisposable
             if(errors>0){
                 var kind=value.TryGetProperty("failure",out var cause)&&cause.ValueKind==JsonValueKind.String?cause.GetString():null;
                 reason=kind switch {
+                    null when entry.Name.StartsWith("Monitor",StringComparison.Ordinal)=>label+". Check local readings in Performance.",
                     null when entry.Name=="InstrumentationFailure"=>"ECC could not record the worker timing totals. Check the parent request in Journal for the operation result. If this repeats, save the journal and restart ECC when the servers are idle.",
                     "denied"=>"Windows denied access. Check the ECC account's permissions for the selected resource.",
                     "missing"=>"A required file or folder was missing. Check the selected installation and profile paths.",
@@ -1260,7 +1280,9 @@ internal sealed class DesktopTrace : IDisposable
         // A parent refusal below explains the remedy once in Program and REC.
         if(errors>0)Volatile.Read(ref current)?.Enqueue("ERROR",area,
             $"{file} · {name} raised {errors} error(s) in {count} call(s). {reason}",null,fileOnly:parentFailed,diagnosis:!parentFailed);
-        Known("CONTEXT",area,errors==0?label+".":$"{file} · {name} could not finish {errors} of {count} calls. The parent request determines whether anything changed.");
+        Known("CONTEXT",area,errors==0?label+".":name.StartsWith("Monitor",StringComparison.Ordinal)?
+            "ECC is switching to local counters. Some disk readings may be unavailable.":
+            $"{file} · {name} could not finish {errors} of {count} calls. The parent request determines whether anything changed.");
         Known("PERF",area,$"{file} · {name} · {count} call(s), slowest batch {peak:F1} ms. Inclusive time",ms);
     }
     // Older profile and editor replies contain a mix of fixed refusals and
@@ -1279,6 +1301,7 @@ internal sealed class DesktopTrace : IDisposable
         return message switch {
             "The profile changed. Reload ECC before editing its files."=>"profile_changed",
             "This file changed on disk. Reload it before saving." or "The current file changed. Reload before reviewing history."=>"config.stale",
+            "Another running or recovering server shares this file. Stop that server and finish recovery before restoring this config."=>"config.shared",
             "Invalid JSON or XML. Correct the syntax before saving." or "JSON content cannot be empty."=>"config.syntax",
             "File unavailable. Refresh the config list." or "No accessible local config folder. Check the profile path or start the game to generate its files."=>"config.missing",
             "Some characters cannot be saved in the original encoding."=>"config.encoded",

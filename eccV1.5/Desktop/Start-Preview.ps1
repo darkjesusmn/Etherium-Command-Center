@@ -15,11 +15,26 @@ $assembly=Join-Path $hostFolder 'Ecc.Desktop.dll'
 $splash=$null
 $child=$null
 $ready=$null
+$updateReady=if($env:ECC_UPDATE_READY -cmatch '\ALocal\\ECC-Preview-[a-f0-9]{32}\z'){$env:ECC_UPDATE_READY}
+$env:ECC_UPDATE_READY=$null
 $log=Join-Path $root 'Logs\Startup\Preview.log'
 $startupClock=[Diagnostics.Stopwatch]::StartNew()
 $capture=$null
 $monitor=$null
 $monitorAttempted=$false
+$monitorDeferred=$false
+$monitorDeclined=$false
+function Assert-EccMonitorFiles {
+    # Check again immediately before RunAs, even if the dashboard took time to open.
+    $null=LocalPath (Join-Path $PSScriptRoot 'PerformanceBridge.ps1')
+    $null=LocalPath (Join-Path $PSScriptRoot 'WorkerTiming.ps1')
+    foreach($folder in 'Modules','Modules\HardwareSensors'){
+        $dir=LocalPath (Join-Path $root $folder)
+        foreach($file in [IO.Directory]::EnumerateFiles($dir)){
+            if([IO.Path]::GetExtension($file) -in '.psm1','.ps1','.dll','.cs'){$null=LocalPath $file}
+        }
+    }
+}
 function Write-SetupLog([string]$Text) {
     try {
         $safeLog=LocalPath $log
@@ -81,7 +96,7 @@ try {
         $store=Join-Path $root 'Backups\EccUpdates'
         if ([IO.File]::Exists("$store\Pending.txt")) {
             $startupResult='refused'
-            $startupRemedy='Update pending. Wait for the updater to finish. If interrupted, close ECC and run Tools\Recover-EccUpdate.ps1.'
+            $startupRemedy='Update pending. Wait for the updater to finish. If interrupted, close ECC, launchers and servers. Use Recover ECC.cmd or run Tools\Recover-EccUpdate.ps1.'
             # A packaged launcher hides the console. Explain the block before the splash exists.
             if ([Environment]::UserInteractive -and [IO.File]::Exists("$root\Start ECC Preview.exe")) {
                 Write-SetupLog "[ERROR] Start-Preview.ps1 | $startupRemedy"
@@ -89,10 +104,10 @@ try {
                 $help=@'
 ECC found an unfinished update. If the updater is running, let it finish.
 
-If it stopped, close ECC and all game servers. In the local ECC folder, open PowerShell and run
+If it stopped, close ECC, launchers and all game servers. Double-click Recover ECC.cmd beside Start ECC Preview.exe. If the shortcut is missing, open PowerShell in the local ECC folder and run
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Tools\Recover-EccUpdate.ps1 -Verbose
 
-Recovery checks the backup, restores the previous files and reopens ECC. Changes since the backup may be overwritten. Keep Pending.txt in place.
+Recovery checks the backup and tries to reopen ECC. A failed install can overwrite newer settings or profiles. Manual rollback restores application files only. Keep Pending.txt and the backup in place.
 '@
                 [void][Windows.Forms.MessageBox]::Show($help,'ECC update pending','OK','Warning')
                 exit 1
@@ -207,20 +222,16 @@ try {
                     $watch=[Diagnostics.Stopwatch]::StartNew()
                     try {
                         . (LocalPath (Join-Path $PSScriptRoot 'PerformanceBridge.ps1'))
-                        # The installed updater starts its deadline before we can ask for consent.
-                        # Never spend that time waiting for an optional hardware monitor prompt.
+                        # Readers inherit their private channel at process creation. The
+                        # updater's deadline must never include time waiting for Windows.
                         $alreadyAdmin=Test-EccMonitorAdmin
                         if ($env:ECC_UPDATE_TOKEN -and !$alreadyAdmin) {
-                            Write-SetupLog '[DEBUG] Update health launch detected. Skipping the optional monitor elevation prompt.'
-                            Write-SetupLog '[CONTEXT] ECC must confirm startup before the updater times out. Basic counters remain available. Reopen ECC normally after the update to enable CPU temperature and per-server disk tracing.'
+                            Write-SetupLog '[DEBUG] Update restart detected. Preparing the private hardware monitor channel.'
+                            $monitor=New-EccMonitorChannel -PendingConsent
+                            $monitorDeferred=$true
+                            Write-SetupLog '[CONTEXT] ECC will request access for CPU temperature and per-server disk tracing after the updater accepts this startup.'
                         } elseif (!$alreadyAdmin) {
-                            $null=LocalPath (Join-Path $PSScriptRoot 'WorkerTiming.ps1')
-                            foreach($folder in 'Modules','Modules\HardwareSensors'){
-                                $dir=LocalPath (Join-Path $root $folder)
-                                foreach($file in [IO.Directory]::EnumerateFiles($dir)){
-                                    if([IO.Path]::GetExtension($file) -in '.psm1','.ps1','.dll','.cs'){$null=LocalPath $file}
-                                }
-                            }
+                            Assert-EccMonitorFiles
                             Set-Stage 89 'Approve Windows access for CPU temperature and disk monitoring'
                             Write-SetupLog '[DEBUG] Requesting administrator access for the hardware monitor only.'
                             $monitor=Start-EccMonitor
@@ -228,10 +239,10 @@ try {
                         } else {Write-SetupLog '[CONTEXT] Already elevated. Using local hardware monitoring.'}
                     } catch {
                         Write-SetupLog "[ERROR] Monitor approval declined or launch failed ($($_.Exception.GetType().Name)). Continuing with standard permissions. CPU temperature and server disk rates may be unavailable."
-                    } finally {Write-SetupLog "[PERF] Hardware monitor launch including consent took $($watch.ElapsedMilliseconds) ms."}
+                    } finally {Write-SetupLog "[PERF] Hardware monitor preparation took $($watch.ElapsedMilliseconds) ms. Consent deferred=$monitorDeferred."}
                 }
                 Set-Stage 91 'Starting the local web server and WebView2'
-                $signal='Local\ECC-Preview-'+[guid]::NewGuid().ToString('N')
+                $signal=if($updateReady){$updateReady}else{'Local\ECC-Preview-'+[guid]::NewGuid().ToString('N')}
                 $ready=[Threading.EventWaitHandle]::new($false,'ManualReset',$signal)
                 $info=[Diagnostics.ProcessStartInfo]::new($runtime.DotNet,('"'+$assembly+'"'))
                 $info.WorkingDirectory=$root
@@ -293,10 +304,43 @@ try {
     if ($splash) { $splash.Dispose() }
 }
 Write-SetupLog "[PERF] Desktop ready after $($startupClock.ElapsedMilliseconds) ms including prerequisites."
+# The host signals ready only after ConfirmUpdateHealth observes Accepted.txt.
+# RunAs may block this launcher, but the dashboard and updater are independent.
+if ($monitorDeferred -and $child -and !$child.HasExited) {
+    $monitorDeferred=$false
+    $env:ECC_UPDATE_TOKEN=$null
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    $monitorStep='checking local monitor files'
+    try {
+        Assert-EccMonitorFiles
+        $monitorStep='starting the hardware monitor'
+        Write-SetupLog '[DEBUG] Updated desktop ready. Requesting Windows approval for the hardware monitor only.'
+        Start-EccMonitorProcess $monitor
+        if($child.HasExited){
+            $monitor.View.Write(4,[int]1)
+            Write-SetupLog '[CONTEXT] ECC closed during approval. Stopping its hardware monitor.'
+        }else{
+            Write-SetupLog '[CONTEXT] Started the hardware monitor for this updated session. ECC and game servers retain normal permissions.'
+        }
+    } catch {
+        # Keep the stopped channel readable until exit so even late workers
+        # can switch to local counters without reporting a broken connection.
+        $monitorDeclined=$true
+        $monitor.View.Write(4,[int]1)
+        $monitor.View.Write(20,[int]0)
+        $cause=$_.Exception.GetBaseException()
+        $reason=if($cause -is [ComponentModel.Win32Exception] -and $cause.NativeErrorCode -eq 1223){
+            'Windows approval was cancelled'
+        }else{"Failed while $monitorStep ($($cause.GetType().Name))"}
+        Write-SetupLog "[ERROR] $reason. The update was accepted. Local counters remain available. For CPU temperature and per-server disk tracing, reopen ECC and approve the hardware monitor."
+    } finally {
+        Write-SetupLog "[PERF] Post-update hardware monitor request including Windows consent took $($watch.ElapsedMilliseconds) ms."
+    }
+}
 if ($child) {
     $lastMonitorState=''
     while (!$child.WaitForExit(5000)) {
-        if($monitor){
+        if($monitor -and !$monitorDeclined){
             $pulse=$monitor.View.ReadInt64(24)
             $state=if($monitor.View.ReadInt32(4) -or [datetime]::UtcNow.Ticks-$pulse -gt 200000000L){'unavailable'}else{'running'}
             if($state -ne $lastMonitorState){

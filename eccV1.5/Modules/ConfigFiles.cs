@@ -135,19 +135,35 @@ namespace Ecc {
   }
   public static Hashtable Create(string root,string name,string text,object operation){return Create(root,name,text,operation,NewCreateReceipt());}
   public static Hashtable Create(string root,string name,string text,object operation,Hashtable receipt){
+      return CreateWithBytes(root,name,()=>Encode(text,65001,true),operation,receipt);
+  }
+  // A removed profile has already been reviewed. Preserve its exact bytes, even
+  // when adding a UTF-8 preamble would push a legal file past the editor limit.
+  public static Hashtable RestoreRemoved(string root,string name,string copyName,string expectedHash,object operation){
+      return CreateWithBytes(root,name,()=>{
+          string path=PathFor(root,copyName);
+          using(var input=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.Read)){
+              if(input.Length>1048576)throw new IOException("Recovery copy exceeds the 1 MB limit.");
+              byte[] bytes=new BinaryReader(input).ReadBytes((int)input.Length);
+              if(Hash(bytes)!=expectedHash)throw new IOException("Recovery copy changed. Reload before restoring.");
+              return bytes;
+          }
+      },operation,NewCreateReceipt());
+  }
+  static Hashtable CreateWithBytes(string root,string name,Func<byte[]> getBytes,object operation,Hashtable receipt){
       long since=System.Diagnostics.Stopwatch.GetTimestamp();
       bool failed=true;
       try {
-          var value=CreateMeasured(root, name, text, operation, receipt);
+          var value=CreateMeasured(root, name, getBytes, operation, receipt);
           failed=false;
           return value;
       } finally { RecordWorkerSpan("ConfigFiles.Create",since,failed); }
   }
-  private static Hashtable CreateMeasured(string root,string name,string text,object operation,Hashtable receipt) {
+  private static Hashtable CreateMeasured(string root,string name,Func<byte[]> getBytes,object operation,Hashtable receipt) {
    if(receipt==null)receipt=NewCreateReceipt();var elapsed=Stopwatch.StartNew();receipt["NativeStarted"]=DateTime.UtcNow;ObserveCreate(receipt,operation,"started");
    string temp=null;Exception primary=null;
    try{
-    string path=SavePhase(receipt,"path_validation",()=>PathFor(root,name));byte[] bytes=SavePhase(receipt,"encoding",()=>Encode(text,65001,true));
+    string path=SavePhase(receipt,"path_validation",()=>PathFor(root,name));byte[] bytes=SavePhase(receipt,"encoding",getBytes);
     SavePhase(receipt,"validation",()=>{if(bytes.Length>1048576)throw new IOException("New profile exceeds the 1 MB limit.");if(File.Exists(path)||Directory.Exists(path))throw new IOException("A profile file already exists: "+name);});
     temp=PathFor(root,name+".ecc-"+Guid.NewGuid().ToString("N")+".tmp");receipt["TempPath"]=temp;
     SavePhase(receipt,"temp_write",()=>{Check(operation);Report(operation,"Writing new profile",0,bytes.Length);receipt["Temp"]="creation_attempted";
@@ -202,11 +218,49 @@ namespace Ecc {
     return new Hashtable{{"Path",path},{"Recovery",recovery},{"Hash",expectedHash}};
    }
   }
+  static bool Matches(FileStream input,string hash){
+   if(input.Length>1048576)return false;
+   using(var sha=SHA256.Create())return BitConverter.ToString(sha.ComputeHash(input)).Replace("-","")==hash;
+  }
+  static IOException Conflict(Hashtable receipt,object operation){
+   receipt["Conflict"]=true;Decision(operation,"config-save-preparation-conflict");
+   return new IOException("File changed during save preparation. Keep your edits and reload before retrying.");
+  }
+  static void ReplaceChecked(string root,string name,string temp,string path,string expectedHash,string draftHash,object operation,Hashtable receipt){
+   // Deny in-place writes through ReplaceFile. Windows requires delete sharing
+   // for replacement, so the name can still be swapped out from under this handle.
+   string displaced=PathFor(root,name+".ecc-"+Guid.NewGuid().ToString("N")+".displaced");
+   using(var current=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete)){
+    if(!Matches(current,expectedHash))throw Conflict(receipt,operation);
+    Report(operation,"Replacing verified config");
+    receipt["DisplacedPath"]=displaced;receipt["Commit"]="attempted";
+    File.Replace(temp,path,displaced,true);
+    receipt["Commit"]="returned";receipt["Temp"]="consumed_by_replace";
+    // Inspect the actual displaced bytes, not another preflight snapshot.
+    using(var previous=File.Open(displaced,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete)){
+     if(Matches(previous,expectedHash)){File.Delete(displaced);return;}
+     IOException conflict=Conflict(receipt,operation);
+     try{
+      using(var live=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete)){
+       if(Matches(live,draftHash)){
+        // Never replace a second writer during recovery. Even a rename between
+        // this check and Move is preserved and takes priority over the first edit.
+        string draft=PathFor(root,name+".ecc-"+Guid.NewGuid().ToString("N")+".conflict");
+        File.Move(path,draft);receipt["ConflictPath"]=draft;
+        using(var moved=File.Open(draft,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete))
+         File.Move(Matches(moved,draftHash)?displaced:draft,path);
+       }
+      }
+     }catch(Exception recovery){conflict.Data["Ecc.ConfigRecoveryFailure"]=recovery;}
+     throw conflict;
+    }
+   }
+  }
   static Hashtable SaveCore(string root,string name,string text,string expectedHash,int codePage,bool bom,object operation,Hashtable receipt){
    string path=SavePhase(receipt,"validation",()=>{
     string p=PathFor(root,name);Report(operation,"Validating current file before save");
     if(String.IsNullOrEmpty(expectedHash)){Decision(operation,"config-save-hash-missing");throw new IOException("Reload this file before saving; its original checksum is missing.");}
-    if(!File.Exists(p)||Hash(File.ReadAllBytes(p))!=expectedHash){Decision(operation,"config-save-external-change");throw new IOException("File changed outside this editor. Reload it before saving; your edits remain available.");}return p;
+    if(!File.Exists(p)||Hash(File.ReadAllBytes(p))!=expectedHash){receipt["Conflict"]=true;Decision(operation,"config-save-external-change");throw new IOException("File changed outside this editor. Reload it before saving; your edits remain available.");}return p;
    });
    byte[] bytes=SavePhase(receipt,"encoding",()=>{byte[] b=Encode(text,codePage,bom);if(b.Length>1048576){Decision(operation,"config-save-size-refused",b.Length);throw new IOException("Edited file exceeds the 1 MB limit.");}return b;});
    string temp=PathFor(root,name+".ecc-"+Guid.NewGuid().ToString("N")+".tmp"),backup=PathFor(root,name+".ecc-"+Guid.NewGuid().ToString("N")+".bak");
@@ -214,18 +268,18 @@ namespace Ecc {
    try{
     SavePhase(receipt,"temp_write",()=>{Report(operation,"Writing and verifying temporary config",0,bytes.Length);receipt["Temp"]="creation_attempted";
      using(var output=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)){output.Write(bytes,0,bytes.Length);output.Flush(true);}receipt["Temp"]="write_returned";});
-    SavePhase(receipt,"temp_verify",()=>{if(Hash(File.ReadAllBytes(temp))!=Hash(bytes))throw new IOException("Temporary config verification failed.");});
+    string draftHash=SavePhase(receipt,"temp_verify",()=>{string hash=Hash(bytes);if(Hash(File.ReadAllBytes(temp))!=hash)throw new IOException("Temporary config verification failed.");return hash;});
     Decision(operation,"config-temp-verified",bytes.Length);
-    SavePhase(receipt,"conflict_check",()=>{if(Hash(File.ReadAllBytes(path))!=expectedHash){Decision(operation,"config-save-preparation-conflict");throw new IOException("File changed during save preparation. Your edits were not written.");}});
+    SavePhase(receipt,"conflict_check",()=>{if(Hash(File.ReadAllBytes(path))!=expectedHash)throw Conflict(receipt,operation);});
     SavePhase(receipt,"backup",()=>{
      receipt["Backup"]="copy_attempted";File.Copy(path,backup,false);receipt["Backup"]="copy_returned";
      if(Hash(File.ReadAllBytes(backup))!=expectedHash)throw new IOException("Recovery copy verification failed. Your edits were not written.");
     });Decision(operation,"config-backup-ready");
-    SavePhase(receipt,"replace",()=>{receipt["Commit"]="attempted";File.Replace(temp,path,null,true);receipt["Commit"]="returned";receipt["Temp"]="consumed_by_replace";});Decision(operation,"config-replace-finished");
-    SavePhase(receipt,"verification",()=>{if(Hash(File.ReadAllBytes(path))!=Hash(bytes))throw new IOException("Config was replaced, but changed before verification completed. Original recovery copy: "+backup);receipt["Verification"]="verified";});
+    SavePhase(receipt,"replace",()=>ReplaceChecked(root,name,temp,path,expectedHash,draftHash,operation,receipt));Decision(operation,"config-replace-finished");
+    SavePhase(receipt,"verification",()=>{if(Hash(File.ReadAllBytes(path))!=draftHash){receipt["Conflict"]=true;throw new IOException("Config was replaced, but changed before verification completed. Reload before retrying. Original recovery copy: "+backup);}receipt["Verification"]="verified";});
     Decision(operation,"config-save-verified",bytes.Length);
     Report(operation,"Config saved",bytes.Length,bytes.Length);
-    return new Hashtable{{"Hash",Hash(bytes)},{"Backup",backup},{"Text",text},{"SaveReceipt",receipt}};
+    return new Hashtable{{"Hash",draftHash},{"Backup",backup},{"Text",text},{"SaveReceipt",receipt}};
    }catch(Exception ex){primary=ex;receipt["PrimaryFailure"]=ex;throw;}
    finally{
     // The current call owns this temporary path. Keep its private receipt on a

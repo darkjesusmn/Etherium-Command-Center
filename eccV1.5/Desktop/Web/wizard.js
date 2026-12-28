@@ -962,10 +962,25 @@
      more.click()
    }catch(err){summary.textContent=err.message}
  }
- function mountLibrary(returning=true){
+ let preparedLibrary=false
+ function mountLibrary(returning=true,preparing=false){
    const start=performance.now()
+   const prepared=preparedLibrary
+   preparedLibrary=false
+   // Only reuse unchanged local rows. A LAN session must bind its controls
+   // against current permissions on every visit.
+   if(prepared&&returning&&!window.eccLan&&!issues.length&&rows.length===profiles.length&&
+      rows.every((row,i)=>row.p===profiles[i]&&row.revision===row.p.setup?.revision)){
+     window.eccDiagnostic?.('DEBUG','Profiles','Refreshing prepared library controls before first display.')
+     updateRows()
+     syncControls()
+     scheduleHealth()
+     window.eccDiagnostic?.('CONTEXT','Profiles','Opened profile library.')
+     window.eccDiagnostic?.('PERF','Profiles','Opened prepared profiles library.',performance.now()-start)
+     return
+   }
    // A saved position only applies to the same ordered profiles and filters.
-   const previous=returning&&rows.length&&rows.length===profiles.length&&
+   const previous=!prepared&&returning&&rows.length&&rows.length===profiles.length&&
      rows.every((row,i)=>row.p===profiles[i])&&lookup('.pl-list')
    const offset=previous&&previous.scrollTop
    const fields=previous&&[...lookup('.pl-tools').children].map(el=>el.value)
@@ -1042,7 +1057,8 @@
    filterRows()
    if(summary)lookup('.pl-summary').textContent=summary
    if(offset)list.scrollTop=offset
-   window.eccDiagnostic?.('CONTEXT','Profiles','Opened profile library.')
+   preparedLibrary=preparing
+   window.eccDiagnostic?.('CONTEXT','Profiles',preparing?'Prepared profile rows. File checks wait until Profiles opens.':'Opened profile library.')
    scheduleHealth()
    window.eccDiagnostic?.('PERF','Profiles','Built the profiles library.',performance.now()-start)
  }
@@ -1454,7 +1470,52 @@
  }
  window.openProfileWizard=(create=false)=>{if(w.open)return;if(window.eccLan||!create||issues.length)return showProfiles();unfinished=false;scan=null;setupRoute='install';choose(games[0]);render(0);fit();w.showModal()}
  addProfile.onclick=()=>window.openProfileWizard(true)
- if(nativeProfiles)window.eccProfilesReady=loadProfiles()
+ // Let the browser measure one unopened view at a time, only while the
+ // dashboard is idle. Keep the hidden flag set so no health checks, chart
+ // paints, focus changes or navigation are triggered by preparation.
+ function prepareViews(loaded){
+   if(!loaded||!window.requestIdleCallback)return
+   const pending=[['Performance',perfPage,()=>window.eccPerformance.prepareHost(perfPage)]]
+   if(!window.eccLan&&profiles.length>0&&profiles.length<=12)
+     pending.unshift(['Profiles',page,()=>{
+       if(issues.length||refreshing||checking)return false
+       mountLibrary(false,true)
+       return true
+     }])
+   let waits=0
+   function next(){
+     if(pending.length)requestIdleCallback(idle=>{
+       if(document.hidden||dashboard.hidden||!window.eccProfilesLoaded)return
+       if(idle.timeRemaining()<5){if(++waits<12)next();return}
+       const [area,target,prepare]=pending.shift()
+       if(!target.hidden||target.childElementCount){next();return}
+       const start=performance.now()
+       try{
+         window.eccDiagnostic?.('DEBUG',area,'Checking whether the dashboard can prepare this view while idle.')
+         if(!prepare())return
+         target.dataset.measureView=''
+         window.eccDiagnostic?.('CONTEXT',area,'Measuring hidden controls to reduce the first navigation delay.')
+       }catch{
+         if(target===page){preparedLibrary=false;rows=[];page.replaceChildren()}
+         window.eccDiagnostic?.('CONTEXT',area,'ECC discarded the unfinished view and kept the dashboard open. No server action was requested.')
+         window.eccDiagnostic?.('ERROR',area,target===page?
+           'Could not prepare the profile rows before first use. Open Profiles to rebuild the list and start file checks.':
+           'Could not prepare the host charts before first use. Open Performance to rebuild them from the latest sample.')
+       }finally{
+         window.eccDiagnostic?.('PERF',area,'Idle control preparation time.',performance.now()-start)
+         requestAnimationFrame(()=>requestAnimationFrame(()=>{
+           delete target.dataset.measureView
+           next()
+         }))
+       }
+     })
+   }
+   requestAnimationFrame(()=>requestAnimationFrame(next))
+ }
+ if(nativeProfiles){
+   window.eccProfilesReady=loadProfiles()
+   window.eccProfilesReady.then(prepareViews)
+ }
 })()
 
 ;globalThis.eccScriptTrace?.('finish','wizard.js');

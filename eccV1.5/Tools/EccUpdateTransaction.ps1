@@ -32,6 +32,17 @@ function Assert-EccUserData([string]$Base,[string]$Snapshot) {
     }
 }
 
+function Write-EccPendingRecord([string]$Work,[string]$Record) {
+    $temp="$Work\$([guid]::NewGuid().ToString('N')).tmp"
+    $stream=[IO.File]::Open($temp,'CreateNew','Write','None')
+    try {
+        $data=[Text.Encoding]::ASCII.GetBytes($Record)
+        $stream.Write($data,0,$data.Length)
+        $stream.Flush($true)
+    } finally { $stream.Dispose() }
+    [IO.File]::Move($temp,"$Work\Pending.txt")
+}
+
 # The running worker has verified these application paths. Probe the exact
 # parent directories without truncating a file or following a junction.
 function Test-EccUpdateWrites([string]$Base,[string[]]$Paths,[switch]$Restoring) {
@@ -166,16 +177,17 @@ function Invoke-EccOfflineTransaction {
             if (([IO.FileInfo]"$folder\Previous.txt").Length -gt 128 -or
                 [IO.File]::ReadAllText("$folder\Previous.txt") -cne $ExpectedVersion){ throw 'Rollback selection changed.' }
             Assert-EccBackupPath "$folder\Manifest.txt"
-            if ($last.Length -gt 128 -or [IO.File]::ReadAllText($last.FullName) -cne "$($last.Directory.Name) $(Get-EccBackupDigest "$folder\Manifest.txt")"){throw 'Invalid commit.'}
+            $commitRecord="$($last.Directory.Name) $(Get-EccBackupDigest "$folder\Manifest.txt")"
+            if ($last.Length -gt 128 -or [IO.File]::ReadAllText($last.FullName) -cne $commitRecord){throw 'Invalid commit.'}
             Test-EccUpdateBackup $folder
             $rollbackPaths=@(Get-EccApplicationPaths "$folder\Files")
             $stage='preflight-writes'
             Test-EccUpdateWrites $base $rollbackPaths -Restoring
             $stage='validate-rollback'
-            $manual="$folder\Manual.txt"
-            Assert-EccBackupPath $manual
-            if (![IO.File]::Exists($manual)){[IO.File]::Open($manual,'CreateNew').Dispose()}
-            [IO.File]::Move($last.FullName,$pending)
+            # Make scope part of the durable pointer before retiring the commit.
+            # Older installed recovery tools reject this format rather than
+            # treating a missing Manual.txt as permission to overwrite profiles.
+            Write-EccPendingRecord $work "rollback $commitRecord"
         }
         if ($Recover -or $Rollback) {
             $stage='validate-pending'
@@ -186,10 +198,12 @@ function Invoke-EccOfflineTransaction {
             }
             if (([IO.FileInfo]$pending).Length -gt 128) { throw 'Invalid recovery record.' }
             $record=[IO.File]::ReadAllText($pending)
-            if ($record -cnotmatch '\A([0-9a-f]{32}) ([A-F0-9]{64})\z') { throw 'Invalid recovery record.' }
+            if ($record -cnotmatch '\A(?:rollback )?([0-9a-f]{32}) ([A-F0-9]{64})\z') { throw 'Invalid recovery record.' }
             $id=$Matches[1]
             $digest=$Matches[2]
             $destination="$work\$id"
+            $applicationOnly=$record.StartsWith('rollback ')
+            if($Rollback -and !$applicationOnly){throw 'Recovery scope is unclear.'}
         } else {
             $stage='prepare-backup'
             if (Test-Path -LiteralPath $pending) { throw 'Recover the previous interrupted update first.' }
@@ -218,14 +232,10 @@ function Invoke-EccOfflineTransaction {
             Test-EccScratchRestore $destination $digest
             Write-Verbose "[PERF] Scratch restore verified. elapsed_ms=$($restoreClock.ElapsedMilliseconds) $tag stage=$stage"
             $stage='write-pending'
-            $temp="$work\$id.tmp"
-            $stream=[IO.File]::Open($temp,'CreateNew','Write','None')
-            try {
-                $data=[Text.Encoding]::ASCII.GetBytes("$id $digest")
-                $stream.Write($data,0,$data.Length)
-                $stream.Flush($true)
-            } finally { $stream.Dispose() }
-            [IO.File]::Move($temp,$pending)
+            $applicationOnly=$false
+            Assert-EccBackupPath "$destination\Automatic.txt"
+            [IO.File]::WriteAllText("$destination\Automatic.txt","$id $digest")
+            Write-EccPendingRecord $work "$id $digest"
             try {
                 $stage='apply'
                 Write-Verbose "[CONTEXT] Full backup verified. Waiting for application health confirmation. $tag stage=$stage"
@@ -236,6 +246,10 @@ function Invoke-EccOfflineTransaction {
                 if ((Get-EccBackupDigest "$destination\Manifest.txt") -cne $digest) { throw 'Backup inventory changed.' }
                 [IO.File]::Move($pending,"$destination\Committed.txt")
                 $result='committed'
+                # A completed install no longer authorizes a full restore.
+                # Never undo a durable commit if housekeeping fails.
+                try{[IO.File]::Delete("$destination\Automatic.txt")}
+                catch{Write-Verbose "[ERROR] Update committed. Could not retire the automatic restore marker. Check backup permissions before rollback. $tag stage=$stage"}
                 Write-Verbose "[CONTEXT] Startup health confirmed. Previous version retained. $tag stage=$stage"
                 return
             } catch {
@@ -260,11 +274,32 @@ function Invoke-EccOfflineTransaction {
         }
         Assert-EccBackupPath "$destination\Manifest.txt"
         if ((Get-EccBackupDigest "$destination\Manifest.txt") -cne $digest) { throw 'Backup inventory changed.' }
+        $stage='verify-scope'
+        foreach($name in 'Manual.txt','Automatic.txt','Committed.txt'){
+            Assert-EccBackupPath "$destination\$name"
+        }
+        $manual="$destination\Manual.txt"
+        $automatic="$destination\Automatic.txt"
+        $commit="$destination\Committed.txt"
+        if($applicationOnly){
+            # Resume safely if interrupted between publishing Pending.txt and
+            # consuming Committed.txt. Never rely on Manual.txt for new records.
+            if([IO.File]::Exists($commit)){
+                if(([IO.FileInfo]$commit).Length -gt 128 -or [IO.File]::ReadAllText($commit) -cne "$id $digest"){throw 'Invalid commit.'}
+                [IO.File]::Delete($automatic)
+                [IO.File]::Move($commit,$manual)
+            }
+        }elseif([IO.File]::Exists($manual)){
+            $applicationOnly=$true
+        }elseif([IO.File]::Exists($commit) -or ![IO.File]::Exists($automatic) -or
+             ([IO.FileInfo]$automatic).Length -gt 128 -or [IO.File]::ReadAllText($automatic) -cne "$id $digest"){
+            throw 'Recovery scope is unclear.'
+        }
         $stage='before-restore'
         if ($BeforeRestore){$null=& $BeforeRestore}
         $stage='restore-files'
-        Assert-EccBackupPath "$destination\Manual.txt"
-        if ([IO.File]::Exists("$destination\Manual.txt")){
+        if ($applicationOnly){
+            Write-Verbose "[CONTEXT] Restoring application files only. Profiles and settings will be kept. $tag stage=$stage"
             Test-EccUpdateBackup $destination
             $paths=@(Get-EccApplicationPaths "$destination\Files")
             $rows=[IO.File]::ReadAllLines("$destination\Manifest.txt") | Where-Object {
@@ -286,6 +321,7 @@ function Invoke-EccOfflineTransaction {
         if (!$Recover -and !$Rollback) { throw 'Update rejected. Previous files restored.' }
     } catch {
         $remedy=if($result -eq 'restored'){"reason=$rejection. Previous files restored. Verify the previous version opens before another update."}
+            elseif($_.Exception.Message -eq 'Recovery scope is unclear.'){'Recovery scope is unclear. Keep Pending.txt and the backup intact. Verify the intended recovery before restoring files.'}
             elseif($_.Exception.Message -eq 'Invalid recovery record.'){'Pending.txt has invalid metadata. Keep ECC closed and compare the record with a known good backup.'}
             elseif($_.Exception.Message -eq 'Backup inventory changed.' -or $_.Exception.Message -like 'Portable backup * reason=inventory-mismatch'){'Snapshot verification failed. Keep ECC closed and compare Manifest.txt with a known good backup.'}
             elseif($stage -eq 'preflight-writes'){'Cannot replace an application file. Close other copies of ECC, check read-only attributes and grant Modify access to the installation before retrying.'}

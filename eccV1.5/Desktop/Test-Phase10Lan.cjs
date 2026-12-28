@@ -15,7 +15,7 @@ const guards=between(workspace,'var family=Read("family")','bool Authorized(')
 const authorized=workspace.slice(workspace.indexOf('bool Authorized('))
 const device=between(workspace,'if(Read("device")','{')
 assert(api.includes('!usedTasks.TryAdd(taskId,now+180000)'))
-assert(api.includes('bool Current()=>disposed==0&&!cancel.IsCancellationRequested&&Authorized(accounts.Resolve(token))'))
+assert(api.includes('bool Current()=>disposed==0&&!cancel.IsCancellationRequested&&Authorized(accounts.ResolveCurrent(token))'))
 assert(read('Host/LanBridge.cs').includes('if(!valid()){result.TrySetCanceled();return;}'))
 const code=[
   '#nullable enable','using System;using System.Linq;using System.Collections.Generic;using System.Text.Json;',
@@ -82,7 +82,7 @@ const window={eccDiagnostic(){},async toolRequest(tool,p,payload){
   }
   if(p.id==='hy'){
     if(payload.op==='Identify')result.items=[{name:'Other.jar',disabled:true,status:'Unchecked'}]
-    result.files=[{kind:'mod',name:'Example.jar',fileId:'private-id',enabled:true,projectId:42,version:'1',current:false},
+    result.files=[{kind:'mod',name:'Example.jar',fileId:'private-id',enabled:true,projectId:42,version:'1',current:false,reviewHash:'A'.repeat(64)},
       {kind:'mod',name:'Other.jar',fileId:'private-off',enabled:false,projectId:2,current:true},
       {kind:'mod',name:'Other.jar',fileId:'private-on',enabled:true,projectId:3,current:true}]
     result.projects=[{projectId:101,name:'Project'}]
@@ -104,6 +104,7 @@ const context={host,window,profiles,performance,crypto,serverBatch:0,serverStatu
 vm.runInNewContext(between(read('Web/header.js'),'function headerStatusFresh','function confirmedPlayerCount')+
   between(read('Web/desktop.js'),'function serverLocked','if(nativeProfiles&&window.chrome?.webview)attachLanControls')+
   ';attachLanControls(host)',context)
+window.eccLanRequest=async op=>({allowed:op==='CheckWorkspace'})
 async function task(p,op,args={},device='one',expires=now+4000,family='mods'){
   reply=null
   receive({data:{type:'lan.dispatch',action:'workspace',id:'fixture',expires,prefix:p.prefix,revision:JSON.stringify({family,op,args,device})}})
@@ -236,10 +237,11 @@ async function run(){
     if(id==='Wrong')await denied(pz,'install',add)
     else await allowed(pz,'install',add,{operation:'PzMod',op:'Add',workshopId:'21',configHash:'private-hash',modIds:['New']})
   }
-  const hyView=await allowed(hy,'list',{},{operation:'Hytale',op:'Files'})
+  const hyView=await allowed(hy,'list',{},{operation:'Hytale',op:'Files',reviewUpdates:true})
+  assert(!JSON.stringify(hyView).includes('A'.repeat(64)))
   const hits=await allowed(hy,'search',{version:hyView.version,query:'Project'},{operation:'Hytale',op:'Search',query:'Project'})
   await allowed(hy,'link',{...selected(hyView),listing:hits.items[0].key},{operation:'Hytale',op:'Link',fileId:'private-id',projectId:101})
-  await allowed(hy,'update',selected(await allowed(hy,'list')),{operation:'Hytale',op:'UpdateMod',fileId:'private-id',projectId:42})
+  await allowed(hy,'update',selected(await allowed(hy,'list')),{operation:'Hytale',op:'UpdateMod',fileId:'private-id',projectId:42,reviewHash:'A'.repeat(64)})
   await denied(hy,'update',selected(await allowed(hy,'list'),1))
   await allowed(hy,'disable',selected(await allowed(hy,'list')),{operation:'Hytale',op:'Toggle',fileId:'private-id'})
   await allowed(hy,'enable',selected(await allowed(hy,'list'),1),{operation:'Hytale',op:'Toggle',fileId:'private-off'})

@@ -15,8 +15,10 @@ function buildDashboard(){
   menu.popover='auto'
   document.body.append(menu)
 
-  function confirmTargets(action,list){
-    if(nativeProfiles)return confirmServers(action,profiles,true)
+  function confirmTargets(action,list,bulk=false){
+    // Only the explicit fleet buttons include every profile for the
+    // eligibility review. A row must keep its own target through dispatch.
+    if(nativeProfiles)return confirmServers(action,list,bulk)
     if(!list.length)return
     const pending=list.map(p=>({p,pid:p.pid}))
     const players=list.reduce((n,p)=>n+p.players,0)
@@ -34,8 +36,8 @@ function buildDashboard(){
     }
     dialog.showModal()
   }
-  $('#startAll').onclick=()=>confirmTargets('Start',profiles.filter(ready))
-  $('#stopAll').onclick=()=>confirmTargets('Stop',profiles.filter(p=>p.online))
+  $('#startAll').onclick=()=>confirmTargets('Start',nativeProfiles?profiles:profiles.filter(ready),true)
+  $('#stopAll').onclick=()=>confirmTargets('Stop',nativeProfiles?profiles:profiles.filter(p=>p.online),true)
 
   function showActions(p,trigger){
     if(menu.matches(':popover-open'))menu.hidePopover()

@@ -2,7 +2,7 @@
 [CmdletBinding()]param([switch]$SlowShutdown)
 $ErrorActionPreference='Stop'
 $fixture=Join-Path $PSScriptRoot ('worker-'+[guid]::NewGuid().ToString('N'))
-$app="$fixture\Portable ECC"
+$app="$fixture\Portable ECC $([char]0x00e9)$([char]0x6e2c)"
 $store="$app\Backups\EccUpdates"
 $dll="$app\Desktop\Host\bin\Portable\Ecc.Desktop.dll"
 $settings="$app\Config\settings.json"
@@ -66,6 +66,7 @@ try{
     }
     [IO.File]::WriteAllText($settings,'settings')
     [IO.File]::WriteAllText("$app\Profiles\sample",'profile')
+    [IO.File]::WriteAllText("$app\Launch.ps1",'classic fixture')
     [IO.File]::WriteAllText($dll,'old')
     [IO.File]::WriteAllText("$app\Desktop\Host\Ecc.UpdateFiles.txt",'Desktop/Host/bin/Portable/Ecc.Desktop.dll')
     [IO.File]::WriteAllText("$app\Modules\PortableRequirements.ps1",'function Initialize-EccPortableRequirements([string]$Root,[switch]$Offline){[pscustomobject]@{DotNet="$Root\Start ECC Preview.exe"}}')
@@ -86,7 +87,10 @@ public static class SyntheticHost {
         return 0;
     }
     string id=Environment.GetEnvironmentVariable("ECC_UPDATE_TOKEN");
-    if(String.IsNullOrEmpty(id)){return 0;}
+    if(String.IsNullOrEmpty(id)){
+        if(File.Exists(stage+"restore-exit"))return 23;
+        return Ready();
+    }
     string dir=stage+id+@"\";
     if(File.Exists(stage+"exit-early"))return 17;
     if(File.Exists(stage+"delay")){
@@ -104,11 +108,22 @@ public static class SyntheticHost {
         if(File.Exists(root+"change"))File.WriteAllText(root+@"Config\settings.json","tampered");
         File.WriteAllText(dir+"Healthy.txt","2.0.0");
         for(int n=0;n<300;n++){
-            if(File.Exists(dir+"Accepted.txt") || File.Exists(dir+"Rejected.txt"))return 0;
+            if(File.Exists(dir+"Rejected.txt"))return 0;
+            if(File.Exists(dir+"Accepted.txt")){
+                if(File.Exists(stage+"accepted-exit"))return 24;
+                return Ready();
+            }
             Thread.Sleep(50);
         }
         return 1;
     }
+ }
+ static int Ready(){
+    using(var signal=EventWaitHandle.OpenExisting(Environment.GetEnvironmentVariable("ECC_UPDATE_READY"))){
+        signal.Set();
+        Thread.Sleep(450);
+    }
+    return 0;
  }
 }
 "@
@@ -197,6 +212,42 @@ public static class SyntheticHost {
     & "$app\Tools\Recover-EccUpdate.ps1"
     Start-Sleep -Milliseconds 350
     if([IO.File]::ReadAllText($dll) -ne 'old' -or [IO.File]::ReadAllText($settings) -ne 'since-commit' -or [IO.File]::Exists("$store\Pending.txt")){throw 'Interrupted rollback recovery lost data.'}
+    [IO.File]::WriteAllText("$stage\accepted-exit",'')
+    $token=Invoke-WorkerFixture Apply '2.0.0' 'Desktop exited before startup*'
+    $failure=Get-WorkerFixtureFailure $token
+    if($failure.outcome -ne 'Committed' -or $failure.healthReason -ne 'launcher-exited-24' -or
+        $failure.lastConfirmed -ne 'update-accepted' -or [IO.File]::Exists("$store\Pending.txt") -or
+        ![IO.File]::Exists("$stage\$token\Accepted.txt") -or [IO.File]::Exists("$stage\$token\Rejected.txt") -or
+        [IO.File]::ReadAllText($dll) -cne 'new'){throw 'Lost commit after accepted launcher exit.'}
+    [IO.File]::Delete("$stage\accepted-exit")
+    [IO.File]::WriteAllText("$app\Profiles\sample",'new profile')
+    [IO.File]::WriteAllText($settings,'post-acceptance')
+    [IO.File]::WriteAllText("$app\Launch.ps1",'new classic fixture')
+    . "$app\Tools\EccUpdateTransaction.ps1"
+    try{
+        Invoke-EccOfflineTransaction -Root $app -Rollback -ExpectedVersion '1.0.0' -BeforeRestore {throw 'interrupted'}
+        throw 'Did not interrupt rollback.'
+    }catch{if($_.Exception.Message -ne 'interrupted'){throw}}
+    $pending=[IO.File]::ReadAllText("$store\Pending.txt")
+    if($pending -cnotmatch '^rollback ([a-f0-9]{32}) [A-F0-9]{64}$'){throw 'Missing rollback scope.'}
+    $folder="$store\$($Matches[1])"
+    [IO.File]::Delete("$folder\Manual.txt")
+    [IO.File]::WriteAllText("$store\Pending.txt",$pending.Substring(9))
+    $token=Invoke-WorkerFixture Recover '' 'Recovery scope is unclear.'
+    $failure=Get-WorkerFixtureFailure $token
+    if($failure.message -notlike 'Recovery scope is unclear.*' -or [IO.File]::ReadAllText($dll) -cne 'new' -or
+        [IO.File]::ReadAllText("$app\Profiles\sample") -cne 'new profile' -or ![IO.File]::Exists("$store\Pending.txt")){throw 'Ambiguous legacy recovery changed data.'}
+    [IO.File]::WriteAllText("$store\Pending.txt",$pending)
+    [IO.File]::WriteAllText("$stage\restore-exit",'')
+    $token=Invoke-WorkerFixture Recover '' 'Previous files restored. Desktop readiness*'
+    $failure=Get-WorkerFixtureFailure $token
+    if($failure.outcome -ne 'RelaunchFailed' -or $failure.healthReason -ne 'launcher-exited-23' -or
+        [IO.File]::Exists("$store\Pending.txt") -or [IO.File]::ReadAllText($dll) -cne 'old' -or
+        [IO.File]::ReadAllText($settings) -cne 'post-acceptance' -or
+        [IO.File]::ReadAllText("$app\Launch.ps1") -cne 'new classic fixture' -or
+        [IO.File]::ReadAllText("$app\Profiles\sample") -cne 'new profile'){throw 'Rollback lost data or incorrectly reported a ready desktop.'}
+    [IO.File]::Delete("$stage\restore-exit")
+    'PASS post-acceptance exit retained the commit, ambiguous recovery refused, lost manual marker preserved newer profile and settings, restored launcher exit distinguished from restore failure.'
     [void](Invoke-WorkerFixture Apply '2.0.0')
     Start-Sleep -Milliseconds 300
     [IO.File]::WriteAllText("$app\Start ECC Preview.exe",'invalid fixture launcher')

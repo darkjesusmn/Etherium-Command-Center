@@ -21,13 +21,21 @@ function _HMap($value){
     if($value -is [array]){return ,@($value|ForEach-Object {_HMap $_})}
     return $value
 }
-function _HRead($root,$name){
+function _HRead($root,$name,$versions=$null){
     $path=[Ecc.HytaleTransfers]::Child($root,$name)
-    if(-not [IO.File]::Exists($path)){return @{}}
-    $map=_HMap (Get-Content -LiteralPath $path -Raw -Encoding UTF8 -ErrorAction Stop|ConvertFrom-Json -ErrorAction Stop)
+    if(-not [IO.File]::Exists($path)){if($null -ne $versions){$versions[$name]='missing'};return @{}}
+    $lease=if($null -ne $versions){[IO.File]::OpenRead($path)}
+    try{
+        if($lease){$versions[$name]=(Get-FileHash -InputStream $lease -Algorithm SHA256).Hash}
+        $map=_HMap (Get-Content -LiteralPath $path -Raw -Encoding UTF8 -ErrorAction Stop|ConvertFrom-Json -ErrorAction Stop)
+    }finally{if($lease){$lease.Dispose()}}
     if($map -isnot [hashtable]){throw "$name must contain a JSON object."};$map
 }
-function _HWrite($root,$name,$map){[Ecc.HytaleTransfers]::WriteAtomic([Ecc.HytaleTransfers]::Child($root,$name),($map|ConvertTo-Json -Depth 16))}
+function _HWrite($root,$name,$map,$change=$null){
+    $text=$map|ConvertTo-Json -Depth 16
+    if($change){$change.InstallMap($text)}
+    else{[Ecc.HytaleTransfers]::WriteAtomic([Ecc.HytaleTransfers]::Child($root,$name),$text)}
+}
 function _HName($name){
     if(-not $name -or [IO.Path]::GetFileName($name) -ne $name -or $name -match '[\\/:]' -or $name -notmatch '\.jar$'){throw 'Select a valid mod JAR filename.'};$name
 }
@@ -224,19 +232,29 @@ function _HReplaceMod($root,$source,$parameters,$newName,$metadata,$notes,$opera
     _HTrace $operation 'hytale-mod-replace-start'
     $old=_HModPath $root $parameters;$new=[Ecc.HytaleTransfers]::Child((Split-Path -Parent $old),(_HName $newName))
     if($new -ne $old -and [IO.File]::Exists($new)){_HTrace $operation 'hytale-mod-replace-refused';throw 'The updated filename already exists; no mod was replaced.'}
-    $recovery=[Ecc.HytaleTransfers]::Child($root,('.ecc-mod-recovery-'+[guid]::NewGuid().ToString('N')));[void][IO.Directory]::CreateDirectory($recovery)
-    $saved=[Ecc.HytaleTransfers]::Child($recovery,'original.jar');$savedMaps=@{}
-    foreach($name in @('cf_mod_metadata.json','mod_notes.json')){$path=[Ecc.HytaleTransfers]::Child($root,$name);$savedMaps[$name]=if([IO.File]::Exists($path)){[IO.File]::ReadAllBytes($path)}else{$null}}
-    [IO.File]::Copy($old,$saved,$false)
+    $recovery=[Ecc.HytaleTransfers]::Child($root,('.ecc-mod-recovery-'+[guid]::NewGuid().ToString('N')))
+    $saved=[Ecc.HytaleTransfers]::Child($recovery,'original.jar')
+    $original=[Ecc.HytaleTransfers+ModChange]::new($old,$saved,$parameters.ConfirmedReviewHash)
+    if(![IO.File]::Exists($saved)){throw 'The original mod is missing. Refresh before updating.'}
+    $destination=if($new -eq $old){$original}else{[Ecc.HytaleTransfers+ModChange]::new($new,$null,$null)}
+    $maps=@{}
+    foreach($name in @('cf_mod_metadata.json','mod_notes.json')){
+        $maps[$name]=[Ecc.HytaleTransfers+ModChange]::new([Ecc.HytaleTransfers]::Child($root,$name),[Ecc.HytaleTransfers]::Child($recovery,$name),$null)
+        if($parameters.MapVersions){$maps[$name].CheckMap($parameters.MapVersions[$name])}
+    }
     _HTrace $operation 'hytale-mod-recovery-ready'
     # Call returns describe this invocation; they do not certify readback, durability or UI refresh.
     $outcome=@{Id=[guid]::NewGuid().ToString('N');StartedUtc=[datetime]::UtcNow;EndedUtc=$null;ElapsedMs=$null;Phase='replacement';FailedPhase=$null;MutationAttempts=0;MutationReturns=0;RollbackAttempts=0;RollbackReturns=0;RollbackFailures=0;Rollback='not_requested'}
     $clock=[Diagnostics.Stopwatch]::StartNew()
     try{
         $outcome.MutationAttempts++
-        if($new -eq $old){[IO.File]::Copy($source,$new,$true);$outcome.MutationReturns++}else{[IO.File]::Copy($source,$new,$false);$outcome.MutationReturns++;$outcome.MutationAttempts++;[IO.File]::Delete($old);$outcome.MutationReturns++}
-        $outcome.Phase='metadata';$outcome.MutationAttempts++;_HWrite $root 'cf_mod_metadata.json' $metadata;$outcome.MutationReturns++
-        $outcome.Phase='notes';$outcome.MutationAttempts++;_HWrite $root 'mod_notes.json' $notes;$outcome.MutationReturns++
+        $destination.InstallJar($source,[Ecc.HytaleTransfers]::Child($recovery,'replacement.pending'));$outcome.MutationReturns++
+        if($new -ne $old){$outcome.MutationAttempts++;$original.Retire();$outcome.MutationReturns++}
+        $outcome.Phase='metadata';$outcome.MutationAttempts++;_HWrite $root 'cf_mod_metadata.json' $metadata $maps['cf_mod_metadata.json'];$outcome.MutationReturns++
+        $outcome.Phase='notes';$outcome.MutationAttempts++;_HWrite $root 'mod_notes.json' $notes $maps['mod_notes.json'];$outcome.MutationReturns++
+        $outcome.Phase='verify'
+        foreach($change in $maps.Values){$change.VerifyInstalled()}
+        $destination.VerifyInstalled()
         $outcome.Phase='returned'
         _HTrace $operation 'hytale-mod-replace-success'
     }catch{
@@ -244,10 +262,11 @@ function _HReplaceMod($root,$source,$parameters,$newName,$metadata,$notes,$opera
         $recoveryErrors=[Collections.Generic.List[Exception]]::new()
         _HTrace $operation 'hytale-mod-rollback-start'
         # One failed recovery call must not skip the other independently owned recovery files.
-        try{if($new -ne $old -and [IO.File]::Exists($new)){$outcome.RollbackAttempts++;[IO.File]::Delete($new);$outcome.RollbackReturns++}}catch{$recoveryErrors.Add($_.Exception)}
-        try{$outcome.RollbackAttempts++;[IO.File]::Copy($saved,$old,$true);$outcome.RollbackReturns++}catch{$recoveryErrors.Add($_.Exception)}
-        foreach($name in $savedMaps.Keys){
-            try{$path=[Ecc.HytaleTransfers]::Child($root,$name);if($null -eq $savedMaps[$name]){if([IO.File]::Exists($path)){$outcome.RollbackAttempts++;[IO.File]::Delete($path);$outcome.RollbackReturns++}}else{$outcome.RollbackAttempts++;[IO.File]::WriteAllBytes($path,$savedMaps[$name]);$outcome.RollbackReturns++}}catch{$recoveryErrors.Add($_.Exception)}
+        $changes=@($destination)
+        if($new -ne $old){$changes+=$original}
+        foreach($change in ($changes+@($maps.Values))){
+            if(!$change.Changed){continue}
+            try{$outcome.RollbackAttempts++;$change.Rollback();$outcome.RollbackReturns++}catch{$recoveryErrors.Add($_.Exception)}
         }
         $outcome.RollbackFailures=$recoveryErrors.Count
         $failure=$primary.Exception
@@ -472,15 +491,14 @@ function _InvokeHytaleActionCore {
                 $update.DownloadReturned=$true;$update.Phase='validation'
                 _HValidateModDownload $temp $file $bytes $Operation
                 [Ecc.HytaleTransfers]::Check($Operation)
-                if($Parameters.ConfirmedProject){
-                    $map=_HRead $root 'cf_mod_metadata.json'
-                    if([int]$map[$Parameters.FileName].ProjectId -ne $Parameters.ConfirmedProject -or
-                       [IO.File]::GetLastWriteTimeUtc($old).Ticks -ne $Parameters.ConfirmedWriteTime){
-                        throw 'The selected mod or project changed during download. Refresh before updating.'
-                    }
+                $Parameters.MapVersions=@{}
+                $map=_HRead $root 'cf_mod_metadata.json' $Parameters.MapVersions
+                if([int]$map[$Parameters.FileName].ProjectId -ne [int]$meta.ProjectId -or
+                   ($Parameters.ConfirmedProject -and [IO.File]::GetLastWriteTimeUtc($old).Ticks -ne $Parameters.ConfirmedWriteTime)){
+                    throw 'The selected mod or project changed during download. Refresh before updating.'
                 }
                 $update.ValidationReturned=$true;$update.Phase='prepare_maps'
-                $notes=_HRead $root 'mod_notes.json';$newMeta=_HMeta $info ([int]$file.id) ((Get-FileHash -LiteralPath $temp).Hash)
+                $notes=_HRead $root 'mod_notes.json' $Parameters.MapVersions;$newMeta=_HMeta $info ([int]$file.id) ((Get-FileHash -LiteralPath $temp).Hash)
                 $null=$map.Remove($Parameters.FileName);$map[$newName]=$newMeta;if($notes.ContainsKey($Parameters.FileName)){$notes[$newName]=$notes[$Parameters.FileName];if($newName -ne $Parameters.FileName){$null=$notes.Remove($Parameters.FileName)}}
                 $update.Phase='replacement';$update.ReplacementAttempted=$true
                 $data.RecoveryPath=_HReplaceMod $root $temp $Parameters $newName $map $notes $Operation;$update.ReplacementReturned=$true;$message='Mod updated and verified; enabled state and notes preserved.'
@@ -534,7 +552,9 @@ function _InvokeHytaleActionCore {
         }
         'Toggle' {$source=_HModPath $root $Parameters;$folder=if($Parameters.Status -eq 'Enabled'){'mods_disabled'}else{'mods'};$target=[Ecc.HytaleTransfers]::Child($root,"$folder/$($Parameters.FileName)");if([IO.File]::Exists($target)){throw 'The destination already contains this mod; no file was overwritten.'};[void][IO.Directory]::CreateDirectory((Split-Path -Parent $target));[IO.File]::Move($source,$target);$message='Mod enabled state changed.'}
         'Delete' {
-            $path=_HModPath $root $Parameters;$recovery=[Ecc.HytaleTransfers]::Child($root,('.ecc-deleted-mod-'+[guid]::NewGuid().ToString('N')+'.jar'));[IO.File]::Move($path,$recovery)
+            $path=_HModPath $root $Parameters;$recovery=[Ecc.HytaleTransfers]::Child($root,('.ecc-deleted-mod-'+[guid]::NewGuid().ToString('N')+'.jar'))
+            if($Parameters.ConfirmedReviewHash){[Ecc.HytaleTransfers+ModChange]::MoveReviewed($path,$recovery,$Parameters.ConfirmedReviewHash)}
+            else{[IO.File]::Move($path,$recovery)}
             # Keep notes/link metadata so restoring the original filename also restores its information.
             $data.RecoveryPath=$recovery;$message='Mod removed from its load folder; a recovery copy and notes were kept.'
         }

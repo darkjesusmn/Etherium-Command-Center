@@ -252,7 +252,8 @@ window.eccPerformance=(()=>{
   function diskLabel(r){
     const bus=sensorName(r.busType),media=sensorName(r.mediaType)
     return [r.drive||'Disk',!bus&&!media?'Interface and media unavailable':
-      (bus||'Interface unavailable')+' '+(media||'media unavailable'),fmt(r.busy,'% busy'),fmt(r.free,' GiB free')].join(' · ')
+      (bus||'Interface unavailable')+' '+(media||'media unavailable'),fmt(r.busy,'% busy'),fmt(r.free,' GiB free'),
+      hardware(r.total,' GiB total','Capacity')].join(' · ')
   }
   const primary=new Map()
   function settleCharts(){
@@ -426,7 +427,7 @@ window.eccPerformance=(()=>{
     }
     // Animate cached bands on the compositor. Shared endpoints keep the
     // traces connected while older samples travel progressively less.
-    function animateBands(duration){
+    function animateBands(duration,paintStrip){
       motionStart=performance.now()
       bands.length=0
       // Approximate only the half-second travel, never the data positions.
@@ -458,9 +459,9 @@ window.eccPerformance=(()=>{
           layer.style.width=(right-left)*100+'%'
           if(layer.width!==width)layer.width=width
           if(layer.height!==canvas.height)layer.height=canvas.height
-          const c=layer.getContext('2d')
-          c.clearRect(0,0,layer.width,layer.height)
-          c.drawImage(canvas,x,0,width,layer.height,0,0,width,layer.height)
+          // Copying pixels from another canvas can synchronously wait for the
+          // GPU. Replay the same vector paths translated into this narrow band.
+          paintStrip(layer.getContext('2d'),x,width)
         }
         scroll(layer,i?(nextLeft-left)/(right-left):shift,scale,duration)
         nextRight=nextLeft
@@ -563,9 +564,10 @@ window.eccPerformance=(()=>{
       const bw=Math.round((right-from)*dpr),bh=Math.round(height*dpr)
       if(canvas.width!==bw)canvas.width=bw
       if(canvas.height!==bh)canvas.height=bh
-      ctx.setTransform(1,0,0,1,0,0)
-      ctx.clearRect(0,0,bw,bh)
-      ctx.setTransform(dpr,0,0,dpr,-from*dpr,0)
+      function clear(c,width){
+        c.setTransform(1,0,0,1,0,0)
+        c.clearRect(0,0,width,bh)
+      }
       text(topLabel,axis)
       if(network)text(sendLimit,axis)
       const ageLabel=ms=>ms<1000?'−'+Math.round(ms)+'ms':ms<60000?'−'+Math.round(ms/100)/10+'s':'−'+Math.round(ms/6000)/10+'m'
@@ -573,7 +575,7 @@ window.eccPerformance=(()=>{
       text(mid,span?ageLabel(ageAt(.5,span,horizon,preview)):'')
       text(older,span&&right-from>=260?ageLabel(ageAt(.75,span,horizon,preview)):'')
       empty.hidden=!!count
-      if(!count){animateBands(0);inspect();return}
+      if(!count){clear(ctx,bw);animateBands(0);inspect();return}
       let axisData=timeAxes.get(rows)
       if(!axisData||axisData.span!==span||axisData.horizon!==horizon||axisData.preview!==preview){
         const fractions=new Float64Array(rows.length)
@@ -581,7 +583,7 @@ window.eccPerformance=(()=>{
         axisData={span,horizon,preview,fractions}
         timeAxes.set(rows,axisData)
       }
-      const fractions=axisData.fractions
+      const fractions=axisData.fractions,traces=[]
       function series(values,ink,ceiling=top,baseline=bottom){
         ink=canvasColor(ink)
         const path=new Path2D(),area=new Path2D()
@@ -591,10 +593,10 @@ window.eccPerformance=(()=>{
           area.lineTo(x,baseline);area.lineTo(firstX,baseline);area.closePath()
           prev=null
         }
-        // Keep exact samples for hover and statistics. A one-hour series may
-        // place thousands of older readings in a few dozen screen pixels.
-        let bucket=-1,low,high,tail=-1
-        const compact=expanded==='profile'&&rows.length>w*3
+        // Only the painted trace is reduced. Keep both ends of each flat
+        // run and preserve extrema in time order within each physical pixel.
+        let bucket=-1,head,low,high,tail=-1
+        const compact=rows.length>bw
         function emit(i){
           const r=rows[i]
           x=right-(right-from)*fractions[i]
@@ -605,34 +607,45 @@ window.eccPerformance=(()=>{
         }
         function flush(){
           if(tail<0)return
-          emit(rows[low].time<rows[high].time?low:high)
-          if(low!==high)emit(rows[low].time<rows[high].time?high:low)
-          if(rows[tail]!==prev)emit(tail)
+          emit(head)
+          const a=Math.min(low,high),b=Math.max(low,high)
+          if(a!==head&&a!==tail)emit(a)
+          if(b!==a&&b!==head&&b!==tail)emit(b)
+          if(tail!==head)emit(tail)
           tail=-1
         }
         for(let i=0;i<rows.length;i++){
           const r=rows[i]
+          if(!valid(values[i])){flush();close();continue}
+          if(i>0&&(r.time-rows[i-1].time>gap||r.identity!==rows[i-1].identity)){flush();close()}
+          if(i>0&&i+1<rows.length&&values[i]===values[i-1]&&values[i]===values[i+1]&&
+             r.identity===rows[i-1].identity&&r.identity===rows[i+1].identity&&
+             r.time-rows[i-1].time<=gap&&rows[i+1].time-r.time<=gap)continue
           if(compact){
-            if(!valid(values[i])){flush();close();continue}
-            if(tail>=0&&(r.time-rows[tail].time>gap||r.identity!==rows[tail].identity)){flush();close()}
-            const col=Math.floor(w*fractions[i])
-            if(tail<0||col!==bucket){flush();low=high=i;bucket=col}
+            const col=Math.floor(bw*(1-fractions[i]))
+            if(tail<0||col!==bucket){flush();head=low=high=i;bucket=col}
             if(values[i]<values[low])low=i
             if(values[i]>values[high])high=i
             tail=i
             continue
           }
-          if(!valid(values[i])){close();continue}
-          if(prev&&(r.time-prev.time>gap||r.identity!==prev.identity))close()
           emit(i)
         }
         flush()
         close()
-        const fill=ctx.createLinearGradient(0,ceiling,0,baseline)
-        fill.addColorStop(0,ink);fill.addColorStop(1,'transparent')
-        ctx.globalAlpha=.28;ctx.fillStyle=fill;ctx.fill(area);ctx.globalAlpha=1
-        ctx.lineWidth=1.75;ctx.strokeStyle=ink;ctx.lineJoin='round';ctx.lineCap='round';ctx.stroke(path)
-        if(valid(values[rows.length-1])){ctx.fillStyle=ink;ctx.beginPath();ctx.arc(x,y,2.4,0,Math.PI*2);ctx.fill()}
+        if(x!==undefined)traces.push({path,area,ink,ceiling,baseline,x,y,dot:valid(values[rows.length-1])})
+      }
+      function paintStrip(c,offset,width){
+        clear(c,width)
+        c.setTransform(dpr,0,0,dpr,-from*dpr-offset,0)
+        c.lineWidth=1.75;c.lineJoin='round';c.lineCap='round'
+        for(const {path,area,ink,ceiling,baseline,x,y,dot} of traces){
+          const fill=c.createLinearGradient(0,ceiling,0,baseline)
+          fill.addColorStop(0,ink);fill.addColorStop(1,'transparent')
+          c.globalAlpha=.28;c.fillStyle=fill;c.fill(area);c.globalAlpha=1
+          c.strokeStyle=ink;c.stroke(path)
+          if(dot){c.fillStyle=ink;c.beginPath();c.arc(x,y,2.4,0,Math.PI*2);c.fill()}
+        }
       }
       // Keep the same time and rate scales in both lanes, even for identical traces.
       if(network){
@@ -645,7 +658,8 @@ window.eccPerformance=(()=>{
         if(rows.length&&thermal)series(temps,gold)
         if(rows.length&&gpu)series(memoryPct,pink)
       }
-      animateBands(reduced.matches||paused&&expanded!=='profile'||!span||!hasReading(last)?0:500)
+      paintStrip(ctx,0,bw)
+      animateBands(reduced.matches||paused&&expanded!=='profile'||!span||!hasReading(last)?0:500,paintStrip)
       inspect()
     }
     return {draw,box,stop,size:[0,0]}
@@ -839,9 +853,44 @@ window.eccPerformance=(()=>{
     pendingPaint=0
   }
   const historical=()=>tab==='History'||tab==='Resource planning'
+  function updateReadout(s,now){
+    const current=s&&now-s.time<gap
+    live.dataset.current=String(!paused&&!!current)
+    text(live,paused?'Paused · '+time.format(now):s?(current?'Live · ':'Last sample · ')+time.format(s.time):'Waiting for metrics')
+    refreshDetails(current?s:null)
+  }
+  // A direct launch into Performance can beat the browser's first paint.
+  // Present the shell and readings first. Creating the first drawing surface
+  // earlier can block the UI waiting for Chromium's graphics process.
+  let surfaceReady=false,firstPaintObserver
+  function canPaint(){
+    if(surfaceReady)return true
+    if(firstPaintObserver)return false
+    const started=performance.now()
+    if(started>=1000||!window.PerformanceObserver?.supportedEntryTypes?.includes('paint')||performance.getEntriesByType('paint').length){
+      surfaceReady=true
+      return true
+    }
+    function ready(){
+      if(surfaceReady)return
+      surfaceReady=true
+      clearTimeout(fallback)
+      firstPaintObserver.disconnect()
+      firstPaintObserver=null
+      log('PERF','Wait for the browser to present the shell before drawing charts',performance.now()-started)
+      queue()
+    }
+    firstPaintObserver=new PerformanceObserver(ready)
+    // Some embedded pages never publish paint timing. Limit the wait to
+    // the first second of the document, never a second after navigation.
+    const fallback=setTimeout(ready,1000-started)
+    firstPaintObserver.observe({type:'paint',buffered:true})
+    return false
+  }
   function render(){
     frame=0
     if(historical()||!activeBoard||!root?.isConnected||root.hidden||document.hidden)return
+    if(detail ? !detail.curve.size[0] : !curves.some(c=>c.size[0]))return
     const before=performance.now()
     try{
       const source=paused?.samples||history,now=paused?.time??Date.now()
@@ -854,43 +903,52 @@ window.eccPerformance=(()=>{
       if(!current)rows.push({time:end})
       clearTimeout(timer)
       if(!paused&&current)timer=setTimeout(queue,Math.max(1,gap-(now-s.time)+50))
+      if(!canPaint()){
+        if(detail)detail.curve.draw(rows,begin,end,[0,0])
+        else{
+          updateReadout(s,end)
+          for(const c of curves)c.draw(rows,begin,end,[0,0])
+        }
+        log('PERF','Prepared performance readings before the first browser paint',performance.now()-before)
+        return
+      }
       if(detail){
         detail.curve.draw(rows,begin,end,detail.curve.size)
         detail.summaries.forEach(update=>update(rows))
         log('PERF','Rendered 30-minute graph and statistics',performance.now()-before)
         return
       }
-      live.dataset.current=String(!paused&&!!current)
-      text(live,paused?'Paused · '+time.format(end):s?(current?'Live · ':'Last sample · ')+time.format(s.time):'Waiting for metrics')
-      refreshDetails(current?s:null)
+      updateReadout(s,end)
       clearTimeout(resizeTimer)
       resizePending=false
       const batch=curves
-      const order=tab==='Host'&&rows.length>1?[0,3,1,4,2]:null
+      const order=tab==='Host'?[0,3,1,4,2]:null
       let index=0,cost=performance.now()-before
       function paint(){
         pendingPaint=0
         if(batch!==curves||!activeBoard||root.hidden||document.hidden||detail)return
         const start=performance.now()
         try{
-          const until=order?Math.min(index+2,batch.length):batch.length
+          const until=Math.min(index+2,batch.length)
           for(;index<until;index++){
             const c=batch[order?order[index]:index]
             c.draw(rows,begin,end,c.size)
           }
           cost+=performance.now()-start
           if(index<batch.length){pendingPaint=requestAnimationFrame(paint);return}
-          hostPaint=tab==='Host'?{range,dpr:devicePixelRatio}:null
+          const newer=!paused&&s!==latest()
+          hostPaint=tab==='Host'&&!newer?{range,dpr:devicePixelRatio}:null
           log('PERF','Rendered performance charts · '+tab+' · '+batch.length+' visible',cost)
+          if(newer)queue()
         }catch{
           text(live,'Unable to draw metrics')
-          log('ERROR','Performance chart refresh failed')
+          log('ERROR','Could not draw the current performance chart. Reopen Performance to rebuild its drawing surface. Sampling continues.')
         }
       }
       paint()
     }catch{
       text(live,'Unable to draw metrics')
-      log('ERROR','Performance chart refresh failed')
+      log('ERROR','Could not prepare the selected performance history. Check the latest reading and reopen Performance to retry.')
     }
   }
   function queue(){
@@ -904,7 +962,7 @@ window.eccPerformance=(()=>{
     log('CONTEXT','Selected server readings')
     queue()
   }
-  function build(){
+  function build(preparing=false){
     stopBatch()
     closeDetail()
     for(const c of curves)c.stop()
@@ -1031,8 +1089,17 @@ window.eccPerformance=(()=>{
         settleCharts()
       }
     })
-    curves.forEach(c=>observer.observe(c.box))
+    // The hidden measurement area has different bounds from the active
+    // board. Only observe real chart sizes so the first paint does not
+    // allocate a second set of canvases after the resize delay.
+    if(!preparing)observeCharts()
     // The first observer delivery queues a paint with measured dimensions.
+  }
+  function observeCharts(){
+    // The status and drive selector can wrap the toolbar onto another line.
+    // Fill both before measuring the space left for the five host graphs.
+    if(tab==='Host')updateReadout((paused?.samples||history).at(-1),paused?.time??Date.now())
+    curves.forEach(c=>observer.observe(c.box))
   }
   function suspend(){
     stopBatch()
@@ -1107,6 +1174,26 @@ window.eccPerformance=(()=>{
         samples:h?history.slice(-10).map(sharedSample):[]}
     },
     closeDetail,
+    // Prepare just the host controls. The first visible render still takes
+    // the current sample and drive, including changes during startup.
+    prepareHost(container){
+      if(root||activeBoard||!container.hidden||window.eccLan&&!window.eccLan.state?.metrics)return false
+      root=container
+      prefix=''
+      tab='Host'
+      try{
+        build(true)
+        // Measure empty labels without projecting history or painting canvases.
+        const now=Date.now()
+        for(const curve of curves)curve.draw([{time:now}],now-range*60000,now,[0,0])
+        return true
+      }catch(error){
+        observer?.disconnect()
+        root=live=null
+        container.replaceChildren()
+        throw error
+      }
+    },
     mount(container,initialPrefix){
       activeBoard=true
       if(container.dataset.hostOnly==='true')initialPrefix=''
@@ -1118,6 +1205,10 @@ window.eccPerformance=(()=>{
       const serversOnly=window.eccLan&&!window.eccLan.state?.metrics
       if(!serversOnly&&root===container&&!initialPrefix&&tab==='Host'&&live?.isConnected){
         log('CONTEXT','Opened Host metrics')
+        if(curves.length&&!curves[0].size[0]){
+          observeCharts()
+          return
+        }
         // Hidden samples invalidate the cache even for same-time corrections.
         // A stale trace must advance to the current time when reopened.
         if(hostPaint?.range===range&&hostPaint.dpr===devicePixelRatio&&
@@ -1135,7 +1226,7 @@ window.eccPerformance=(()=>{
       build()
     },
     sample(point){
-      if(!valid(point?.time)){log('ERROR','Missing performance sample time');return}
+      if(!valid(point?.time)){log('ERROR','Missing performance sample time. Skipped this reading and kept the previous history. Check the sampler if the graph stops updating.');return}
       const active=point.servers?.find(p=>p.online&&p.health)
       const health=active?.health||''
       const phase=health.split(' / ')[0]
@@ -1160,7 +1251,9 @@ window.eccPerformance=(()=>{
       history.push(point)
       collectProfiles(point)
       while(history.length>3601||history[0].time<point.time-retention)history.shift()
-      if(!paused)queue()
+      // Finish the current snapshot even if a burst of samples arrives.
+      // The final slice schedules one refresh using the most recent sample.
+      if(!paused&&!pendingPaint)queue()
     }
   }
 })()

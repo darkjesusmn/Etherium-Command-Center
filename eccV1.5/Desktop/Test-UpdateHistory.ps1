@@ -114,7 +114,7 @@ public sealed class HistoryFixture(string root) {
         if(($item.PSObject.Properties.Name|Sort-Object) -join ',' -cne 'actor,elapsedMs,level,message,outcome,timestamp,version' -or
             $item.version -cne '2.1.3-beta.5' -or $item.elapsedMs -ne 1234 -or $item.actor -ne 'Worker'){throw "Unsafe history projection: $json"}
     }
-    foreach($case in @{'Committed'='startup confirmation failed';'TimedOut'='timed out';'Failed'='Update interrupted';'RelaunchFailed'='Previous files restored, but ECC did not reopen'}.GetEnumerator()){
+    foreach($case in @{'Committed'='startup confirmation failed.*Check whether ECC is running';'TimedOut'='timed out';'Failed'='Update interrupted';'RelaunchFailed'='Previous files restored.*Check whether ECC is running'}.GetEnumerator()){
         @{request=$request;level='ERROR';outcome=$case.Key;message='Update interrupted. PRIVATE_FIXTURE_MARKER'
             actor='PRIVATE_FIXTURE_MARKER';version='PRIVATE_FIXTURE_MARKER';timestamp='PRIVATE_FIXTURE_MARKER';elapsedMs=-1}|
             ConvertTo-Json -Compress|Set-Content -LiteralPath $history
@@ -123,6 +123,10 @@ public sealed class HistoryFixture(string root) {
         if($json -match "PRIVATE_FIXTURE_MARKER|$request" -or $result.journal[0].detail -notmatch $case.Value -or
             $result.incidents[0].detail -notmatch $case.Value -or $null -ne $result.view.transactions[0].elapsedMs){throw "Failure mapping: $json"}
     }
+    @{request=$request;level='ERROR';outcome='Failed';message='Recovery scope is unclear. PRIVATE_FIXTURE_MARKER'} |
+        ConvertTo-Json -Compress | Set-Content -LiteralPath $history
+    $json=$fixture.Replay(1,$false)
+    if($json -match 'PRIVATE_FIXTURE_MARKER' -or $json -notmatch 'Keep Pending.txt and compare'){throw 'Unsafe recovery guidance'}
     @(
         '{"level":"DEBUG","outcome":"Checking","stage":"Verifying backup","action":"Rollback"}'
         '{"level":"DEBUG","outcome":"Checking","stage":"PRIVATE_FIXTURE_MARKER","action":"PRIVATE_FIXTURE_MARKER"}'

@@ -3,14 +3,20 @@ using System.Text.Json;
 
 namespace Ecc.Desktop;
 
+internal sealed record DiscordOrigin(string MessageId,long SentAt,string Requester)
+{
+    internal bool Fresh(long now)=>SentAt>=now-60000&&SentAt<=now+5000;
+}
+
 internal sealed partial class ServerChannel
 {
     internal Task DrainDiscordAsync()=>discord?.DrainAsync()??Task.CompletedTask;
 
     // Only the Discord worker can reach this entry point. No console text, paths
     // or executable names are accepted. Use the same gate as local Server Control.
-    private async Task<string> RunDiscordCommand(string prefix,string command,string revision,string requester,Action<string> acknowledge)
+    private async Task<string> RunDiscordCommand(string prefix,string command,string revision,DiscordOrigin origin,Action<string> acknowledge)
     {
+        string requester=origin.Requester;
         var kind=command switch {"start"=>"Start","stop"=>"Stop","restart"=>"Restart",
             "save"=>"Save","status"=>"Status","players"=>"Players","info"=>"Info","version"=>"Version",_=>throw new InvalidDataException()};
         bool change=kind is "Save" or "Start" or "Stop" or "Restart";
@@ -19,7 +25,6 @@ internal sealed partial class ServerChannel
         string Render(string key,string text)=>discord?.RenderReply(key,text,prefix,command,requester)??text;
         if(Exiting||PausedForRecovery)return Render("error","ECC is waiting for local recovery or shutdown.");
         if(change&&MaintenanceHeld)return Render("error","Check Operations → Maintenance before sending server commands.");
-        long enqueued=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         pending++;
         bool acquired=false;
         try{
@@ -28,8 +33,12 @@ internal sealed partial class ServerChannel
                 DesktopTrace.Log("WARN",area,"Another server operation is active. No bot command was dispatched.");
                 return Render("error","Server Control is busy. Try again shortly.");
             }
-            if(failed || updating.Contains(prefix) || worker is {HasExited:true})return Render("error","Server Control unavailable.");
-            var line=JsonSerializer.Serialize(new {action="Discord",prefix,kind,enqueued,profileRevision=revision,requester,acknowledge=true});
+            if(failed || restoringConfig || updating.Contains(prefix) || worker is {HasExited:true})return Render("error","Server Control unavailable.");
+            if(!origin.Fresh(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())){
+                DesktopTrace.Log("ERROR",area,"The Discord request expired while waiting for Server Control. No command was sent.");
+                return Render("error","The request expired. Check the current server before trying again.");
+            }
+            var line=JsonSerializer.Serialize(new {action="Discord",prefix,kind,enqueued=origin.SentAt,messageId=origin.MessageId,profileRevision=revision,requester,acknowledge=true});
             DesktopTrace.Log("DEBUG",area,"Approved bot request reached the desktop server worker.");
             using var packet=await Task.Run(()=>Exchange(line,progress=>{
                 using var evt=JsonDocument.Parse(progress);

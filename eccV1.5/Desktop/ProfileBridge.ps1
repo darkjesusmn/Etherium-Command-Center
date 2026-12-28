@@ -368,7 +368,7 @@ function Invoke-Recovery($request){
         if($info.revision){
             $saved=[Ecc.ConfigFiles]::Save($dir,$entry.Source,$read.Text,$info.revision,$read.CodePage,$read.Bom,$null)
         }else{
-            $saved=[Ecc.ConfigFiles]::Create($dir,$entry.Source,$read.Text,$null)
+            $saved=[Ecc.ConfigFiles]::RestoreRemoved($dir,$entry.Source,$file.Name,$entry.Hash,$null)
         }
         $row.revision=$saved.Hash
         return @{ok=$true;profile=$row}
@@ -479,6 +479,7 @@ function Sync-PalworldArguments($p){
     $line=$line -replace '(?<!\S)-port=\d+(?=\s|$)',("-port="+$state.port)
     $line=$line -replace '(?<!\S)-publicport=\d+(?=\s|$)',("-publicport="+$state.port)
     $line=$line -replace '(?<!\S)-players=\d+(?=\s|$)',("-players="+$state.capacity)
+    if($p.RestPort){$line=$line -replace '(?<!\S)-restapiport=\d+(?=\s|$)',("-restapiport="+$p.RestPort)}
     $p.LaunchArgs=$line
     $p.LaunchArgState=Build-LaunchArgState -GameName Palworld -LaunchArgs $line
     $state.argsVisible=$true
@@ -611,6 +612,11 @@ function Get-PlayerJoinInfo($p,$row){
     # command-line option replaces the displayed source.
     $configHint=''
     $configRead=$false
+    $launch=[string]$p.LaunchArgs
+    if($row.id -in 'dz','pz'){
+        try{$file=Resolve-CredentialConfig $p $game ([ref]$launch)}
+        catch{Stop-ProfileRead profile_join_config_invalid 'Join lookup failed. Check the active config, launch arguments and BAT forwarding in Verify.'}
+    }
     try{
         if($row.id -in 'mc','pz','dz','pw','hy'){
             if($row.id -eq 'hy'){
@@ -620,7 +626,7 @@ function Get-PlayerJoinInfo($p,$row){
                 if(![IO.File]::Exists($file) -and $base -eq $p.FolderPath){
                     $file=[Ecc.ConfigFiles]::PathFor((LocalPath "$base\Server"),'config.json')
                 }
-            }else{$file=Resolve-CredentialConfig $p $game}
+            }elseif($row.id -notin 'dz','pz'){$file=Resolve-CredentialConfig $p $game}
             $raw=[Ecc.ConfigFiles]::Read($file,$null).Text
             $configRead=$true
             $configured=$null
@@ -656,7 +662,6 @@ function Get-PlayerJoinInfo($p,$row){
                 default {'Game config unreadable. Check file locks and verify the active config.'}
             }}
     }
-    $launch=[string]$p.LaunchArgs
     $launchSource='Launch options'
     if($row.id -in 'vh','pw','rust' -and $p.Executable -match '\.(bat|cmd)$' -and $p.EccDesktop.launch -ne 'Managed copy'){
         # Only inspect a single literal server command. Never execute a script or expand variables.
@@ -792,6 +797,9 @@ function UpdateProfile($request){
                 $request.remote=$row.remote
                 $detail=Invoke-DesktopCredentials $p $request
                 $changed=$detail.changed
+                if($changed -and $row.id -eq 'pw' -and $row.protocol -eq 'REST' -and $p.EccDesktop.autoPalArgs -ceq (Get-PalArgumentHash $p.LaunchArgs)){
+                    Sync-PalworldArguments $p
+                }
             }
             if($changed){
                 if($Action -eq 'Credentials' -and $detail.fileReady){$p.EccDesktop.waiting=$false}
@@ -898,6 +906,7 @@ function UpdateProfile($request){
                 if(!$state.remote -or !([string]$state.address).Trim() -or $state.address -match '[@/?#\\]'){Fail 'Enter a host or IP address and port without a URL or credentials.'}
                 $p[$route+'Port']=$state.remote
                 $p[$route+'Host']=$state.address
+                if($row.id -eq 'pw' -and $route -eq 'Rest' -and $state.autoPalArgs){Sync-PalworldArguments $p}
             }elseif($state.protocol -notin 'Disabled','Console'){Fail 'Unknown command protocol.'}
         }
         CommitProfile $p $target

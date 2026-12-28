@@ -131,8 +131,11 @@ function Resolve-DesktopDiscordMessage($message,$settings,$profiles,[string]$bot
         if($route.commands -isnot [bool] -or !$route.commands -or
             $settings.commandsEnabled -isnot [bool] -or !$settings.commandsEnabled -or
             $settings.allowedUsers -cnotcontains $user -or $content -match '[\x00-\x1f]'){return}
-        $parsed=& $discordModule {param($line,$prefix) _ParseCommand -Content $line -BotPrefix $prefix} $content $mark
+        $parsed=& $discordModule {param($line,$prefix) _ParseCommand -Content $line -BotPrefix $prefix -ExplainAmbiguity} $content $mark
         if(!$parsed){return}
+        if($parsed.Ambiguous){
+            return @{kind='reply';template='help';text="No command sent. Use $($mark)PREFIX command with a space so ECC can identify the server."}
+        }
         $cmd=$parsed.Command
         $key=$parsed.GamePrefix
         if(!$parsed.Global -and $settings.aliases -and $settings.aliases.$key){
@@ -163,7 +166,7 @@ function Resolve-DesktopDiscordMessage($message,$settings,$profiles,[string]$bot
         if(!$parsed.Global){return @{kind='command';prefix=$key;command=$cmd;requester=[string]$message.author}}
         $targets=@($settings.prefixes | Where-Object {$_ -cmatch '\A[A-Z0-9_-]{1,32}\z' -and $profiles.ContainsKey($_) -and
             (!$route.prefixes -or $route.prefixes -ccontains $_)})
-        $text="Use $($mark)PREFIX command or $($mark)PREFIXcommand. $($mark)Commands lists approved actions."
+        $text="Use $($mark)PREFIX command with a space. $($mark)Commands lists approved actions."
         if($cmd -eq 'help'){$text+=' Commands ignore case. RECEIVED acknowledges your request. Wait for the final result before retrying.'}
         $lines=@(foreach($target in $targets){
             $names=@($allowed | Where-Object {$null -eq $settings.available -or $settings.available.$target -ccontains $_})

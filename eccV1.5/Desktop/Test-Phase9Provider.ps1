@@ -239,20 +239,51 @@ try{
             Add-Release 7 71 launcher.jar 'META-INF/MANIFEST.MF' -Body 'Main-Class: net.fabricmc.loader.impl.launch.server.FabricServerLauncher'
             [IO.File]::WriteAllBytes("$gameDir\fabric-server-launch.jar",$script:binary['71'])
             $defaults=[Text.Encoding]::UTF8.GetBytes('enabled=true')
-            Add-Release 4 43 newer.zip 'config/server.properties' 432 4471 -Extra @{
+            $packFiles=@{
                 'mods/extra.jar'=$script:binary['31']
                 'config/new.toml'=$defaults
                 'world/level.dat'=$defaults
+                'kubejs/server_scripts/new.js'=$defaults
+                'resourcepacks/new.zip'=$defaults
             }
+            $custom=@('kubejs/server_scripts/local.js','scripts/local.zs','resourcepacks/local.zip',
+                      'global_packs/required_data/local.zip','patchouli_books/manual/en_us/intro.txt')
+            $localHashes=@{}
+            foreach($relative in $custom){
+                $packFiles[$relative]=$defaults
+                $path=Join-Path $gameDir $relative
+                $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+                [IO.File]::WriteAllBytes($path,[byte[]](0,1,2,255))
+                $localHashes[$relative]=Get-EccModHash $path
+            }
+            Add-Release 4 43 newer.zip 'config/server.properties' 432 4471 -Extra $packFiles
             $script:files['43'].isServerPack=$true
             $script:files['43'].fileDate='2025-03-01'
             $compare=@{op='Versions';projectId=4;packs=$true}
             $report=Run-ModFixture $compare
             if($report.comparison -notmatch 'Newer stable' -or @($report.versions|Where-Object comparison -eq 'Recorded release').Count -ne 2 -or
               ($report.versions|Where-Object id -eq '43').comparison -ne 'Newer release'){throw 'Paired release comparison failed.'}
+            Add-Release 4 44 next-client.zip manifest.json 432 4471
+            $script:files['44'].serverPackFileId=43
+            $script:files['44'].fileDate='2025-03-02'
             $script:files['43'].isAvailable=$false
-            if((Run-ModFixture $compare).comparison -match 'Newer stable'){throw 'Unavailable update was advertised.'}
+            $report=Run-ModFixture $compare
+            if($report.comparison -match 'Newer stable' -or ($report.versions|Where-Object id -eq '44').available){
+                throw 'Available client advertised an unavailable server update.'
+            }
             $script:files['43'].isAvailable=$true
+            $serverFile=$script:files['43']
+            $script:files.Remove('43')
+            $report=Run-ModFixture $compare
+            $unlisted=$report.versions|Where-Object id -eq '44'
+            if($report.comparison -match 'Newer stable' -or !$unlisted.available -or $unlisted.comparison -ne 'Check server archive'){
+                throw 'Unlisted server archive must remain reviewable without promising an update.'
+            }
+            $script:files['43']=$serverFile
+            $serverFile.releaseType=2
+            if((Run-ModFixture $compare).comparison -match 'Newer stable'){throw 'Stable client advertised a beta server ZIP.'}
+            $serverFile.releaseType=1
+            if(((Run-ModFixture $compare).versions|Where-Object id -eq '44').comparison -ne 'Newer release'){throw 'Verified pair missing from updates.'}
             $null=[IO.Directory]::CreateDirectory("$gameDir\config")
             $null=[IO.Directory]::CreateDirectory("$gameDir\world")
             $config="$gameDir\config\server.properties"
@@ -264,9 +295,29 @@ try{
             $update=@{op='Plan';packs=$true;updatePack=$true;targets=@(@{projectId=4;fileId=43});gameVersion='1.21.1';loader='Fabric'}
             $preview=(Run-ModFixture $update).plan
             if(!$preview.ok -or !$preview.token -or (Get-EccModHash $manual) -ne $prior -or (Test-Path "$gameDir\mods\extra.jar")){throw "Active pack preview failed. $($preview.issues)"}
+            foreach($relative in $custom){
+                if((Get-EccModHash (Join-Path $gameDir $relative)) -ne $localHashes[$relative]){throw "Pack preview replaced $relative."}
+            }
             $update.op='Apply'
             $update.token=$preview.token
+            $edited=Join-Path $gameDir $custom[0]
+            $stamp=[IO.File]::GetLastWriteTimeUtc($edited)
+            [IO.File]::WriteAllBytes($edited,[byte[]](0,1,3,255))
+            [IO.File]::SetLastWriteTimeUtc($edited,$stamp)
+            $localHashes[$custom[0]]=Get-EccModHash $edited
+            Assert-Failure {Run-ModFixture $update} 'changed.*Review'
+            if((Get-EccModHash $manual) -ne $prior -or (Test-Path "$gameDir\mods\extra.jar") -or
+               (Get-EccModHash $edited) -ne $localHashes[$custom[0]]){throw 'Stale pack review changed the server.'}
+            $update.op='Plan'
+            $update.token=(Run-ModFixture $update).plan.token
+            $update.op='Apply'
             $active=Run-ModFixture $update
+            foreach($relative in $custom){
+                if((Get-EccModHash (Join-Path $gameDir $relative)) -ne $localHashes[$relative]){throw "Pack update replaced $relative."}
+            }
+            foreach($relative in 'kubejs/server_scripts/new.js','resourcepacks/new.zip'){
+                if([IO.File]::ReadAllText((Join-Path $gameDir $relative)) -ne 'enabled=true'){throw "Pack update skipped $relative."}
+            }
             if(!$active.transactionId -or (Test-Path $manual) -or (Test-Path "$gameDir\mods\lib.jar") -or
                 (Test-Path "$gameDir\ECC-ServerPacks\4") -or [IO.File]::ReadAllText("$gameDir\config\new.toml") -ne 'enabled=true' -or
                 [Convert]::ToBase64String([IO.File]::ReadAllBytes("$gameDir\mods\extra.jar")) -ne [Convert]::ToBase64String($script:binary['31'])){throw 'Active modpack was not applied to the server.'}
@@ -274,12 +325,38 @@ try{
             $current=Get-MinecraftLayout $gameDir
             if(!$current.protectedPack -or $current.packConflict -or $current.packProjectId -ne '4' -or $current.packFileId -ne '43' -or
                 $current.packVersionSource -ne 'ECC-Pack.json'){throw 'Updated pack receipt was not detected.'}
+            $script:files.Remove('43')
+            $report=Run-ModFixture $compare
+            if(($report.versions|Where-Object id -eq '44').comparison -ne 'Recorded release' -or $report.comparison -match 'missing'){
+                throw 'Installed server receipt was not recognized through the client release.'
+            }
+            Add-Release 4 45 alternate-client.zip manifest.json 432 4471
+            $script:files['45'].serverPackFileId=43
+            if((Run-ModFixture $compare).comparison -notmatch 'ambiguous'){throw 'Ambiguous client references inferred an installed release.'}
+            $script:files['43']=$serverFile
+            if(((Run-ModFixture $compare).versions|Where-Object id -eq '43').comparison -ne 'Recorded release'){throw 'Exact server ID lost to client references.'}
+            $script:files.Remove('45')
+            $timing=$script:eccWork.'Compare-EccPackReleases'
+            if(!$timing.calls -or !$timing.ms -or $timing.errors){throw 'Missing or failed successful pack comparison spans.'}
+            $beforeCalls=$timing.calls
+            $script:files['44'].serverPackFileId='private-canary'
+            Assert-Failure {Run-ModFixture $compare} 'invalid server archive ID.*Refresh'
+            if($timing.calls -ne $beforeCalls+1 -or $timing.errors -ne 1 -or $timing.failure -ne 'invalid' -or
+               ($timing|ConvertTo-Json) -match 'private-canary'){throw 'Missing or unsafe pack comparison error telemetry.'}
+            $script:files.Remove('44')
+            'PASS paired Minecraft release identity, unavailable server ZIP and unlisted server ZIP comparisons.'
+            [IO.File]::AppendAllText($edited,'local edit after update')
+            $localHashes[$custom[0]]=Get-EccModHash $edited
             $null=Run-ModFixture @{op='Restore';transactionId=$active.transactionId}
+            foreach($relative in $custom){
+                if((Get-EccModHash (Join-Path $gameDir $relative)) -ne $localHashes[$relative]){throw "Pack undo replaced $relative."}
+            }
+            if((Test-Path "$gameDir\kubejs\server_scripts\new.js") -or (Test-Path "$gameDir\resourcepacks\new.zip")){throw 'Pack undo left new scripts or resources.'}
             $restored=Get-MinecraftLayout $gameDir
             if((Test-Path "$gameDir\ECC-Pack.json") -or $restored.packConflict -or $restored.packFileId -ne '41'){throw 'Pack identity did not roll back.'}
             if((Get-EccModHash $manual) -ne $prior -or (Get-EccModHash "$gameDir\mods\lib.jar") -ne $priorLib -or (Test-Path "$gameDir\mods\extra.jar") -or
                 (Test-Path "$gameDir\config\new.toml") -or [IO.File]::ReadAllText($config) -ne 'custom' -or [IO.File]::ReadAllText($world) -ne 'save'){throw 'Active pack undo failed.'}
-            'PASS active Minecraft server pack preview, mod replacement, configuration and world preservation, and undo.'
+            'PASS active Minecraft pack stale review, mod replacement, custom scripts, resources, config and world preservation, new files and undo.'
             $script:files['43'].releaseType=2
             if((Run-ModFixture $compare).comparison -match 'Newer stable'){throw 'Beta advertised as stable.'}
             [IO.File]::WriteAllText($instance,'{"installedModpack":{"name":"Demo","addonID":99,"fileID":41}}')
