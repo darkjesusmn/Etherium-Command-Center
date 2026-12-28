@@ -200,15 +200,16 @@ internal sealed record UpdateHandoff(string Version,string Channel,bool Rollback
             ("CONTEXT","Restored")=>"Previous files restored.",
             ("DEBUG","Restored")=>"Reopening ECC after the restore.",
             ("CONTEXT","RelaunchFailed")=>"The restore completed. No automatic retry is scheduled.",
-            ("ERROR","RelaunchFailed")=>"Previous files restored, but ECC did not reopen. Check launcher permissions and open Start ECC Preview.exe manually.",
+            ("ERROR","RelaunchFailed")=>"Previous files restored. ECC could not confirm startup. Check whether ECC is running before opening Start ECC Preview.exe manually.",
             ("CONTEXT","Failed" or "TimedOut")=>operation+" stopped. No automatic retry.",
             ("ERROR","Display")=>"Progress display unavailable. The worker continued independently.",
             ("ERROR","Restored")=>"Update rejected and previous files restored. Verify the previous version opens before retrying.",
-            ("ERROR","Committed")=>"Update committed, but startup confirmation failed. Reopen ECC and verify the installed version.",
+            ("ERROR","Committed")=>"Update committed, but startup confirmation failed. Check whether ECC is running before reopening it, then verify the installed version.",
             ("ERROR","TimedOut") when Starts("The rejected launcher")=>"The launcher did not exit. Keep the backup and Pending.txt. Close ECC and its launcher before running Tools/Recover-EccUpdate.ps1.",
             ("ERROR","TimedOut")=>operation+" timed out waiting for exclusive access. Confirm ECC has exited and review recovery status.",
             ("ERROR","Failed") when Starts("Recovery blocked by a file in use.")=>"Recovery is blocked by an open file. Close applications using the ECC folder and run Tools/Recover-EccUpdate.ps1 after ECC exits.",
             ("ERROR","Failed") when Starts("Recovery access denied.")=>"Recovery needs write access. Check permissions and read-only files. Keep the backup and Pending.txt.",
+            ("ERROR","Failed") when Starts("Recovery scope is unclear.")=>"Recovery scope is unclear. Keep Pending.txt and compare the recovery record with a known good backup before restoring files.",
             ("ERROR","Failed") when Starts("Snapshot verification failed.") || Starts("Pending.txt has invalid metadata.")=>"Recovery data failed verification. Keep ECC closed and preserve the snapshot and Pending.txt for inspection.",
             ("ERROR","Failed") when Starts("The temporary restore failed")=>"Backup rehearsal failed before installation. Check free space and folder permissions.",
             ("ERROR","Failed") when Starts("Update interrupted.")=>
@@ -362,7 +363,7 @@ internal sealed partial class DesktopWindow
                     return null;
                 }
                 DesktopTrace.Log("CONTEXT",area,$"Browser Owner requested ECC {version}. Keeping browser access open through the safety checks.");
-                return await ExitForUpdateAsync(()=>PendingUpdate=handoff,lanGateHeld:true,validateCommit:ValidateCommit);
+                return await ExitForUpdateAsync(()=>PendingUpdate=handoff,area,lanGateHeld:true,validateCommit:ValidateCommit);
             }finally{lanGate.Release();}
         }catch(OperationCanceledException) when(token.IsCancellationRequested && !prepared){
             return "ECC closed during package review. The installer did not start.";
@@ -403,7 +404,7 @@ internal sealed partial class DesktopWindow
                     return "The update selection or channel changed during shutdown review. Review the version and approve again.";
                 return null;
             }
-            return await ExitForUpdateAsync(()=>PendingUpdate=handoff,validateCommit:ValidateCommit);
+            return await ExitForUpdateAsync(()=>PendingUpdate=handoff,area,validateCommit:ValidateCommit);
         }catch(OperationCanceledException) when(token.IsCancellationRequested && !prepared){
             return "ECC closed during package review. The installer did not start.";
         }catch(Exception ex){

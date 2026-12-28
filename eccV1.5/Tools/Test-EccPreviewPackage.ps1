@@ -44,7 +44,7 @@ foreach($module in 'Transcript.psm1','TranscriptCapture.psm1','ProfileStore.psm1
 }
 $dependencies+=@('Tools\EccUpdateWorker.ps1','Tools\EccUpdateWindow.ps1','Tools\Recover-EccUpdate.ps1','Desktop\Host\Ecc.UpdateFiles.txt','Tools\EccUpdateBackup.ps1','Tools\EccUpdateTransaction.ps1','Tools\OperatorTrace.ps1','Tools\CreateEccShortcut.ps1','Check CPU Sensors.bat','Tools\CheckCpuSensors.ps1','Check Profile Drive Capture.bat',
     'Tools\ReadDiagnostics.ps1','Tools\DiagnosticGapContext.psm1','Tools\DiagnosticUiSpanContext.psm1')
-$dependencies+=@('Modules\HardwareSensors\PawnIO_setup.exe')
+$dependencies+=@('Modules\HardwareSensors\PawnIO_setup.exe','Recover ECC.cmd')
 foreach($module in 'HardwareSetup','ProfilePerformance','PerformanceHistory','ProfileDiskWorker','DiskTraceSession','ProfileDiskActivity'){
     $dependencies+="Modules\$module.psm1"
 }

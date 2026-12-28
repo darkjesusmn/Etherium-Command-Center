@@ -5,6 +5,7 @@
     "Tools\\EccUpdateWorker.ps1",
     "Tools\\EccUpdateWindow.ps1",
     "Tools\\Recover-EccUpdate.ps1",
+    "Recover ECC.cmd",
     "Desktop\\Host\\Ecc.UpdateFiles.txt",
     "Tools\\EccUpdateBackup.ps1",
     "Tools\\EccUpdateTransaction.ps1",

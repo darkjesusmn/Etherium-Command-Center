@@ -1,10 +1,14 @@
 # Run in Windows PowerShell. Does not request UAC, start ETW or install drivers.
+[CmdletBinding()]
+param([ValidateRange(14,180)][int]$ConsentSeconds=14)
 $ErrorActionPreference='Stop'
+$timer=[Diagnostics.Stopwatch]::StartNew()
 . "$PSScriptRoot\PerformanceBridge.ps1"
 $modules=Join-Path (Split-Path $PSScriptRoot) Modules
-$channel=New-EccMonitorChannel
+$channel=New-EccMonitorChannel -PendingConsent
 $saved=$env:ECC_METRICS_KEY
 try{
+    Write-Verbose '[DEBUG] Checking the private mapping, reader and delayed monitor handshake.'
     $acl=$channel.Map.GetAccessControl().GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
     if($acl.Count -ne 1 -or $acl[0].IdentityReference -ne [Security.Principal.WindowsIdentity]::GetCurrent().User){throw 'Unexpected access list'}
     $view=Open-EccMonitorView $channel.Key
@@ -24,11 +28,33 @@ try{
     Start-DesktopPerformance $modules
     $mail=$script:treeFeed.Mail
     $mail.Roots=ConvertFrom-EccMonitorRoots $wire
+    # Hold the real MTA reader past its normal packet deadline. No GUI or
+    # elevated process is needed to simulate a user deciding at the UAC prompt.
+    Write-Verbose "[CONTEXT] Simulating a $ConsentSeconds second approval delay before publishing disk data."
+    Start-Sleep -Seconds $ConsentSeconds
+    if($mail.Fallback -or $mail.TimingFailed){throw 'Disk reader abandoned pending consent'}
+    $view.Write(20,[int]0)
     $packet=@{signature=$wire;serial=1;rows=@{MCSV=@{read=123;write=8}};elapsed=2;failed=$false}
     Write-EccMetricBlock $view 65536 409600 (ConvertTo-Json -InputObject $packet -Depth 4 -Compress)
     for($i=0;$i -lt 40 -and !$mail.Result;$i++){Start-Sleep -Milliseconds 100}
     if($mail.Result.Rows.MCSV.read -ne 123 -or (Read-EccMetricBlock $view 64 16384 5) -cne $wire){throw 'MTA result mismatch'}
     Stop-DesktopPerformance
+    # A cancelled launch must also work for a reader that connects after
+    # dismissal. It must return without consuming a packet or starting ETW.
+    $cancelled=New-EccMonitorChannel -PendingConsent
+    $probe=@{Key=$cancelled.Key;Stop=[Threading.ManualResetEvent]::new($false);Roots=@{}}
+    try{
+        [void]$probe.Stop.Set()
+        Invoke-EccMonitorClient $probe
+        [void]$probe.Stop.Reset()
+        $cancelled.View.Write(4,[int]1)
+        $cancelled.View.Write(20,[int]0)
+        Invoke-EccMonitorClient $probe
+        if($probe.Result -or $cancelled.View.ReadInt64(64)){throw 'A cancelled monitor accepted work'}
+    }finally{
+        $probe.Stop.Dispose()
+        Stop-EccMonitor $cancelled
+    }
     Import-Module "$modules\HardwareMetrics.psm1" -DisableNameChecking
     $sensor=[pscustomobject]@{Name='System';SensorType='Temperature';Value=43;ValuesTimeWindow=[timespan]::FromHours(24)}
     $chip=[pscustomobject]@{HardwareType='SuperIO';Sensors=@($sensor)}
@@ -68,8 +94,12 @@ try{
     }finally{Remove-Job $job -Force}
     function Start-Process {throw 'Simulated UAC denial'}
     try{Start-EccMonitor;throw 'Unexpected monitor launch'}catch{if($_.Exception.Message -ne 'Simulated UAC denial'){throw}}
-    'PASS private channel, identity filtering, stale/malformed frames, MTA disk sample, socket sensor selection, helper loop/exit, simulated consent denial'
+    'PASS private channel, identity filtering, stale/malformed frames, MTA disk sample after delayed consent, cancellation and late reader, socket sensor selection, helper loop/exit, simulated consent denial'
+}catch{
+    Write-Verbose "[ERROR] Monitor fixture failed at line $($_.InvocationInfo.ScriptLineNumber). Check channel access, packet freshness and consent handling."
+    throw
 }finally{
+    Write-Verbose "[PERF] Monitor fixture elapsed $($timer.ElapsedMilliseconds) ms."
     Stop-DesktopPerformance
     $env:ECC_METRICS_KEY=$saved
     if($view){$view.Dispose()}

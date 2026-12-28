@@ -439,6 +439,16 @@ window.eccOperations=(()=>{
       Resume:'Resume this schedule. Missed recurring runs will be skipped.',
       Delete:'Permanently remove this schedule. Existing history is retained.'}
     node(form,'p','',notice[op])
+    // Hold values, never a mutable status row. A refresh can replace the game
+    // while the operator is deciding whether to disconnect players.
+    const needsTarget=op==='Run'&&s.kind!=='Start'
+    const current=needsTarget&&profile(s.prefix)
+    const reviewed=needsTarget&&current?.online&&!current.unknown&&current.setup?.revision===s.profileRevision&&
+      Number.isSafeInteger(current.pid)&&current.pid>0&&Number.isSafeInteger(current.started)&&current.started>0?
+      {prefix:s.prefix,kind:s.kind,profileRevision:s.profileRevision,pid:current.pid,started:current.started,gameIdentity:current.gameIdentity}:null
+    if(needsTarget)node(form,'p',reviewed?'':'eo-warning',reviewed?
+      'PID '+reviewed.pid+' · Started '+date.format(reviewed.started):
+      'No matching running server. Refresh Server Control and review this schedule again.')
     const expired=op==='Resume'&&s.repeat==='Once'&&s.due<=Date.now()
     if(expired)node(form,'p','eo-warning','Edit this expired one-time schedule and choose a new time.')
     if(!['Pause','Delete'].includes(op)&&s.kind!=='Start')node(form,'p','eo-warning','Players will be disconnected. Unsaved progress may be lost.')
@@ -449,7 +459,7 @@ window.eccOperations=(()=>{
       form.remove();back.hidden=false;back.querySelector('[type=submit]').focus()
     })
     const submit=button(actions,label,null,op==='Delete'?'eo-delete':'primary')
-    submit.type='submit';submit.disabled=expired
+    submit.type='submit';submit.disabled=expired||(needsTarget&&!reviewed)
     form.onsubmit=async e=>{
       e.preventDefault()
       if(writing)return
@@ -466,7 +476,14 @@ window.eccOperations=(()=>{
       error.textContent='Waiting for ECC…'
       log('CONTEXT','Confirmed schedule action '+op)
       try{
-        const args=op==='Save'?s:{id:s.id,version:s.version}
+        if(needsTarget){
+          const p=profile(s.prefix)
+          if(!reviewed||!p?.online||p.unknown||p.pid!==reviewed.pid||p.started!==reviewed.started||p.gameIdentity!==reviewed.gameIdentity||p.setup?.revision!==reviewed.profileRevision){
+            log('CONTEXT','Withheld Run now because the reviewed server identity changed.')
+            throw Error('The running server changed. Close this dialog and review Run now again. No command was sent.')
+          }
+        }
+        const args=op==='Save'?s:{id:s.id,version:s.version,...reviewed}
         let result
         if(lanQueue){
           if(!lanQueue.manage||!['Save','Pause','Resume','Delete'].includes(op))throw Error('Schedule changes require owner access.')
@@ -479,9 +496,15 @@ window.eccOperations=(()=>{
         }
         d.close()
         if(op==='Run'){
-          const last=result.history[0]
-          if(last?.id===s.id)report(s.kind+' ['+s.prefix+'] · '+last.status+' · '+last.message,last.status!=='Succeeded')
-          else report('Result unavailable. Check History before retrying.',true)
+          // Only the synchronous offline preview completes at the head of history.
+          const event=nativeProfiles?result.outcome:result.history[0]
+          if(event?.id===s.id&&event.prefix===s.prefix&&event.kind===s.kind&&
+             typeof event.status==='string'&&typeof event.message==='string'){
+            report(s.kind+' ['+s.prefix+'] · '+event.status+' · '+event.message,event.status!=='Succeeded')
+          }else{
+            log('ERROR','Run now returned no matching result. Check Operations History and server status before retrying.')
+            report('Result unavailable. Check History and server status before retrying.',true)
+          }
         }else report(label+' confirmed.')
         if(op==='Save'){
           if(filter.value)filter.value=s.prefix

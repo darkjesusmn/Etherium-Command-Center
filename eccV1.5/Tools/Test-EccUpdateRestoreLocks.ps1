@@ -50,6 +50,7 @@ try {
     [IO.File]::WriteAllText($target,'original')
     New-EccUpdateBackup $app $snapshot
     $record="$id $(Get-EccBackupDigest "$snapshot\Manifest.txt")"
+    [IO.File]::WriteAllText("$snapshot\Automatic.txt",$record)
     [IO.File]::WriteAllText("$store\Pending.txt",$record)
     [IO.File]::WriteAllText($target,'candidate')
     Invoke-LockedRecovery $saved None verify

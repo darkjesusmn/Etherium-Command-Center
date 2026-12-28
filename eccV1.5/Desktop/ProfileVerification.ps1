@@ -79,6 +79,7 @@ function Invoke-DesktopVerification($p,$row,$mode){
     $credentialMissing=$false
     if($route){
         $key=if($route -eq 'SatisfactoryApi'){'SatisfactoryApiToken'}else{$route+'Password'}
+        if($row.id -eq 'pw' -and $route -eq 'Rest'){$key='AdminPassword'}
         $credentialMissing=[string]::IsNullOrWhiteSpace($p[$key])
         $dependsOnRoute=($route -eq 'Rest' -and $p.SaveMethod -eq 'rest') -or
             ($route -eq 'SatisfactoryApi' -and 'SatisfactoryApi' -in $p.StopMethod,$p.SaveMethod)
@@ -88,6 +89,9 @@ function Invoke-DesktopVerification($p,$row,$mode){
             else{'Remote controls may be unavailable.'}
     }
     if($mode -in 'offline','settings'){
+        if($row.id -eq 'pw' -and $route -eq 'Rest' -and $p.LaunchArgs -match '(?<!\S)-restapiport=(\d+)(?=\s|$)' -and [string]$p.RestPort -ne $Matches[1]){
+            Add-VerificationResult mismatch connections 'The Palworld REST port differs from -restapiport. Match the launcher switch and REST settings before connecting.'
+        }
         if($row.id -eq 'pw' -and $p.RestPollOnlyWhenRunning -eq $false){
             Add-VerificationResult blocked connections 'Offline REST polling is blocked because ECC cannot verify the listener owner. Enable Poll REST only while running.'
         }
@@ -252,10 +256,11 @@ function Invoke-DesktopVerification($p,$row,$mode){
             $configMissing=$false
             $parsingConfig=$false
             try{
-                $config=if($row.config){LocalPath ([IO.Path]::Combine($folder,$row.config))}
-                    elseif($row.id -in 'mc','dz','pw','pz'){Resolve-CredentialConfig $p $p.KnownGame}
+                $config=if($row.id -in 'dz','pz'){Resolve-CredentialConfig $p $p.KnownGame}
+                    elseif($row.config){LocalPath ([IO.Path]::Combine($folder,$row.config))}
+                    elseif($row.id -in 'mc','pw'){Resolve-CredentialConfig $p $p.KnownGame}
                 $present=$config -and (Test-EccLocalEntry $config)
-                if(!$present -and $discovery.config){
+                if(!$present -and $discovery.config -and $row.id -notin 'dz','pz'){
                     if($row.config){Add-PathFinding mismatch config missing 'Selected config' 'Review the detected config before switching.'}
                     else{
                         $config=LocalPath ([IO.Path]::Combine($folder,$discovery.config))
@@ -266,7 +271,7 @@ function Invoke-DesktopVerification($p,$row,$mode){
                 if(!$config){Add-VerificationResult untested config 'No config selected. Syntax untested.'}
                 elseif(!$present){
                     $configMissing=$true
-                    if(!$discovery.config){
+                    if(!$discovery.config -or $row.id -in 'dz','pz'){
                         $severity=if($row.id -in 'mc','pz','pw','sf','hy' -or $row.waiting){'pending'}else{'mismatch'}
                         Add-PathFinding $severity config missing 'Game config' 'Check the selected path and verify again after first launch.'
                     }
@@ -288,6 +293,9 @@ function Invoke-DesktopVerification($p,$row,$mode){
                 Add-VerificationResult mismatch config "Config Editor: invalid XML at line $($_.Exception.LineNumber). Review the syntax before importing settings." 'profile_config_invalid'
             }catch{
                 if($parsingConfig){Add-VerificationResult mismatch config 'The config could not be parsed. Review the syntax in Config Editor before importing settings.' 'profile_config_invalid'}
+                elseif($row.id -in 'dz','pz' -and $_.Exception -is [IO.InvalidDataException]){
+                    Add-VerificationResult blocked config 'Check Config path, ConfigRoot, Launcher arguments and BAT forwarding. Confirm one active config before syncing credentials.' 'profile_config_unsafe'
+                }
                 else{Add-PathFinding mismatch config (Get-EccLocalFailureKind $_.Exception) 'Game config'}
             }
             if($route){

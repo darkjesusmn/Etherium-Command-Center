@@ -537,10 +537,10 @@ function _FlushWebhooks {
 #  Parse commands like: !PZstart or !PZ start
 # -----------------------------------------------------------------------------
 function _ParseCommand {
-    param([string]$Content, [string]$BotPrefix)
+    param([string]$Content, [string]$BotPrefix, [switch]$ExplainAmbiguity)
 
     # Case-insensitive prefix check
-    if (-not $Content.ToUpper().StartsWith($BotPrefix.ToUpper())) { return $null }
+    if (-not $Content.StartsWith($BotPrefix,[StringComparison]::OrdinalIgnoreCase)) { return $null }
 
     $rest = $Content.Substring($BotPrefix.Length).Trim()
 
@@ -556,31 +556,37 @@ function _ParseCommand {
 
     $availablePrefixes = @($script:State.Profiles.Keys)
 
-    # Try to match against known prefixes (longest match first) - all comparisons case-insensitive
-    foreach ($knownPrefix in ($availablePrefixes | Sort-Object -Property Length -Descending)) {
+    # Never let a longer prefix turn one server's restart into another's start.
+    # Test every possible split before aliases, permissions or cooldowns.
+    $candidate=$null
+    foreach ($knownPrefix in $availablePrefixes) {
 
         # Case 1: "!PZ restart" or "!pz RESTART" (with space between prefix and command)
         # Use (?i) for case-insensitive regex
         if ($rest -match "(?i)^$([regex]::Escape($knownPrefix))\s+([A-Za-z]+)$") {
             return @{
                 GamePrefix = $knownPrefix      # always stored uppercase in Profiles dict
-                Command    = $Matches[1].ToLower()
+                Command    = $Matches[1].ToLowerInvariant()
             }
         }
 
         # Case 2: "!PZrestart" or "!pzRESTART" (no space - prefix glued to command)
-        if ($rest.ToUpper().StartsWith($knownPrefix.ToUpper())) {
-            $afterPrefix = $rest.Substring($knownPrefix.Length).Trim()
+        if ($rest.StartsWith($knownPrefix,[StringComparison]::OrdinalIgnoreCase)) {
+            $afterPrefix = $rest.Substring($knownPrefix.Length)
             if ($afterPrefix -match '^([A-Za-z]+)$') {
-                return @{
+                if($candidate){
+                    if($ExplainAmbiguity){return @{Ambiguous=$true}}
+                    return $null
+                }
+                $candidate=@{
                     GamePrefix = $knownPrefix
-                    Command    = $afterPrefix.ToLower()
+                    Command    = $afterPrefix.ToLowerInvariant()
                 }
             }
         }
     }
 
-    return $null
+    return $candidate
 }
 
 # -----------------------------------------------------------------------------

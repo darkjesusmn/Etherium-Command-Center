@@ -15,22 +15,25 @@ internal sealed partial class ServerChannel
     // Status refreshes share the command gate. Give an in-flight read time to
     // release it after admission closes, then repeat every normal safety check.
     // Never wait through a mutation, a queued restart or a recovery decision.
-    internal async Task<bool> WaitForUpdateReadAsync(CancellationToken token)
+    internal async Task<bool> WaitForUpdateReadAsync(CancellationToken token,string area)
     {
         if(!Exiting || gate.CurrentCount!=0 || Working || active || running.Count!=0 ||
            manualTargets.Count!=0 || LostWorker || PausedForRecovery || detached)return false;
         var wait=System.Diagnostics.Stopwatch.StartNew();
-        DesktopTrace.Log("DEBUG","ECC Updates","Server Control was reading status during update review.");
+        DesktopTrace.Log("DEBUG",area,"Server Control was reading status during update review.");
         try{
             if(await gate.WaitAsync(1200,token)){
                 gate.Release();
-                DesktopTrace.Log("CONTEXT","ECC Updates","Status read finished. Rechecking all server and update restrictions.");
+                DesktopTrace.Log("CONTEXT",area,"Status read finished. Rechecking all server and update restrictions.");
                 return true;
             }else{
-                DesktopTrace.Log("CONTEXT","ECC Updates","Server Control is still occupied. The idle check must pass before installation.");
+                DesktopTrace.Log("CONTEXT",area,"Server Control is still occupied. The idle check must pass before installation.");
                 return false;
             }
-        }finally{DesktopTrace.Log("PERF","ECC Updates","Server Control idle review wait",wait.Elapsed.TotalMilliseconds);}
+        }catch(OperationCanceledException){
+            DesktopTrace.Log("CONTEXT",area,"The idle check was cancelled while waiting for Server Control.");
+            throw;
+        }finally{DesktopTrace.Log("PERF",area,"Server Control idle review wait",wait.Elapsed.TotalMilliseconds);}
     }
 
     internal string? UpdateBlocker()
@@ -50,19 +53,40 @@ internal sealed partial class ServerChannel
         return null;
     }
 
-    internal static bool EmptyStatus(JsonElement result)=>
+    private static bool CompleteStatus(JsonElement result)=>
+        result.ValueKind==JsonValueKind.Object &&
         result.TryGetProperty("ok",out var ok) && ok.ValueKind==JsonValueKind.True &&
-        result.TryGetProperty("servers",out var rows) && rows.ValueKind==JsonValueKind.Array && rows.GetArrayLength()==0 &&
-        result.TryGetProperty("recoveries",out var jobs) && jobs.ValueKind==JsonValueKind.Array && jobs.GetArrayLength()==0;
+        result.TryGetProperty("servers",out var rows) && rows.ValueKind==JsonValueKind.Array &&
+        result.TryGetProperty("recoveries",out var jobs) && jobs.ValueKind==JsonValueKind.Array;
 
-    internal async Task<bool> ConfirmUpdateIdleAsync()
+    internal static bool EmptyStatus(JsonElement result)=>CompleteStatus(result) &&
+        result.GetProperty("servers").GetArrayLength()==0 && result.GetProperty("recoveries").GetArrayLength()==0;
+
+    internal async Task<bool> ConfirmUpdateIdleAsync(string area="ECC Updates")
     {
-        if(!Exiting || UpdateBlocker()!=null || !gate.Wait(0))return false;
+        var clock=System.Diagnostics.Stopwatch.StartNew();
+        DesktopTrace.Log("DEBUG",area,"Checking the server command gate before requesting fresh status.");
+        bool held=false;
         try{
+            if(!Exiting || UpdateBlocker()!=null || !(held=gate.Wait(0))){
+                DesktopTrace.Log("CONTEXT",area,"Server Control is busy or no longer reserved. ECC skipped the status request.");
+                return false;
+            }
             var id=Guid.NewGuid().ToString("N");
             using var status=await Task.Run(()=>Exchange(JsonSerializer.Serialize(new {action="Status",syncId=id}),syncId:id),shutdown);
-            return EmptyStatus(status.RootElement);
-        }finally{gate.Release();}
+            bool idle=EmptyStatus(status.RootElement);
+            if(!idle && !CompleteStatus(status.RootElement))
+                DesktopTrace.Log("ERROR",area,"Server Control returned failed or incomplete status. Check Live Logs before updating.");
+            DesktopTrace.Log("CONTEXT",area,idle?"No servers or recovery jobs were reported.":
+                "Server Control could not confirm that all servers and recovery jobs are stopped.");
+            return idle;
+        }catch(OperationCanceledException){
+            DesktopTrace.Log("CONTEXT",area,"Shutdown interrupted the server status check.");
+            throw;
+        }finally{
+            if(held)gate.Release();
+            DesktopTrace.Log("PERF",area,"Server Control idle check",clock.Elapsed.TotalMilliseconds);
+        }
     }
 }
 
@@ -87,7 +111,7 @@ internal sealed partial class DesktopWindow
 
     // Enter after desktop or browser Owner confirmation on the UI thread with the updater reserved.
     // No server command other than a fresh, correlated Status is issued here.
-    private async Task<string?> ExitForUpdateAsync(Action commit,bool lanGateHeld=false,Func<string?>? validateCommit=null)
+    private async Task<string?> ExitForUpdateAsync(Action commit,string area,bool lanGateHeld=false,Func<string?>? validateCommit=null)
     {
         if(updateReview || servers is not {} owner || owner.Exiting)
             return "Finish the current shutdown or update review first.";
@@ -100,28 +124,28 @@ internal sealed partial class DesktopWindow
                 var safe=await view.CoreWebView2.ExecuteScriptAsync("window.eccSafeToUpdate?.() === true")
                     .WaitAsync(TimeSpan.FromSeconds(5),shutdown.Token);
                 if(safe!="true")return false;
-                if(attempt!=0 || !await owner.WaitForUpdateReadAsync(shutdown.Token))return true;
+                if(attempt!=0 || !await owner.WaitForUpdateReadAsync(shutdown.Token,area))return true;
             }
             return false;
         }
         try{
-            await owner.WaitForUpdateReadAsync(shutdown.Token);
+            await owner.WaitForUpdateReadAsync(shutdown.Token,area);
             if(UpdateBlocker(owner,lanGateHeld) is {} first)return first;
-            if(!await owner.ConfirmUpdateIdleAsync())
+            if(!await owner.ConfirmUpdateIdleAsync(area))
                 return "Server Control could not confirm an empty server and restart list. Check Live Logs.";
             if(!await ViewIsIdle())return "Check for active players, unsaved edits or pending jobs and retry when idle.";
             if(UpdateBlocker(owner,lanGateHeld) is {} last)return last;
             if(telemetry is not {} feed)return "Monitoring is unavailable.";
             // A REC toggle can show idle while the sampler still holds an admitted row.
             restoreRecording=DesktopPreferences.Recording;
-            DesktopTrace.Log("CONTEXT","ECC Updates","Stopping REC and flushing buffered samples before restart.");
+            DesktopTrace.Log("CONTEXT",area,"Stopping REC and flushing buffered samples before restart.");
             if(!await feed.StopRecordingForUpdateAsync(shutdown.Token)){
-                DesktopTrace.Log("ERROR","ECC Updates","REC flush failed or timed out. Update blocked.");
+                DesktopTrace.Log("ERROR",area,"REC flush failed or timed out. Update blocked.");
                 return "ECC could not confirm REC was saved. Check recording storage and Live Logs.";
             }
-            DesktopTrace.Log("CONTEXT","ECC Updates","REC stopped and flushed.");
-            await owner.WaitForUpdateReadAsync(shutdown.Token);
-            if(!await owner.ConfirmUpdateIdleAsync())
+            DesktopTrace.Log("CONTEXT",area,"REC stopped and flushed.");
+            await owner.WaitForUpdateReadAsync(shutdown.Token,area);
+            if(!await owner.ConfirmUpdateIdleAsync(area))
                 return "Server Control could not confirm an empty server and restart list after REC stopped.";
             if(!await ViewIsIdle() || !feed.RecordingIdle)return "Activity changed while saving REC. Review and retry.";
             if(UpdateBlocker(owner,lanGateHeld) is {} changed)return changed;
@@ -129,24 +153,27 @@ internal sealed partial class DesktopWindow
 
             // No yield between final approval, sealing request channels and recording the handoff.
             if(validateCommit?.Invoke() is {} refusal){
-                DesktopTrace.Log("CONTEXT","ECC Updates",refusal);
+                DesktopTrace.Log("CONTEXT",area,refusal);
                 return refusal;
             }
             updateClosing=owner.UpdateClosing=true;
             commit();
             exitConfirmed=true;
             RestartRequested=false;
+        }catch(OperationCanceledException) when(shutdown.IsCancellationRequested){
+            DesktopTrace.Log("CONTEXT",area,"Shutdown cancelled the update review. The installer was not started.");
+            return "Shutdown interrupted the update review.";
         }catch(Exception ex){
-            DesktopTrace.Log("ERROR","ECC Updates","Idle review failed ("+ex.GetType().Name+").");
+            DesktopTrace.Log("ERROR",area,"Idle review failed ("+ex.GetType().Name+").");
             return "ECC could not verify a safe shutdown. Review Live Logs and retry.";
         }finally{
             if(!exitConfirmed && restoreRecording){
                 DesktopPreferences.Recording=true;
-                DesktopTrace.Log("CONTEXT","ECC Updates","Restart blocked. REC enabled again.");
+                DesktopTrace.Log("CONTEXT",area,"Restart blocked. REC enabled again.");
             }
             if(!exitConfirmed)updateClosing=owner.UpdateClosing=owner.Exiting=updateReview=false;
         }
-        DesktopTrace.Log("CONTEXT","ECC Updates","Local idle review passed. Closing ECC for maintenance.");
+        DesktopTrace.Log("CONTEXT",area,"Local idle review passed. Closing ECC for maintenance.");
         await owner.DrainDiscordAsync();
         BeginInvoke(new Action(shutdown.Cancel));
         return null;

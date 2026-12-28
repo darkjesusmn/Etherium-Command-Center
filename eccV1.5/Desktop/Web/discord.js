@@ -567,7 +567,7 @@ window.eccDiscord=(()=>{
     return ({
       online:'[ON SHIFT] I am back on the radio at ECC, settling in at the command desk.',
       offline:'[OFF SHIFT] I am signing off the radio from ECC for now.',
-      help:'Use '+base().commandPrefix+'PREFIX command or '+base().commandPrefix+'PREFIXcommand.',
+      help:'Use '+base().commandPrefix+'PREFIX command with a space to identify the server.',
       cooldown:'MC start is on cooldown. Try again in 10 s.',
       start:'[STARTING] Example Server is starting.',
       stop:'[STOPPED] Example Server stopped safely.',

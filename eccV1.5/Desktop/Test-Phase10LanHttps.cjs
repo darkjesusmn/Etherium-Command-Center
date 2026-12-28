@@ -73,6 +73,7 @@ function adapter(root,profiles){
   vm.runInNewContext(between(read('header'),'function headerStatusFresh','function confirmedPlayerCount')+
     between(read('desktop'),'function serverLocked','if(nativeProfiles&&window.chrome?.webview)attachLanControls')+';attachLanControls(host)',
     {host,window,profiles:hostProfiles,performance,crypto:webcrypto,serverBatch:0,serverLost:false,serverStatusError:''})
+  window.eccLanRequest=async op=>({allowed:op==='CheckWorkspace'})
   return ({prefix,input})=>{
     for(const profile of hostProfiles)profile.observedAt=Date.now()
     hostReceive({data:{type:'lan.dispatch',action:'workspace',id:webcrypto.randomUUID(),prefix,revision:input,expires:Date.now()+5000}})

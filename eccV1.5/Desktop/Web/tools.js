@@ -1174,7 +1174,7 @@ function nativeGameTool(body,name,p,log,ui){
       })
     }
     const before=identity()
-    const launch={p,pid:p.pid,started:p.started,revision:p.setup.revision}
+    const launch={p,pid:p.pid,started:p.started,gameIdentity:p.gameIdentity,revision:p.setup.revision}
     let stoppedForUpdate=false,updated=false
     if(params.op==='ServerUpdate')delete s.restartSession
     const inspect=operation==='Inspect'
@@ -2529,6 +2529,20 @@ function nativeGameTool(body,name,p,log,ui){
         return
       }
       const selected={fileId:mod.fileId}
+      // Review only the selected JAR, before displaying the destructive prompt.
+      const reviewMod=(label,op,prompt,enabled=true)=>btn(label,()=>discard(async()=>{
+        const expected=identity()
+        let reviewHash
+        await run('Review installed JAR',async()=>{
+          const {result}=await window.toolRequest('game',p,{operation:'Hytale',op:'Files',reviewFileId:mod.fileId})
+          const item=result.files.find(f=>f.kind==='mod'&&f.fileId===mod.fileId)
+          if(expected!==identity()||s.mod!==mod.fileId||!stopped()||!item||item.projectId!==mod.projectId||
+            !/^[A-F0-9]{64}$/.test(item.reviewHash))throw Error('The mod or profile changed. Refresh the list before trying again.')
+          reviewHash=item.reviewHash
+        })
+        if(reviewHash&&s.paint===draw&&expected===identity()&&s.mod===mod.fileId)
+          confirm(prompt,label,()=>call(op,{...selected,reviewHash,...(op==='UpdateMod'?{projectId:Number(mod.projectId)}:{})}))
+      }),'primary',stopped()&&enabled)
       const notes=el('textarea','gt-notes')
       notes.maxLength=4096
       notes.value=s.dirtyNote?.id===mod.fileId?s.dirtyNote.text:mod.notes||''
@@ -2536,15 +2550,15 @@ function nativeGameTool(body,name,p,log,ui){
       body.append(read('Mod',mod.name),read('Version',mod.version),read('Saved CurseForge status',cfStatus(mod)+(mod.projectId?' · '+mod.projectId:'')),field('Notes',notes),
         row(btn('Back',()=>discard(()=>{s.mod=null;s.cfDraft=null;draw()})),
         btn('Open Selected',()=>call('OpenSelected',selected)),btn('Browse Configs',()=>call('Configs',selected)),
-        mutate(mod.enabled?'Disable':'Enable','Toggle',true,selected),mutate('Delete Mod','Delete',true,selected),
+        mutate(mod.enabled?'Disable':'Enable','Toggle',true,selected),reviewMod('Delete Mod','Delete','Delete Mod for '+mod.name+'?'),
         btn('Save notes',()=>call('Notes',{...selected,notes:notes.value}),'primary',stopped())))
       const draft=s.cfDraft?.fileId===mod.fileId?s.cfDraft:null
       body.append(row(btn('Link Mod CF',()=>{
         s.cfDraft={...selected,query:mod.name.replace(/\.jar$/i,''),id:''}
         draw()
       },'',!draft),check(),btn('Open Mod Page',()=>call('ModPage',selected),'',!!mod.projectId),
-      btn('Update Mod',()=>discard(()=>confirm('Replace '+mod.name+' in '+p.profile+' with the latest JAR from CurseForge project '+mod.projectId+'? '+(mod.enabled?'This mod is enabled.':'This mod is disabled.'),'Update Mod',()=>call('UpdateMod',{...selected,projectId:Number(mod.projectId)}))),
-        'primary',stopped()&&!!mod.projectId&&!mod.current&&mod.link!=='Check failed')))
+      reviewMod('Update Mod','UpdateMod','Replace '+mod.name+' in '+p.profile+' with the latest JAR from CurseForge project '+mod.projectId+'? '+(mod.enabled?'This mod is enabled.':'This mod is disabled.'),
+        !!mod.projectId&&!mod.current&&mod.link!=='Check failed')))
       if(!draft)return
       const query=input('Search CurseForge',draft.query,'search')
       query.maxLength=128

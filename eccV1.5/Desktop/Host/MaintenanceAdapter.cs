@@ -257,7 +257,7 @@ internal sealed partial class ServerChannel
         public void Report(string json){if(json.Contains("\"url\"",StringComparison.Ordinal))cancel.Set();}
     }
 
-    private async Task MaintenanceHytale(MaintenanceStep step,bool install,string area,CancellationToken token)
+    private async Task<string?> MaintenanceHytale(MaintenanceStep step,bool install,string area,CancellationToken token,string? downloaderReview=null)
     {
         if(install&&InUse(step.Prefix)||!updating.Add(step.Prefix))throw new MaintenanceRefusal("The game files are busy.");
         try{
@@ -265,14 +265,18 @@ internal sealed partial class ServerChannel
             using var cancel=new EventWaitHandle(false,EventResetMode.ManualReset,@"Local\ECC-Hytale-"+job);
             using var registration=token.Register(()=>cancel.Set());
             var input=JsonSerializer.Serialize(new{operation="Hytale",op=install?"ServerUpdate":"Files",
-                prefix=step.Prefix,profileRevision=step.Revision,maintenance=true,job});
+                prefix=step.Prefix,profileRevision=step.Revision,maintenance=true,job,downloaderReview});
             var progress=new MaintenanceProgress(cancel);
             await toolSlots.WaitAsync(token);
             try{
-                await Task.Run(async ()=>{
+                return await Task.Run(async ()=>{
                     using var reply=JsonDocument.Parse(await RunTool(false,false,"Hytale",input,0,area,progress));
                     var packet=reply.RootElement;
-                    if(!packet.GetProperty("ok").GetBoolean())throw new MaintenanceRefusal("Hytale game tools refused the action. Check the downloader and installed files.");
+                    if(!packet.GetProperty("ok").GetBoolean()&&downloaderReview!=null&&packet.TryGetProperty("error",out var error)&&
+                       error.GetString()==ChangedDownloader)throw new InvalidDataException(ChangedDownloader);
+                    if(!packet.GetProperty("ok").GetBoolean())throw new MaintenanceRefusal(
+                        downloaderReview!=null?"Hytale could not verify or run the reviewed downloader. Check the installation and request a fresh review.":
+                        "Hytale game tools refused the action. Check the downloader and installed files.");
                     var result=packet.GetProperty("result");
                     var files=result.GetProperty("hytale");
                     if(result.GetProperty("profileRevision").GetString()!=step.Revision||
@@ -281,6 +285,7 @@ internal sealed partial class ServerChannel
                            !result.TryGetProperty("installVerified",out var verified)||!verified.GetBoolean()||
                            !files.GetProperty("server").GetBoolean()||!files.GetProperty("assets").GetBoolean()))
                         throw new MaintenanceRefusal("Check the Hytale downloader login, server and assets before continuing.");
+                    return result.TryGetProperty("downloaderHash",out var hash)?hash.GetString():null;
                 },token);
             }finally{toolSlots.Release();}
         }finally{updating.Remove(step.Prefix);}

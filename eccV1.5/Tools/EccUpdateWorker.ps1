@@ -14,6 +14,8 @@ $request=if($env:ECC_UPDATE_REQUEST -cmatch '\A[a-f0-9]{32}\z' -and $env:ECC_UPD
 $script:workerStage='admission'
 $script:workerDrops=0
 $script:workerWaitMs=0
+$script:progressRetries=0
+$script:progressRetryMs=0
 $script:healthReason=''
 $script:healthLauncher=$null
 $script:EccBackupRetries=0
@@ -69,7 +71,8 @@ function Write-WorkerEvent([string]$Level,[string]$Outcome,[string]$Message){
         # A backup callback has its own Action. Keep the original handoff action in every ledger row.
         message=$Message;outcome=$Outcome;elapsedMs=$timer.ElapsedMilliseconds;level=$Level;action=$script:Action
         request=$request;source='EccUpdateWorker.ps1';stage=$script:workerStage;attempt=1;lastConfirmed=$script:lastConfirmed
-        queueMs=$script:workerWaitMs;executionMs=($timer.ElapsedMilliseconds-$script:workerWaitMs);drops=$script:workerDrops;retries=$script:EccBackupRetries;skipped=0
+        queueMs=$script:workerWaitMs;executionMs=($timer.ElapsedMilliseconds-$script:workerWaitMs);drops=$script:workerDrops;retries=($script:EccBackupRetries+$script:progressRetries);skipped=0
+        progressRetries=$script:progressRetries;progressRetryMs=$script:progressRetryMs
         healthReason=$script:healthReason}
     $line=($event | ConvertTo-Json -Compress)+[Environment]::NewLine
     Assert-EccBackupPath $history
@@ -117,7 +120,10 @@ function Send-EccProgress([string]$Stage,[int]$Percent,[string]$Message,[string]
                 }catch [IO.IOException]{
                     if(!$Done -or $retry -ge 3 -or ($_.Exception.GetBaseException().HResult -band 65535) -notin 32,33){throw}
                     Write-Verbose "[DEBUG] request=$request terminal progress busy retry=$($retry+1)"
-                    Start-Sleep -Milliseconds (20 -shl $retry)
+                    $script:progressRetries++
+                    $pause=[Diagnostics.Stopwatch]::StartNew()
+                    try{Start-Sleep -Milliseconds (20 -shl $retry)}
+                    finally{$script:progressRetryMs+=$pause.ElapsedMilliseconds}
                 }
             }
         }finally{
@@ -160,12 +166,28 @@ function Start-WorkerDesktop([string]$SessionToken){
     $start=[Diagnostics.ProcessStartInfo]::new($launcher)
     $start.WorkingDirectory=$Root
     $start.UseShellExecute=$false
+    $start.CreateNoWindow=$true
     $start.EnvironmentVariables['ECC_UPDATE_REQUEST']=$request
+    $start.EnvironmentVariables['ECC_UPDATE_READY']=$script:readyName
     $start.EnvironmentVariables.Remove('ECC_UPDATE_TOKEN')
     if ($SessionToken){$start.EnvironmentVariables['ECC_UPDATE_TOKEN']=$SessionToken}
-    $process=[Diagnostics.Process]::Start($start)
-    if($SessionToken){return $process}
-    $process.Dispose()
+    return [Diagnostics.Process]::Start($start)
+}
+function Wait-WorkerDesktop([Diagnostics.Process]$Process){
+    # A verified restore or durable commit is final. Observe startup separately
+    # and never replay the transaction when the launcher exits or times out.
+    $wait=[Diagnostics.Stopwatch]::StartNew()
+    try{
+        while($wait.Elapsed.TotalSeconds -lt 90){
+            if($script:desktopReady.WaitOne(150)){
+                if(!$Process.WaitForExit(250)){return}
+            }elseif(!$Process.HasExited){continue}
+            $script:healthReason="launcher-exited-$($Process.ExitCode)"
+            throw 'Desktop exited before startup was confirmed.'
+        }
+        $script:healthReason='readiness-unconfirmed-90s'
+        throw 'Desktop readiness was not confirmed.'
+    }finally{$script:workerWaitMs+=$wait.ElapsedMilliseconds}
 }
 function New-WorkerSignal([string]$Name){
     Assert-EccBackupPath "$session\$Name"
@@ -216,7 +238,10 @@ function Test-WorkerHealth([string]$Snapshot){
 $script:lease=$null
 $restart=$false
 $outcome='Failed'
+$script:desktopReady=$null
 try{
+    $script:readyName='Local\ECC-Preview-'+[guid]::NewGuid().ToString('N')
+    $script:desktopReady=[Threading.EventWaitHandle]::new($false,'ManualReset',$script:readyName)
     [void][IO.Directory]::CreateDirectory($session)
     Send-EccProgress 'Preparing ECC' 2 'Waiting for the desktop to close safely.'
     Start-EccProgressWindow
@@ -312,6 +337,8 @@ try{
         $outcome='Committed'
         $script:lastConfirmed='update-committed'
         New-WorkerSignal 'Accepted.txt'
+        $script:lastConfirmed='update-accepted'
+        Wait-WorkerDesktop $script:healthLauncher
     }else{
         if($Action -eq 'Recover'){
             if(![IO.File]::Exists("$store\Pending.txt")){throw 'No pending update.'}
@@ -344,7 +371,9 @@ try{
         $script:EccBackupRetries=[Math]::Max($script:EccBackupRetries,[int]$Matches[2])
     }
     $message=if($outcome -eq 'Restored'){"Update rejected and previous files restored. $script:healthReason Check the previous version opens before another update."}
+        elseif($outcome -eq 'Committed' -and $script:lastConfirmed -eq 'update-accepted'){"The update was committed and accepted. Desktop readiness could not be confirmed ($script:healthReason). Check whether ECC is running before reopening it and verify the installed version."}
         elseif($outcome -eq 'Committed'){'The update was committed but ECC did not receive the startup confirmation. Wait for the desktop to exit, then reopen ECC and verify the version.'}
+        elseif($failure -eq 'Recovery scope is unclear.'){'Recovery scope is unclear. Keep Pending.txt and the backup intact. Verify the intended recovery before restoring files.'}
         elseif($failure -eq 'Invalid recovery record.'){'Pending.txt has invalid metadata. Keep ECC closed and compare the record with a known good backup.'}
         elseif($failure -eq 'Backup inventory changed.' -or $failure -like 'Portable backup * reason=inventory-mismatch'){'Snapshot verification failed. Keep ECC closed and compare Manifest.txt with a known good backup.'}
         elseif($failure -in 'Previous ECC host is still running.','ECC is still running. Recovery must wait for shutdown.','Rejected ECC launcher is still running.'){
@@ -390,26 +419,36 @@ try{
             Write-WorkerEvent DEBUG Restored 'Starting the previous desktop after releasing the handoff.'
             Send-EccProgress 'Reopening ECC' 99 'Previous files restored. Reopening ECC.'
         }
-        Write-WorkerEvent PERF $outcome 'Offline operation elapsed time.'
+        if(!$restart){Write-WorkerEvent PERF $outcome 'Offline operation elapsed time.'}
     }
     finally{
         if($script:healthLauncher){$script:healthLauncher.Dispose()}
         if($script:lease){$script:lease.Dispose()}
         $handoff.Dispose()
+        if(!$restart -and $script:desktopReady){$script:desktopReady.Dispose()}
         if($restart){
             # A normal desktop requires both leases to be free.
-            try{Start-WorkerDesktop ''}
+            $reopened=$null
+            try{
+                $reopened=Start-WorkerDesktop ''
+                Wait-WorkerDesktop $reopened
+            }
             catch{
                 $reason=if($_.Exception.GetBaseException() -is [ComponentModel.Win32Exception]){"win32-$($_.Exception.GetBaseException().NativeErrorCode)"}else{'launch-failed'}
                 $remedy="Previous files restored. ECC could not reopen ($reason). Check launcher permissions and open Start ECC Preview.exe manually."
+                if($reopened){$remedy="Previous files restored. Desktop readiness could not be confirmed ($script:healthReason). Check Logs\Startup\Preview.log and whether ECC is running before opening Start ECC Preview.exe manually."}
                 Send-EccProgress 'Reopen failed' 100 $remedy -Done -Failed
                 Write-WorkerEvent ERROR RelaunchFailed $remedy
                 Write-WorkerEvent CONTEXT RelaunchFailed 'Restore completed. No further launch attempts scheduled.'
                 Write-WorkerEvent PERF RelaunchFailed 'Elapsed time including desktop launch attempt.'
                 throw $remedy
+            }finally{
+                if($reopened){$reopened.Dispose()}
+                $script:desktopReady.Dispose()
             }
             if($Action -eq 'Apply'){Send-EccProgress 'Update stopped' 0 $message -Done -Failed}
-            else{Send-EccProgress 'Restored' 100 'Previous files restored. ECC launcher started.' -Done}
+            else{Send-EccProgress 'Restored' 100 'Previous files restored. ECC signaled readiness.' -Done}
+            Write-WorkerEvent PERF $outcome 'Elapsed time including desktop launch and terminal progress.'
         }
     }
 }

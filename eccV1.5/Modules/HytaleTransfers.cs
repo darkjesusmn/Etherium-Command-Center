@@ -8,6 +8,9 @@ using System.IO.Compression;
 using System.Net;
 using System.Reflection;
 using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using Microsoft.Win32.SafeHandles;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -492,6 +495,129 @@ namespace Ecc {
             }
             }catch(Exception failure){if((string)outcome["Outcome"]=="running")outcome["Outcome"]="failed";AttachPersistenceOutcome(failure,outcome,null);Trace(operation,"hytale-install-failed");throw;}
             finally{outcome["EndedUtc"]=DateTime.UtcNow;outcome["ElapsedMs"]=diagnosticClock.Elapsed.TotalMilliseconds;Trace(operation,"hytale-install-ms",diagnosticClock.ElapsedMilliseconds);}
+        }
+        // One mod-update target. A pathname (or even the expected bytes alone) is
+        // not proof that we still own a file. Inspect and mutate the same handle.
+        public sealed class ModChange {
+            [StructLayout(LayoutKind.Sequential)] struct FileInfoNative {
+                public uint Attributes;
+                public System.Runtime.InteropServices.ComTypes.FILETIME Created,Accessed,Written;
+                public uint Volume,SizeHigh,SizeLow,Links,IndexHigh,IndexLow;
+            }
+            [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+            static extern SafeFileHandle CreateFile(string path,uint access,uint share,IntPtr security,uint creation,uint flags,IntPtr template);
+            [DllImport("kernel32.dll",SetLastError=true)]
+            static extern bool GetFileInformationByHandle(SafeFileHandle handle,out FileInfoNative info);
+            [DllImport("kernel32.dll",SetLastError=true)]
+            static extern bool SetFileInformationByHandle(SafeFileHandle handle,int kind,byte[] data,uint length);
+
+            readonly string path,backup,before;
+            string installed;
+            bool removed;
+            public bool Changed { get { return removed || installed!=null; } }
+            static FileStream Open(string path,bool create) {
+                // DELETE access, no sharing, OPEN_REPARSE_POINT. A busy or
+                // unverifiable file stays in place and recovery is unconfirmed.
+                var handle=CreateFile(path,create?0xC0010000u:0x80010000u,0,IntPtr.Zero,create?1u:3u,0x00200000,IntPtr.Zero);
+                if(handle.IsInvalid){handle.Dispose();throw new IOException("Cannot exclusively open the mod file. Refresh and retry.");}
+                try{return new FileStream(handle,create?FileAccess.ReadWrite:FileAccess.Read);}
+                catch{handle.Dispose();throw;}
+            }
+            static string Digest(FileStream stream) {
+                stream.Position=0;
+                using(var sha=SHA256.Create())return BitConverter.ToString(sha.ComputeHash(stream));
+            }
+            static string Stamp(FileStream stream,string review) {
+                FileInfoNative info;
+                if(!GetFileInformationByHandle(stream.SafeFileHandle,out info) || info.Links!=1 ||
+                    (info.Attributes&(uint)FileAttributes.ReparsePoint)!=0 || (info.IndexHigh|info.IndexLow)==0)
+                    throw new IOException("Cannot verify mod file ownership.");
+                string digest=Digest(stream);
+                if(!String.IsNullOrEmpty(review)){
+                    // Match Get-ReviewedModContent's single-file row.
+                    using(var sha=SHA256.Create())
+                        if(BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes("F||"+digest))).Replace("-","")!=review)
+                            throw new IOException("Mod contents changed after review. Refresh before retrying.");
+                }
+                return info.Volume+":"+info.IndexHigh+":"+info.IndexLow+":"+digest;
+            }
+            static void Move(FileStream stream,string destination) {
+                // FILE_RENAME_INFO. ReplaceIfExists=false, RootDirectory=NULL.
+                byte[] name=Encoding.Unicode.GetBytes(Path.GetFullPath(destination));
+                int lengthOffset=2*IntPtr.Size;
+                byte[] data=new byte[lengthOffset+4+name.Length+2];
+                BitConverter.GetBytes(name.Length).CopyTo(data,lengthOffset);
+                name.CopyTo(data,lengthOffset+4);
+                if(!SetFileInformationByHandle(stream.SafeFileHandle,3,data,(uint)data.Length))
+                    throw new IOException("Mod destination unavailable or already exists. Refresh before retrying.");
+            }
+            public static void MoveReviewed(string path,string destination,string review) {
+                using(var stream=Open(path,false)){
+                    Stamp(stream,review);
+                    Move(stream,destination);
+                }
+            }
+            public ModChange(string path,string backup,string review) {
+                this.path=path;this.backup=backup;
+                if(!String.IsNullOrEmpty(backup) && File.Exists(path)){
+                    using(var original=File.OpenRead(path)){
+                        before=Stamp(original,review);
+                        Directory.CreateDirectory(Path.GetDirectoryName(backup));
+                        File.Copy(path,backup,false);
+                    }
+                }
+            }
+            public void CheckMap(string expected) {
+                if((before==null?"missing":before.Substring(before.LastIndexOf(':')+1).Replace("-",""))!=expected)
+                    throw new IOException("Mod metadata changed during update. Refresh before retrying.");
+            }
+            void Remove(string expected) {
+                using(var stream=Open(path,false)){
+                    if(expected==null || Stamp(stream,null)!=expected)
+                        throw new IOException("Mod file changed during replacement. Inspect the recovery files before retrying.");
+                    if(!SetFileInformationByHandle(stream.SafeFileHandle,4,new byte[]{1,0,0,0},4))
+                        throw new IOException("Could not retire the verified mod file.");
+                }
+            }
+            public void Retire() {
+                Remove(before);
+                removed=true;
+            }
+            void Install(Stream source,string stage) {
+                using(var stream=Open(stage,true)){
+                    source.CopyTo(stream);
+                    stream.Flush(true);
+                    string stamp=Stamp(stream,null);
+                    if(before!=null)Retire();
+                    Move(stream,path);
+                    installed=stamp;
+                }
+            }
+            public void InstallJar(string source,string stage) {
+                using(var input=File.OpenRead(source))Install(input,stage);
+            }
+            public void InstallMap(string text) {
+                using(var source=new MemoryStream()){
+                    using(var writer=new StreamWriter(source,new UTF8Encoding(true),1024,true))writer.Write(text);
+                    source.Position=0;
+                    Install(source,backup+".pending");
+                }
+            }
+            public void VerifyInstalled() {
+                using(var stream=File.OpenRead(path)){
+                    if(Stamp(stream,null)!=installed)throw new IOException("Mod file changed before the update finished. Refresh before retrying.");
+                }
+            }
+            public void Rollback() {
+                if(installed!=null)Remove(installed);
+                if(removed){
+                    using(var stream=File.OpenRead(backup)){
+                        if(!before.EndsWith(":"+Digest(stream),StringComparison.Ordinal))
+                            throw new IOException("Mod recovery bytes changed.");
+                        File.Copy(backup,path,false);
+                    }
+                }
+            }
         }
         public static void WriteAtomic(string path,string text){
             var clock=Stopwatch.StartNew();var outcome=PersistenceOutcome("atomic");

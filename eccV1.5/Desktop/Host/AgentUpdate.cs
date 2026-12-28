@@ -5,7 +5,8 @@ internal sealed partial class ServerChannel
 {
     // Desktop thread only. The profile is resolved by both workers. Neither
     // an install path nor a package URL can be selected by the caller.
-    private sealed record UpdateReview(Scope Owner,string Revision,string Id,long Created);
+    private sealed record UpdateReview(Scope Owner,string Revision,string Id,long Created,string DownloaderHash);
+    private const string ChangedDownloader="The Hytale downloader changed after approval. No update started. Request a new review.";
     private readonly TimeProvider updateClock=TimeProvider.System;
     private readonly HashSet<Guid> updateRequests=[];
     private readonly Queue<long> updateAttempts=[];
@@ -77,17 +78,21 @@ internal sealed partial class ServerChannel
                 call.Token,beforeDispatch:()=>Check(true));
             Check();
             if(preview){
-                await MaintenanceHytale(step,false,area,call.Token);
+                var hash=await MaintenanceHytale(step,false,area,call.Token,"");
                 Check();
-                updateReview=new(scope,revision,Guid.NewGuid().ToString("N"),updateClock.GetTimestamp());
+                if(hash is not {Length:64}||!hash.All(char.IsAsciiHexDigitUpper))throw new InvalidDataException("Review the installed Hytale downloader again.");
+                updateReview=new(scope,revision,Guid.NewGuid().ToString("N"),updateClock.GetTimestamp(),hash);
                 DesktopTrace.Log("CONTEXT",area,"Reviewed offline Hytale installation. "+updateReview.Id);
                 return new{status="pending",id=updateReview.Id,prefix,expiresInSeconds=60,
                     message="Install the Hytale server package, back up replaced files and verify the installation. The server stays stopped."};
             }
             installingUpdate=true;
-            await MaintenanceHytale(step,true,area,call.Token);
+            await MaintenanceHytale(step,true,area,call.Token,review!.DownloaderHash);
             DesktopTrace.Log("CONTEXT",area,"Installation verified. No start requested. "+review!.Id);
             return new{status="confirmed",prefix};
+        }catch(InvalidDataException ex) when(ex.Message==ChangedDownloader){
+            DesktopTrace.Log("ERROR",area,ChangedDownloader);
+            throw;
         }catch(Exception){
             DesktopTrace.Log("ERROR",area,"Offline update refused or unconfirmed. "+review?.Id);
             throw new InvalidDataException("Update unconfirmed. Inspect server files, login and recovery status before a fresh preview and approval.");

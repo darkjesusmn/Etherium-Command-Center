@@ -768,9 +768,14 @@
     const version=p.setup.revision
     if(!version||!granted(p.prefix,'verify'))throw Error('Refresh profile access before verifying.')
     const result=await browserTask('game','verify',p.prefix,{version})
-    if(!profiles.includes(p)||p.setup.revision!==version)throw Error('Profile changed. Verify again.')
+    if(expired||!granted(p.prefix,'verify')||!profiles.includes(p)||p.setup.revision!==version)throw Error('Profile changed. Verify again.')
     if(!['ready','blocked','mismatch','pending','optional','untested'].includes(result?.severity))throw Error('Offline review unavailable.')
-    return {severity:result.severity,message:result.severity==='ready'?'No issues found in the checks performed.':'Review this profile in Verify on the server PC.'}
+    // Connection Checks receives a status heading and up to 50 redacted findings.
+    // Profiles already shows the verdict. Keep the findings as plain text only.
+    const facts=Array.isArray(result.facts)?result.facts.slice(0,51):[]
+    if(facts[0]==='Profile checked'||facts[0]==='Review profile settings')facts.shift()
+    const message=facts.slice(0,50).filter(text=>typeof text==='string'&&text.length<=512&&text.trim()&&!/[\p{Cc}\u2028\u2029]/u.test(text)).join(' · ')
+    return {severity:result.severity,message:message||(result.severity==='ready'?'No issues found in the checks performed.':'Review this profile in Verify on the server PC.')}
   }
   lan.openChecks=(body,prefix)=>mount(body,'checks',prefix)
   lan.openTool=(body,p,name)=>{

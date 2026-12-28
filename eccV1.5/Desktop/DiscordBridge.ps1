@@ -233,6 +233,11 @@ function Read-DiscordPage($connection,$settings,[bool]$history){
             $action=Resolve-DesktopDiscordMessage $row $settings $discordState.Profiles $connection.botId $session.ruleIndex $lookup
             if($null -ne $action){
                 $action.channelId=$connection.channelId
+                if($action.kind -eq 'command'){
+                    $action.messageId=$row.id
+                    $action.sentAt=$row.time
+                    $action.authorId=$row.authorId
+                }
                 $rules.Add($action)
             }
         }

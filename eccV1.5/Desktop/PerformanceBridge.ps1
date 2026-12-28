@@ -13,7 +13,7 @@ function Test-EccMonitorAdmin {
     try{return [Security.Principal.WindowsPrincipal]::new($id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)}
     finally{$id.Dispose()}
 }
-function New-EccMonitorChannel {
+function New-EccMonitorChannel([switch]$PendingConsent) {
     $key=[guid]::NewGuid().ToString('N')
     $acl=[IO.MemoryMappedFiles.MemoryMappedFileSecurity]::new()
     $acl.SetAccessRuleProtection($true,$false)
@@ -25,6 +25,8 @@ function New-EccMonitorChannel {
         $view=$map.CreateViewAccessor()
         $view.Write(0,[int]$PID)
         $view.Write(8,[Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().Ticks)
+        # Only the update launcher shares a channel before Windows consent.
+        if($PendingConsent){$view.Write(20,[int]1)}
         return @{Map=$map;View=$view;Key=$key}
     }catch{if($view){$view.Dispose()};$map.Dispose();throw}
 }
@@ -36,12 +38,18 @@ function Open-EccMonitorView([string]$key){
 function Start-EccMonitor {
     $channel=New-EccMonitorChannel
     try{
-        $system=[Environment]::SystemDirectory
-        $argsLine='-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $PSScriptRoot + '\PerformanceBridge.ps1" -MonitorKey '+$channel.Key+' -MonitorOwner '+$PID
-        $child=Start-Process -FilePath "$system\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $argsLine -Verb RunAs -WindowStyle Hidden -WorkingDirectory $system -PassThru -ErrorAction Stop
-        try{$channel.View.Write(16,[int]$child.Id)}finally{$child.Dispose()}
+        Start-EccMonitorProcess $channel
         return $channel
     }catch{Stop-EccMonitor $channel;throw}
+}
+function Start-EccMonitorProcess($channel){
+    $system=[Environment]::SystemDirectory
+    $argsLine='-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $PSScriptRoot + '\PerformanceBridge.ps1" -MonitorKey '+$channel.Key+' -MonitorOwner '+$PID
+    $helper=Start-Process -FilePath "$system\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $argsLine -Verb RunAs -WindowStyle Hidden -WorkingDirectory $system -PassThru -ErrorAction Stop
+    try{
+        $channel.View.Write(16,[int]$helper.Id)
+        $channel.View.Write(20,[int]0)
+    }finally{$helper.Dispose()}
 }
 function Stop-EccMonitor($channel){
     try{$channel.View.Write(4,[int]1)}
@@ -113,8 +121,26 @@ function Read-EccMonitorCpu($key,[ref]$readState){
     }catch{return $null}
 }
 function Invoke-EccMonitorClient($mail){
-    $access=Open-EccMonitorView $mail.Key
+    $elapsed=[Diagnostics.Stopwatch]::StartNew()
+    $outcome='MonitorUnavailable'
+    $access=$null
     try{
+        $access=Open-EccMonitorView $mail.Key
+        # The first packet deadline measures the helper, not time spent at
+        # the Windows prompt. Only the background disk reader waits here.
+        if($access.ReadInt32(20)){
+            $outcome='MonitorOwnerLost'
+            $launcher=[Diagnostics.Process]::GetProcessById($access.ReadInt32(0))
+            try{
+                if($launcher.StartTime.ToUniversalTime().Ticks -ne $access.ReadInt64(8)){$outcome='MonitorIdentity';return}
+                while($access.ReadInt32(20)){
+                    if($access.ReadInt32(4) -or $mail.Stop.WaitOne(250)){$outcome='MonitorStopped';return}
+                    if($launcher.HasExited){return}
+                }
+            }finally{$launcher.Dispose()}
+        }
+        if($access.ReadInt32(4) -or $mail.Stop.WaitOne(0)){$outcome='MonitorStopped';return}
+        $outcome='MonitorUnavailable'
         $last=[Diagnostics.Stopwatch]::StartNew()
         do{
             $roots=$mail.Roots
@@ -132,9 +158,16 @@ function Invoke-EccMonitorClient($mail){
                     if($packet.work){$mail.Work=$packet.work}
                 }
             }
-            if($access.ReadInt32(4) -or $last.ElapsedMilliseconds -gt 12000){return}
+            if($access.ReadInt32(4)){$outcome='MonitorStopped';return}
+            if($last.ElapsedMilliseconds -gt 12000){$outcome='MonitorTimeout';return}
         }until($mail.Stop.WaitOne(500))
-    }finally{$access.Dispose()}
+        $outcome='MonitorStopped'
+    }finally{
+        if($access){$access.Dispose()}
+        # Publish exactly one terminal observation. Never forward the private
+        # channel key, process identity or an exception from the worker.
+        $mail.Handoff=@{Name=$outcome;Span=@{calls=1;errors=[int]($outcome -ne 'MonitorStopped');ms=$elapsed.Elapsed.TotalMilliseconds}}
+    }
 }
 
 # The command runspace publishes immutable identity snapshots. Only the MTA
@@ -157,7 +190,7 @@ function Start-DesktopPerformance($moduleDir){
             try{
                 . (Join-Path (Split-Path $modules) 'Desktop\PerformanceBridge.ps1')
                 Invoke-EccMonitorClient $mail
-            }catch{$mail.TimingFailed=$true}
+            }catch{if(!$mail.Handoff){$mail.TimingFailed=$true}}
             if($mail.Stop.WaitOne(0)){return}
             $mail.Fallback='Privileged monitor unavailable. Using local counters. '
         }
@@ -277,6 +310,11 @@ function Update-DesktopPerformance($state,$rows){
     $mail=$script:treeFeed.Mail
     if($script:eccWork -is [hashtable]){
         try{
+            $handoff=$mail.Handoff
+            if($handoff){
+                $mail.Handoff=$null
+                $script:eccWork[$handoff.Name]=$handoff.Span
+            }
             $work=$mail.Work
             if($work -and ![object]::ReferenceEquals($work,$script:treeFeed.LastWork)){
                 $script:treeFeed.LastWork=$work

@@ -52,8 +52,8 @@ internal sealed partial class ServerChannel
             return;
         }
         var line=JsonSerializer.Serialize(new {action="Operations",op,enqueued=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),id=Field("id"),version=Field("version"),
-            prefix=Field("prefix"),profileRevision=Field("profileRevision"),kind=Field("kind"),
-            due=Field("due"),repeat=Field("repeat"),minutes=Field("minutes"),enabled=Field("enabled")});
+            prefix=Field("prefix"),profileRevision=Field("profileRevision"),kind=Field("kind"),pid=Field("pid"),started=Field("started"),
+            gameIdentity=Field("gameIdentity"),due=Field("due"),repeat=Field("repeat"),minutes=Field("minutes"),enabled=Field("enabled")});
         await ScheduleExchange(core,home,id,op,line,generation);
     }
 
@@ -102,10 +102,16 @@ internal sealed partial class ServerChannel
                     var status=item.GetProperty("status").GetString();
                     DesktopTrace.Log(status=="Succeeded"?"CONTEXT":"ERROR",area,
                         $"Scheduled {item.GetProperty("kind")} for [{item.GetProperty("prefix")}] ended as {status}. {item.GetProperty("message")}");
-                }else if(op!="List"&&!tick)DesktopTrace.Log("CONTEXT",area,"Schedule request processed. Check history for execution results.");
+                }else if(op=="Run")DesktopTrace.Log("ERROR",area,"Run now returned no confirmed outcome. Check Operations History and server status before retrying.");
+                else if(op!="List"&&!tick)DesktopTrace.Log("CONTEXT",area,"Schedule request processed. Check history for execution results.");
+                // During the restart delay another profile can prepend history.
+                // Keep the worker's exact event on this desktop request only.
+                object? replyResult=result;
+                if(ok && op=="Run" && result is {ValueKind:JsonValueKind.Object} run)
+                    replyResult=new {schedules=run.GetProperty("schedules"),history=run.GetProperty("history"),outcome};
                 DesktopTrace.Log("PERF",area,$"Waited {waited} ms for server access. Total request",clock.Elapsed.TotalMilliseconds);
                 var json=JsonSerializer.Serialize(new {requestId=tick?(int?)null:id,type=tick?"operations.tick":"operations.reply",
-                    ok,servers=rows,logs=Field("logs"),result,error=Field("error")});
+                    ok,servers=rows,logs=Field("logs"),result=replyResult,error=Field("error")});
                 return (json,online,due,ok,events:Field("discordEvents")?.Clone()??default);
             },shutdown);
             discord?.RouteEvents(delivery.events);

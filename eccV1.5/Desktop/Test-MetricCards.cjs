@@ -325,20 +325,15 @@ if(process.argv.includes('--catalogs')){
 await check("!document.querySelector('.shell-actions')")
 await js('showAgents()')
 await wait(300)
-for(const [provider,needle] of Object.entries({hermes:'8642',local:'11434',claude:'Anthropic',grok:'console.x.ai',chatgpt:'Only the configured API receives the summary',codex:'Responses API'})){
+for(const [provider,needle] of Object.entries({hermes:'8642',local:'11434',claude:'Anthropic',grok:'console.x.ai',codex:'Responses API'})){
   await js(`document.querySelector('.ea-provider[data-id="${provider}"]').click();document.querySelector('.ea-help').click()`)
-  await check(`(()=>{
-    const d=document.querySelector('.ea-guide[open]'),body=d?.querySelector('section')
-    return body&&body.innerText.includes('${needle}')&&body.innerText.includes('no automatic ECC permissions')
-      &&body.innerText.includes('one running profile for 15 minutes')&&body.innerText.includes('ask before sending summary counts')
-      &&body.clientHeight>0&&body.scrollWidth<=body.clientWidth+1
-  })()`)
+  await check(`(()=>{const d=document.querySelector('.ea-guide[open]');return d&&d.innerText.includes('${needle}')&&d.innerText.includes('chat only')&&d.querySelector('section').clientHeight>0&&d.querySelector('section').scrollWidth<=d.querySelector('section').clientWidth+1})()`)
   await js("document.querySelector('.ea-guide>button').click()")
   await check("!!document.querySelector('.ea-settings')")
 }
 await js("document.querySelector('.ea-settings [name=model]').value='unsaved';document.querySelector('.ea-help').click();document.querySelector('.ea-guide[open]').close()")
 await check("document.querySelector('.ea-settings [name=model]').value==='unsaved'")
-console.log('PASS six AI setup guides, connection navigation and unsaved field retention')
+console.log('PASS five AI setup guides, connection navigation and unsaved field retention')
 await js(`document.querySelector('.ea-config').click()
 window.aiMode=mode=>document.querySelector('.ea-modes [data-mode="'+mode+'"]').click()
 window.aiAction=op=>document.querySelector('.ea-link [data-action="'+op+'"]').click()
@@ -519,39 +514,25 @@ await js("document.querySelector('[name=commandsEnabled]').click();document.quer
 await wait(250)
 await check("discordState.connected&&!discordState.settings.commandsEnabled&&permissionOps.join()==='Save,Save'")
 await js("document.querySelectorAll('.edc-tabs button')[3].click()")
-await check(`(()=>{
-  const panel=document.querySelector('.edc-settings')
-  return discordState.connected&&panel.querySelector('[data-write=connection]').matches(':enabled')
-    &&panel.innerText.includes('checks access before switching the connected bot')
-    &&['token','webhook'].every(name=>{
-      const input=panel.querySelector('[name='+name+']')
-      return input.type==='password'&&input.value===''
-    })&&permissionOps.join()==='Save,Save'
-})()`)
-console.log('PASS enable and disable Discord commands without disconnecting, connected bot settings show verification guidance and blank secret fields')
+await check("document.querySelector('.edc-settings [data-write]').disabled")
+console.log('PASS enable and disable Discord commands without disconnecting, bot settings remain locked')
 await js(`document.querySelectorAll('.edc-tabs button')[2].click()
 window.beforeReplies=JSON.stringify(discordState.settings)
-window.replyAction=label=>{
-  const panel=document.querySelector('.edc-replies')
-  const scope=label==='Add reply'?panel:[...panel.querySelectorAll('.rl-row')].find(row=>row.querySelector('strong').textContent==='test reply')
-  const button=[...scope.querySelectorAll('button')].find(b=>b.textContent===label)
-  button.click()
-}
-replyAction('Add reply')
+document.querySelector('.edc-replies .edc-add').click()
 const form=document.querySelector('.edc-dialog[open] form')
 form.elements.trigger.value='test reply'
 form.elements.response.value='hello'
 form.querySelector('[type=submit]').click()`)
 await wait(250)
 await check("discordState.connected&&discordState.settings.replies.at(-1).trigger==='test reply'")
-await js(`replyAction('Edit')
+await js(`document.querySelector('.edc-replies .edc-item:last-child button').click()
 const edit=document.querySelector('.edc-dialog[open] form')
 edit.elements.response.value='updated'
 edit.elements.enabled.click()
 edit.querySelector('[type=submit]').click()`)
 await wait(250)
 await check("discordState.connected&&discordState.settings.replies.at(-1).response==='updated'&&!discordState.settings.replies.at(-1).enabled")
-await js("replyAction('Remove');document.querySelector('.edc-dialog[open] [type=submit]').click()")
+await js("document.querySelector('.edc-replies .edc-item:last-child .edc-remove').click();document.querySelector('.edc-dialog[open] [type=submit]').click()")
 await wait(250)
 await check("discordState.connected&&JSON.stringify(discordState.settings)===beforeReplies&&permissionOps.join()==='Save,Save,Save,Save,Save'")
 console.log('PASS connected Discord reply creation, editing, disabling and removal without changing other settings')

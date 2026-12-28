@@ -118,7 +118,17 @@ try{
     }finally{$locked.Dispose()}
     if((Invoke-ConfigFixture History).items.Count -ne 1){throw 'Failed write published a revision'}
     if((Get-FileHash $file).Hash -ne $next.revision){throw 'Failed restore changed disk'}
-    $restore=Invoke-ConfigFixture Revert $confirm
+    $sibling=Join-Path $test 'Profiles\Other.json'
+    $second=$def.Clone()
+    $second.Prefix='OTHER'
+    [IO.File]::WriteAllText($sibling,($second|ConvertTo-Json),$utf8)
+    $review=$confirm+@{activeOwners=@('OTHER')}
+    Invoke-ConfigFixture Revert $review -Reject
+    if((Get-FileHash $file).Hash -ne $next.revision){throw 'Shared config changed during a running sibling session'}
+    $second.ConfigRoot=$second.FolderPath=[IO.Directory]::CreateDirectory((Join-Path $test 'Other game')).FullName
+    [IO.File]::WriteAllText((Join-Path $second.ConfigRoot 'server.properties'),'independent',$utf8)
+    [IO.File]::WriteAllText($sibling,($second|ConvertTo-Json),$utf8)
+    $restore=Invoke-ConfigFixture Revert $review
     if($restore.revision -ne $initial -or (Get-FileHash $file).Hash -ne $initial){throw 'Recovery mismatch'}
     $base.revision=$initial
     $undo=(Invoke-ConfigFixture History).items|Where-Object reason -eq 'Restore'

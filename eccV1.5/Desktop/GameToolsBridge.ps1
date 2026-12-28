@@ -56,9 +56,8 @@ function Lookup {
 function FileId($entry){
     [Ecc.ConfigFiles]::Hash($utf8.GetBytes($entry.FullName+'|'+$entry.LastWriteTimeUtc.Ticks))
 }
-# Delegated toggles need proof of the reviewed bytes, even when a replacement
-# keeps the same name, timestamp and size. Only read the requested page on the
-# game worker, inside the existing Hytale or Invoke-SptMods diagnostic span.
+# Review only requested targets on the game worker, inside the existing
+# Hytale or Invoke-SptMods diagnostic span.
 function Get-ReviewedModContent([string]$path,[string]$expected=''){
     $rootPath=Local $path
     $sha=[Security.Cryptography.SHA256]::Create()
@@ -303,6 +302,7 @@ function Confirm-MaintenanceInstall([string]$folder){
 function Hytale {
     $eccSpan=[Diagnostics.Stopwatch]::StartNew()
     $eccFailed=$false
+    $reviewLease=$null
     try {
 
     if($request.job){
@@ -330,6 +330,21 @@ function Hytale {
             if($op -notin 'SaveDownloader','DownloaderUpdate' -and ![IO.File]::Exists($exe)){Refuse 'Install the downloader first.'}
             try{$exeLease=[IO.File]::Open((Local "$exe.ecc.lock"),'OpenOrCreate','ReadWrite','None')}
             catch{Refuse 'The downloader is busy or its folder cannot be written.'}
+        }
+        # The agent review is tied to these executable bytes. Keep the file
+        # read-only until the last downloader invocation finishes.
+        if($request.maintenance -and $null -ne $request.downloaderReview){
+            $path=if($profile.DownloaderPath){$profile.DownloaderPath}else{Local "$folder\hytale-downloader-windows-amd64.exe"}
+            try{
+                $reviewLease=[IO.File]::Open($path,'Open','Read','Read')
+                if(!$reviewLease.Length -or $reviewLease.Length -gt 256MB){Refuse 'Check the installed Hytale downloader size before requesting approval.'}
+                $sha=[Security.Cryptography.SHA256]::Create()
+                try{$actual=[BitConverter]::ToString($sha.ComputeHash($reviewLease)).Replace('-','')}finally{$sha.Dispose()}
+            }catch{Refuse 'Cannot verify the Hytale downloader. Check the file and request a fresh review.'}
+            if($op -eq 'Files'){$result.downloaderHash=$actual}
+            elseif($op -ne 'ServerUpdate' -or $request.downloaderReview -isnot [string] -or $request.downloaderReview -cne $actual){
+                Refuse 'The Hytale downloader changed after approval. No update started. Request a new review.'
+            }
         }
         if($op -eq 'SaveDownloader'){
             $guard=[IO.File]::Open((Local "$profiles\.ecc-create.lock"),'OpenOrCreate','ReadWrite','None')
@@ -403,6 +418,13 @@ function Hytale {
                 if($op -eq 'Toggle' -and $request.reviewHash){
                     [void](Get-ReviewedModContent $mod.FilePath $request.reviewHash)
                 }
+                if($op -in 'Delete','UpdateMod'){
+                    if($request.reviewHash -isnot [string] -or $request.reviewHash -cnotmatch '\A[A-F0-9]{64}\z' -or
+                       (Get-ReviewedModContent $mod.FilePath) -cne $request.reviewHash){
+                        Refuse 'This mod changed or moved. Refresh the list.'
+                    }
+                    $options.ConfirmedReviewHash=$request.reviewHash
+                }
                 $response=HAction $op $options
                 if($op -eq 'Configs'){Start-Process -FilePath "$env:SystemRoot\explorer.exe" -ArgumentList ('"'+(Local $response.Data.Path)+'"')}
             }
@@ -462,7 +484,9 @@ function Hytale {
         $meta=$snapshot.Metadata[$row.FileName]
         $current=$row.CFStatus -eq 'Linked' -and $meta.FileId -and $meta.FileId -eq $meta.LatestKnownFileId
         $result.files.Add(@{kind='mod';fileId=(FileId $entry);name=$row.FileName;folder=$entry.DirectoryName;size=$entry.Length;notes=[string]$snapshot.Notes[$row.FileName];enabled=($row.Status -eq 'Enabled');version=$row.Version;link=$row.CFStatus;projectId=$meta.ProjectId;current=$current})
-        if($op -eq 'Files' -and $request.reviewPage -and [math]::Floor($reviewIndex/60)+1 -eq $request.reviewPage){
+        if($op -eq 'Files' -and (($request.reviewPage -and [math]::Floor($reviewIndex/60)+1 -eq $request.reviewPage) -or
+           $result.files[-1].fileId -ceq $request.reviewFileId -or
+           ($request.reviewUpdates -eq $true -and $meta.ProjectId -and !$current -and $row.CFStatus -ne 'Check failed'))){
             $result.files[-1].reviewHash=Get-ReviewedModContent $entry.FullName
         }
         $reviewIndex++
@@ -484,6 +508,7 @@ function Hytale {
     }
     }catch{$eccFailed=$_;throw}
     finally{
+        if($reviewLease){$reviewLease.Dispose()}
         if($exeLease){$exeLease.Dispose()}
         if($jobState){$jobState.Dispose()}
         if($script:eccWork){Complete-EccSpan 'Hytale' $eccSpan $eccFailed}
