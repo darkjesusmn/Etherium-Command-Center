@@ -244,7 +244,7 @@ window.eccLanUsers=function(container,request,initial){
         log('CONTEXT','Completed '+operation)
       }catch(error){
         status.textContent=error?.message||'Could not confirm the change. Refresh to check access.'
-        log('ERROR','Could not complete '+operation)
+        log('CONTEXT',review?'The access preview failed. No changes were submitted for approval.':'ECC could not confirm the account change. Review current access before submitting it again.');log('ERROR','Could not complete '+operation+'. Refresh Browser users and check the affected account permissions.')
       }finally{
         form.inert=false
         log('PERF',operation,performance.now()-start)

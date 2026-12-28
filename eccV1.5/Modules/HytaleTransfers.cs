@@ -378,6 +378,8 @@ namespace Ecc {
             }
         }
         public static string[] Stage(string zipPath,string destination,bool server,object operation){
+            long started=System.Diagnostics.Stopwatch.GetTimestamp();
+            string outcome="failed";
             var diagnosticClock=Stopwatch.StartNew();Trace(operation,"hytale-stage-start");
             try{
             Directory.CreateDirectory(destination);var staged=new List<string>();
@@ -393,10 +395,17 @@ namespace Ecc {
             }
             if(server){ValidateZip(Child(destination,"HytaleServer.jar"));ValidateZip(Child(destination,"Assets.zip"));}
             Trace(operation,"hytale-stage-files",staged.Count);Trace(operation,"hytale-stage-success");
-            return staged.ToArray();
-            }catch(OperationCanceledException){Trace(operation,"hytale-stage-cancelled");throw;}
+            var files=staged.ToArray();outcome="completed";return files;
+            }catch(OperationCanceledException){outcome="cancelled";Trace(operation,"hytale-stage-cancelled");throw;}
             catch{Trace(operation,"hytale-stage-failed");throw;}
-            finally{Trace(operation,"hytale-stage-ms",diagnosticClock.ElapsedMilliseconds);}
+            finally {
+                Trace(operation,"hytale-stage-ms",diagnosticClock.ElapsedMilliseconds);
+                try {
+                    var report=System.AppDomain.CurrentDomain.GetData("Ecc.ClassicOperation") as System.Action<string,string,string,long,string>;
+                    if(report!=null)report("HytaleTransfers.cs","Extract the Hytale package into a staging folder before installation",
+                        "The package could not be staged. Check the archive, free space and write access, then retry with an empty staging folder.",started,outcome);
+                } catch { }
+            }
         }
         public static bool Persistent(string relative){
             string first=relative.Replace('\\','/').Split('/')[0].ToLowerInvariant();

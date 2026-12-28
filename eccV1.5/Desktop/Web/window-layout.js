@@ -37,7 +37,7 @@
         log('CONTEXT','Queued changed window positions and sizes for storage.')
       }
     }catch(error){
-      log('ERROR','Could not capture the current window positions.')
+      log('CONTEXT','ECC could not confirm the new window layout. Positions may change when this profile reopens.');log('ERROR','Could not capture the current window positions. Reopen the profile and verify its layout before adjusting it again.')
       throw error
     }finally{log('PERF','Window layout capture.',performance.now()-start)}
   }

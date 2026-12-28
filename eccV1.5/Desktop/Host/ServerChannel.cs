@@ -123,36 +123,40 @@ internal sealed partial class ServerChannel(string root, string dataRoot, Cancel
                     "server.status"=>"Status", "server.send"=>"Send", "server.transport"=>"Transport", _=>null
                 };
                 if (action==null) return;
+                id=body.GetProperty("requestId").GetInt32();
+                var payload=body.GetProperty("profile");
+                JsonElement? Field(string key)=>payload.TryGetProperty(key,out var v)?v:null;
+                var operation=action=="Send"?(Field("mode")?.GetString()=="chat"?"Live Logs · Chat":"Live Logs · Command"):"Server Control · "+action;
+                area=DesktopTrace.Context(operation,id,payload);
+                void Refuse(string text){
+                    DesktopTrace.RefusedBeforeDispatch(area,text,timer.Elapsed.TotalMilliseconds);
+                    post(JsonSerializer.Serialize(new {requestId=id,ok=false,serverLost=LostWorker,error=text,reported=true}));
+                }
                 if((Exiting || PausedForRecovery) && action is "Start" or "Restart" or "Priority"){
-                    post(JsonSerializer.Serialize(new{ok=false,requestId=body.GetProperty("requestId").GetInt32(),error="Finish recovery or shutdown before launching a server."}));
+                    Refuse("Finish recovery or shutdown before launching a server. Review paused actions in Operations.");
                     return;
                 }
-                id=body.GetProperty("requestId").GetInt32();
                 if(MaintenanceBusy && !Exiting && action!="Status"){
-                    post(JsonSerializer.Serialize(new {requestId=id,ok=false,error="Wait for maintenance to finish or cancel it in Operations."}));
+                    Refuse("Wait for maintenance to finish or cancel it in Operations.");
                     return;
                 }
                 changing=action!="Status";
                 if (changing) pending++;
-                var payload=body.GetProperty("profile");
-                JsonElement? Field(string key)=>payload.TryGetProperty(key,out var v)?v:null;
                 if(action is "Start" or "Restart" or "Preflight" && updating.Contains(Field("prefix")?.GetString()??"")){
-                    post(JsonSerializer.Serialize(new {requestId=id,ok=false,error="Wait until the game tool finishes updating the profile."}));
+                    Refuse("Wait until the game tool finishes updating the profile. Confirm the installed version before starting.");
                     return;
                 }
-                var operation=action=="Send"?(Field("mode")?.GetString()=="chat"?"Live Logs · Chat":"Live Logs · Command"):"Server Control · "+action;
-                area=DesktopTrace.Context(operation,id,payload);
                 if(action is "Start" or "Restart" or "Stop" or "Preflight"){
                     var key=Field("prefix")?.GetString();
                     var reason=string.IsNullOrWhiteSpace(key)?"Select a saved profile.":
                         // The reviewed shutdown sequence marks Exiting before it stops owned PIDs.
                         action!="Stop" && (Exiting||PausedForRecovery)?"Server control is closing or recovering.":
-                        failed?"Server control is unavailable. Check server status.":
+                        // A lost channel does not establish whether the game is still running.
+                        failed?"Server control disconnected. Check the game process and last log entries before restarting ECC or repeating a command.":
                         manualTargets.Contains(key)?"An operation is already pending for this server.":
                         manualTargets.Count>=32?"Server queue is full. Wait for an operation to finish.":null;
                     if(reason!=null){
-                        DesktopTrace.Log("WARN",area,reason);
-                        post(JsonSerializer.Serialize(new {requestId=id,ok=false,serverLost=LostWorker,error=reason}));
+                        Refuse(reason);
                         return;
                     }
                     manualTargets.Add(key!);
@@ -166,28 +170,41 @@ internal sealed partial class ServerChannel(string root, string dataRoot, Cancel
                 await gate.WaitAsync(shutdown);
                 try
                 {
-                    if (generation!=page || shutdown.IsCancellationRequested) return;
+                    if (generation!=page || shutdown.IsCancellationRequested) {
+                        DesktopTrace.Log("CONTEXT",area,"The page closed or ECC began shutting down while this request was queued. No command was sent.");
+                        DesktopTrace.Log("PERF",area,"Wait before cancellation",timer.Elapsed.TotalMilliseconds);
+                        return;
+                    }
                     if((reserved!=null||action=="Priority") && action!="Stop" && (Exiting||PausedForRecovery)){
-                        post(JsonSerializer.Serialize(new {requestId=id,ok=false,error="Server control began closing or recovering before dispatch."}));
+                        Refuse("Server control began closing or recovering before dispatch. Check paused actions in Operations.");
                         return;
                     }
                     string? actor=null;
                     if(payload.TryGetProperty("lanTicket",out var ticket)){
                         actor=BrowserTickets?.Check(ticket.GetString()??"",action,reserved??"");
                         if(actor==null){
-                            post(JsonSerializer.Serialize(new {requestId=id,ok=false,error="Browser authorization expired or was revoked. Sign in and check the server."}));
+                            Refuse("Browser authorization expired or was revoked. Sign in and check the server.");
                             return;
                         }
-                        DesktopTrace.Log("DEBUG",area,$"Authorized {actor} at worker dispatch.");
+                        DesktopTrace.Log("DEBUG",area,"Rechecked browser authorization at worker dispatch.");
                     }
-                    if (failed || worker is {HasExited:true}) throw new IOException();
-                    if (worker==null && !changing)
+                    // Reject stale channels before reporting an empty status as a successful refresh.
+                    if (failed || worker is {HasExited:true})
+                        throw new ChannelFailure(DesktopTrace.Failure(area,worker is {HasExited:true}?"server.exit":"server.disconnected",timer.Elapsed.TotalMilliseconds));
+                    if (worker==null && !changing){
+                        // Only trace an explicit authorized browser request here.
+                        // Routine idle polls must stay off the per-request log path.
+                        if(actor!=null){
+                            DesktopTrace.Log("CONTEXT",area,"Browser authorization confirmed. No worker has started. The server list is empty and no command was dispatched.");
+                            DesktopTrace.Log("PERF",area,"Authorization and queue wait before returning the empty server list",timer.Elapsed.TotalMilliseconds);
+                        }
                         response=JsonSerializer.Serialize(new { requestId=id, ok=true, servers=Array.Empty<object>() });
+                    }
                     else
                     {
                         var waited=timer.ElapsedMilliseconds;
                         var delivered=await Task.Run(async ()=>{
-                            using var reply=await Exchange(line);
+                            using var reply=await Exchange(line,area:area);
                             var result=reply.RootElement;
                             if(result.TryGetProperty("treeSample",out var tree))TraceTree(tree);
                             if(result.TryGetProperty("historyWarning",out var warning))
@@ -210,9 +227,14 @@ internal sealed partial class ServerChannel(string root, string dataRoot, Cancel
                                 }
                             }
                             JsonElement? delivery=result.TryGetProperty("result",out var sent) ? sent : null;
-                            var jsonReply=JsonSerializer.Serialize(new {requestId=id,ok,servers,logs,recoveries=result.GetProperty("recoveries"),result=delivery,error=ok?null:result.GetProperty("error").GetString()});
+                            // Preserve the worker's refusal, but never leave the operator with an empty error.
+                            var reason=ok?null:result.GetProperty("error").GetString();
+                            if(!ok && string.IsNullOrWhiteSpace(reason))reason="The worker declined the request without a reason. Check server status and the Journal before retrying.";
+                            var jsonReply=JsonSerializer.Serialize(new {requestId=id,ok,servers,logs,recoveries=result.GetProperty("recoveries"),result=delivery,error=reason});
                             DesktopTrace.Server(area,action,result,waited,timer,logs?.GetArrayLength()??0);
-                            if(actor!=null)DesktopTrace.Log(ok?"CONTEXT":"ERROR",area,$"Browser request by {actor} {(ok?"completed":"failed")}.");
+                            // The worker result above owns the incident. Record the
+                            // route without producing another alert or naming a user.
+                            if(actor!=null)DesktopTrace.Log("CONTEXT",area,ok?"The authorized browser request completed.":"The authorized browser request returned a refusal. See the linked worker result.");
                             return (jsonReply,online,events:result.TryGetProperty("discordEvents",out var ev)?ev.Clone():default);
                         },shutdown);
                         response=delivered.jsonReply;
@@ -229,8 +251,9 @@ internal sealed partial class ServerChannel(string root, string dataRoot, Cancel
             catch(Exception ex) when (!shutdown.IsCancellationRequested)
             {
                 if(id==0)return;
-                DesktopTrace.Log("ERROR",area,"Worker communication failed ("+ex.GetType().Name+"). Inspect the process before retrying.",timer.Elapsed.TotalMilliseconds);
-                response=JsonSerializer.Serialize(new {requestId=id,ok=false,serverLost=LostWorker,error="Server control unavailable. Check the server process before retrying. Restart ECC if the worker exited."});
+                // Only forward a catalog message. Exchange already recorded transport failures once.
+                var error=ex is ChannelFailure known?known.Message:DesktopTrace.Failure(area,"server.response",timer.Elapsed.TotalMilliseconds);
+                response=JsonSerializer.Serialize(new {requestId=id,ok=false,serverLost=LostWorker,error,reported=true});
             }
             catch(Exception) {return;}
             finally {
@@ -241,13 +264,31 @@ internal sealed partial class ServerChannel(string root, string dataRoot, Cancel
 
     }
 
-    private async Task<JsonDocument> Exchange(string line,Action<string>? progress=null,string? syncId=null)
+    // Keep the IOException contract for callers without forwarding raw exception details.
+    private sealed class ChannelFailure(string message):IOException(message) { }
+
+    // A dead worker can also surface as a timeout or broken pipe. Prefer the observed exit.
+    private static string ChannelCode(Exception failure,string phase,bool exited)=>failure switch {
+        JsonException or InvalidDataException or KeyNotFoundException or FormatException=>"server.invalid",
+        _ when exited && phase=="server.pipe"=>"server.bootstrap",
+        _ when exited=>"server.exit",
+        OperationCanceledException or TimeoutException when phase=="server.pipe"=>"server.connectTimeout",
+        OperationCanceledException or TimeoutException=>"server.timeout",
+        _=>phase
+    };
+
+    private async Task<JsonDocument> Exchange(string line,Action<string>? progress=null,string? syncId=null,string area="Server Control")
     {
+        // Record the failing operation locally because deferred restarts can lend the gate to other requests.
+        var timer=Stopwatch.StartNew();
+        string phase="server.disconnected";
         try
         {
             if(failed)throw new IOException();
             if (worker==null)
             {
+                // Separate process setup from creation of private communication handles.
+                phase="server.spawn";
                 var info=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe"))
                 {
                     UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=dataRoot,
@@ -257,6 +298,7 @@ internal sealed partial class ServerChannel(string root, string dataRoot, Cancel
                 info.Environment.Remove("PSModulePath");
                 info.Environment["ECC_SERVER_NONCE"]=nonce;
                 info.Environment["ECC_SHUTDOWN_PUMP"]="1";
+                phase="server.pipe";
                 var signalName="Local\\ECC-Detach-"+nonce;
                 detachSignal??=new EventWaitHandle(false,EventResetMode.ManualReset,signalName);
                 info.Environment["ECC_DETACH_EVENT"]=signalName;
@@ -267,7 +309,10 @@ internal sealed partial class ServerChannel(string root, string dataRoot, Cancel
                 info.Environment["ECC_SERVER_PIPE"]=name;
                 foreach(string arg in new[]{"-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",
                     Path.Combine(root,"Desktop","ServerBridge.ps1"),"-Root",dataRoot}) info.ArgumentList.Add(arg);
+                // A successful launch still needs a private connection before any command can be sent.
+                phase="server.spawn";
                 worker=Process.Start(info)??throw new IOException();
+                phase="server.pipe";
                 _=worker.StandardOutput.BaseStream.CopyToAsync(Stream.Null);
                 _=worker.StandardError.BaseStream.CopyToAsync(Stream.Null);
                 using var startup=CancellationTokenSource.CreateLinkedTokenSource(shutdown);
@@ -277,7 +322,10 @@ internal sealed partial class ServerChannel(string root, string dataRoot, Cancel
             using var deadline=CancellationTokenSource.CreateLinkedTokenSource(shutdown);
             deadline.CancelAfter(syncId!=null?TimeSpan.FromSeconds(20):
                 line.StartsWith("{\"action\":\"Status\"",StringComparison.Ordinal)?TimeSpan.FromSeconds(60):TimeSpan.FromMinutes(10));
+            // Even a failed write might have delivered the command. Never replay it here.
+            phase="server.delivery";
             await worker.StandardInput.WriteLineAsync(line.AsMemory(),deadline.Token);
+            phase="server.disconnected";
             var marker="ECC:"+nonce+":";
             while(await replies!.ReadLineAsync(deadline.Token) is string output)
             {
@@ -292,7 +340,10 @@ internal sealed partial class ServerChannel(string root, string dataRoot, Cancel
                     try{await Task.Delay(200,shutdown);}
                     finally{await gate.WaitAsync();}
                     if(failed)throw new IOException();
+                    // A continuation has the same delivery uncertainty as the initial request.
+                    phase="server.delivery";
                     await worker.StandardInput.WriteLineAsync(("CONTINUE-"+ticket).AsMemory(),deadline.Token);
+                    phase="server.disconnected";
                     continue;
                 }
                 if(output.StartsWith(marker,StringComparison.Ordinal)){
@@ -313,13 +364,14 @@ internal sealed partial class ServerChannel(string root, string dataRoot, Cancel
                         if(syncId!=null)continue;
                         // A complete frame was consumed. The command may already have
                         // run, so only ask the same owner for a fresh snapshot.
-                        DesktopTrace.Log("ERROR","Server Control",$"Invalid worker reply ({output.Length} characters, byte {ex.BytePositionInLine}). Checking ownership without repeating the command.");
+                        var position=ex.BytePositionInLine is long offset?$" at byte offset {offset}":" during structure validation";
+                        DesktopTrace.Log("CONTEXT",area,$"Worker reply failed{position} ({output.Length} characters). Checking ownership without repeating the command.");
                         var token=Guid.NewGuid().ToString("N");
-                        using var status=await Exchange(JsonSerializer.Serialize(new{action="Status",syncId=token}),syncId:token);
+                        using var status=await Exchange(JsonSerializer.Serialize(new{action="Status",syncId=token}),syncId:token,area:area);
                         var snapshot=status.RootElement;
                         if(!snapshot.GetProperty("ok").GetBoolean()||!snapshot.TryGetProperty("servers",out _))
                             throw new InvalidDataException("Server identity could not be verified after a damaged reply.");
-                        DesktopTrace.Log("CONTEXT","Server Control","The original server worker answered a fresh status check. No server command was replayed.");
+                        DesktopTrace.Log("CONTEXT",area,"The original server worker answered a fresh status check. No server command was replayed.");
                         using var original=JsonDocument.Parse(line);
                         if(original.RootElement.GetProperty("action").GetString()=="Status")
                             return JsonSerializer.SerializeToDocument(snapshot);
@@ -336,7 +388,11 @@ internal sealed partial class ServerChannel(string root, string dataRoot, Cancel
                         continue;
                     }
                     ObserveWorker(doc.RootElement);
-                    DesktopTrace.Spans(doc.RootElement,"ServerBridge.ps1",true);
+                    // Fast polls are aggregated. A manual action must retain its
+                    // own request number, even if a retry borrows this channel.
+                    bool background=area=="Server Control"||area.StartsWith("Server Control · Status ·",StringComparison.Ordinal);
+                    DesktopTrace.Spans(doc.RootElement,background?"ServerBridge.ps1":area,background,
+                        !doc.RootElement.GetProperty("ok").GetBoolean());
                     if(doc.RootElement.TryGetProperty("recoveries",out var recoveries)&&recoveries.ValueKind==JsonValueKind.Array)
                         recoveryKeys=recoveries.EnumerateArray().Select(row=>row.GetProperty("prefix").GetString()!).ToArray();
                     if(!doc.RootElement.TryGetProperty("deferred",out var wait))return doc;
@@ -356,7 +412,7 @@ internal sealed partial class ServerChannel(string root, string dataRoot, Cancel
                         Interlocked.Decrement(ref delayed);
                     }
                     shutdown.ThrowIfCancellationRequested();
-                    return await Exchange(resume);
+                    return await Exchange(resume,area:area);
                 }
                 if(progress!=null && output.StartsWith("PROGRESS-"+marker,StringComparison.Ordinal)){
                     try{progress(output[(9+marker.Length)..]);}
@@ -365,7 +421,20 @@ internal sealed partial class ServerChannel(string root, string dataRoot, Cancel
             }
             throw new EndOfStreamException();
         }
-        catch { failed=true; throw; }
+        // Recursive snapshot and restart calls already reported their own failures. Shutdown
+        // cancellation is intentional and must not be presented as a request timeout.
+        catch(ChannelFailure){failed=true;throw;}
+        catch(Exception) when(shutdown.IsCancellationRequested){failed=true;throw;}
+        catch(Exception ex){
+            failed=true;
+            // A worker can be disposed during shutdown. A missing exit code
+            // must never mask the original failure or trigger another send.
+            int? exitCode=null;
+            try{if(worker is {HasExited:true})exitCode=worker.ExitCode;}
+            catch(Exception observed) when(observed is InvalidOperationException or System.ComponentModel.Win32Exception){}
+            var code=ChannelCode(ex,phase,exitCode.HasValue);
+            throw new ChannelFailure(DesktopTrace.TransportFailure(area,code,timer.Elapsed.TotalMilliseconds,exitCode,ex as JsonException));
+        }
     }
 
     internal async Task CloseAsync()

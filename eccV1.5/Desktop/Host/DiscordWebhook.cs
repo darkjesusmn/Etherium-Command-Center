@@ -8,12 +8,13 @@ namespace Ecc.Desktop;
 
 internal sealed partial class DiscordChannel
 {
-    private readonly HttpClient webhookClient=new(new SocketsHttpHandler{
+    private readonly HttpClient webhookClient=new(webhookTestHandler??new SocketsHttpHandler{
         UseCookies=false,UseProxy=false,AllowAutoRedirect=false,ConnectTimeout=TimeSpan.FromSeconds(4)
     }){Timeout=TimeSpan.FromSeconds(12),MaxResponseContentBufferSize=65536};
     private long webhookRetry;
     private Dictionary<string,string> channelNames=new();
     private string webhookChannelId="";
+    private bool resolvingWebhook;
     // One metadata pass per connection, outside the command and poll gate.
     private async Task ResolveChannelNames(Account saved,int current,HttpClient? fixture=null){
         var clock=Stopwatch.StartNew();
@@ -25,6 +26,7 @@ internal sealed partial class DiscordChannel
         try{
             var ids=Routes(saved.settings).Select(r=>r.id).ToList();
             if(saved.webhook.Length>0){
+                resolvingWebhook=true;
                 try{
                     // Webhook credentials are part of this URL. Never attach the bot token or log the URL.
                     using var result=await client.GetAsync(saved.webhook,shutdown);
@@ -37,10 +39,15 @@ internal sealed partial class DiscordChannel
                     }
                 }catch(Exception) when(!shutdown.IsCancellationRequested){
                     DesktopTrace.Log("ERROR",area,"Webhook channel unavailable. Using the saved label if provided.");
+                }finally{
+                    if(session==current&&account.webhook==saved.webhook){
+                        webhookChannelId=hookId;
+                        resolvingWebhook=false;
+                    }
                 }
             }
             foreach(var id in ids){
-                if(disposed||!connected||session!=current||shutdown.IsCancellationRequested)return;
+                if(disposed||!connected||session!=current||account.webhook!=saved.webhook||shutdown.IsCancellationRequested)return;
                 try{
                     using var request=new HttpRequestMessage(HttpMethod.Get,"https://discord.com/api/v10/channels/"+id);
                     request.Headers.Authorization=new("Bot",saved.token);
@@ -58,7 +65,7 @@ internal sealed partial class DiscordChannel
                     DesktopTrace.Log("ERROR",area,"A channel name was unavailable. Check bot access or assign a label in Bot Settings.");
                 }
             }
-            if(disposed||!connected||session!=current||shutdown.IsCancellationRequested)return;
+            if(disposed||!connected||session!=current||account.webhook!=saved.webhook||shutdown.IsCancellationRequested)return;
             channelNames=names;webhookChannelId=hookId;
             post?.Invoke(JsonSerializer.Serialize(new {type="discord.channels",channelNames,webhookChannelId}));
             DesktopTrace.Log("CONTEXT",area,$"Resolved {names.Count} of {ids.Count} channel names. Routing still uses Discord IDs.");

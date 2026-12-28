@@ -4,84 +4,97 @@ function New-EccPriorityDescendantTracker {return @{Roots=@{}}}
 function Resolve-EccPriorityDescendants {
     param([Parameter(Mandatory=$true)][hashtable]$Tracker,[Parameter(Mandatory=$true)][AllowEmptyCollection()][object[]]$Roots,
         [AllowEmptyCollection()][object[]]$Processes=@(),[switch]$TopologyUnavailable,[hashtable]$VerifiedJobs=@{})
-    $candidates=[Collections.Generic.List[object]]::new()
-    $issues=[Collections.Generic.List[string]]::new()
-    if($TopologyUnavailable){return [pscustomobject]@{Candidates=@();Issues=@('Process topology unavailable; ownership retained without actions.');Unavailable=$true}}
-    if($Roots.Count -gt 128 -or $Processes.Count -gt 32768){throw 'Priority ownership input budget exceeded.'}
-    $byPid=@{};$duplicates=@{}
-    foreach($row in $Processes){
-        $id=[int]$row.Pid
-        if($id -le 0 -or [long]$row.StartedUtc -le 0){continue}
-        if($byPid.ContainsKey($id)){$duplicates[$id]=$true}else{$byPid[$id]=$row}
-    }
-    $seen=@{};$sets=@{};$claims=@{};$definitions=@{}
-    foreach($root in $Roots){
-        $key=([string]$root.Prefix).ToUpperInvariant()+':'+[string]$root.Source
-        if($seen.ContainsKey($key)){throw 'Duplicate priority launch root.'}
-        $seen[$key]=$true
-        if([string]::IsNullOrWhiteSpace($root.Prefix) -or $root.Source -notin @('Server','Fika') -or
-            [string]::IsNullOrWhiteSpace($root.Generation) -or [int]$root.Pid -le 0 -or [long]$root.StartedUtc -le 0){throw 'Invalid priority launch identity.'}
-        if($root.Requested -eq 'Default'){$Tracker.Roots.Remove($key);continue}
-        if($root.Requested -notin @('Idle','BelowNormal','Normal','AboveNormal','High','RealTime')){throw 'Invalid latched priority policy.'}
-        $signature=([string]$root.Pid)+':'+[long]$root.StartedUtc+':'+$root.Generation+':'+$root.Requested
-        $state=$Tracker.Roots[$key]
-        if(-not $state -or $state.Signature -ne $signature){$state=@{Signature=$signature;Owned=@{}};$Tracker.Roots[$key]=$state}
-        $owned=@{};$nativeRoot=$byPid[[int]$root.Pid]
-        $rootConflict=$duplicates.ContainsKey([int]$root.Pid) -or ($nativeRoot -and [long]$nativeRoot.StartedUtc -ne [long]$root.StartedUtc)
-        $jobProof=$VerifiedJobs[$key]
-        if($jobProof){
-            if($jobProof.Generation -cne $root.Generation -or $jobProof.Pid -ne $root.Pid -or $jobProof.StartedUtc -ne $root.StartedUtc){throw 'Verified job launch binding changed.'}
-            # Native membership remains authoritative after the original root exits or its PID is reused.
-            # Match it to this cycle's fresh numeric identities; never infer additional parent edges.
-            foreach($member in $jobProof.Members){
-                $id=[int]$member.Pid;$row=$byPid[$id]
-                if($row -and -not $duplicates.ContainsKey($id) -and [long]$row.StartedUtc -eq [long]$member.StartedUtc){$owned[$id]=$row}
-            }
-            if($owned.Count -gt 1024){throw 'Priority per-job ownership budget exceeded.'}
+    # Keep the operation result and original exception independent of REC.
+    $classicStart=[Diagnostics.Stopwatch]::GetTimestamp()
+    $classicOutcome='completed'
+    try{
+        $candidates=[Collections.Generic.List[object]]::new()
+        $issues=[Collections.Generic.List[string]]::new()
+        if($TopologyUnavailable){return [pscustomobject]@{Candidates=@();Issues=@('Process topology unavailable; ownership retained without actions.');Unavailable=$true}}
+        if($Roots.Count -gt 128 -or $Processes.Count -gt 32768){throw 'Priority ownership input budget exceeded.'}
+        $byPid=@{};$duplicates=@{}
+        foreach($row in $Processes){
+            $id=[int]$row.Pid
+            if($id -le 0 -or [long]$row.StartedUtc -le 0){continue}
+            if($byPid.ContainsKey($id)){$duplicates[$id]=$true}else{$byPid[$id]=$row}
         }
-        elseif($rootConflict){$issues.Add($key+': root PID identity changed or duplicated; no descendants authorized.')}
-        else{
-            if($nativeRoot){$owned[[int]$root.Pid]=$nativeRoot}
-            foreach($id in @($state.Owned.Keys)){
-                $row=$byPid[[int]$id]
-                if($row -and -not $duplicates.ContainsKey([int]$id) -and [long]$row.StartedUtc -eq [long]$state.Owned[$id]){$owned[[int]$id]=$row}
-            }
-            do{
-                $added=$false
-                foreach($row in $byPid.Values){
-                    $id=[int]$row.Pid
-                    if($owned.ContainsKey($id) -or $duplicates.ContainsKey($id)){continue}
-                    $parent=$owned[[int]$row.ParentPid]
-                    if($parent -and [long]$row.StartedUtc -ge [long]$parent.StartedUtc){
-                        if($owned.Count -ge 1024){throw 'Priority per-root ownership budget exceeded.'}
-                        $owned[$id]=$row;$added=$true
-                    }
+        $seen=@{};$sets=@{};$claims=@{};$definitions=@{}
+        foreach($root in $Roots){
+            $key=([string]$root.Prefix).ToUpperInvariant()+':'+[string]$root.Source
+            if($seen.ContainsKey($key)){throw 'Duplicate priority launch root.'}
+            $seen[$key]=$true
+            if([string]::IsNullOrWhiteSpace($root.Prefix) -or $root.Source -notin @('Server','Fika') -or
+                [string]::IsNullOrWhiteSpace($root.Generation) -or [int]$root.Pid -le 0 -or [long]$root.StartedUtc -le 0){throw 'Invalid priority launch identity.'}
+            if($root.Requested -eq 'Default'){$Tracker.Roots.Remove($key);continue}
+            if($root.Requested -notin @('Idle','BelowNormal','Normal','AboveNormal','High','RealTime')){throw 'Invalid latched priority policy.'}
+            $signature=([string]$root.Pid)+':'+[long]$root.StartedUtc+':'+$root.Generation+':'+$root.Requested
+            $state=$Tracker.Roots[$key]
+            if(-not $state -or $state.Signature -ne $signature){$state=@{Signature=$signature;Owned=@{}};$Tracker.Roots[$key]=$state}
+            $owned=@{};$nativeRoot=$byPid[[int]$root.Pid]
+            $rootConflict=$duplicates.ContainsKey([int]$root.Pid) -or ($nativeRoot -and [long]$nativeRoot.StartedUtc -ne [long]$root.StartedUtc)
+            $jobProof=$VerifiedJobs[$key]
+            if($jobProof){
+                if($jobProof.Generation -cne $root.Generation -or $jobProof.Pid -ne $root.Pid -or $jobProof.StartedUtc -ne $root.StartedUtc){throw 'Verified job launch binding changed.'}
+                # Native membership remains authoritative after the original root exits or its PID is reused.
+                # Match it to this cycle's fresh numeric identities; never infer additional parent edges.
+                foreach($member in $jobProof.Members){
+                    $id=[int]$member.Pid;$row=$byPid[$id]
+                    if($row -and -not $duplicates.ContainsKey($id) -and [long]$row.StartedUtc -eq [long]$member.StartedUtc){$owned[$id]=$row}
                 }
-            }while($added)
-            if($owned.Count -eq 0){$issues.Add($key+': no observed verified process; wrapper handoff is unconfirmed.')}
+                if($owned.Count -gt 1024){throw 'Priority per-job ownership budget exceeded.'}
+            }
+            elseif($rootConflict){$issues.Add($key+': root PID identity changed or duplicated; no descendants authorized.')}
+            else{
+                if($nativeRoot){$owned[[int]$root.Pid]=$nativeRoot}
+                foreach($id in @($state.Owned.Keys)){
+                    $row=$byPid[[int]$id]
+                    if($row -and -not $duplicates.ContainsKey([int]$id) -and [long]$row.StartedUtc -eq [long]$state.Owned[$id]){$owned[[int]$id]=$row}
+                }
+                do{
+                    $added=$false
+                    foreach($row in $byPid.Values){
+                        $id=[int]$row.Pid
+                        if($owned.ContainsKey($id) -or $duplicates.ContainsKey($id)){continue}
+                        $parent=$owned[[int]$row.ParentPid]
+                        if($parent -and [long]$row.StartedUtc -ge [long]$parent.StartedUtc){
+                            if($owned.Count -ge 1024){throw 'Priority per-root ownership budget exceeded.'}
+                            $owned[$id]=$row;$added=$true
+                        }
+                    }
+                }while($added)
+                if($owned.Count -eq 0){$issues.Add($key+': no observed verified process; wrapper handoff is unconfirmed.')}
+            }
+            $sets[$key]=$owned;$definitions[$key]=$root
+            foreach($id in $owned.Keys){
+                $identity=([string]$id)+':'+[long]$owned[$id].StartedUtc
+                if(-not $claims.ContainsKey($identity)){$claims[$identity]=[Collections.Generic.List[string]]::new()}
+                $claims[$identity].Add($key)
+            }
         }
-        $sets[$key]=$owned;$definitions[$key]=$root
-        foreach($id in $owned.Keys){
-            $identity=([string]$id)+':'+[long]$owned[$id].StartedUtc
-            if(-not $claims.ContainsKey($identity)){$claims[$identity]=[Collections.Generic.List[string]]::new()}
-            $claims[$identity].Add($key)
+        foreach($key in @($Tracker.Roots.Keys)){if(-not $seen.ContainsKey($key)){$Tracker.Roots.Remove($key)}}
+        foreach($key in $sets.Keys){
+            $root=$definitions[$key];$next=@{}
+            foreach($id in $sets[$key].Keys){
+                $row=$sets[$key][$id];$identity=([string]$id)+':'+[long]$row.StartedUtc
+                if($claims[$identity].Count -ne 1){$issues.Add($identity+': conflicting priority ownership; no action authorized.');continue}
+                $next[$id]=[long]$row.StartedUtc
+                if([int]$id -eq [int]$root.Pid -and [long]$row.StartedUtc -eq [long]$root.StartedUtc){continue} # Direct launch already attempted its own class.
+                $candidates.Add([pscustomobject]@{OwnerKey=$key;Prefix=[string]$root.Prefix;Source=[string]$root.Source;
+                    Generation=[string]$root.Generation;Requested=[string]$root.Requested;Pid=[int]$id;StartedUtc=[long]$row.StartedUtc;
+                    ProofJobGeneration=$(if($VerifiedJobs[$key]){[string]$VerifiedJobs[$key].NativeGeneration}else{''})})
+            }
+            $Tracker.Roots[$key].Owned=$next
         }
+        return [pscustomobject]@{Candidates=$candidates.ToArray();Issues=$issues.ToArray();Unavailable=$false}
+    }catch{
+        $classicOutcome=if($_.Exception.GetBaseException() -is [OperationCanceledException]){'cancelled'}else{'failed'}
+        throw
+    }finally{
+        try{
+            $classicSink=[AppDomain]::CurrentDomain.GetData('Ecc.ClassicOperation')
+            if($classicSink){$classicSink.Invoke('PriorityDescendants.psm1','Check process ownership before proposing priority changes','The ownership scan failed before returning a plan. Check process identities and limits of 128 roots and 32768 processes. Refresh the process list before applying priority.',$classicStart,$classicOutcome)}
+        }catch{}
     }
-    foreach($key in @($Tracker.Roots.Keys)){if(-not $seen.ContainsKey($key)){$Tracker.Roots.Remove($key)}}
-    foreach($key in $sets.Keys){
-        $root=$definitions[$key];$next=@{}
-        foreach($id in $sets[$key].Keys){
-            $row=$sets[$key][$id];$identity=([string]$id)+':'+[long]$row.StartedUtc
-            if($claims[$identity].Count -ne 1){$issues.Add($identity+': conflicting priority ownership; no action authorized.');continue}
-            $next[$id]=[long]$row.StartedUtc
-            if([int]$id -eq [int]$root.Pid -and [long]$row.StartedUtc -eq [long]$root.StartedUtc){continue} # Direct launch already attempted its own class.
-            $candidates.Add([pscustomobject]@{OwnerKey=$key;Prefix=[string]$root.Prefix;Source=[string]$root.Source;
-                Generation=[string]$root.Generation;Requested=[string]$root.Requested;Pid=[int]$id;StartedUtc=[long]$row.StartedUtc;
-                ProofJobGeneration=$(if($VerifiedJobs[$key]){[string]$VerifiedJobs[$key].NativeGeneration}else{''})})
-        }
-        $Tracker.Roots[$key].Owned=$next
-    }
-    return [pscustomobject]@{Candidates=$candidates.ToArray();Issues=$issues.ToArray();Unavailable=$false}
 }
 function Set-EccVerifiedDescendantPriority {
     param([Parameter(Mandatory=$true)]$Candidate,[Parameter(Mandatory=$true)][hashtable]$SharedState)

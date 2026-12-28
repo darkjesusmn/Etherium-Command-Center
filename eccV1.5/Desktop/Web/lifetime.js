@@ -50,7 +50,7 @@
       }
       finish()
       log('CONTEXT',answer==='keep'?'Closed the tool with its draft retained.':'Discarded the selected tool draft and closed it.')
-    }catch(e){log('ERROR','Tool closure failed. Check the current desktop before retrying.');throw e}
+    }catch(e){log('CONTEXT','ECC could not confirm the tool was closed. A pending task may still be running.');log('ERROR','Tool closure failed. Check the current desktop and verify the draft and task status before retrying.');throw e}
     finally{delete w.dataset.reviewing;log('PERF','Tool close review including operator time.',performance.now()-started)}
   }
   const dialogOpen=()=>document.querySelector('dialog[open]')
@@ -352,7 +352,7 @@
     }
   }
   window.eccExit=restart=>window.eccSettings.leave(()=>exit(restart))
-  if(nativeProfiles)request('State').then(async state=>{
+  if(nativeProfiles&&!window.eccLan)request('State').then(async state=>{
     displayRecovery(state.recovery)
     if(state.recovery){
       await window.eccSettingsReady

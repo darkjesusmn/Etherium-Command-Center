@@ -20,12 +20,12 @@ internal static class AgentObservation
                prefix.Any(c=>!char.IsAsciiLetterOrDigit(c)&&c!='_'&&c!='-') ||
                !True(packet,"ok") || servers.ValueKind!=JsonValueKind.Array ||
                servers.GetArrayLength()>4096 || logs.ValueKind!=JsonValueKind.Array ||
-               logs.GetArrayLength()>1024) throw Invalid();
+               logs.GetArrayLength()>1024) throw new InvalidDataException(InvalidSnapshot);
 
             JsonElement selected=default;
             foreach(var row in servers.EnumerateArray()){
                 if(!Matches(row,prefix))continue;
-                if(selected.ValueKind!=JsonValueKind.Undefined)throw Invalid();
+                if(selected.ValueKind!=JsonValueKind.Undefined)throw new InvalidDataException(DuplicateProfile);
                 selected=row;
             }
             var online=True(selected,"online")&&!True(selected,"unknown")&&!True(selected,"launcherPending");
@@ -81,8 +81,8 @@ internal static class AgentObservation
             };
             return new {prefix,state,uptimeSeconds,players,cpuPercent,ramGiB,logs=counts,
                 logReview,profile,queue,recording};
-        } catch(InvalidDataException){
-            DesktopTrace.Log("ERROR",area,"Rejected invalid scoped server snapshot.");
+        } catch(InvalidDataException ex){
+            DesktopTrace.Log("ERROR",area,ex.Message==DuplicateProfile?DuplicateProfile:InvalidSnapshot);
             throw;
         } finally {
             DesktopTrace.Log("PERF",area,"Scoped server projection duration",timer.Elapsed.TotalMilliseconds);
@@ -165,6 +165,8 @@ internal static class AgentObservation
     private static bool? Flag(JsonElement row,string name)=>Field(row,name).ValueKind switch {
         JsonValueKind.True=>true,JsonValueKind.False=>false,_=>null
     };
+    private const string DuplicateProfile="Server status lists this profile more than once. Refresh server status and verify the profile appears only once before retrying.";
+    private const string InvalidSnapshot="Server status is incomplete or invalid. Refresh server status and verify the selected profile before retrying.";
     private static InvalidDataException Invalid()=>new("Scoped server snapshot unavailable.");
     private static JsonElement Field(JsonElement row,string name)=>
         row.ValueKind==JsonValueKind.Object && row.TryGetProperty(name,out var value)?value:default;

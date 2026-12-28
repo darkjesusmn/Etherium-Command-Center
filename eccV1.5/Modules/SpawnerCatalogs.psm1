@@ -123,25 +123,38 @@ function _ResolveEccCachedAssetReferences {
 
 function _ConvertToEccPortableCacheJson {
     param([object]$Document)
-    # Clone first: the UI keeps resolved paths; only persisted data becomes relative.
-    $copy=ConvertFrom-Json -InputObject (@($Document) | ConvertTo-Json -Depth 12)
-    _ResolveEccCachedAssetReferences -Document $copy -Portable
-    foreach($entry in @($copy)){
-        if($script:Operation){$script:Operation.ThrowIfCancellationRequested()}
-        # Legacy import metadata is not used by catalog lookup; do not retain old cache filenames.
-        $entry.PSObject.Properties.Remove('CatalogPath')
-        foreach($field in @('SourceRoot','SourceJar','SourceDirectory')){
-        if($script:Operation){$script:Operation.ThrowIfCancellationRequested()}
-            $property=$entry.PSObject.Properties[$field]
-            if($property -and [string]$property.Value -match '^(?:[A-Za-z]:[\\/]|\\\\)'){$property.Value=_GetEccSourceIdentity ([string]$property.Value)}
+    # Keep the operation result and original exception independent of REC.
+    $classicStart=[Diagnostics.Stopwatch]::GetTimestamp()
+    $classicOutcome='completed'
+    try{
+        # Clone first: the UI keeps resolved paths; only persisted data becomes relative.
+        $copy=ConvertFrom-Json -InputObject (@($Document) | ConvertTo-Json -Depth 12)
+        _ResolveEccCachedAssetReferences -Document $copy -Portable
+        foreach($entry in @($copy)){
+            if($script:Operation){$script:Operation.ThrowIfCancellationRequested()}
+            # Legacy import metadata is not used by catalog lookup; do not retain old cache filenames.
+            $entry.PSObject.Properties.Remove('CatalogPath')
+            foreach($field in @('SourceRoot','SourceJar','SourceDirectory')){
+            if($script:Operation){$script:Operation.ThrowIfCancellationRequested()}
+                $property=$entry.PSObject.Properties[$field]
+                if($property -and [string]$property.Value -match '^(?:[A-Za-z]:[\\/]|\\\\)'){$property.Value=_GetEccSourceIdentity ([string]$property.Value)}
+            }
+            $property=$entry.PSObject.Properties['SourceFile']
+            if($property -and [string]$property.Value -match '^(?:[A-Za-z]:[\\/]|\\\\)'){
+                $value=[string]$property.Value
+                $property.Value=if($value -match '(?i)[\\/](media[\\/].+)$'){$Matches[1]}else{[IO.Path]::GetFileName($value)}
+            }
         }
-        $property=$entry.PSObject.Properties['SourceFile']
-        if($property -and [string]$property.Value -match '^(?:[A-Za-z]:[\\/]|\\\\)'){
-            $value=[string]$property.Value
-            $property.Value=if($value -match '(?i)[\\/](media[\\/].+)$'){$Matches[1]}else{[IO.Path]::GetFileName($value)}
-        }
+        return (@($copy) | ConvertTo-Json -Depth 12)
+    }catch{
+        $classicOutcome=if($_.Exception.GetBaseException() -is [OperationCanceledException]){'cancelled'}else{'failed'}
+        throw
+    }finally{
+        try{
+            $classicSink=[AppDomain]::CurrentDomain.GetData('Ecc.ClassicOperation')
+            if($classicSink){$classicSink.Invoke('SpawnerCatalogs.psm1','Prepare relative asset references for the portable catalog cache','ECC could not serialize the catalog. Keep the previous cache and check source file names and asset references before rebuilding.',$classicStart,$classicOutcome)}
+        }catch{}
     }
-    return (@($copy) | ConvertTo-Json -Depth 12)
 }
 
 function _GetEccSourceIdentity {

@@ -83,6 +83,21 @@ namespace Ecc {
             }
         }
         public bool TryOpenAndStart() {
+            long started=System.Diagnostics.Stopwatch.GetTimestamp();
+            string outcome="failed";
+            try {
+                var result=TryOpenAndStartCore();
+                if(result)outcome="completed";
+                return result;
+            } finally {
+                try {
+                    var report=System.AppDomain.CurrentDomain.GetData("Ecc.ClassicOperation") as System.Action<string,string,string,long,string>;
+                    if(report!=null)report("DiskTraceConsumer.cs","Start the disk trace reader to collect drive activity",
+                        "The disk reader could not start for this session. Check capture permissions and restart drive monitoring with a fresh session.",started,outcome);
+                } catch { }
+            }
+        }
+        private bool TryOpenAndStartCore() {
             lock (gate) {
                 if (attempted || disposed || stopRequested) throw new InvalidOperationException("Consumer can only start once before cleanup.");
                 attempted = true; ulong opened;

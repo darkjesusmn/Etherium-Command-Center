@@ -16,14 +16,15 @@ function Get-UiSpanUnion($intervals){
     if($null -ne $start){$total+=($end-$start)};return $total/10000.0
 }
 function Get-EccReportUiSpanContext {
-    param([Collections.IDictionary]$Starts,[Collections.IDictionary]$Ends,[object[]]$UiThreads,[object[]]$Gaps)
+    param([Collections.IDictionary]$Starts,[Collections.IDictionary]$Ends,[object[]]$UiThreads,[object[]]$Gaps,[string]$ParentRequest='')
 $operatorTraceFile=Join-Path $PSScriptRoot OperatorTrace.ps1
 $operatorAction='Match interface work to recorded gaps'
 $operatorClock=$null
 $operatorFailure=$null
 if(Test-Path -LiteralPath $operatorTraceFile){
     . $operatorTraceFile
-    $operatorClock=Start-EccOperatorLog $operatorAction
+    $operatorClock=Start-EccOperatorLog $operatorAction $ParentRequest
+    Write-EccOperatorLog $operatorAction DEBUG "stage=join-spans gaps=$($Gaps.Count) threads=$($UiThreads.Count)"
 }
 try {
     $knownUi=[Collections.Generic.HashSet[string]]::new()
@@ -80,13 +81,14 @@ try {
     }
     foreach($thread in $gapBuckets.Keys){
         $passes=if($projectedByThread.ContainsKey($thread)){$projectedByThread[$thread].ToArray()}else{@()}
-        $joined=Get-EccReportGapContext -Gaps $gapBuckets[$thread].ToArray() -GapResources @() -Delivery $passes -Samples @()
+        $joined=Get-EccReportGapContext -Gaps $gapBuckets[$thread].ToArray() -GapResources @() -Delivery $passes -Samples @() -ParentRequest $script:operatorRequest
         foreach($gap in $joined.Rows){
             $row=$context[$gapNumbers[$thread][$gap.GapRecord-1]];$row.IntervalAvailable=$gap.IntervalAvailable
             if($gap.IntervalAvailable){$row.CapturedUiSpanIntersections=$gap.EstimatedDeliveryPasses;$row.EstimatedCapturedUiSpanUnionMs=$gap.EstimatedDeliveryUnionMs;$row.GapWindowOutsideCapturedUiSpansMs=[math]::Round([math]::Max([double]0,[double]($gap.GapMs-$gap.EstimatedDeliveryUnionMs)),3)}
         }
         foreach($link in $joined.Links){$span=$recordsByThread[$thread][$link.DeliveryRecord-1];$links.Add([pscustomobject]@{GapRecord=($gapNumbers[$thread][$link.GapRecord-1]+1);SpanRecord=$span.SpanRecord;SpanId=$span.SpanId;ParentId=$span.ParentId;Name=$span.Name;Source=$span.Source;EstimatedOverlapMs=$link.EstimatedOverlapMs;WholeSpanWindowMs=$span.TimestampWindowMs;WholeWindowOutsideCapturedChildrenMs=$span.WindowOutsideCapturedChildrenMs})}
     }
+    if($operatorClock){Write-EccOperatorLog $operatorAction CONTEXT "Matched $($links.Count) UI intersections. Unknown thread pairs=$unknownThreads missing starts=$missingStarts."}
     [pscustomobject]@{Spans=$rows.ToArray();Links=$links.ToArray();Gaps=$context.ToArray();KnownUiThreadIds=@($knownUi);PairsWithUnknownThread=$unknownThreads;OtherThreadPairs=$otherThreads;EndsWithoutStart=$missingStarts;UnusableUiTimingPairs=@($rows|Where-Object TimingStatus -ne 'Usable timestamp window').Count}
 } catch {
     $operatorFailure=$_

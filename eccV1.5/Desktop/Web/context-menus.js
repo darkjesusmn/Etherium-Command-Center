@@ -22,7 +22,7 @@
       run()
       log('CONTEXT','Dispatched the selected menu action.')
     }catch(error){
-      log('ERROR','The menu action could not be dispatched.')
+      log('CONTEXT','The menu closed before ECC could confirm the action. It may have started.');log('ERROR','The menu action could not be dispatched reliably. Check the destination view and Journal before retrying.')
       throw error
     }finally{log('PERF','Dispatched context menu action.',performance.now()-started)}
   })

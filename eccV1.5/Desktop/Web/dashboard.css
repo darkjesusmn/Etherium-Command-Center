@@ -3,6 +3,13 @@
    invisible and outside normal flow until the first profile is selected.
    Later visits use display:none so parked tools do no layout work. */
 @media(min-width:971px){
+  /* Reuse Dashboard layout across profile switches. Park it outside grid
+     flow, input and accessibility traversal until Dashboard is selected. */
+  main:has(>#desk:not([hidden]))>#dashboard[hidden]{
+    display:grid;position:absolute;inset:0;contain:strict;content-visibility:hidden;
+    visibility:hidden;pointer-events:none
+  }
+  #dashboard,#desk{contain:layout paint}
   main:has(>#dashboard:not([hidden]))>#desk[hidden]:not([data-game]){
     display:block;position:fixed;inset:0;visibility:hidden;pointer-events:none;contain:strict
   }
@@ -19,6 +26,11 @@
 #startAll{color:var(--green);border-color:#18ca98;background:linear-gradient(#0e3437,#06141d)}
 #stopAll{color:#ff9ea8;border-color:var(--red);background:linear-gradient(#38142e,#170d20)}
 .fleet-list{overflow:auto;min-height:0;flex:1;border-radius:.75rem;background:linear-gradient(135deg,#0a1630,#040818 80%);border:1px solid #327898}
+#dashboard #profileStatus:not([hidden]){
+  border-inline-start:.3rem solid currentColor;background:color-mix(in srgb,currentColor 8%,transparent);
+  font-size:1.08rem;font-weight:600;flex-wrap:wrap
+}
+#dashboard #profileStatus button{min-height:2.5rem}
 .fleet-list table{border-spacing:0;width:100%;font-size:.91rem;font-variant-numeric:tabular-nums}
 .fleet-list th,.fleet-list td{white-space:nowrap;text-align:left;padding:.45rem .72rem;border-bottom:1px solid #253857}
 .fleet-list th{height:2.55rem;position:sticky;top:0;z-index:1;background:#111f3b;color:#aac8e9;font-size:.94em;font-weight:600}

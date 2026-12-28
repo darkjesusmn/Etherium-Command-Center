@@ -74,7 +74,7 @@
       trace('CONTEXT',op==='Save'?'Saved settings in this browser only.':'Loaded browser preview settings.')
       return result
     }catch(error){
-      trace('ERROR','Preview settings request failed. Check values, revision and browser storage.')
+      trace('CONTEXT',op==='Save'?'The browser did not confirm saving the new preferences.':'ECC could not load the browser preview settings.');trace('ERROR','Preview settings request failed. Check values, revision and browser storage. Reopen Settings to verify the saved values.')
       throw error
     }finally{
       trace('PERF','Browser preview settings including queue time',performance.now()-start)

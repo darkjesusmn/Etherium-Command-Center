@@ -56,6 +56,7 @@ async function compareTools(browser){
       try{return send(req)}finally{delete window.mockConfig}
     }
   })
+  const notice={id:'notice-11',level:'ERROR',stamp:Date.now(),source:'Program',text:'Global Settings · Save · request 11 · Fixture save declined.'}
   await remote.route('**/*',route=>{
     const url=new URL(route.request().url()),name=url.pathname.slice(1)
     if(url.origin!=='https://ecc.test')return route.abort()
@@ -63,7 +64,8 @@ async function compareTools(browser){
     if(name==='lan-session.js')return route.fulfill({contentType:'application/javascript',body:web('remote.js')})
     if(assets.has(name))return route.fulfill({path:path.join(__dirname,'Web',name)})
     if(name==='api/status')return route.fulfill({json:{ok:true,ecc:true,username:'fixture',role:'Owner',
-      workspaceDevice:'fixture',metrics:{samples:[]},showLogs:true,servers,logs:[],theme:'ECC Original'}})
+      workspaceDevice:'fixture',metrics:{samples:[]},showLogs:true,canJournal:true,servers,logs:[notice],theme:'ECC Original'}})
+    if(name==='api/journal')return route.fulfill({json:{ok:true,events:[notice]}})
     if(name==='api/config')return route.fulfill({json:{files:[]}})
     if(name==='api/workspace'){
       const {prefix}=route.request().postDataJSON()
@@ -74,6 +76,11 @@ async function compareTools(browser){
   })
   await remote.goto('https://ecc.test/desktop')
   await overview(remote)
+  await remote.locator('#channels button').filter({hasText:'Program'}).first().click()
+  await remote.locator('[data-journal-request]').first().click({timeout:4000})
+  const journal=remote.locator('.ecc-journal')
+  await journal.getByText(notice.text,{exact:true}).waitFor({timeout:3000})
+  await journal.getByRole('button',{name:'Close',exact:true}).click()
   await nav(remote,'Performance').click()
   const tabs=remote.locator('.pf-switch:visible button')
   for(const name of ['AI Metrics','History','Resource planning']){
@@ -172,16 +179,18 @@ async function scopedBrowser(browser){
     }
     await nav(page,'Profiles').press('Enter')
     const all=page.locator('#profilesLibrary .pl-verify')
+    if(role==='Operator')await page.locator('.pl-row [data-severity=blocked]').waitFor()
     assert.equal(await all.isEnabled(),role==='Operator')
     for(const b of ['.recheck','.pl-recover','.pl-new'])assert(await page.locator('#profilesLibrary '+b).first().isDisabled())
   }
+  assert.equal(checks.length,1)
   await page.locator('.pl-lan-check').tap()
   await page.locator('.pl-row [data-severity=blocked]').waitFor()
   await page.locator('.pl-row').last().press('Enter')
   assert(await page.locator('.pl-lan-check').isDisabled())
   await page.locator('.pl-verify').press('Space')
   await page.waitForFunction(()=>document.querySelector('.pl-verify').disabled===false)
-  assert.deepEqual(checks.map(c=>[c.family,c.op,c.prefix,c.args.version]),Array(2).fill(['game','verify','MC','v1']))
+  assert.deepEqual(checks.map(c=>[c.family,c.op,c.prefix,c.args.version]),Array(3).fill(['game','verify','MC','v1']))
   assert.doesNotMatch(await page.innerText('#profilesLibrary'),/excluded text/)
   await nav(page,'Settings').tap()
   await page.locator('.gs-menu [data-page=appearance]').press('Enter')
@@ -266,9 +275,13 @@ async function test(){
     await game(page,'MC')
     await page.click('#start')
     await page.click('#confirm')
-    await page.getByText(/Outcome unknown/i).first().waitFor()
+    // The action request was aborted before any acknowledgement. An accepted
+    // action followed by a failed status refresh must not satisfy this check.
+    const warning=page.locator('output.lanNotice.error[role="status"]')
+    await warning.waitFor({state:'visible'})
+    assert.equal(await warning.textContent(),'No acceptance confirmed. Delivery unknown. Check server activity before retrying.')
     await page.waitForFunction(()=>!document.querySelector('#start').disabled)
-    assert.equal(calls.filter(([op])=>op==='api/action').length,1)
+    assert.deepEqual(calls.filter(([op])=>op==='api/action'),[['api/action',{prefix:'MC',action:'start',revision:'r1'}]])
     await page.click('#start')
     revoke=true
     await page.waitForSelector('#login')
@@ -289,6 +302,7 @@ async function test(){
     await page.waitForSelector('#login')
     assert.deepEqual(calls.filter(([op])=>op==='api/logout'),[['api/logout',{}],['api/logout',{}]])
     await other.waitForSelector('#login')
+    assert.equal(calls.filter(([op])=>op==='api/action').length,1,'No automatic replay after loss or revocation')
     assert.doesNotMatch(await other.locator('body').textContent(),/Private server|private log|tester/)
     assert.deepEqual(errors,[])
     console.log('PASS mocked Edge LAN sign-in, restore, controls, write failure, revoke, logout')
@@ -557,7 +571,8 @@ async function integrated(){
     const board=owner.locator('#fleetPerformance')
     await board.getByText(/Fixture CPU/).first().waitFor()
     await board.getByText(/1250 MHz/).first().waitFor()
-    assert.equal(await board.locator('.pf-curves .pf-card').count(),6)
+    assert.equal(await board.locator('.pf-curves .pf-card').count(),5)
+    assert.match(await board.locator('.pf-gpu .pf-vram').textContent(),/VRAM/)
     assert.equal(await owner.isVisible('#metrics .metric:first-child'),false)
     assert.match(await owner.innerText('#metrics .metric:last-child'),/Bot online\s+AI local/)
     assert.equal(await second.isVisible('#metrics .metric:last-child'),false)

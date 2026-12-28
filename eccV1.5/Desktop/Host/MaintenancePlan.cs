@@ -7,10 +7,10 @@ namespace Ecc.Desktop;
 internal sealed record MaintenanceTarget(string Prefix,string Revision,int Pid,long Started);
 internal sealed record MaintenanceStep(string Prefix,string Revision,string Kind,int Minutes,
     bool Discord,bool Players,bool Update,bool Backup,int Pid,long Started);
-internal sealed record MaintenanceResult(bool Ok,string Message,int Pid=0,long Started=0);
+internal sealed record MaintenanceResult(bool Ok,string Message,int Pid=0,long Started=0,bool NoSaveCommand=false);
 internal sealed record MaintenanceView(string id,string status,string prefix,long due,int minutes,string[] targets,
     string step,string current,int completed,int total,long waitUntil,string message,
-    bool discord,bool players,bool update,bool backup);
+    bool discord,bool players,bool update,bool backup,int confirmedStops,int confirmedStarts,string[] noSaveCommand);
 internal enum MaintenanceReadiness { Ready, Wait, Conflict, Unavailable }
 
 // DesktopSession owns the process lease. Only this native instance may advance its
@@ -20,7 +20,7 @@ internal sealed class MaintenancePlan(string dataRoot,
     Func<MaintenanceReadiness>? access=null,Func<CancellationToken,string,Task<MaintenanceTarget[]>>? inspect=null)
 {
     private sealed record Plan(string Id,string Status,string Prefix,long Due,int Minutes,MaintenanceTarget[] Targets,
-        bool Discord,bool Players,bool Update,bool Backup,int Done,long WaitUntil,string Message);
+        bool Discord,bool Players,bool Update,bool Backup,int Done,long WaitUntil,string Message,string[]? NoSaveCommand=null);
     private const string Area="Maintenance";
     private const string StorageError="Maintenance storage changed or is unavailable. Inspect Config/DesktopMaintenance.json and server status before reopening ECC.";
     private readonly string file=Path.Combine(dataRoot,"Config","DesktopMaintenance.json");
@@ -59,9 +59,13 @@ internal sealed class MaintenancePlan(string dataRoot,
         var phases=Phases(p);
         int n=p.Targets.Length,total=n*phases.Length;
         bool end=p.Done==total;
+        // Targets are processed in the same order in each phase. Count only durable
+        // receipts, never an in-flight or failed action or a guess about current state.
+        int Confirmed(string kind)=>Math.Clamp(p.Done-Array.IndexOf(phases,kind)*n,0,n);
         return new(p.Id,p.Status,p.Prefix,p.Due,p.Minutes,p.Targets.Select(t=>t.Prefix).ToArray(),
             end?"":p.WaitUntil>0?"Countdown":phases[p.Done/n],end||p.WaitUntil>0?"":p.Targets[p.Done%n].Prefix,
-            p.Done,total,p.WaitUntil,p.Message,p.Discord,p.Players,p.Update,p.Backup);
+            p.Done,total,p.WaitUntil,p.Message,p.Discord,p.Players,p.Update,p.Backup,
+            Confirmed("Stop"),Confirmed("Start"),p.NoSaveCommand??[]);
     }
 
     private static Plan Review(Plan p,string message)=>p with {Status="Review",Message=message};
@@ -77,6 +81,15 @@ internal sealed class MaintenancePlan(string dataRoot,
         "Update" or "Verify"=>"Inspect installed files and update status before restarting.",
         "Start" or "Joinable"=>"Check process ownership, startup logs and joinability before restarting.",
         _=>"Inspect the server before closing review."
+    };
+
+    private static string PreflightAdvice(string reason)=>reason switch{
+        "Select Hytale for automatic game updates."=>"Automatic updates require Hytale. Turn off updates or select a Hytale server.",
+        "Backup checks need an existing local Hytale backup folder."=>"Backup verification requires a configured local Hytale backup folder.",
+        "This game has no supported joinability check."=>"ECC cannot verify this game's startup. Use manual server control.",
+        "Player notices are unavailable for this server."=>"Configure a supported chat command or turn off player notices.",
+        "Configure graceful stdin or API shutdown before scheduling maintenance."=>"Graceful shutdown is unavailable. Check the saved shutdown method.",
+        _=>Unconfirmed("Preflight")
     };
 
     private byte[]? Read()
@@ -102,6 +115,8 @@ internal sealed class MaintenancePlan(string dataRoot,
                 var p=JsonSerializer.Deserialize<Plan>(saved)??throw new InvalidDataException();
                 if(!Guid.TryParseExact(p.Id,"N",out _)||p.Targets.Length is <1 or >256||!p.Targets.All(Valid)||
                    p.Targets.DistinctBy(t=>t.Prefix).Count()!=p.Targets.Length||
+                   p.NoSaveCommand is {} skips&&(skips.Length>p.Targets.Length||
+                       skips.Distinct().Count()!=skips.Length||skips.Except(p.Targets.Select(t=>t.Prefix)).Any())||
                    (p.Prefix!="*"&&(p.Targets.Length!=1||p.Prefix!=p.Targets[0].Prefix))||
                    p.Minutes is <1 or >1440||p.Done<0||p.Done>Phases(p).Length*p.Targets.Length||
                    p.Status is not ("Scheduled" or "Running" or "Countdown" or "Cancelling" or "Review" or "Cancelled" or "Completed" or "Recovered"))
@@ -202,7 +217,7 @@ internal sealed class MaintenancePlan(string dataRoot,
 
     private static Plan Cancel(Plan p)=>p.Done>Array.IndexOf(Phases(p),"Stop")*p.Targets.Length?
         Review(p,"Cancelled after shutdown began. Inspect stopped servers, update state and notices before closing review."):
-        p with {Status="Cancelled",Message="Cancelled. Earlier notices or saves remain in effect."};
+        p with {Status="Cancelled",Message="Cancelled before shutdown. Earlier notices remain in effect."};
 
     private MaintenanceReadiness Access=>access?.Invoke()??MaintenanceReadiness.Ready;
     private const string Conflict="Another operation, shutdown or recovery interrupted maintenance. Check server ownership and completed steps before rescheduling.";
@@ -276,17 +291,23 @@ internal sealed class MaintenancePlan(string dataRoot,
                 await Commit(Cancelling?Cancel(p):Review(p,refusal??Conflict));
                 return;
             }
-            if(!result.Ok||kind=="Start"&&(result.Pid<=0||result.Started<=0)){
-                await Commit(Review(p,$"{kind} unconfirmed. "+Unconfirmed(kind)));
+            if(!result.Ok||kind=="Start"&&(result.Pid<=0||result.Started<=target.Started||
+                p.Targets.Take(index).Any(t=>t.Pid==result.Pid))){
+                string label=kind=="Save"?"Save policy check":kind;
+                var advice=kind=="Preflight"?PreflightAdvice(result.Message):Unconfirmed(kind);
+                await Commit(Review(p,(Cancelling?"Cancellation requested. ":"")+$"{label} unconfirmed for {target.Prefix}. "+advice));
                 return;
             }
+            if(kind=="Preflight"&&result.NoSaveCommand)
+                p=p with {NoSaveCommand=[..p.NoSaveCommand??[],target.Prefix]};
             if(kind=="Start"){
                 var targets=p.Targets.ToArray();
                 targets[index]=target with {Pid=result.Pid,Started=result.Started};
                 p=p with {Targets=targets};
             }
-            p=p with {Done=p.Done+1,Message=$"{kind} confirmed for {target.Prefix}."};
-            if(p.Done==n*phases.Length)p=p with {Status="Completed",Message="All selected steps were confirmed."};
+            p=p with {Done=p.Done+1,Message=kind=="Save"?
+                $"Save policy checked for {target.Prefix}. Configured save commands run during shutdown.":$"{kind} confirmed for {target.Prefix}."};
+            if(p.Done==n*phases.Length)p=p with {Status="Completed",Message="Maintenance finished. Joinability was confirmed for each restarted server."};
             else if(p.Status=="Cancelling")p=Cancel(p);
             else if(shutdown.IsCancellationRequested)p=Review(p,"Desktop shutdown interrupted the plan. Check server status.");
             else if(p.Done==Array.IndexOf(phases,"Save")*n)

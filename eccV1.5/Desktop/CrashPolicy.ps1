@@ -112,7 +112,7 @@ function Invoke-DesktopCrashTick {
         Set-DesktopCrashExit $key -Retry
     }
 
-    }catch{$eccFailed=$true;throw}
+    }catch{$eccFailed=$_;throw}
     finally{
         if($script:eccWork){Complete-EccSpan 'Invoke-DesktopCrashTick' $eccSpan $eccFailed}
     }

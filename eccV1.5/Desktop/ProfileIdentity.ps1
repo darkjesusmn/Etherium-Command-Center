@@ -54,7 +54,7 @@ function Update-ProfileIdentity($Old,$New,[scriptblock]$Commit) {
         throw
     }finally{$scheduleGuard.Dispose()}
 
-    }catch{$eccFailed=$true;throw}
+    }catch{$eccFailed=$_;throw}
     finally{
         if($script:eccWork){Complete-EccSpan 'Update-ProfileIdentity' $eccSpan $eccFailed}
     }

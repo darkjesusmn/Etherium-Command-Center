@@ -7,11 +7,15 @@ function Find-DesktopProfileResources($Profile){
     try{
         $game=[string]$Profile.KnownGame
         $base=LocalPath ([Environment]::ExpandEnvironmentVariables([string]$Profile.FolderPath))
-        if($base.Length -le 3 -or ![IO.Directory]::Exists($base)){return $result}
+        # Match the directory exclusions in Web/detect.js, including imported absolute roots.
+        $inactive='(?:^|[\\/])(?:backups?|archives?|archived|old|\.bak)(?:[ _.-][^\\/]*)?(?:[\\/]|$)'
+        if($base.Length -le 3 -or $base -match $inactive -or ![IO.Directory]::Exists($base)){return $result}
         function Resolve-DiscoveryPath([string]$folder,[string]$leaf='', [switch]$Directory){
             if(!$folder -or $folder -notmatch '^[a-z]:[\\/]' -or $leaf -match '(^|[\\/])\.\.([\\/]|$)|[:*?"<>|]' -or [IO.Path]::IsPathRooted($leaf)){return}
             try{
-                $candidate=LocalPath ([IO.Path]::Combine($folder,$leaf))
+                # Optional PATH entries can include junctions or unsupported drives.
+                $candidate=LocalPath ([IO.Path]::Combine($folder,$leaf)) -DiscoveryCandidate
+                if(!$candidate){return}
                 if($Directory){
                     if($candidate.Length -gt 3 -and [IO.Directory]::Exists($candidate)){return $candidate}
                 }elseif([IO.File]::Exists($candidate)){return $candidate}
@@ -44,7 +48,7 @@ function Find-DesktopProfileResources($Profile){
                 if($matchesForHint.Count -ne 1){continue}
                 $hint=$matchesForHint[0]
             }
-            if(Resolve-DiscoveryPath $base $hint){$result.executable=$hint;break}
+            if([IO.Path]::GetDirectoryName($hint) -notmatch $inactive -and (Resolve-DiscoveryPath $base $hint)){$result.executable=$hint;break}
         }
         if($game -in 'Minecraft','Hytale' -or $Profile.Executable -match '(^java(\.exe)?$|\.jar$)'){
             foreach($entry in ([string]$env:PATH -split ';'|Select-Object -First 128)){
@@ -94,7 +98,8 @@ function Find-DesktopProfileResources($Profile){
                 $roots+='%USERPROFILE%\Zomboid\Server';$logs+='%USERPROFILE%\Zomboid\Logs'
             }
             Palworld {
-                $files='PalWorldSettings.ini';$roots+='Pal\Saved\Config\WindowsServer','Saved\Config\WindowsServer'
+                $files='PalWorldSettings.ini'
+                $roots=@('Pal\Saved\Config\WindowsServer','Saved\Config\WindowsServer')+$roots
                 $logs+='Pal\Saved\Logs','Saved\Logs';$patterns='Pal*.log'
             }
             Satisfactory {
@@ -116,7 +121,7 @@ function Find-DesktopProfileResources($Profile){
         foreach($item in ($roots+@($base))){
             if(!$item){continue}
             $root=Resolve-DiscoveryPath ([IO.Path]::Combine($base,[Environment]::ExpandEnvironmentVariables($item))) -Directory
-            if(!$root){continue}
+            if(!$root -or $root -match $inactive){continue}
             foreach($file in $files){
                 $candidate=Resolve-DiscoveryPath $root $file
                 if($candidate){$result.config=$candidate;$result.ConfigRoot=$root;break}
@@ -127,7 +132,7 @@ function Find-DesktopProfileResources($Profile){
         foreach($item in $logs){
             if(!$item){continue}
             $root=Resolve-DiscoveryPath ([IO.Path]::Combine($base,[Environment]::ExpandEnvironmentVariables($item))) -Directory
-            if(!$root){continue}
+            if(!$root -or $root -match $inactive){continue}
             if(!$result.ServerLogRoot){$result.ServerLogRoot=$root}
             foreach($pattern in $patterns){
                 if($pattern.Contains('*')){
@@ -142,6 +147,6 @@ function Find-DesktopProfileResources($Profile){
             if($result.ServerLogPath){break}
         }
         return $result
-    }catch{$failed=$true;return $result}
+    }catch{$failed=$_;return $result}
     finally{if($script:eccWork){Complete-EccSpan 'Find-DesktopProfileResources' $clock $failed}}
 }

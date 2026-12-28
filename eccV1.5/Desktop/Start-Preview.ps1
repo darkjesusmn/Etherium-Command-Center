@@ -3,14 +3,13 @@ param([switch]$Smoke,[switch]$Offline,[switch]$ShowStartup)
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot
 if ($root.StartsWith('\\')) { throw 'Open ECC from a local Windows drive.' }
-if (!$Smoke -and !$env:ECC_UPDATE_TOKEN) {
-    $store=Join-Path $root 'Backups\EccUpdates'
-    if ([IO.File]::Exists("$store\Pending.txt")) { throw 'Update in progress or interrupted. If ECC has exited, run Tools\Recover-EccUpdate.ps1.' }
-    if ([IO.File]::Exists("$store\Handoff.lock")) {
-        try { [IO.File]::Open("$store\Handoff.lock",'Open','Read','None').Dispose() }
-        catch { throw 'An ECC update is already in progress. Wait for it to finish.' }
-    }
-}
+$startupRequest=[guid]::NewGuid().ToString('N')
+$startupParent=if($env:ECC_BOOTSTRAP_REQUEST -cmatch '\A[a-f0-9]{32}\z'){$env:ECC_BOOTSTRAP_REQUEST}else{'none'}
+$startupAttempt=0
+$startupStage='update-check'
+$startupResult='failed'
+$startupDrops=0
+$totalClock=[Diagnostics.Stopwatch]::StartNew()
 $hostFolder=Join-Path $PSScriptRoot 'Host\bin\Portable'
 $assembly=Join-Path $hostFolder 'Ecc.Desktop.dll'
 $splash=$null
@@ -25,8 +24,20 @@ function Write-SetupLog([string]$Text) {
     try {
         $safeLog=LocalPath $log
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($safeLog))
-        [IO.File]::AppendAllText($safeLog,([DateTime]::Now.ToString('s')+'  '+$Text+[Environment]::NewLine))
-    } catch {[Console]::Error.WriteLine('ECC startup log unavailable. Check folder access.')}
+        $link=" request=$startupRequest parent=$startupParent attempt=$startupAttempt stage=$startupStage"
+        [IO.File]::AppendAllText($safeLog,([DateTime]::Now.ToString('s')+'  '+$Text+$link+[Environment]::NewLine))
+    } catch {$script:startupDrops++;[Console]::Error.WriteLine('ECC startup log unavailable. Check folder access.')}
+}
+function Assert-StartupAsset([string]$Base,[string]$Asset){
+    $path=Join-Path $Base $Asset
+    try{
+        if(!(Test-EccLocalEntry (LocalPath $path))){$reason='missing'}
+        elseif([IO.FileInfo]::new($path).Length -eq 0){$reason='empty'}
+        else{return}
+    }catch{$reason=Get-EccLocalFailureKind $_.Exception}
+    $script:startupRemedy=if($reason -eq 'denied'){"Read access denied to $Asset. Open Properties > Security and check Read access, then click Retry."}
+        else{"Required file $Asset is $reason. Restore it from the matching ECC package, then click Retry."}
+    throw $script:startupRemedy
 }
 function Set-Stage([int]$Percent,[string]$Detail) {
     if ($splash) { $splash.Update($Percent,$Detail) }
@@ -35,6 +46,25 @@ function Set-Stage([int]$Percent,[string]$Detail) {
 }
 try {
     . (Join-Path $PSScriptRoot 'LocalGuards.ps1')
+    Write-SetupLog "[DEBUG] Start-Preview.ps1 | Checking update state. Offline=$Offline Smoke=$Smoke."
+    $startupRemedy='Open Logs\Startup\Preview.log and check the last confirmed stage before reopening ECC.'
+    if (!$Smoke -and !$env:ECC_UPDATE_TOKEN) {
+        $store=Join-Path $root 'Backups\EccUpdates'
+        if ([IO.File]::Exists("$store\Pending.txt")) {
+            $startupResult='refused'
+            $startupRemedy='Update pending. Wait for the updater to finish. If interrupted, close ECC and run Tools\Recover-EccUpdate.ps1.'
+            throw $startupRemedy
+        }
+        if ([IO.File]::Exists("$store\Handoff.lock")) {
+            try { [IO.File]::Open("$store\Handoff.lock",'Open','Read','None').Dispose() }
+            catch {
+                $startupResult='refused'
+                $startupRemedy='Cannot acquire Handoff.lock. Wait for the updater to close and check folder permissions before reopening ECC.'
+                throw $startupRemedy
+            }
+        }
+    }
+    $startupStage='splash'
     [AppDomain]::CurrentDomain.SetData('Ecc.ModuleTiming',{
         param($name,$clock,$failed)
         if($name -notmatch '^Import\.[A-Za-z0-9]+$'){return}
@@ -60,6 +90,10 @@ try {
     }
     while ($true) {
         try {
+            $startupAttempt++
+            $startupStage='required-files'
+            $startupResult='failed'
+            $startupRemedy='Check the extracted ECC folder and click Retry.'
             Set-Stage 2 'Checking the portable ECC package'
             $startupClock.Restart()
             Write-SetupLog '[DEBUG] Start-Preview.ps1 | Checking the portable package and its required assets.'
@@ -82,15 +116,13 @@ try {
                 'Web\header.js','Web\header.css','Web\icons.js','Web\windows.js','Web\tools.js',
                 'Web\tools.css','Web\editors.css','Web\editors.js','Web\dashboard.js','Web\dashboard.css',
                 'Web\overview-side.js','Web\overview-side.css') {
-                $file=[IO.FileInfo]::new((Join-Path $PSScriptRoot $asset))
-                if (!$file.Exists -or !$file.Length) { throw "Restore Desktop\$asset from the ECC package, then retry." }
+                Assert-StartupAsset $PSScriptRoot $asset
             }
             foreach ($asset in 'Modules\PortableRequirements.ps1','Modules\Transcript.psm1','Modules\TranscriptCapture.psm1','Requirements\Windows-x64.json',
                 'Modules\SpawnerCatalogs.psm1','Modules\GameImages.psm1','Modules\ImageResolution.psm1','Modules\PzImagePack.cs',
                 'Packaging\FirstRun\CommandCatalog.json','Config\LaunchArgCatalog.json','Config\MinecraftVanillaItemCatalog.json',
                 'Config\HytaleVanillaItemCatalog.json','Config\ProjectZomboidVanillaItemCatalog.json','Config\ProjectZomboidVanillaVehicleCatalog.json') {
-                $file=[IO.FileInfo]::new((Join-Path $root $asset))
-                if (!$file.Exists -or !$file.Length) { throw "Restore $asset from the ECC package, then retry." }
+                Assert-StartupAsset $root $asset
             }
             # Check four maps only. The workers resolve individual thumbnails on demand.
             foreach($map in 'Minecraft\item-texture-manifest.json','Hytale\item-icon-manifest.json',
@@ -101,6 +133,8 @@ try {
                 }
             }
             Write-SetupLog '[CONTEXT] Local command and spawner catalogs are present. Artwork is loaded when a tool requests it.'
+            $startupStage='requirements'
+            $startupRemedy='Required files checked. Verify the Windows runtime packages in Requirements and folder write access, then click Retry.'
             . (Join-Path $root 'Modules\PortableRequirements.ps1')
             $prereqClock=[Diagnostics.Stopwatch]::StartNew()
             $runtime=Initialize-EccPortableRequirements -Root $root -Offline:$Offline -SetupProgress {
@@ -109,10 +143,14 @@ try {
             }
             Write-SetupLog "[PERF] Start-Preview.ps1 | Prerequisite verification and repairs took $($prereqClock.ElapsedMilliseconds) ms."
             Write-SetupLog "[PERF] Package and prerequisites ready after $($startupClock.ElapsedMilliseconds) ms. Installed or repaired groups: $($runtime.Installed)"
+            $startupStage='storage'
+            $startupRemedy='Runtime verified. Check write access to Desktop\Host\Data and click Retry.'
             Set-Stage 81 'Preparing local browser storage'
             [void][IO.Directory]::CreateDirectory((Join-Path $PSScriptRoot 'Host\Data'))
             Set-Stage 88 'Checking local desktop resources'
             if ($Smoke) {
+                $startupStage='smoke'
+                $startupRemedy='Desktop checks failed. Inspect the WebView2 installation and rerun the local smoke check.'
                 $folder=Join-Path $root 'Docs\eccV1.5-Phase3'
                 [void][IO.Directory]::CreateDirectory($folder)
                 Set-Stage 92 'Testing the local desktop'
@@ -152,38 +190,51 @@ try {
                 $info.EnvironmentVariables['ECC_PREVIEW_READY']=$signal
                 $info.EnvironmentVariables.Remove('ECC_METRICS_KEY')
                 if ($monitor) {$info.EnvironmentVariables['ECC_METRICS_KEY']=$monitor.Key}
+                $startupStage='spawn'
+                $startupRemedy='Desktop launch failed. Check permission to run the packaged .NET runtime before clicking Retry.'
                 $child=[Diagnostics.Process]::Start($info)
+                $startupStage='ready-signal'
+                $startupRemedy='Desktop process started. Check Logs\Desktop for startup errors and Task Manager for an existing ECC process before retrying.'
                 # Drain the pipe without retaining exception dumps or child output.
                 $diagnostic=$child.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
                 Write-EccDesktopTranscript $capture spawn $child.Id
                 $timer=[Diagnostics.Stopwatch]::StartNew()
                 while (!$ready.WaitOne(120)) {
                     if ($child.HasExited) {
-                        Write-SetupLog "[ERROR] Desktop process exited before signaling ready. Exit code $($child.ExitCode)."
-                        throw 'Desktop initialization failed. See Logs\Startup\Preview.log for details.'
+                        # The attempt handler writes the single linked incident.
+                        $startupRemedy="Desktop exited with code $($child.ExitCode) before signaling ready. Open Logs\Desktop and check the last startup error before clicking Retry."
+                        throw $startupRemedy
                     }
                     if ($timer.Elapsed.TotalSeconds -gt 90) {
+                        $startupResult='timed-out'
+                        $startupRemedy="No ready signal after 90 seconds. Desktop process $($child.Id) may still be running. Check that PID in Task Manager before retrying."
                         # Only terminate this launcher's own unready, isolated preview.
                         $child.Kill()
-                        $child.WaitForExit()
-                        throw 'The preview did not start within 90 seconds. Close any other preview and retry.'
+                        if($child.WaitForExit(5000)){
+                            $startupRemedy='No ready signal after 90 seconds. The unready desktop process exited. Check Logs\Desktop for startup errors before clicking Retry.'
+                        }
+                        throw $startupRemedy
                     }
                 }
                 Write-SetupLog "[PERF] Start-Preview.ps1 | Desktop worker signaled readiness after $($timer.ElapsedMilliseconds) ms."
             }
             Set-Stage 100 'Desktop ready'
+            $startupStage='ready'
+            $startupResult='completed'
+            Write-SetupLog '[CONTEXT] Start-Preview.ps1 | Desktop readiness confirmed.'
             break
         } catch {
-            $failure=$_.Exception.Message
-            Write-SetupLog "[ERROR] Startup failed after $($startupClock.ElapsedMilliseconds) ms. Error category $($_.Exception.GetType().Name)."
+            $failure=$startupRemedy
+            Write-SetupLog "[ERROR] Startup failed after $($startupClock.ElapsedMilliseconds) ms. $failure"
             Write-EccDesktopTranscript $capture failed
             if ($env:ECC_UPDATE_TOKEN) { exit 1 }
             if ($Smoke -or !$splash -or ($child -and !$child.HasExited)) { throw }
-            if (!$splash.Retry($failure)) { Write-SetupLog '[CONTEXT] Start-Preview.ps1 | Operator exited after startup failure.'; exit 1 }
+            if (!$splash.Retry($failure)) { $startupResult='cancelled'; Write-SetupLog '[CONTEXT] Start-Preview.ps1 | Operator exited after startup failure.'; exit 1 }
             Write-SetupLog '[CONTEXT] Start-Preview.ps1 | Operator requested a fresh startup check.'
             Write-EccDesktopTranscript $capture retry
             if ($child) { $child.Dispose(); $child=$null }
         } finally {
+            Write-SetupLog "[PERF] Start-Preview.ps1 | attemptMs=$($startupClock.ElapsedMilliseconds) result=$startupResult"
             if ($ready) { $ready.Dispose(); $ready=$null }
         }
     }
@@ -207,16 +258,19 @@ if ($child) {
     }
     $exitCode=$child.ExitCode
     Write-EccDesktopTranscript $capture exit $exitCode
-    if ($exitCode) { Write-SetupLog "[ERROR] Desktop exited with code $exitCode. Review Logs\Desktop for context." }
+    if ($exitCode) { $startupResult='failed'; Write-SetupLog "[ERROR] Desktop exited with code $exitCode. Review Logs\Desktop for context." }
     $child.Dispose()
     exit $exitCode
 }
 exit 0
 } catch {
-    Write-SetupLog "[ERROR] Start-Preview.ps1 | Startup chain stopped after $($startupClock.ElapsedMilliseconds) ms ($($_.Exception.GetType().Name))."
-    throw
+    if($startupResult -eq 'completed'){$startupResult='unknown-delivery';$startupRemedy='Desktop started. Check Task Manager for ECC before attempting another launch.'}
+    if(!$startupRemedy){$startupRemedy='Restore Desktop\LocalGuards.ps1 and verify read access.'}
+    if(!$startupAttempt -or $startupStage -eq 'ready'){Write-SetupLog "[ERROR] Start-Preview.ps1 | $startupRemedy"}
+    throw $startupRemedy
 } finally {
-    Write-SetupLog "[PERF] Start-Preview.ps1 | Elapsed since last startup attempt including session time was $($startupClock.ElapsedMilliseconds) ms."
+    Write-SetupLog "[CONTEXT] Start-Preview.ps1 | Desktop startup and session result=$startupResult."
+    Write-SetupLog "[PERF] Start-Preview.ps1 | totalMs=$($totalClock.ElapsedMilliseconds) retries=$([Math]::Max(0,$startupAttempt-1)) queueMs=0 skipped=0 drops=$startupDrops including session."
     if ($monitor) {Stop-EccMonitor $monitor}
     if ($capture) {Stop-EccDesktopTranscript $capture}
     [AppDomain]::CurrentDomain.SetData('Ecc.ModuleTiming',$null)

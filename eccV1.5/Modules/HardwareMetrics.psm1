@@ -483,11 +483,40 @@ function Get-EccCpuSocketTemperature($computer) {
     }
 }
 
+function Set-EccRamLabels($Labels,$Modules) {
+    if(!$Modules.Count){return}
+    # SMBIOS Type 17. Win32_PhysicalMemory exposes no DRAM timing tuple.
+    $types=@{20='DDR';21='DDR2';22='DDR2 FB-DIMM';24='DDR3';26='DDR4';27='LPDDR';
+        28='LPDDR2';29='LPDDR3';30='LPDDR4';34='DDR5';35='LPDDR5';38='LPDDR6'}
+    $known=@(foreach($dimm in $Modules){
+        $code=[int]$dimm.SMBIOSMemoryType
+        if($code -in 0,1,2){$code=[int]$dimm.MemoryType}
+        if($types.ContainsKey($code)){$types[$code]}
+    })
+    $unique=@($known | Sort-Object -Unique)
+    if($unique.Count -gt 1){$Labels.RamType='Mixed'}
+    elseif($known.Count -eq $Modules.Count){$Labels.RamType=$unique[0]}
+
+    # Never combine configured and rated speeds or mask conflicting values.
+    foreach($field in 'ConfiguredClockSpeed','Speed'){
+        $rates=@(foreach($dimm in $Modules){
+            $rate=[long]$dimm.$field
+            if($rate -gt 0 -and $rate -lt 65535){[int]$rate}
+        })
+        if(@($rates | Sort-Object -Unique).Count -gt 1){$Labels.RamSpeedSource='Mixed';return}
+        if($rates.Count -eq $Modules.Count){
+            $Labels.RamSpeedMts=$rates[0]
+            $Labels.RamSpeedSource=if($field -eq 'Speed'){'Rated'}else{'Configured'}
+            return
+        }
+    }
+}
+
 function Get-EccHardwareLabels {
     # Desktop sensor worker only. Never send storage IDs or serial numbers to the host.
     $now=[Diagnostics.Stopwatch]::GetTimestamp()
     if($script:HardwareLabels -and $now -lt $script:LabelsExpire){return $script:HardwareLabels}
-    $labels=@{CpuName=$null;RamSpeedMts=$null;Drives=@{};FailedQueries=0}
+    $labels=@{CpuName=$null;RamType=$null;RamSpeedMts=$null;RamSpeedSource=$null;RamTimings=$null;Drives=@{};FailedQueries=0}
     $query=@{OperationTimeoutSec=1;ErrorAction='Stop'}
     try{
         $names=@(Get-CimInstance Win32_Processor -Property Name @query |
@@ -503,10 +532,8 @@ function Get-EccHardwareLabels {
         }catch{$labels.FailedQueries++}
     }
     try{
-        # SMBIOS configured transfer rate. Avoid doubling it or substituting rated module speed.
-        $speeds=@(Get-CimInstance Win32_PhysicalMemory -Property ConfiguredClockSpeed @query |
-            ForEach-Object {[int]$_.ConfiguredClockSpeed} | Sort-Object -Unique)
-        if($speeds.Count -eq 1 -and $speeds[0] -gt 0 -and $speeds[0] -lt 65535){$labels.RamSpeedMts=$speeds[0]}
+        $dimms=@(Get-CimInstance Win32_PhysicalMemory -Property ConfiguredClockSpeed,Speed,SMBIOSMemoryType,MemoryType @query)
+        Set-EccRamLabels $labels $dimms
     }catch{$labels.FailedQueries++}
     $query.Namespace='root\Microsoft\Windows\Storage'
     $media=@{3='HDD';4='SSD';5='SCM'}
@@ -541,13 +568,32 @@ function Get-EccHardwareLabels {
     return $labels
 }
 
+function Get-EccRamTimings($Sensors) {
+    $values=@{}
+    $parent=$null
+    foreach($sensor in $Sensors){
+        if($sensor.Parent -notmatch '/(?:ram|memory|dram|dimm)/' -or
+           $sensor.SensorType -notin 'Factor','Timing','Cycles' -or
+           $sensor.Name -notmatch '^(t?CL|tRCD|tRP|tRAS)(?: \(cycles\))?$'){continue}
+        $key=$Matches[1] -replace '^CL$','tCL'
+        if($parent -and $parent -ne $sensor.Parent){return}
+        $parent=$sensor.Parent
+        $value=$sensor.Value -as [double]
+        if(!($value -gt 0 -and $value -lt 65535 -and [math]::Truncate($value) -eq $value)){return}
+        if($values.ContainsKey($key) -and $values[$key] -ne $value){return}
+        $values[$key]=[int]$value
+    }
+    if($values.Count -eq 4){return $values['tCL','tRCD','tRP','tRAS'] -join '-'}
+}
+
 function Get-EccHardwareSnapshot {
     param($MonitorCpu,[switch]$IncludeLabels)
     $result = [ordered]@{ SampledAt = [datetime]::UtcNow; CpuTemperature = $null;
         GpuUsage = $null; GpuTemperature = $null; VramUsedGB = $null; VramTotalGB = $null;
         GpuName = ''; Source = 'Unavailable'; CpuSource = 'Unavailable'; CpuStatus = 'Unavailable'; CpuDetail = '' }
     if($IncludeLabels){
-        $result.Labels=Get-EccHardwareLabels
+        # Timings belong to this sample only. Leave cached CIM labels untouched.
+        $result.Labels=(Get-EccHardwareLabels).Clone()
         $result.GpuClockMhz=$null
         $result.VramClockMhz=$null
     }
@@ -556,6 +602,7 @@ function Get-EccHardwareSnapshot {
     foreach ($provider in @('LibreHardwareMonitor', 'OpenHardwareMonitor')) {
         try {
             $sensors = @(Get-CimInstance -Namespace "root\$provider" -ClassName Sensor -OperationTimeoutSec 1 -ErrorAction Stop)
+            if($IncludeLabels -and !$result.Labels.RamTimings){$result.Labels.RamTimings=Get-EccRamTimings $sensors}
             $cpuTemps = @($sensors | Where-Object { $_.SensorType -eq 'Temperature' -and $_.Parent -match '/(?:intelcpu|amdcpu)/' -and $null -ne $_.Value -and $_.Value -gt 0 -and $_.Value -lt 150 -and $_.Name -notmatch 'Distance|TjMax' })
             $package = @($cpuTemps | Where-Object { $_.Name -match 'Package|Tctl|Tdie' })
             if ($package.Count -gt 0) { $cpuTemps = $package }

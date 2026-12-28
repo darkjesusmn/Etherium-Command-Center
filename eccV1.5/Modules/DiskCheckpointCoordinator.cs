@@ -31,11 +31,22 @@ namespace Ecc {
         public long ConsumedSequence {get{lock(gate){return sequence;}}}
         public DiskCheckpointCoordinator(Guid sessionId,DiskTraceCorrelation sink,DiskProfileOwnership[] ownership,long start):this(sessionId,sink,ownership,start,false){}
         internal DiskCheckpointCoordinator(Guid sessionId,DiskTraceCorrelation sink,DiskProfileOwnership[] ownership,long start,bool testMode){
-            if(sessionId==Guid.Empty || sink==null)throw new ArgumentException("Invalid checkpoint owner.");
-            accounting=new RollingProfileDiskAccounting(ownership,start);
-            foreach(var profile in ownership)foreach(var identity in profile.Identities)
-                if(!sink.HasVerifiedLifetimeAt(identity.Pid,identity.StartedUtc,start))throw new InvalidOperationException("Checkpoint baseline requires verified process creation identities.");
-            session=sessionId;correlation=sink;boundary=start;fixtureMode=testMode;
+            long started=System.Diagnostics.Stopwatch.GetTimestamp();
+            string outcome="refused";
+            try {
+                if(sessionId==Guid.Empty || sink==null)throw new ArgumentException("Invalid checkpoint owner.");
+                accounting=new RollingProfileDiskAccounting(ownership,start);
+                foreach(var profile in ownership)foreach(var identity in profile.Identities)
+                    if(!sink.HasVerifiedLifetimeAt(identity.Pid,identity.StartedUtc,start))throw new InvalidOperationException("Checkpoint baseline requires verified process creation identities.");
+                session=sessionId;correlation=sink;boundary=start;fixtureMode=testMode;
+                outcome="completed";
+            } finally {
+                try {
+                    var report=System.AppDomain.CurrentDomain.GetData("Ecc.ClassicOperation") as System.Action<string,string,string,long,string>;
+                    if(report!=null)report("DiskCheckpointCoordinator.cs","Initialize disk checkpoints to track verified process lifetimes",
+                        "ECC could not establish the checkpoint baseline. Refresh the capture session and verify the profile processes before retrying.",started,outcome);
+                } catch { }
+            }
         }
         // false + a candidate with IntervalConsumed=true means an unavailable
         // window advanced the checkpoint. It must not be replayed; subsequent

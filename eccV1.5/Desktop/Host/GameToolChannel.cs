@@ -148,7 +148,7 @@ internal sealed partial class ServerChannel
             string op=catalog?"Catalog":payload.GetProperty("operation").GetString()!;
             if(op is not ("Catalog" or "Inspect" or "Hytale" or "FikaPreference" or "PzMod" or "SptMod" or "Mod"))throw new InvalidDataException();
             string part=op is "Hytale" or "PzMod" or "SptMod" or "Mod"?payload.GetProperty("op").GetString()!:"";
-            if(op=="Mod"&&part is not ("History" or "Restore" or "Search" or "Versions" or "Plan" or "Apply" or "Manage"))throw new InvalidDataException();
+            if(op=="Mod"&&part is not ("History" or "Restore" or "Search" or "Identify" or "Versions" or "Plan" or "Apply" or "Manage"))throw new InvalidDataException();
             if(op=="SptMod"&&part is not ("Search" or "Versions" or "Download" or "PreviewInstall" or "Install" or "List" or "Enable" or "Disable" or "Website"))throw new InvalidDataException();
             if(op=="PzMod"&&part is not ("Workshop" or "Enable" or "Disable" or "Uninstall" or "Search" or "Metadata" or "Details" or "Add" or "PreviewImport" or "Import"))throw new InvalidDataException();
             if(part.Length>36 || !part.All(char.IsAsciiLetter))throw new InvalidDataException();
@@ -277,7 +277,7 @@ internal sealed partial class ServerChannel
 
                 response=await Task.Run(async ()=>{
                     if((op=="Hytale"&&part is "Search" or "Link" or "CheckMods" or "UpdateMod")||
-                       (op=="Mod"&&part is "Search" or "Versions" or "Plan" or "Apply")){
+                       (op=="Mod"&&part is "Search" or "Identify" or "Versions" or "Plan" or "Apply")){
                         var request=System.Text.Json.Nodes.JsonNode.Parse(input)!.AsObject();
                         request["desktopApiKey"]=CurseKey("Read");
                         if(jarSource!=null)request["localJar"]=jarSource;
@@ -405,11 +405,25 @@ internal sealed partial class ServerChannel
             await errors;
             using var reply=JsonDocument.Parse(final??throw new InvalidDataException());
             var result=reply.RootElement;
-            DesktopTrace.Worker(result,area,catalog?"CommandCatalog.ps1":"GameToolsBridge.ps1");
+            var diagnosis=DesktopTrace.Worker(result,area,catalog?"CommandCatalog.ps1":"GameToolsBridge.ps1");
             if(!result.GetProperty("ok").GetBoolean()){
-                var error=result.GetProperty("error").GetString();
-                DesktopTrace.Log("ERROR",area,error??"Tool request rejected.");
-                return JsonSerializer.Serialize(new {requestId=id,ok=false,error});
+                var error=diagnosis??result.GetProperty("error").GetString();
+                if(catalog && diagnosis==null){
+                    // Only host-owned text can enter the unredacted incident stream.
+                    diagnosis=result.TryGetProperty("typesFailure",out var kind)?kind.GetString() switch {
+                        "missing"=>"CommandCatalog.ps1 could not find Ecc.ProfileTypes.dll. Restore it from the matching ECC package and reopen Commands to verify the list.",
+                        "denied"=>"Windows denied access to Ecc.ProfileTypes.dll. Check read permission for ECC and reopen Commands to verify the list.",
+                        _=>"CommandCatalog.ps1 could not load Ecc.ProfileTypes.dll. Restore the matching ECC package and reopen Commands to verify the list."
+                    }:error switch {
+                        "The profile changed. Reload before opening its commands."=>"The selected profile changed. Reload the profile and reopen Commands to verify its current catalog.",
+                        "The selected profile was not found."=>"The selected profile was not found. Open Profiles and confirm the saved profile before reopening Commands.",
+                        "Invalid catalog selection."=>"Invalid catalog selection. Reopen Commands and choose a tab with a search of at most 128 characters.",
+                        _=>null
+                    };
+                    if(diagnosis!=null){DesktopTrace.MonitorError(area,diagnosis);error=diagnosis;}
+                }
+                if(diagnosis==null)DesktopTrace.Log("ERROR",area,error??"Tool request rejected.");
+                return JsonSerializer.Serialize(new {requestId=id,ok=false,error,reported=true});
             }
             if(process.ExitCode!=0)throw new IOException();
             DesktopTrace.Log("CONTEXT",area,"The local game tool completed.");

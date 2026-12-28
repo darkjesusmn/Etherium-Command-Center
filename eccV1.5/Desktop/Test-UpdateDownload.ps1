@@ -48,8 +48,15 @@ Task<string> Stage(string name, string version = "2.0.0") =>
 var path = await Stage("valid");
 if(EccUpdateDownload.VerifyOffline(path,"Stable",CancellationToken.None)!="2.0.0")throw new Exception("Offline check");
 var length = new FileInfo(path).Length;
-if (!progress.Messages.Contains($"Downloading ECC update (100%, {length} of {length} bytes)"))
-    throw new Exception("Missing progress");
+// Completion includes the public release filename. Intermediate samples may
+// include a rate and ETA, but the final sample must never report time left.
+var complete = $"Downloading ECC update (100%, {length} of {length} bytes) · ECC-2.0.0-win-x64.zip";
+if (!progress.Messages.Contains("Downloading ECC update") ||
+    progress.Messages.Count(message => message.StartsWith("Downloading ECC update (100%,", StringComparison.Ordinal)) != 1 ||
+    progress.Messages.IndexOf(complete) <= progress.Messages.IndexOf("Downloading ECC update") ||
+    progress.Messages.IndexOf(complete) >= progress.Messages.IndexOf("Verifying ECC update"))
+    throw new Exception("Expected one complete byte count and release filename before verification.");
+Console.WriteLine("PASS download completion includes the exact byte count and public filename before verification");
 if (fixture.Requests != 6 || await Stage("valid") != path || fixture.Requests != 6)
     throw new Exception("Cache miss");
 File.WriteAllBytes(path,new byte[checked((int)new FileInfo(path).Length)]);

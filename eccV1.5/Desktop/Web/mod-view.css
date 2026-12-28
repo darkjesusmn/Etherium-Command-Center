@@ -34,6 +34,8 @@
 .mv-identity strong,.mv-identity small,.mv-meta,.mv-state{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .mv-identity strong{font-size:1.04em}
 .mv-state{text-align:right;font-size:.89em;font-weight:550;color:var(--cyan)}
+.mv-state.mv-update{white-space:normal;overflow-wrap:anywhere;line-height:1.2}
+.mv-state small{display:block;color:#b5c9e7;font-weight:400}
 .mv-thumb{display:grid;place-items:center;width:min(3.1em,48px);flex:none;aspect-ratio:1;border-radius:.65em;color:var(--game-accent,var(--cyan));border:1px solid color-mix(in srgb,currentColor 52%,#14213e);background:linear-gradient(142deg,color-mix(in srgb,currentColor 33%,#14213e),#111d39 78%);overflow:hidden}
 .mv-thumb .icon{width:62%;height:62%}
 .gt .mv-thumb img{width:100%;height:100%;object-fit:contain;image-rendering:auto}

@@ -77,8 +77,12 @@ internal sealed record UpdateHandoff(string Version,string Channel,bool Rollback
             File.Exists(Path.Combine(root,"Desktop","Host","Ecc.Desktop.csproj")))
             throw new InvalidOperationException("Use a packaged copy of ECC for updates.");
         var drive=new DriveInfo(Path.GetPathRoot(root)!);
-        if(drive.DriveType!=DriveType.Fixed || File.Exists(Path.Combine(Storage(root),"Pending.txt")))
-            throw new InvalidOperationException("Use a fixed drive and resolve any pending recovery.");
+        // Recovery takes priority. Moving a folder with a pending transaction
+        // could separate its backup from the interrupted installation.
+        if(File.Exists(Path.Combine(Storage(root),"Pending.txt")))
+            throw new InvalidOperationException("A recovery transaction is pending.");
+        if(drive.DriveType!=DriveType.Fixed)
+            throw new InvalidOperationException("A fixed drive is required.");
         foreach(var folder in new[]{Storage(root),Path.Combine(root,"Desktop","Web"),Path.Combine(root,"Desktop","Host","bin","Portable"),Path.Combine(root,"Modules")}){
             Local(folder);
             using var test=new FileStream(Path.Combine(folder,Path.GetRandomFileName()),FileMode.CreateNew,FileAccess.Write,FileShare.None,1,FileOptions.DeleteOnClose);
@@ -114,21 +118,49 @@ internal sealed record UpdateHandoff(string Version,string Channel,bool Rollback
                 if(item is DirectoryInfo child){
                     var rel=Path.GetRelativePath(root,child.FullName);
                     if(!rel.Equals(@"Backups\EccUpdates",StringComparison.OrdinalIgnoreCase) &&
-                       !rel.Equals(@"Requirements\Updates",StringComparison.OrdinalIgnoreCase))dirs.Push(child);
-                }else if(item is FileInfo file)needed=checked(needed+file.Length+4096);
+                       !rel.Equals(@"Requirements\Updates",StringComparison.OrdinalIgnoreCase)){
+                        dirs.Push(child);
+                        needed=checked(needed+8192);
+                    }
+                // Reserve both the full backup and its temporary restore before
+                // asking REC to stop. The worker rechecks space after shutdown.
+                }else if(item is FileInfo file)needed=checked(needed+2*(file.Length+4096));
             }
         }
         if(drive.AvailableFreeSpace<needed)throw new IOException("Insufficient backup space.");
     }
 
+    // The signed desktop DLL carries its matching worker. Older package inventories
+    // deliberately exclude Tools, so never overwrite the installed recovery tools.
+    private static string StageWorker(string root,string id){
+        var folder=Stage(root,"worker-"+id);
+        Local(folder);
+        if(Directory.Exists(folder))throw new IOException("Updater folder already exists.");
+        Directory.CreateDirectory(folder);
+        Local(folder);
+        foreach(var name in new[]{"EccUpdateWorker.ps1","EccUpdateBackup.ps1","EccUpdateTransaction.ps1","EccUpdateWindow.ps1"}){
+            using var resource=typeof(UpdateHandoff).Assembly.GetManifestResourceStream("ECC.Updater."+name)
+                ?? throw new IOException("Missing bundled update component.");
+            using var output=new FileStream(Path.Combine(folder,name),FileMode.CreateNew,FileAccess.Write,FileShare.None);
+            resource.CopyTo(output);
+        }
+        return Path.Combine(folder,"EccUpdateWorker.ps1");
+    }
+
     internal void Launch(string root){
         var id=Guid.NewGuid().ToString("N");
+        var workerPath=StageWorker(root,id);
         var info=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe")){
             WorkingDirectory=root,UseShellExecute=false,CreateNoWindow=true};
         info.Environment.Remove("PSModulePath");
+        // A separate diagnostic ID links the two processes. The handoff token
+        // grants access to recovery state and must never be used as a log ID.
+        var request=Guid.NewGuid().ToString("N");
+        info.Environment["ECC_UPDATE_REQUEST"]=request;
+        DesktopTrace.Log("CONTEXT","ECC Updates","Prepared the isolated update worker. Follow transaction "+request+" in the update log.");
         info.Environment.Remove("ECC_PREVIEW_READY");
         foreach(var arg in new[]{"-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",
-            Path.Combine(root,"Tools","EccUpdateWorker.ps1"),"-Root",root,"-HostPid",Environment.ProcessId.ToString(),
+            workerPath,"-Root",root,"-HostPid",Environment.ProcessId.ToString(),
             "-Action",Rollback?"Rollback":"Apply","-Token",id,"-Version",Version,"-Channel",Channel,
             "-PreviousVersion",EccReleaseFeed.Current})info.ArgumentList.Add(arg);
         using var worker=Process.Start(info)??throw new IOException();
@@ -222,9 +254,61 @@ internal sealed partial class DesktopWindow
         return data;
     }
 
-    private async Task<string?> RequestUpdateAsync(EccUpdates updater,JsonElement input,bool rollback,CancellationToken token){
+    private static int browserUpdateId;
+    // Called on the UI thread after the reauthenticated Owner's response has completed.
+    private async Task<string?> InstallFromBrowserAsync(string version,Func<bool> active,CancellationToken token){
+        if(lan is not {} listener || !interfaceReady ||
+           screenshot!=null || token.IsCancellationRequested || !active() ||
+           updates is not {} updater || !updater.TryReserveHandoff())
+            return "Wait for startup and downloads to finish and confirm Owner access.";
+        var area=DesktopTrace.Context("ECC Updates · Browser install",Interlocked.Increment(ref browserUpdateId),default);
+        var elapsed=Stopwatch.StartNew();
+        bool prepared=false;
+        try{
+            var status=updater.Status;
+            if(!status.staged || string.IsNullOrEmpty(version) || version!=status.version ||
+               version.Contains('-') && status.channel!="Beta")
+                return "Check GitHub and select the verified download again.";
+            var handoff=new UpdateHandoff(version,version.Contains('-')?"Beta":"Stable",false);
+            DesktopTrace.Log("DEBUG",area,"Checking the staged package before taking browser access offline.");
+            await Task.Run(()=>handoff.Prepare(root,null,token),token);
+            prepared=true;
+            await lanGate.WaitAsync(token);
+            try{
+                if(token.IsCancellationRequested || lan!=listener || !lanPending.IsEmpty || !active())
+                    return "Browser access changed or requests are pending. Review and retry.";
+                if(updateReview || exitConfirmed || servers is not {} owner || owner.Exiting)
+                    return "Wait for Server Control and finish any shutdown review.";
+                if(owner.UpdateBlocker() is {} blocker)return blocker;
+                // A refused update must leave the original port and sessions usable.
+                // Normal application shutdown disposes the listener after a successful commit.
+                string? ValidateCommit(){
+                    var current=updater.Status;
+                    if(token.IsCancellationRequested || lan!=listener || !active())
+                        return "Browser Owner approval expired or was revoked. Sign in and approve the update again.";
+                    if(!current.ready || current.busy || !current.staged || current.version!=version || current.channel!=status.channel)
+                        return "The verified download or channel changed during shutdown review. Check the version and approve again.";
+                    if(!listener.TrySealForUpdate(active))
+                        return "Browser activity or Owner access changed. Wait for pending requests to finish and confirm access before retrying.";
+                    return null;
+                }
+                DesktopTrace.Log("CONTEXT",area,$"Browser Owner requested ECC {version}. Keeping browser access open through the safety checks.");
+                return await ExitForUpdateAsync(()=>PendingUpdate=handoff,lanGateHeld:true,validateCommit:ValidateCommit);
+            }finally{lanGate.Release();}
+        }catch(OperationCanceledException) when(token.IsCancellationRequested && !prepared){
+            return "ECC closed during package review. The installer did not start.";
+        }catch(Exception ex){
+            return DesktopTrace.Failure(area,prepared?"update.handoff":DesktopTrace.UpdateRefusal(ex,false));
+        }finally{
+            if(PendingUpdate==null)updater.ReleaseHandoff();
+            DesktopTrace.Log("PERF",area,"Browser update review and handoff time",elapsed.Elapsed.TotalMilliseconds);
+        }
+    }
+
+    private async Task<string?> RequestUpdateAsync(EccUpdates updater,JsonElement input,bool rollback,CancellationToken token,string area){
         if(lan!=null||screenshot!=null||!interfaceReady||!Environment.UserInteractive||!updater.TryReserveHandoff())
             return "Use the local desktop with browser access off and wait for startup and downloads to finish.";
+        bool prepared=false;
         try{
             var status=updater.Status;
             bool offline=!rollback && input.GetProperty("source").GetString()=="offline";
@@ -234,18 +318,27 @@ internal sealed partial class DesktopWindow
             if(!rollback && version.Contains('-') && status.channel!="Beta")return "Choose Beta before installing a beta package.";
             var handoff=new UpdateHandoff(version,version.Contains('-')?"Beta":"Stable",rollback);
             var source=offline?offlinePath:null;
-            DesktopTrace.Log("DEBUG","ECC Updates","Preparing local version and package review.");
+            DesktopTrace.Log("DEBUG",area,rollback?"Checking the selected rollback point.":"Preparing local version and package review.");
             await Task.Run(()=>handoff.Prepare(root,source,token),token);
+            prepared=true;
             if(lan!=null||token.IsCancellationRequested)return "Browser access or shutdown interrupted the review.";
             var action=rollback?"Roll back to":"Install";
-            if(MessageBox.Show(this,$"{action} ECC {version}? ECC will verify a backup and restart. Running servers will block this action.",
+            if(MessageBox.Show(this,$"{action} ECC {version}? ECC will stop and save any active REC session, verify a backup and restart. Running servers will block this action.",
                 "Etherium Command Center",MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)
                 return "Restart cancelled. No application files changed.";
-            return await ExitForUpdateAsync(()=>PendingUpdate=handoff);
+            string? ValidateCommit(){
+                var current=updater.Status;
+                if(token.IsCancellationRequested || !current.ready || current.busy || current.channel!=status.channel ||
+                   (rollback ? ledger.rollbackVersion!=version : offline ? offlineVersion!=version || offlinePath!=source :
+                    !current.staged || current.version!=version))
+                    return "The update selection or channel changed during shutdown review. Review the version and approve again.";
+                return null;
+            }
+            return await ExitForUpdateAsync(()=>PendingUpdate=handoff,validateCommit:ValidateCommit);
+        }catch(OperationCanceledException) when(token.IsCancellationRequested && !prepared){
+            return "ECC closed during package review. The installer did not start.";
         }catch(Exception ex){
-            DesktopTrace.Log("ERROR","ECC Updates",$"Handoff review failed ({ex.GetType().Name}). ECC has not replaced any files.");
-            return ex is InvalidOperationException && ex.Message.StartsWith("Use a packaged") ? ex.Message :
-                "Update blocked. Check for a newer signed version, free space and access to the portable folder.";
+            return DesktopTrace.Failure(area,prepared?"update.handoff":DesktopTrace.UpdateRefusal(ex,rollback));
         }finally{if(PendingUpdate==null)updater.ReleaseHandoff();}
     }
 }

@@ -11,12 +11,12 @@ const rows=[],pending=[]
 const ctx=vm.createContext({logs:rows,logSerial:0,queuedRows:pending,renderQueued:true,dropped:0,
   channel:'Program',parkedLogs:new Map(),selectDiscordTarget(){},updateDisplayText(cell,value){cell.data=value},
   window:{eccDiscord:{update(){}}},document:{createTextNode(){return {}},createElement(){
-    return {children:[],append(child){this.children.push(child);this.firstChild=this.children[0]},remove(){}}
+    return {hasAttribute(){return false},children:[],append(child){this.children.push(child);this.firstChild=this.children[0]},remove(){}}
   }}})
 vm.runInContext([
   section('const discordSeen=','function discordDestination('),
   section('function acceptDiscord(','async function sendDiscordChat('),
-  section('function appendEntry(','// Queue plain text'),
+  section('function appendEntry(','function openRequestEvidence('),
   section('function schedulePendingLogs(','function scheduleLogs(')
 ].join('\n'),ctx)
 function notice(id,text){

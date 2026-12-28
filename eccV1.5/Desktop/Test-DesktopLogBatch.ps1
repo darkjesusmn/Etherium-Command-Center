@@ -1,4 +1,5 @@
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/CommandBridge.ps1"
 $errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot\ServerBridge.ps1",[ref]$null,[ref]$errors)
 if($errors){throw $errors[0]}
@@ -104,12 +105,15 @@ try{
     $tail.Session=$null
     [IO.File]::AppendAllLines($file,[string[]](1..200 | ForEach-Object {"stale$_"}))
     $null=Read-DesktopLogs
+    $tail.Launch.DesktopRoster=@{Count=0;source=$tail.Readers[$file]}
+    $script:desktopRosters.A=@{source=$tail.Readers[$file]}
     [IO.File]::WriteAllLines($file,[string[]]@('rotated'))
     Start-Sleep -Milliseconds 100
     $after=@(Read-DesktopLogs)
     Start-Sleep -Milliseconds 100
     $after+=@(Read-DesktopLogs)
     if(($after.text -like 'stale*') -or $after.text -notcontains 'rotated'){throw 'rotation'}
+    if($tail.Launch.DesktopRoster -or !$script:desktopRosters.A.invalid){throw 'rotation retained stale player evidence'}
     [IO.File]::Delete($file)
     $missing=@(Read-DesktopLogs)
     if($missing.logEvent -notcontains 'missing'){throw 'missing source'}

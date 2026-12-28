@@ -3,11 +3,29 @@ const paths={
 Dashboard:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
 Performance:'M1 12h5l3-9 5 18 3-9h6',Profiles:'M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5',
 Operations:'M3 4h4v4H3zM3 15h4v4H3zM11 6h10M11 17h8',
-Discord:'M4 6Q12 2 20 6L23 17l-5 2-2-3H8l-2 3-5-2zM8 10v2M16 10v2',
+Discord:'M6 3.5h12a4 4 0 0 1 4 4V13a4 4 0 0 1-4 4h-7l-6 4v-4.1A4 4 0 0 1 2 13V7.5a4 4 0 0 1 4-4ZM7 8.5h10M7 12.5h6',
 'AI Agents':'M9 5a3 3 0 1 0 6 0a3 3 0 1 0-6 0M2 18a3 3 0 1 0 6 0a3 3 0 1 0-6 0M16 18a3 3 0 1 0 6 0a3 3 0 1 0-6 0M10 8l-4 7M14 8l4 7M8 18h8',
 settings:'M10 2h4l1 3 3 1 3-1 2 4-3 3 2 3-2 4-4-1-2 4h-4l-2-4-4 1-2-4 2-3-2-4 2-3 3 1 2-1zM8 12a4 4 0 1 0 8 0a4 4 0 1 0-8 0',
 terminal:'M3 5l7 7-7 7M13 19h9',user:'M8 7a4 4 0 1 0 8 0a4 4 0 1 0-8 0M4 21q0-7 8-7t8 7',chart:'M3 20V4M3 20h18M7 15l5-7 4 4 5-7',folder:'M2 5h7l3 3h10v12H2z',play:'M6 3l14 9-14 9z',stop:'M5 5h14v14H5z',refresh:'M21 10a9 9 0 1 0-2 8M21 3v7h-7',file:'M5 2h10l4 4v16H5zM9 11h6M9 16h6',check:'M3 12l6 6L21 5',plus:'M12 3v18M3 12h18',search:'M16 16l6 6M2 10a8 8 0 1 0 16 0a8 8 0 1 0-16 0',cpu:'M5 5h14v14H5zM9 9h6v6H9zM9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3',ram:'M2 6h20v12H2zM6 10v4M10 10v4M14 10v4M18 10v4',net:'M6 21V3L2 7M6 3l4 4M18 3v18l-4-4M18 21l4-4',disk:'M2 13l3-9h14l3 9v6H2zM2 13h20M17 16h1',clock:'M2 12a10 10 0 1 0 20 0a10 10 0 1 0-20 0M12 6v6l4 2'}
-function ico(n){return `<svg class="icon" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" fill="none" aria-hidden="true"><path d="${paths[n]||paths.settings}"/></svg>`}
+function ico(n){
+  const path=Object.hasOwn(paths,n)?paths[n]:null
+  // Sample the first lookup, first fallback and next valid lookup only.
+  const stage=path?(ico.sample==='fallback'?'next':'initial'):'fallback'
+  const sample=ico.sample!=='next' && stage!==ico.sample && typeof globalThis.eccDiagnostic==='function'
+  const started=sample?performance.now():0
+  const svg=`<svg class="icon" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" fill="none" aria-hidden="true"><path d="${path||paths.settings}"/></svg>`
+  if(sample){
+    ico.sample=stage
+    const ms=performance.now()-started
+    try{
+      eccDiagnostic('DEBUG','Icons','Rendered a symbol from the local icon set.')
+      eccDiagnostic('CONTEXT','Icons',path?'A named icon is available.':'The requested icon is unavailable. Showing the settings symbol instead.')
+      if(!path)eccDiagnostic('ERROR','Icons','Unknown icon. Check the tool icon mapping in icons.js before replacing artwork.')
+      eccDiagnostic('PERF','Icons','Icon markup time.',ms)
+    }catch{}
+  }
+  return svg
+}
 Object.assign(paths,{
   send:'M22 2L2 10l8 4 4 8 8-20ZM10 14L22 2',
   down:'M5 9l7 7 7-7',
@@ -51,7 +69,7 @@ function gameTools(id){
   return apps
 }
 
-const block = '<svg class="block" viewBox="0 0 60 60" aria-hidden="true"><path fill="#713c23" d="M2 15L30 2l28 13v30L30 59 2 45Z"/><path fill="#af6935" d="M2 15l28 14v30L2 45Z"/><path fill="#6aad23" d="M2 15L30 2l28 13-28 14Z"/><path fill="#91d82b" d="M3 15l13-6 7 4 8-4 12 6-12 6-7-3-7 4Z"/><path fill="#46871a" d="M2 15l28 14v10l-7-3v6l-6-3v-7l-8-4v4l-7-4Z"/><path fill="#285c17" d="M30 29l28-14v11l-9 5v5l-6 3v-5l-13 6Z"/><path fill="#643921" d="M8 35l7 4v6l-7-4zm14 10 6 3v7l-6-3Z"/><path fill="#ce8248" d="M34 44l6-3v6l-6 3zm13-4 6-3v5l-6 3Z"/></svg>'
+const block = '<svg class="block" viewBox="0 0 40 40" aria-hidden="true"><rect x="1" y="1" width="38" height="38" rx="9" fill="#0b3035" stroke="#6cdc99" stroke-width="1.6"/><circle cx="28.5" cy="11.5" r="4.5" fill="#ffcd64"/><path fill="#30b88a" d="M12 32 26 16 36 30Q35 33 31 33H12Z"/><path fill="#9be965" d="M4 29 16 8 30 33H9Q5 33 4 29Z"/><path fill="#288359" d="M16 8 30 33H12L19 23Z"/><path fill="#e1ffde" d="M10 18.5 16 8 22 19 16 16Z"/><path fill="#163d37" d="M4 29 12 26 20 30 28 26 36 30Q35 35 30 35H10Q5 35 4 29Z"/></svg>'
 Object.assign(paths,{manager:'M3 3h18v8H3zM3 15h8v6H3zM6 7h2M11 7h2M18 14v8M14 18h8M15 15l6 6M15 21l6-6'})
 function desktopTools(p){
   const catalog=gameTools(p.id)

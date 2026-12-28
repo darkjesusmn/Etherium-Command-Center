@@ -395,7 +395,7 @@ function Invoke-DesktopDiscordRequest($request){
     }
     @{ok=$false;error='Unknown Discord request.'}
 
-    }catch{$eccFailed=$true;throw}
+    }catch{$eccFailed=$_;throw}
     finally{
         if($script:eccWork){Complete-EccSpan 'Invoke-DesktopDiscordRequest' $eccSpan $eccFailed}
     }

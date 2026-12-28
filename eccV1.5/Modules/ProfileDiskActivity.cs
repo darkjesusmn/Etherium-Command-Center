@@ -240,16 +240,27 @@ namespace Ecc {
         // without forgetting when unchanged owners became valid. Requests that
         // were already in flight still carry their verified initiation identity.
         internal void RecoverAttributionGap(double seconds) {
-            Time(seconds);
-            lock(gate){
-                if(!failed || seconds!=ownershipThrough || seconds<=sealedThrough)throw new InvalidOperationException("Attribution gap recovery requires an advancing discarded window.");
-                Array.Clear(pending,0,pending.Length);count=0;failed=false;failure="";capacitySnapshot=null;sealedThrough=seconds;
-                var frames=new List<DiskActivityFrame>();
-                foreach(var profile in profiles.Values){
-                    if(profile.Previous>=0)profile.Previous=seconds;
-                    frames.Add(Empty(profile,DiskSampleState.Baseline,seconds,"Attribution gap discarded; next complete window required."));
+            long started=System.Diagnostics.Stopwatch.GetTimestamp();
+            string outcome="refused";
+            try {
+                Time(seconds);
+                lock(gate){
+                    if(!failed || seconds!=ownershipThrough || seconds<=sealedThrough)throw new InvalidOperationException("Attribution gap recovery requires an advancing discarded window.");
+                    Array.Clear(pending,0,pending.Length);count=0;failed=false;failure="";capacitySnapshot=null;sealedThrough=seconds;
+                    var frames=new List<DiskActivityFrame>();
+                    foreach(var profile in profiles.Values){
+                        if(profile.Previous>=0)profile.Previous=seconds;
+                        frames.Add(Empty(profile,DiskSampleState.Baseline,seconds,"Attribution gap discarded; next complete window required."));
+                    }
+                    latest=frames.ToArray();
                 }
-                latest=frames.ToArray();
+                outcome="completed";
+            } finally {
+                try {
+                    var report=System.AppDomain.CurrentDomain.GetData("Ecc.ClassicOperation") as System.Action<string,string,string,long,string>;
+                    if(report!=null)report("ProfileDiskActivity.cs","Reset disk accounting after an interval with unknown ownership",
+                        "Recovery needs a discarded interval ending at the current ownership time. The ledger did not reset. Refresh ownership and start a new baseline.",started,outcome);
+                } catch { }
             }
         }
         public void ResetSession(double seconds) {

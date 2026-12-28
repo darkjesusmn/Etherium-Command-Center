@@ -8,6 +8,10 @@ namespace Ecc.Desktop;
 
 internal static class AgentProviders
 {
+    // The request handler also catches storage and permission failures. Mark only
+    // exceptions already reported by this adapter so REC gets one operator alert.
+    private static readonly object AlertSent = new();
+    internal static bool Reported(Exception error) => error.Data.Contains(AlertSent);
     private const int ResponseLimit = 2 * 1024 * 1024;
     private static readonly HttpClient Client = new(new SocketsHttpHandler
     {
@@ -33,7 +37,21 @@ internal static class AgentProviders
             DesktopTrace.Log("CONTEXT",area,"Provider request cancelled.");
             throw;
         }catch(Exception ex){
-            DesktopTrace.Log("ERROR",area,"Could not obtain a usable provider response ("+ex.GetType().Name+"). No automatic resend.");
+            var reason=ex.Message switch {
+                "Choose a model and enter a message." or
+                "Configure an API key before connecting." or
+                "The API key contains invalid characters." or
+                "The provider returned no text for this message." or
+                "Access denied. Check your API key and model permissions." or
+                "The API route or model was not found. Check the endpoint and model name." or
+                "Provider limit reached. Check your quota or try again later." or
+                "Could not complete the API request. Check connectivity and the 2 MB response limit." or
+                "Unexpected API format. Check the provider and API endpoint." => ex.Message,
+                "The provider took too long to respond." => "Provider timeout. Check the model service and its load before retrying.",
+                _ => "No usable provider response. Check the selected API address, model and credentials before retrying."
+            };
+            DesktopTrace.MonitorError(area,reason+" No automatic resend.");
+            ex.Data[AlertSent]=true;
             throw;
         }finally{
             DesktopTrace.Log("PERF",area,"Provider validation, request and response parsing",Stopwatch.GetElapsedTime(start).TotalMilliseconds);

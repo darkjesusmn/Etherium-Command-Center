@@ -12,6 +12,7 @@ if(Test-Path -LiteralPath $operatorTraceFile){
 try {
 $root=[IO.Path]::GetFullPath((Split-Path $PSScriptRoot))
 $shell=$null;$link=$null;$existing=$null;$check=$null;$temporary=$null
+$folder=$null;$priorItem=$null;$newItem=$null;$verifyItem=$null
 $primary=$null;$result=$null
 # This standalone helper has no ECC logger. Keep a bounded caller-owned receipt
 # so a saved shortcut is never reported as rolled back by a later cleanup error.
@@ -41,16 +42,30 @@ try {
     foreach($required in $requiredFiles){
         if(-not [IO.File]::Exists($required)){throw "Required launcher file is missing: $required. Extract the complete ECC package first."}
     }
-    $shell=New-Object -ComObject WScript.Shell
+    # WScript.Shell can convert a path through the local code page. It then
+    # silently returns a blank shortcut for a file that actually exists.
+    $unicode=($destination+$root) -cmatch '[^\x00-\x7f]'
+    if($unicode){
+        $shell=New-Object -ComObject Shell.Application
+        $folder=$shell.NameSpace($destination)
+        if(!$folder){throw 'Windows Shell could not open the shortcut destination. Check folder access.'}
+    }else{$shell=New-Object -ComObject WScript.Shell}
     $receipt.Phase='inspect_existing'
     if(Test-Path -LiteralPath $path){
         $item=Get-Item -LiteralPath $path -Force
         if($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Shortcut destination is a directory or link. Choose a different folder.'}
-        $existing=$shell.CreateShortcut($path)
-        $matchesLauncher=if($preview){
-            [IO.Path]::GetFileName($existing.TargetPath) -ieq 'Start ECC Preview.exe' -and !$existing.Arguments
+        if($unicode){
+            $priorItem=$folder.ParseName($item.Name)
+            $existing=$priorItem.GetLink
+            $priorTarget=$existing.Path
         }else{
-            [IO.Path]::GetFileName($existing.TargetPath) -ieq 'wscript.exe' -and $existing.Arguments -match '(?i)Launch\.vbs"$'
+            $existing=$shell.CreateShortcut($path)
+            $priorTarget=$existing.TargetPath
+        }
+        $matchesLauncher=if($preview){
+            [IO.Path]::GetFileName($priorTarget) -ieq 'Start ECC Preview.exe' -and !$existing.Arguments
+        }else{
+            [IO.Path]::GetFileName($priorTarget) -ieq 'wscript.exe' -and $existing.Arguments -match '(?i)Launch\.vbs"$'
         }
         if($existing.Description -cne $description -or !$matchesLauncher){
             throw 'An unrelated Etherium Command Center shortcut already exists. Rename it or choose a different destination; it has been kept.'
@@ -58,13 +73,36 @@ try {
     }
     $temporary=Join-Path $destination ('.ecc-shortcut-'+[guid]::NewGuid().ToString('N')+'.lnk')
     $receipt.Phase='prepare'
-    $link=$shell.CreateShortcut($temporary)
-    $link.TargetPath=$target;$link.Arguments=$arguments
-    $link.WorkingDirectory=$root;$link.IconLocation=$icon+',0';$link.WindowStyle=$(if($preview){1}else{7});$link.Description=$description
+    $style=if($preview){1}else{7}
+    if($unicode){
+        # Shell.Application needs a real folder item. Stage only our temporary
+        # file and verify it independently before replacing an ECC link.
+        [IO.File]::Open($temporary,'CreateNew','Write','None').Dispose()
+        $newItem=$folder.ParseName([IO.Path]::GetFileName($temporary))
+        $link=$newItem.GetLink
+        $link.Path=$target
+        $link.SetIconLocation($icon,0)
+        $link.ShowCommand=$style
+    }else{
+        $link=$shell.CreateShortcut($temporary)
+        $link.TargetPath=$target;$link.IconLocation=$icon+',0';$link.WindowStyle=$style
+    }
+    $link.Arguments=$arguments;$link.WorkingDirectory=$root;$link.Description=$description
     $link.Save()
     $receipt.Phase='verify_staged'
-    $check=$shell.CreateShortcut($temporary)
-    if($check.TargetPath -ine $target -or [string]$check.Arguments -cne $arguments -or $check.WorkingDirectory.TrimEnd('\') -ine $root.TrimEnd('\') -or $check.IconLocation -ine ($icon+',0')){
+    if($unicode){
+        $verifyItem=$folder.ParseName([IO.Path]::GetFileName($temporary))
+        $check=$verifyItem.GetLink
+        $savedTarget=$check.Path
+        $savedIcon=''
+        $index=$check.GetIconLocation([ref]$savedIcon)
+        $savedIcon=$savedIcon+','+$index
+    }else{
+        $check=$shell.CreateShortcut($temporary)
+        $savedTarget=$check.TargetPath
+        $savedIcon=$check.IconLocation
+    }
+    if($savedTarget -ine $target -or [string]$check.Arguments -cne $arguments -or $check.WorkingDirectory.TrimEnd('\') -ine $root.TrimEnd('\') -or $savedIcon -ine ($icon+',0')){
         throw 'Windows did not retain the shortcut settings. The existing shortcut has been kept.'
     }
     $receipt.StagedSettingsVerified=$true
@@ -77,7 +115,9 @@ try {
 } finally {
     # Release each independently, then attempt owned temporary cleanup even if
     # a COM release failed. Never repeat commit or mask its original ErrorRecord.
-    foreach($entry in @(@{Stage='check';Value=$check},@{Stage='existing';Value=$existing},@{Stage='link';Value=$link},@{Stage='shell';Value=$shell})){
+    $owned=@(@{Stage='check';Value=$check},@{Stage='existing';Value=$existing},@{Stage='link';Value=$link})
+    if($folder){$owned+=@(@{Stage='verifyItem';Value=$verifyItem},@{Stage='priorItem';Value=$priorItem},@{Stage='newItem';Value=$newItem},@{Stage='folder';Value=$folder})}
+    foreach($entry in ($owned+@{Stage='shell';Value=$shell})){
         $outcome='not_owned'
         try{
             if($null -ne $entry.Value -and [Runtime.InteropServices.Marshal]::IsComObject($entry.Value)){
@@ -98,12 +138,14 @@ if($primary -or $cleanupErrors.Count){
     # claim the previous shortcut survived or encourage blind creation retry.
     $message=if($receipt.CommitReturned){'ECC shortcut was saved, but setup cleanup did not complete. Do not recreate it solely to retry cleanup.'}elseif($receipt.CommitAttempted){'ECC shortcut save was attempted but its result is unconfirmed. Inspect the destination before retrying.'}else{'ECC shortcut failed before saving the destination. Run the helper from the extracted ECC folder in a writable location.'}
     $cause=if($primary){$primary.Exception}else{$cleanupErrors[0].ErrorRecord.Exception}
-    if($primary){$message+=' '+$primary.Exception.Message}
     $failure=[InvalidOperationException]::new($message,$cause)
     $failure.Data['EccShortcutOutcome']=$receipt
     if($primary){$failure.Data['EccShortcutPrimaryError']=$primary}
     $failure.Data['EccShortcutCleanupErrors']=$cleanupErrors.ToArray()
     $record=[Management.Automation.ErrorRecord]::new($failure,'EccShortcutSetupIncomplete',[Management.Automation.ErrorCategory]::InvalidResult,$null)
+    # Windows PowerShell can unwind directly to finally from ThrowTerminatingError.
+    # Preserve the failed outcome before returning the original record to the caller.
+    $operatorFailure=$record
     $PSCmdlet.ThrowTerminatingError($record)
 }
 $result

@@ -85,11 +85,11 @@
        if(server)appendServerLogs(data.logs)
        if(server&&data.serverLost===true)statusFailed(data)
        if(data.error){
-         if(!data.serverLost&&type!=='server.status'&&type!=='profiles.join')report('ERROR','The worker rejected this request. Review the related journal entry.')
+         if(!data.serverLost&&type!=='server.status'&&type!=='profiles.join')report(data.reported===true?'DEBUG':'ERROR','The worker rejected this request. Review the related journal entry.')
        }
        else if(!background)report('CONTEXT','The desktop host returned a response to the interface.')
        if(!background||data.error||performance.now()-start>200)report('PERF','Round trip from submission to reply.')
-       if(data.error)reject(Object.assign(Error(data.error),{servers:data.servers,serverLost:data.serverLost}))
+       if(data.error)reject(Object.assign(Error(data.error),{servers:data.servers,serverLost:data.serverLost,reported:data.reported===true||type==='agent.request'&&!data.serverLost}))
        else resolve(data)
      }
      const expire=()=>{
@@ -101,14 +101,14 @@
          reject(Error(reason))
          return
        }
-       report('ERROR','No response before the deadline. Check current state before retrying.')
+       report('CONTEXT','ECC stopped waiting for the desktop reply. The operation may still be running and was not repeated.');report('ERROR','No response before the deadline. Check the current state and matching Journal request before retrying.')
        report('PERF','Time waiting for the missing reply.')
        done()
-       reject(Error(type==='settings.request'?'Settings request timed out. Review diagnostics before retrying.':type==='agent.request'?'AI request timed out. Check the connection.':type.startsWith('tools.')?'Tool timed out. Check the operation before retrying.':server?'Server request timed out. Checking current process status.':type.startsWith('config.')?'Config request timed out. Check the file on disk before retrying.':'Profile service timed out. Reload ECC to check saved profiles before retrying.'))
+       reject(type==='agent.request'?Object.assign(Error('AI request timed out. Check the connection.'),{reported:true}):Error(type==='settings.request'?'Settings request timed out. Review diagnostics before retrying.':type.startsWith('tools.')?'Tool timed out. Check the operation before retrying.':server?'Server request timed out. Checking current process status.':type.startsWith('config.')?'Config request timed out. Check the file on disk before retrying.':'Profile service timed out. Reload ECC to check saved profiles before retrying.'))
      }
      let timeout=setTimeout(expire,type==='agent.request'&&profile.op==='ApproveUpdate'||type==='profiles.export'||type==='profiles.browse'||type==='discord.request'&&profile.op==='ExportReplies'||type==='agent.request'&&['PickApp','LaunchApp'].includes(profile.op)||type==='settings.request'&&['Private','Sanitized','HistoryArchive','HistoryPreview','VerifyOffline','InstallUpdate','RollbackUpdate'].includes(profile.op)?3600000:game?40*60*1000:server||type==='agent.request'&&['ApproveStop','CheckStop','ApproveUpdate'].includes(profile.op)?15*60*1000:type==='agent.request'?130000:90000)
      bridge.addEventListener('message',receive)
-     try{if(files)bridge.postMessageWithAdditionalObjects({type,requestId,profile},files);else bridge.postMessage({type,requestId,profile})}catch(err){done();report('ERROR','Could not submit to the desktop host.');report('PERF','Time before submission failed.');reject(err)}
+     try{if(files)bridge.postMessageWithAdditionalObjects({type,requestId,profile},files);else bridge.postMessage({type,requestId,profile})}catch(err){done();report('ERROR','Could not submit to the desktop host.');report('PERF','Time before submission failed.');reject(type==='agent.request'?Object.assign(Error('AI request could not reach the desktop host. Reopen AI Agents.'),{reported:true}):err)}
    })
  }
  if(nativeProfiles){
@@ -192,9 +192,12 @@
    window.diagnosticsRequest=async(op,payload={},progress)=>(await request('settings.request',{...payload,op},progress)).result
    window.settingsRequest=async(op,payload={})=>(await request('settings.request',{...payload,op})).result
    window.eccVerifyFiles=async()=>(await request('desktop.verify',{})).summary
+   // The host has a single provider reader. Only share concurrent reads, never writes.
+   let providerRead
    window.agentRequest=async(op,payload={})=>{
-     const reply=await request('agent.request',{...payload,op})
-     return reply.result
+     if(op!=='Get')return (await request('agent.request',{...payload,op})).result
+     if(!providerRead)providerRead=request('agent.request',{op}).finally(()=>{providerRead=null})
+     return structuredClone((await providerRead).result)
    }
    window.discordRequest=async(op,payload={})=>{
      const revisions=op==='Save'?Object.fromEntries(profiles.map(p=>[p.prefix,p.setup?.revision])):undefined
@@ -220,7 +223,7 @@
        if(Array.isArray(data.servers))acceptServers(data.servers)
      }
    })
-   window.discordRequest('Get').catch(()=>window.eccDiagnostic('ERROR','Discord','Could not restore local Discord settings'))
+   if(!window.eccLan)window.discordRequest('Get').catch(()=>window.eccDiagnostic('ERROR','Discord','Could not restore local Discord settings'))
    window.planningRequest=async(op,payload={})=>(await request('server.planning',{...payload,op})).result
    window.operationRequest=async(op,payload={})=>{
      const reply=await request('server.operations',{...payload,op})
@@ -371,7 +374,7 @@
      return false
    }
  }
- let d,step,scan,unfinished=false
+ let d,step,scan,unfinished=false,setupRoute='install',guideProgress=new Map()
  // Keep the credential outside the serializable profile draft and review page.
  let credentialMode='defer',pendingSecret
  function clearSecret(){
@@ -551,7 +554,7 @@
      window.eccDiagnostic?.(changed.size?'ERROR':'CONTEXT','Profiles','Rechecked files. Added '+added+', changed or missing '+changed.size+', skipped '+issues.length)
      refreshing=false
      for(const p of profiles)checks.delete(p)
-     if(!page.hidden){mountLibrary();lookup('output').textContent=message}
+     if(!page.hidden){mountLibrary(false);lookup('output').textContent=message}
    }catch(err){
      if(output.isConnected)output.textContent='Recheck failed. '+err.message
      window.eccDiagnostic?.('ERROR','Profiles','Profile recheck failed. Kept the current desktops.')
@@ -747,9 +750,10 @@
        row.state.textContent=row.state.dataset.state=state
        changed=true
      }
-     if(row.revision!==row.p.setup?.revision){
-       row.revision=row.p.setup?.revision
+     if(row.revision!==row.p.setup?.revision||(!window.eccLan&&row.p.setup?.waiting&&row.lastSetupState!==state)){
+       row.revision=row.p.setup?.revision;row.lastSetupState=state
        checks.delete(row.p)
+       scheduleHealth()
        paintHealth(row)
        changed=true
        if(row.p===selected)showDetails(selected)
@@ -844,7 +848,7 @@
    const result=checks.get(p)
    if(checking===p)element(side,'small','Checking saved settings and files…')
    else if(result?.detail&&result.revision===p.setup?.revision){
-     element(side,'small','Offline check · '+result.time+' · No connections tested')
+     element(side,'small','Offline check · '+result.time+' · No connections tested'+(p.setup.waiting?' · First-run setup pending. After the first clean shutdown, verify again and review the generated settings.':''))
      window.renderProfileChecks(side,p,result.detail,()=>switchDesktop(p))
    }else element(side,'small',nativeProfiles?'Verify to check for missing requirements on disk. No connections will be tested.':'Desktop preview · File verification and recovery require the desktop host.')
    element(side,'small','Duplicate and Export use a template without local paths, launch arguments or credentials.','pl-note')
@@ -867,10 +871,25 @@
    const rename=lookup('.pl-rename-button')
    if(rename)rename.disabled=busy||!!issues.length
  }
+ let healthTimer
+ function scheduleHealth(){
+   if(!nativeProfiles||page.hidden)return
+   clearTimeout(healthTimer)
+   healthTimer=setTimeout(()=>{
+     if(page.hidden||checking||refreshing)return
+     const now=performance.now()
+     const targets=profiles.filter(p=>{
+       if(window.eccLan&&(!p.setup?.revision||!window.eccLan.granted(p.prefix,'verify')))return false
+       const last=checks.get(p)
+       return !last||last.revision!==p.setup?.revision||now-last.checkedAt>=60000
+     })
+     if(targets.length)verify(targets)
+   },50)
+ }
  async function verify(targets){
    if(checking||refreshing||!targets.length)return
    const output=lookup('output'),summary=lookup('.pl-summary')
-   output.textContent=''
+   if(!issues.length)output.textContent='' // Keep file errors visible during background health checks.
    const counts={}
    let completed=0
    try{
@@ -891,13 +910,15 @@
          window.eccDiagnostic?.('CONTEXT','Profiles',p.prefix+' offline review finished · '+detail.severity+'. No connection attempted.')
        }catch(err){
          detail={severity:'untested',message:err.message}
-         window.eccDiagnostic?.('ERROR','Profiles','Could not finish offline checks for '+p.prefix+'.')
+         // The host records the failed request once. Keep the guidance on this
+         // row, and still report failures that arose before a reply arrived.
+         if(err?.reported!==true)window.eccDiagnostic?.('ERROR','Profiles','Could not finish offline checks for '+p.prefix+'.')
        }finally{window.eccDiagnostic?.('PERF','Profiles','Offline profile review '+p.prefix,performance.now()-started)}
        if(!summary.isConnected||page.hidden)return
        checking=targets[completed+1]??null
        completed++
        counts[detail.severity]=(counts[detail.severity]||0)+1
-       checks.set(p,{revision,detail,time:new Date().toLocaleTimeString()})
+       if(revision===p.setup?.revision)checks.set(p,{revision,detail,time:new Date().toLocaleTimeString(),checkedAt:performance.now()})
        paintHealth(row)
        if(selected===p)showDetails(p)
        queueFilter()
@@ -907,6 +928,7 @@
      const interrupted=checking
      checking=null
      syncControls()
+     if(!summary.isConnected||profiles.some(p=>!checks.has(p)&&(!window.eccLan||p.setup?.revision&&window.eccLan.granted(p.prefix,'verify'))))scheduleHealth()
      if(interrupted&&!page.hidden){
        const row=rows.find(row=>row.p===interrupted)
        if(row)paintHealth(row)
@@ -940,8 +962,16 @@
      more.click()
    }catch(err){summary.textContent=err.message}
  }
- function mountLibrary(){
+ function mountLibrary(returning=true){
    const start=performance.now()
+   // A saved position only applies to the same ordered profiles and filters.
+   const previous=returning&&rows.length&&rows.length===profiles.length&&
+     rows.every((row,i)=>row.p===profiles[i])&&lookup('.pl-list')
+   const offset=previous&&previous.scrollTop
+   const fields=previous&&[...lookup('.pl-tools').children].map(el=>el.value)
+   // A completed offline summary remains valid on return until the next check.
+   // Never carry a progress message or saved result across a profile revision.
+   const summary=previous&&!checking&&rows.every(row=>row.revision===row.p.setup?.revision&&checks.get(row.p)?.revision===row.revision)&&lookup('.pl-summary').textContent
    window.eccDiagnostic?.('DEBUG','Profiles','Preparing the profiles library.')
    page.innerHTML=`<div class="pl-heading"><h2>${icon('Profiles')} Profiles Library</h2>
      <strong class="pl-count" role="status"></strong><i></i></div>
@@ -987,7 +1017,10 @@
      element(warning,'strong','Repair these files in Profiles, then recheck. Creation and renaming are paused.')
      for(const issue of issues)element(warning,'div',issue.file+' · '+issue.message)
    }
-   for(const field of lookup('.pl-tools').children)field.oninput=queueFilter
+   for(const [i,field] of [...lookup('.pl-tools').children].entries()){
+     if(fields)field.value=fields[i]
+     field.oninput=queueFilter
+   }
    rows=profiles.map(p=>{
      const button=action(list,'',()=>showDetails(p),'pl-row')
      const name=element(button,'span','','pl-name')
@@ -1000,22 +1033,25 @@
      const info=element(button,'span','','pl-info')
      const health=element(info,'strong'),requirement=element(info,'small')
      const label=[p.name,p.gameName,p.profile,p.prefix,p.id].join(' ').toLowerCase()
-     const row={button,label,p,state,health,requirement,revision:p.setup?.revision}
+     const row={button,label,p,state,health,requirement,revision:p.setup?.revision,lastSetupState:p.nav.dataset.state}
      paintHealth(row)
      return row
    })
    showDetails(selected&&profiles.includes(selected)?selected:profiles[0])
    if(nativeProfiles)syncControls()
    filterRows()
+   if(summary)lookup('.pl-summary').textContent=summary
+   if(offset)list.scrollTop=offset
    window.eccDiagnostic?.('CONTEXT','Profiles','Opened profile library.')
+   scheduleHealth()
    window.eccDiagnostic?.('PERF','Profiles','Built the profiles library.',performance.now()-start)
  }
- window.eccProfilesLibrary={mount:mountLibrary,update:updateRows,refreshIfVisible(){if(!page.hidden)mountLibrary()}}
+ window.eccProfilesLibrary={mount:mountLibrary,update:updateRows,refreshIfVisible(){if(!page.hidden)mountLibrary(false)}}
  const steamGuides={
    vh:{steps:[
-     'In the server folder, copy start_headless_server.bat to a new BAT name. Keep the original for updates. In your copy set -name, -world, -port and -password. Keep the password private.',
-     'Run your copy. Wait for “Game server connected”. Press Ctrl+C in the server window and wait for it to close. Closing the window with X can leave the server running.',
-     'Use the same BAT copy in ECC with Original launch mode, or set matching arguments for valheim_server.exe. Keep the world name unchanged to reopen that world. By default, adminlist.txt is under %USERPROFILE%\\AppData\\LocalLow\\IronGate\\Valheim.'
+     'Check for valheim_server.exe. If you only see valheim.exe, return to Steam Tools and open Valheim Dedicated Server. In the server folder, copy start_headless_server.bat and paste it alongside the original. Rename the copy FirstWorld.bat. Keep the original for updates.',
+     'Right-click FirstWorld.bat and choose Edit in Notepad. On the valheim_server line, keep the quotes. Set -name to the public name, -world to your save name and -password to a private password. Leave -port at 2456 if ports 2456 and 2457 are free. Save the copy as a BAT, never as a TXT file.',
+     'Run FirstWorld.bat once. Wait for “Game server connected”, then press Ctrl+C and wait for exit. If it closes early, recheck the filename and settings before continuing. Copy the folder path from File Explorer into ECC. Choose FirstWorld.bat and Original launch mode. Leave the additional parameters blank. Keep -world unchanged to reopen this save. The default admin list is %USERPROFILE%\\AppData\\LocalLow\\IronGate\\Valheim\\adminlist.txt.'
    ],links:[['Valheim server guide','https://www.valheimgame.com/support/a-guide-to-dedicated-servers/']]},
    dz:{steps:[
      'Back up serverconfig.xml in the server folder. Check ServerName, ServerPort, GameWorld and GameName. Keep the world and save name consistent for an existing game.',
@@ -1032,7 +1068,7 @@
    sf:{steps:[
      'Run FactoryServer.exe from the installed folder. Open Satisfactory on a player PC. In Server Manager choose Add Server, enter the server address and game port, then claim the new server and set an admin password.',
      'Use the Server Manager console command quit and wait for the server to exit. Some INI files only appear after the first clean shutdown.',
-     'Check FactoryGame\\Saved\\Config\\WindowsServer under the installation folder for Game.ini and Engine.ini. Back up files before editing. Use FactoryServer.exe in ECC and keep the same game port.'
+     'Check FactoryGame\\Saved\\Config\\WindowsServer under the installation folder for Game.ini and Engine.ini. Back up files before editing. Use FactoryServer.exe in ECC and keep the same game port. Check the reliable messaging port too (TCP 8888 by default for a single server).'
    ],links:[['Satisfactory server setup · official wiki','https://satisfactory.wiki.gg/wiki/Dedicated_servers'],
      ['Configuration files','https://satisfactory.wiki.gg/wiki/Dedicated_servers/Configuration_files']]},
    pz:{steps:[
@@ -1054,7 +1090,7 @@
      'Open Steam → Library. In the library filter enable Tools. Search for “'+title+'”, select that entry and click Install. Choose the library and let the download finish.',
      'For ECC setup, skip Steam’s Play button. Right-click the dedicated server → Manage → Browse local files. Keep this folder open and run the server from here so you can confirm which launcher and settings ECC should use.',
      ...steamGuides[id].steps,
-     'Wait for the first run to stop completely before starting from ECC. Choose this same server folder below. After creation, use Server Control → Start. Check Live Logs for readiness, join using the game IP and port from a matching client, then confirm that Players changes when you join and leave.'
+     'Wait for the first run to stop completely before starting from ECC. Choose this same server folder below. After creation, review the offline result. For a managed BAT, use Server Manager → Launcher → Apply managed copy or Restore original. Verify again and resolve blockers before Server Control → Start. Check Live Logs for readiness, join using the game IP and port from a matching client, then confirm that Players changes when you join and leave.'
    ]}
  }
  function showGuide(parent,expanded){
@@ -1086,7 +1122,7 @@
      const report=(level,message)=>window.eccDiagnostic?.(level,'Profiles',message,performance.now()-start)
      if(position>=0)report('DEBUG','Showing a dedicated server setup step.')
      try{
-       step=position
+       step=position;guideProgress.set(d.id,position)
        const all=step<0
        mode.textContent=all?'Walk me through it':'Show all steps'
        prev.hidden=next.hidden=all
@@ -1104,7 +1140,7 @@
      if(step<guide.steps.length-1)return move(step+1)
      move(-1);panel.open=false;title.focus()
    }
-   move(-1)
+   move(guideProgress.get(d.id)??-1)
    panel.append(title,controls,list)
    if(guide.links?.length){
      const sources=document.createElement('details'),summary=document.createElement('summary')
@@ -1124,6 +1160,10 @@
    parent.append(panel)
  }
  function render(n){
+   // A route, template or credential change replaces the focused control.
+   const redraw=w.open&&n===step, active=document.activeElement
+   const scroll=redraw?q('form').scrollTop:0
+   const group=redraw?active.closest('.wGames,.guideSteps'):null
    if(n<=3)clearSecret()
    window.eccDiagnostic?.('CONTEXT','Profiles','Profile wizard step '+(n+1))
    step=n
@@ -1164,20 +1204,32 @@
    add('h3',steps[n])
    if(n===0){
      if(scan?.problem)error.textContent=scan.problem+' Clear detection or choose the server folder to continue.'
+     note('ECC runs dedicated servers. Choose the server files separately from the game you play.')
+     const routes=add('div','');routes.className='wide guideSteps'
+     for(const [key,label] of [['install','Install dedicated server'],['connect','Connect existing server'],['custom','Custom server setup']]){
+       const route=btn(label,()=>{
+         setupRoute=key;const reset=!!scan;scan=null
+         if(reset||key==='custom'||d.id==='custom')choose(key==='custom'?games.at(-1):d.id==='custom'?games[0]:games.find(g=>g.id===d.id))
+         window.eccDiagnostic?.('CONTEXT','Profiles','Selected '+label+'. No files were changed.')
+         render(0)
+       },routes)
+       route.setAttribute('aria-pressed',String(setupRoute===key))
+     }
+     note(setupRoute==='connect'?'Back up the world and configs first. Select one active installation folder. Check the suggested paths before saving.':setupRoute==='custom'?'Choose a server executable or startup script and confirm its working folder.':'Choose a game below. Follow its setup guide in a clean server folder, then select the installed files.')
      showGuide(f,false)
      const picker=add('input','')
      picker.type='file';picker.webkitdirectory=true;picker.hidden=true
-     btn('Detect from server folder',()=>picker.click())
+     btn('Detect from server folder',()=>{setupRoute='connect';picker.click()})
      add('span',scan?`Folder · ${scan.folder}`:'Or select a template below')
      picker.onchange=()=>{
-       if(!picker.files.length)return
-       scan=detectServer(picker.files)
-       choose(games.find(g=>g.id===scan.id)||games.at(-1))
+       if(!picker.files.length)return;const began=performance.now();window.eccDiagnostic?.('DEBUG','Profiles','Checking selected server filenames for a matching launcher.')
+       try{scan=detectServer(picker.files)}catch(error){window.eccDiagnostic?.('CONTEXT','Profiles','The folder scan stopped before a new suggestion was available. No files were changed.');window.eccDiagnostic?.('ERROR','Profiles','Could not inspect the selected filenames. Check folder access and select Detect from server folder again.');throw error}finally{window.eccDiagnostic?.('PERF','Profiles','Server folder filename check',performance.now()-began)}
+       choose(games.find(g=>g.id===scan.id)||games.at(-1));window.eccDiagnostic?.('CONTEXT','Profiles',scan.problem?'ECC could not safely select a dedicated server.':scan.launcher?'ECC suggested a server launcher. Confirm its full path before creating the profile.':'No server launcher was selected. Review the template and choose the launch file.');if(scan.problem)window.eccDiagnostic?.('ERROR','Profiles',scan.problem+' Clear detection and select the dedicated server folder.')
        render(0)
      }
      const grid=add('div','');grid.className='wGames'
      for(const g of games){
-       const b=btn(g.name,()=>{if(d.id!==g.id){scan=null;choose(g);unfinished=true}render(0)},grid)
+       const b=btn(g.name,()=>{if(d.id!==g.id){if(g.id==='custom')setupRoute='custom';else if(setupRoute==='custom')setupRoute='install';scan=null;choose(g);unfinished=true}render(0)},grid)
        b.insertAdjacentHTML('afterbegin',icon(g.id==='custom'?'manager':g.id))
        b.setAttribute('aria-pressed',String(d.id===g.id))
      }
@@ -1285,11 +1337,19 @@
          'Save every '+(d.useIntervals?d.save:window.eccPreferences.AutoSaveIntervalMinutes)+' min':'Automatic saves off')+
          (d.auto&&window.eccPreferences?.ScheduledRestartEnabled?' · Restart every '+(d.useIntervals?d.restart:window.eccPreferences.ScheduledRestartHours*60)+' min':' · Interval restarts off')+
          (d.auto&&d.retries?' · Crash recovery after '+d.restartDelay+' sec':' · Crash recovery off')
-     ].entries())btn('✓  '+line,()=>render(i)).className='wide'
+     ].entries())btn('Review · '+line,()=>render(i)).className='wide'
      if(auth&&nativeProfiles&&credentialMode!=='defer')note('ECC creates the profile first. If credential setup fails, the profile remains available in Server Manager.')
      else if(d.waiting||auth&&!d.credential)note('Pending connection setup. Finish in Server Manager before using remote commands.')
      if(profiles.some(p=>p.setup?.port===d.port||!p.setup&&previewProfileDefaults(p.id,p.prefix,p.profile,p.capacity).port===d.port))note('Another profile uses this game port. Change it before running both on the same address.')
-     note(nativeProfiles?'ECC saves the profile locally. Use Server Control to start the server after creation.':'Validated setup fields only. Files, ports and connectivity are untested. The new server starts offline and lasts for this preview session.')
+     note(nativeProfiles?'ECC saves locally and checks the files offline. For a managed BAT, open Server Manager → Launcher and Apply managed copy or Restore original before starting.':'Validated setup fields only. Files, ports and connectivity are untested. The new server starts offline and lasts for this preview session.')
+   }
+   if(w.open){
+     const selected=group?.classList.contains('wGames')?'.wGames':'.guideSteps'
+     const restore=redraw&&(group?q(selected+' [aria-pressed=true]'):active.name&&f.elements.namedItem(active.name))
+     if(restore)f.scrollTop=scroll
+     const target=restore||q('aside [aria-current=true]')
+     target.focus()
+     if(document.activeElement!==target){const heading=q('h3');heading.tabIndex=-1;heading.focus()}
    }
    f.onsubmit=async e=>{
      e.preventDefault()
@@ -1335,9 +1395,9 @@
          const saved=await request('profiles.create',profile)
          unfinished=false
          const p=fromStore(saved.profile,false)
+         let problem,launcherIssue
          if(setup){
            error.textContent='Profile saved. Checking credentials…'
-           let problem
            try{
              const task=window.profileMaintenance(p,'credentials',credentialMode,pendingSecret)
              clearSecret()
@@ -1345,8 +1405,24 @@
              for(const key of ['remote','waiting'])p.editor.s[key]=p.setup[key]
              if(result.status!=='ready')problem=result.message
            }catch(err){problem=err.message||'Credential setup failed. Reload profiles and rescan.'}
-           if(problem){
-             record('Profile saved. Review credential setup in Server Manager.','WARN',p.name)
+         }
+         // Saving succeeded. A failed check must never invite a second create.
+         error.textContent='Profile saved. Checking server files…'
+         const began=performance.now()
+         window.eccDiagnostic?.('DEBUG','Profiles','Checking the saved profile offline before first launch.')
+         try{
+           const detail=await window.profileMaintenance(p,'verify','offline')
+           if(!detail?.severity)throw Error('No verification result.')
+           checks.set(p,{revision:p.setup.revision,detail,time:new Date().toLocaleTimeString(),checkedAt:performance.now()})
+           launcherIssue=detail.findings?.find(item=>item.action==='launcher'&&item.severity==='blocked')?.message
+           record('Profile saved · Offline check '+detail.severity+'. '+(detail.message||'No connection tested.'),detail.severity==='ready'?'INFO':'WARN',p.name)
+           window.eccDiagnostic?.('CONTEXT','Profiles','Saved profile checked offline. Game readiness still requires a start.')
+         }catch{
+           launcherIssue='File check incomplete. Open Profiles → Verify before starting. Your profile is already saved.'
+           window.eccDiagnostic?.('ERROR','Profiles',launcherIssue)
+         }finally{window.eccDiagnostic?.('PERF','Profiles','Saved profile verification',performance.now()-began)}
+         if(problem||launcherIssue){
+             record('Profile saved. Review outstanding setup in Server Manager.','WARN',p.name)
              f.replaceChildren()
              side.replaceChildren()
              q('#prev').hidden=true
@@ -1354,12 +1430,13 @@
              f.onsubmit=e=>e.preventDefault()
              error.textContent=''
              add('h3','Profile saved · '+p.prefix).dataset.credentialRecovery=''
-             note(problem)
-             note('Use Server Manager → Credentials to check setup. Do not create this profile again.')
+             if(launcherIssue)note(launcherIssue)
+             if(launcherIssue&&p.setup.launch==='Managed copy'&&/\.bat$/i.test(p.setup.executable))note('In Server Manager → Launcher, review the source and Apply managed copy or Restore original. Verify again before starting.')
+             if(problem)note(problem)
+             if(problem)note('Use Server Manager → Credentials to check setup. Do not create this profile again.')
              btn('Open Server Manager',()=>{w.close();switchDesktop(p);bringTool('Server Manager')})
              btn('Done',()=>w.close())
              return
-           }
          }
        }else window.registerPreviewProfile(d)
        w.close()
@@ -1375,7 +1452,7 @@
      }
    }
  }
- window.openProfileWizard=(create=false)=>{if(w.open)return;if(window.eccLan||!create||issues.length)return showProfiles();unfinished=false;scan=null;choose(games[0]);render(0);fit();w.showModal()}
+ window.openProfileWizard=(create=false)=>{if(w.open)return;if(window.eccLan||!create||issues.length)return showProfiles();unfinished=false;scan=null;setupRoute='install';choose(games[0]);render(0);fit();w.showModal()}
  addProfile.onclick=()=>window.openProfileWizard(true)
  if(nativeProfiles)window.eccProfilesReady=loadProfiles()
 })()

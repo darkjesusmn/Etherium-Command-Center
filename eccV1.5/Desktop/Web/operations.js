@@ -132,7 +132,7 @@ window.eccOperations=(()=>{
         jobs.delete(id)
         localHistory.unshift({id,prefix,kind,status,message:'This session · '+message,time:Date.now(),manager:true})
         if(localHistory.length>100)localHistory.pop()
-        log(status==='Failed'?'ERROR':'CONTEXT',kind+' · '+status+'. '+message)
+        if(status==='Failed')log('CONTEXT',kind+' did not return a confirmed result. The queue recorded the failed attempt.');log(status==='Failed'?'ERROR':'CONTEXT',kind+' · '+status+'. '+message)
         log('PERF',kind+' · Time to desktop result',performance.now()-start)
         repaint()
       }
@@ -332,7 +332,7 @@ window.eccOperations=(()=>{
       const p=profile(s.prefix)
       if(p)server.insertAdjacentHTML('afterbegin',icon(p.id))
       const kind=node(row,'td','eo-kind',s.kind)
-      kind.insertAdjacentHTML('afterbegin',ico(s.manager?'clock':({Start:'play',Restart:'refresh',Stop:'stop'})[s.kind]))
+      kind.insertAdjacentHTML('afterbegin',ico(s.manager?'clock':({Start:'play',Restart:'refresh',Stop:'stop'})[s.kind]||'clock'))
       if(!history&&(!lanQueue||tab))node(row,'td','',cadence(s))
       const executing=s.manager||running&&s.id===running.id
       const state=lanQueue&&!tab||history||s.manual?s.status:executing?'Running':s.enabled?'Scheduled':'Inactive'
@@ -364,7 +364,7 @@ window.eccOperations=(()=>{
       const active=s.enabled
       button(actions,'Edit',()=>edit(s)).disabled=!!lanQueue&&!p?.setup?.revision
       button(actions,active?'Pause':'Resume',()=>review(active?'Pause':'Resume',s)).disabled=!active&&!p
-      if(tab===0)button(actions,'Run now',()=>review('Run',s)).disabled=!p
+      if(tab===0)button(actions,'Run now',()=>review('Run',s)).disabled=!p||!!reviewRecovery
       else button(actions,'Delete',()=>review('Delete',s),'eo-delete')
       if(focusId&&focusId===s.id)[...actions.children].find(b=>b.textContent===focusLabel)?.focus({preventScroll:true})
     }
@@ -454,6 +454,11 @@ window.eccOperations=(()=>{
       e.preventDefault()
       if(writing)return
       if(op==='Save'&&s.due<=Date.now()){error.textContent='Go back and choose a future time.';return}
+      if(op==='Run'&&reviewRecovery){
+        error.textContent='Recovery paused this operation. Close this review and select Resume actions in Operations.'
+        log('CONTEXT','Withheld Run now because recovery began during review.')
+        return
+      }
       writing=true;epoch++
       const started=performance.now()
       log('DEBUG','Submitting the reviewed schedule action '+op)
@@ -617,7 +622,7 @@ window.eccOperations=(()=>{
       node(bar,'i')
       create=button(bar,'Schedule Operation',()=>edit(),'primary eo-create','plus')
       create.disabled=true
-      recordingRow=node(root,'div','eo-recording')
+      recordingRow=node(root,'div','eo-recording eo-rec-status')
       recordingRow.hidden=true
       node(recordingRow,'strong','','● Diagnostic Recording')
       recordingLabel=node(recordingRow,'span')

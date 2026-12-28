@@ -50,7 +50,7 @@ function Read-SptForgeUrl([uri]$uri,[string]$path,[long]$expected=0) {
         }
         throw 'Too many Forge redirects.'
     } catch {
-        $failed=$true
+        $failed=$_
         if($created){[IO.File]::Delete($path)}
         throw
     } finally {

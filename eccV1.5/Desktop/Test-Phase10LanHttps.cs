@@ -9,6 +9,9 @@ var root=Path.GetFullPath(args[0]);
 if(!Regex.IsMatch(root,@"\\Desktop\\Host\\obj\\lan10-[a-f0-9]{32}\\data$")||File.Exists(Path.Combine(root,"Config","LanAccounts.json")))
     throw new InvalidOperationException("Expected a fresh test data root.");
 var accounts=new LanAccounts(root);
+var diagnostics=File.ReadAllText(Path.Combine(root,"Desktop","Web","diagnostics.js"));
+DesktopTrace.FailureAssets=diagnostics.Split("const assets='")[1].Split("'")[0].Split(' ');
+DesktopTrace.FailureStages=diagnostics.Split("const stages=[")[1].Split("]")[0].Replace("'","").Split(',');
 var password=Guid.NewGuid().ToString("N");
 void Create(object value)=>accounts.Manage(JsonSerializer.SerializeToElement(value));
 Create(new{op="Create",username="local",role="Owner",password});
@@ -51,6 +54,9 @@ try{
 }
 namespace Ecc.Desktop {
     static class DesktopTrace {
+        internal static string[] FailureAssets=[],FailureStages=[];
+        internal static void BrowserFailure(long page,int request,string action,string reason,string stage,string asset,int elapsed)=>
+            Log("ERROR","Interface failure",$"{page} {request} {action} {reason} {stage} {asset}",elapsed);
         internal static readonly System.Collections.Concurrent.ConcurrentDictionary<string,bool> Levels=new();
         internal static volatile bool Leaked;
         internal static void Log(string level,string area,string detail,double? ms=null){

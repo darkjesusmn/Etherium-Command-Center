@@ -1266,7 +1266,9 @@
               current[detail]=result
               if(tab==='Verify')paint(result.status==='attention'?'Review the findings above.':'Check finished.')
             }catch(err){
-              trace.fail()
+              // Keep the error visible in the editor even when the host has
+              // already recorded the specific cause under this request ID.
+              if(err?.reported!==true)trace.fail()
               if(current===verification&&tab==='Verify'){delete current[detail];paint(err.message)}
             }finally{button.disabled=false}
             return

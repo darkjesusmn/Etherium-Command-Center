@@ -246,7 +246,7 @@ internal sealed partial class DiscordChannel
     // Called under the same gate as Poll. Build the next policy before committing
     // so a bad profile cannot leave the worker using stale authorization.
     private Settings SaveCommandPermissions(JsonElement input){
-        if(input.EnumerateObject().Any(p=>p.Name is not ("op" or "commandPermissions" or "settings" or "revisions")))
+        if(input.EnumerateObject().Any(p=>p.Name is not ("op" or "commandPermissions" or "settings" or "revisions" or "expectedRevision")))
             throw new InvalidDataException("Save credentials separately in Bot Settings.");
         var draft=input.GetProperty("settings").Deserialize<Settings>()??throw new JsonException();
         var saved=account.settings;

@@ -9,6 +9,25 @@ $operatorTraceFile=Join-Path $PSScriptRoot OperatorTrace.ps1
 $operatorAction='Prepare the diagnostic report'
 $operatorClock=$null
 $operatorFailure=$null
+$reportLease=$null
+# Publish a complete file in one rename. If the destination is locked, leave
+# the existing file intact and fail before touching any other report data.
+function Publish-EccReaderSummary([string]$Path,[string]$Content){
+    $temp=$Path+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
+    $stream=[IO.File]::Open($temp,'CreateNew','Write','None')
+    try{
+        try{
+            $bytes=[Text.UTF8Encoding]::new($false).GetBytes($Content)
+            $stream.Write($bytes,0,$bytes.Length)
+            $stream.Flush($true)
+        }finally{$stream.Dispose()}
+        if([IO.File]::Exists($Path)){
+            [IO.File]::Replace($temp,$Path,[System.Management.Automation.Language.NullString]::Value)
+        }else{[IO.File]::Move($temp,$Path)}
+    }finally{
+        if([IO.File]::Exists($temp)){[IO.File]::Delete($temp)}
+    }
+}
 if(Test-Path -LiteralPath $operatorTraceFile){
     . $operatorTraceFile
     $operatorClock=Start-EccOperatorLog $operatorAction
@@ -28,6 +47,10 @@ if(![IO.File]::Exists($noticeFile)){
     $notice=[IO.File]::Open($noticeFile,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
     try{$noticeBytes=[Text.Encoding]::UTF8.GetBytes($privateNotice);$notice.Write($noticeBytes,0,$noticeBytes.Length)}finally{$notice.Dispose()}
 }
+# Share the privacy label with readers, but allow only one report writer at
+# a time. A failed or interrupted refresh can leave CSVs from two sessions.
+$reportLease=[IO.File]::Open($noticeFile,'Open','ReadWrite','Read')
+$summaryFile=Join-Path $OutputDirectory 'summary.txt'
 $starts=@{};$ends=@{};$modal=@{};$profiles=@{}
 $samples=[Collections.Generic.List[object]]::new()
 $issues=[Collections.Generic.List[object]]::new()
@@ -161,6 +184,9 @@ $rows=@(foreach($id in $ends.Keys) {
     [pscustomobject]@{Id=$id;ParentId=$entry.parentId;Action=$entry.name;Profile=$profiles[$id];Source=$entry.location;ElapsedMs=$entry.elapsedMs;
         FirstWindowPaintMs=$firstPaint;IncludesDialogInteraction=$includesDialog;Outcome=$entry.outcome;EndedUtc=$entry.atUtc}
 })
+if([IO.File]::Exists($summaryFile)){
+    Publish-EccReaderSummary $summaryFile ($privateNotice+[Environment]::NewLine+'INCOMPLETE. Report refresh started. The CSVs may be from different runs. Wait for completion. If the reader stopped, close any open CSVs and rerun ReadDiagnostics.ps1 before using this report.')
+}
 $rows|Sort-Object ElapsedMs -Descending|Export-Csv -LiteralPath (Join-Path $OutputDirectory 'operations.csv') -NoTypeInformation -Encoding UTF8
 $unfinishedRows=@(foreach($id in $starts.Keys){if(-not $ends.ContainsKey($id)){$entry=$starts[$id];[pscustomobject]@{Id=$id;ParentId=$entry.parentId;Action=$entry.name;Source=$entry.location;StartedUtc=$entry.atUtc;Status='No completion captured'}}})
 $unfinishedRows|Export-Csv -LiteralPath (Join-Path $OutputDirectory 'unfinished-operations.csv') -NoTypeInformation -Encoding UTF8
@@ -1097,7 +1123,7 @@ $slowestLines=@(foreach($record in @($deliveryRows|Where-Object {$null -ne $_.El
 })
 if(-not $slowestLines.Count){$slowestLines=@('- No delivery durations captured.')}
 Import-Module (Join-Path $PSScriptRoot DiagnosticGapContext.psm1) -Force
-$gapContext=Get-EccReportGapContext -Gaps $gapRows -GapResources $gapResourceRows -Delivery $deliveryRows -Samples $resourceRows
+$gapContext=Get-EccReportGapContext -Gaps $gapRows -GapResources $gapResourceRows -Delivery $deliveryRows -Samples $resourceRows -ParentRequest $script:operatorRequest
 $contextColumns=@('GapRecord','AtUtc','GapMs','WindowVisible','WindowOpacity','IntervalAvailable','EstimatedDeliveryPasses','EstimatedDeliveryUnionMs','CandidateDeliveryRecord','CandidateWholePassMs','CandidateLargestMeasuredStage','CandidateWholeStageMs','PreviousSampleRecord','PreviousSampleAtUtc','PreviousSampleAgeMs','NextSampleRecord','NextSampleAtUtc','NextSampleDelayMs','ResourceSamplesInWindow','UiCpuContextValid','ObservedUiThreadCpuMs','UiThreadCpuIntervalMs','Gen0Collections','Gen1Collections','Gen2Collections')
 foreach($prefix in @('Previous_','Next_')){foreach($field in @('privateBytes','managedHeapBytes','handles','logQueue','gameLogQueue','diagnosticQueue','droppedDiagnosticEvents')){$contextColumns+=($prefix+$field)}}
 Write-ReportCsv -Rows $gapContext.Rows -Columns $contextColumns -Name ui-gap-context.csv
@@ -1112,7 +1138,7 @@ $gapLines=@(foreach($context in @($gapContext.Rows|Where-Object IntervalAvailabl
 if(-not $gapLines.Count){$gapLines=@('- No valid recovered gap intervals captured.')}
 Import-Module (Join-Path $PSScriptRoot DiagnosticUiSpanContext.psm1) -Force
 $uiGapInputs=@(for($i=0;$i -lt $gapRows.Count;$i++){[pscustomobject]@{AtUtc=$gapRows[$i].AtUtc;GapMs=$gapRows[$i].GapMs;ThreadId=$gaps[$i].threadId}})
-$uiContext=Get-EccReportUiSpanContext -Starts $starts -Ends $ends -UiThreads $uiThreads.ToArray() -Gaps $uiGapInputs
+$uiContext=Get-EccReportUiSpanContext -Starts $starts -Ends $ends -UiThreads $uiThreads.ToArray() -Gaps $uiGapInputs -ParentRequest $script:operatorRequest
 Write-ReportCsv -Rows $uiContext.Spans -Columns @('SpanRecord','SpanId','ParentId','ThreadId','Name','Source','StartedUtc','EndedUtc','RecordedElapsedMs','TimestampWindowMs','TimingStatus','ParentLink','CapturedDirectChildren','CapturedChildUnionMs','WindowOutsideCapturedChildrenMs') -Name ui-spans.csv
 Write-ReportCsv -Rows $uiContext.Links -Columns @('GapRecord','SpanRecord','SpanId','ParentId','Name','Source','EstimatedOverlapMs','WholeSpanWindowMs','WholeWindowOutsideCapturedChildrenMs') -Name ui-gap-spans.csv
 Write-ReportCsv -Rows $uiContext.Gaps -Columns @('GapRecord','GapThreadId','AtUtc','GapMs','UiThreadIdentityAvailable','IntervalAvailable','CapturedUiSpanIntersections','EstimatedCapturedUiSpanUnionMs','GapWindowOutsideCapturedUiSpansMs') -Name ui-gap-span-coverage.csv
@@ -1213,11 +1239,12 @@ Interpretation:
 - WindowOutsideCapturedChildrenMs subtracts only the union of safely linked captured direct children from that span's UTC window. It is not exclusive CPU/self time: missing instrumentation, waits, callbacks and recorder overhead can remain. Cyclic/conflicting/out-of-bounds parent links are not used for subtraction.
 - ui-gap-span-coverage.csv unions nested UI span windows without double-counting. Its uncovered gap window is not unexplained CPU time. ui-gap-spans.csv keeps whole-span residuals separate from estimated overlap; do not add parent/child rows or infer exclusive stage attribution.
 "@
-[IO.File]::WriteAllText((Join-Path $OutputDirectory 'summary.txt'),$text,[Text.UTF8Encoding]::new($false))
+Publish-EccReaderSummary $summaryFile $text
 Write-Output $OutputDirectory
 } catch {
     $operatorFailure=$_
     throw
 } finally {
-    if($operatorClock){Stop-EccOperatorLog $operatorAction $operatorClock $operatorFailure}
+    try{if($reportLease){$reportLease.Dispose()}}
+    finally{if($operatorClock){Stop-EccOperatorLog $operatorAction $operatorClock $operatorFailure}}
 }

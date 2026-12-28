@@ -24,14 +24,15 @@ function Find-ContextSample([long[]]$Ticks,[long]$Target,[bool]$After){
     return $found
 }
 function Get-EccReportGapContext {
-    param([object[]]$Gaps,[object[]]$GapResources,[object[]]$Delivery,[object[]]$Samples)
+    param([object[]]$Gaps,[object[]]$GapResources,[object[]]$Delivery,[object[]]$Samples,[string]$ParentRequest='')
 $operatorTraceFile=Join-Path $PSScriptRoot OperatorTrace.ps1
 $operatorAction='Match gaps to resource and delivery samples'
 $operatorClock=$null
 $operatorFailure=$null
 if(Test-Path -LiteralPath $operatorTraceFile){
     . $operatorTraceFile
-    $operatorClock=Start-EccOperatorLog $operatorAction
+    $operatorClock=Start-EccOperatorLog $operatorAction $ParentRequest
+    Write-EccOperatorLog $operatorAction DEBUG "stage=join-gaps gaps=$($Gaps.Count) delivery=$($Delivery.Count) samples=$($Samples.Count)"
 }
 try {
     $gapIntervals=[Collections.Generic.List[object]]::new();$deliveryIntervals=[Collections.Generic.List[object]]::new();$sampleTimes=[Collections.Generic.List[object]]::new()
@@ -97,6 +98,7 @@ try {
         $first=Find-ContextSample $sampleTicks $gap.Start $true;$last=Find-ContextSample $sampleTicks $gap.End $false
         $context.ResourceSamplesInWindow=if($first -ge 0 -and $last -ge $first){$last-$first+1}else{0}
     }
+    if($operatorClock){Write-EccOperatorLog $operatorAction CONTEXT "Matched $($links.Count) delivery intersections. Unavailable intervals: gaps=$unavailableGaps delivery=$unavailableDelivery samples=$unavailableSamples."}
     [pscustomobject]@{Rows=$contexts.ToArray();Links=$links.ToArray();UnavailableGapIntervals=$unavailableGaps;UnavailableDeliveryIntervals=$unavailableDelivery;UnavailableSampleTimes=$unavailableSamples}
 } catch {
     $operatorFailure=$_

@@ -113,6 +113,12 @@ window.eccMaintenanceTab=({root,node,button,modal,date,local,profileLabel,profil
     bar.value=p.completed
     bar.setAttribute('aria-label','Confirmed maintenance steps')
     node(top,'p','',p.message)
+    if(p.noSaveCommand?.length)node(top,'small','warn','No separate save command for '+p.noSaveCommand.join(', ')+'. Saving depends on the game.')
+    if((review||p.status==='Recovered'||p.status==='Cancelling')&&p.confirmedStops){
+      node(top,'p','','Confirmed stops · '+p.targets.slice(0,p.confirmedStops).join(', '))
+      if(p.confirmedStarts)node(top,'p','','Confirmed launches · '+p.targets.slice(0,p.confirmedStarts).join(', '))
+      if(p.confirmedStarts<p.confirmedStops)node(top,'p','warn','No confirmed restart · '+p.targets.slice(p.confirmedStarts,p.confirmedStops).join(', ')+'. Check current status before starting anything.')
+    }
     if(review)node(top,'small','warn','Automatic schedules and server monitoring actions are paused. Check the affected servers before acknowledging recovery.')
     const rows=box(view,'Run progress')
     const groups=[
@@ -130,7 +136,8 @@ window.eccMaintenanceTab=({root,node,button,modal,date,local,profileLabel,profil
         current&&p.status!=='Scheduled'&&p.status!=='Countdown'?'In progress':'Waiting'
       entry(rows,label,detail,state,done?'good':review&&current?'warn':'')
     }
-    node(rows,'small','',p.completed+' of '+p.total+' steps confirmed'+(finished||!p.step?'':' · '+p.step+(p.current?' ['+p.current+']':'')))
+    const step=p.step==='Save'?'Save policy check':p.step
+    node(rows,'small','',p.completed+' of '+p.total+' steps confirmed'+(finished||!step?'':' · '+step+(p.current?' ['+p.current+']':'')))
     const actions=node(rows,'div','p12-row')
     node(actions,'small','','Completed steps cannot be undone.')
     if(finished)button(actions,'Schedule maintenance',()=>{formFor=p.id;render()},'push primary')
@@ -162,7 +169,7 @@ window.eccMaintenanceTab=({root,node,button,modal,date,local,profileLabel,profil
         p.backup&&'Check backup ZIP',p.update&&'Install Hytale update','Verify, restart and wait for joinability'].filter(Boolean).join(' · '))
       node(form,'p','eo-warning','Players will be disconnected. Saves depend on game support. Keep ECC open until the run finishes.')
     }else if(recovering){
-      node(form,'p','',p.step+' '+p.current+' · '+p.message)
+      node(form,'p','',(p.step==='Save'?'Save policy check':p.step)+' '+p.current+' · '+p.message)
       node(form,'p','eo-warning','Check server processes, saves, backups and notices. Acknowledging closes this plan without replaying any step. Other automatic schedules and recovery actions may resume immediately.')
       const label=node(form,'label')
       Object.assign(node(label,'input'),{type:'checkbox',name:'reviewed',required:true})
@@ -198,7 +205,7 @@ window.eccMaintenanceTab=({root,node,button,modal,date,local,profileLabel,profil
         d.close()
       }catch(err){
         error.textContent=err.message||'No confirmation received. Go back and check the current plan.'
-        log('ERROR','Maintenance action could not be confirmed. Check server state before retrying.')
+        log('CONTEXT','ECC could not confirm the maintenance result. The review stays open and earlier steps may still be in effect.');log('ERROR','Maintenance action '+op+' could not be confirmed. Check server state and the latest plan before retrying.')
         back.disabled=false
       }finally{
         writing=false

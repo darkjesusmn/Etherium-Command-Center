@@ -44,38 +44,59 @@ internal sealed partial class DesktopWindow
 {
     private bool updateReview,updateClosing;
 
-    private string? UpdateBlocker(ServerChannel owner)
+    private string? UpdateBlocker(ServerChannel owner,bool lanGateHeld)
     {
         if(!Environment.UserInteractive || SystemInformation.TerminalServerSession || screenshot!=null ||
            session==null || !interfaceReady || exitConfirmed || shutdown.IsCancellationRequested ||
            !Visible || !Enabled || IsDisposed || !owner.Exiting)
             return "Use the local desktop after startup and finish any shutdown review.";
-        if(lan!=null || lanGate.CurrentCount!=1 || !lanPending.IsEmpty)
-            return "Turn off LAN browser access and wait for remote requests to finish.";
-        if(telemetry?.RecordingIdle!=true)
-            return "Turn off REC and wait for the recorder to close.";
+        if((lanGateHeld ? lan==null : lan!=null) || lanGate.CurrentCount!=(lanGateHeld?0:1) || !lanPending.IsEmpty)
+            return lanGateHeld?"Browser access changed or a request is pending. Refresh the update view and retry.":
+                "Turn off LAN browser access and wait for remote requests to finish.";
+        if(telemetry==null)return "Wait for monitoring to finish starting.";
         if(pendingSettings || savingSettings || diagnosticsBusy || profileChannel?.Idle!=true || agentRequests.Count!=0)
             return "Save or discard edits and finish pending profile, AI and diagnostics work.";
         return owner.UpdateBlocker();
     }
 
-    // Enter from the local confirmation on the UI thread with the updater reserved.
+    // Enter after desktop or browser Owner confirmation on the UI thread with the updater reserved.
     // No server command other than a fresh, correlated Status is issued here.
-    private async Task<string?> ExitForUpdateAsync(Action commit)
+    private async Task<string?> ExitForUpdateAsync(Action commit,bool lanGateHeld=false,Func<string?>? validateCommit=null)
     {
         if(updateReview || servers is not {} owner || owner.Exiting)
             return "Finish the current shutdown or update review first.";
         updateReview=owner.Exiting=true;
+        bool restoreRecording=false;
         try{
-            if(UpdateBlocker(owner) is {} first)return first;
+            if(UpdateBlocker(owner,lanGateHeld) is {} first)return first;
             if(!await owner.ConfirmUpdateIdleAsync())
                 return "Server Control could not confirm an empty server and restart list. Check Live Logs.";
             var safe=await view.CoreWebView2.ExecuteScriptAsync("window.eccSafeToUpdate?.() === true")
                 .WaitAsync(TimeSpan.FromSeconds(5),shutdown.Token);
             if(safe!="true")return "Check for active players, unsaved edits or pending jobs and retry when idle.";
-            if(UpdateBlocker(owner) is {} last)return last;
+            if(UpdateBlocker(owner,lanGateHeld) is {} last)return last;
+            if(telemetry is not {} feed)return "Monitoring is unavailable.";
+            // A REC toggle can show idle while the sampler still holds an admitted row.
+            restoreRecording=DesktopPreferences.Recording;
+            DesktopTrace.Log("CONTEXT","ECC Updates","Stopping REC and flushing buffered samples before restart.");
+            if(!await feed.StopRecordingForUpdateAsync(shutdown.Token)){
+                DesktopTrace.Log("ERROR","ECC Updates","REC flush failed or timed out. Update blocked.");
+                return "ECC could not confirm REC was saved. Check recording storage and Live Logs.";
+            }
+            DesktopTrace.Log("CONTEXT","ECC Updates","REC stopped and flushed.");
+            if(!await owner.ConfirmUpdateIdleAsync())
+                return "Server Control could not confirm an empty server and restart list after REC stopped.";
+            safe=await view.CoreWebView2.ExecuteScriptAsync("window.eccSafeToUpdate?.() === true")
+                .WaitAsync(TimeSpan.FromSeconds(5),shutdown.Token);
+            if(safe!="true" || !feed.RecordingIdle)return "Activity changed while saving REC. Review and retry.";
+            if(UpdateBlocker(owner,lanGateHeld) is {} changed)return changed;
 
-            // No yield between final checks and sealing all native request channels.
+
+            // No yield between final approval, sealing request channels and recording the handoff.
+            if(validateCommit?.Invoke() is {} refusal){
+                DesktopTrace.Log("CONTEXT","ECC Updates",refusal);
+                return refusal;
+            }
             updateClosing=owner.UpdateClosing=true;
             commit();
             exitConfirmed=true;
@@ -84,6 +105,10 @@ internal sealed partial class DesktopWindow
             DesktopTrace.Log("ERROR","ECC Updates","Idle review failed ("+ex.GetType().Name+").");
             return "ECC could not verify a safe shutdown. Review Live Logs and retry.";
         }finally{
+            if(!exitConfirmed && restoreRecording){
+                DesktopPreferences.Recording=true;
+                DesktopTrace.Log("CONTEXT","ECC Updates","Restart blocked. REC enabled again.");
+            }
             if(!exitConfirmed)updateClosing=owner.UpdateClosing=owner.Exiting=updateReview=false;
         }
         DesktopTrace.Log("CONTEXT","ECC Updates","Local idle review passed. Closing ECC for maintenance.");

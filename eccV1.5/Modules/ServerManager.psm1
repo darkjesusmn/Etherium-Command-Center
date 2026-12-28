@@ -2677,6 +2677,21 @@ function Clear-ServerRuntimeState {
     catch{Set-EccDiagnosticPublication $SharedState ServerManager Failed}
 }
 
+function Assert-EccDesktopFikaOwner($state,$key) {
+    if(!$state.DesktopTrackLaunch){return}
+    $binding=if($state.PriorityLaunchJobs){$state.PriorityLaunchJobs[$key+':Fika']}
+    $manager=if($state.FikaHeadlessManagers){$state.FikaHeadlessManagers[$key]}
+    if(!$binding){
+        if(!$manager){return}
+    }elseif($binding.Owner -is [Ecc.PriorityLaunchJob] -and !$binding.Owner.IsDisposed -and
+        $binding.Pid -eq $binding.Owner.RootProcess.Id -and $binding.StartedUtc -eq $binding.Owner.RootStartedUtc -and
+        (!$manager -or [object]::ReferenceEquals($manager.Process,$binding.Owner.RootProcess)) -and
+        ![object]::ReferenceEquals($binding.Owner,$state.PriorityLaunchJobs[$key+':Server'].Owner)){
+        return
+    }
+    throw [IO.InvalidDataException]::new('Fika ownership could not be confirmed. Check the manager and headless clients before retrying.')
+}
+
 function _GetFikaLifecycleGate {
     param([hashtable]$SharedState)
     [Threading.Monitor]::Enter($SharedState.SyncRoot)
@@ -2703,6 +2718,7 @@ function Start-FikaHeadlessManager {
     if($SharedState.AppClosing) { throw 'ECC is shutting down; Fika launches are blocked.' }
     $key = $Prefix.ToUpperInvariant()
     Assert-EccNoFailedPriorityLaunch $SharedState $key Fika
+    Assert-EccDesktopFikaOwner $SharedState $key
     # The job can still own children after the manager entry has disappeared.
     $jobBinding=if($SharedState.PriorityLaunchJobs){$SharedState.PriorityLaunchJobs[$key+':Fika']}else{$null}
     if($jobBinding){
@@ -2776,6 +2792,7 @@ function Stop-FikaHeadlessManager {
     try {
     $key = $Prefix.ToUpperInvariant()
     if($SharedState.FailedPriorityLaunches -and $SharedState.FailedPriorityLaunches[$key+':Fika']){Resolve-EccFailedPriorityLaunch $SharedState $key Fika;return $true}
+    Assert-EccDesktopFikaOwner $SharedState $key
     if($SharedState.PriorityLaunchJobs -and $SharedState.PriorityLaunchJobs.ContainsKey($key+':Fika')){
         Stop-EccPriorityLaunchJob $SharedState $key Fika
         $SharedState.FikaHeadlessManagers.Remove($key)
@@ -8075,8 +8092,22 @@ function Get-EccOwnedGameView {
         'Rust' {'RustDedicated'}
         'Ark' {'ShooterGameServer';'ArkAscendedServer'}
     }
-    $names=@($expected)+@(([string]$Profile.ProcessName -replace '\.exe$',''))
-    if(!$expected -and $Profile.Executable -match '\.exe$'){$names+=[IO.Path]::GetFileNameWithoutExtension($Profile.Executable)}
+    # A direct JVM is the process ECC launched with the selected arguments.
+    # Never treat a second Java helper as the selected JAR. A BAT controls its
+    # own runtime, so only its named, job-owned child can establish a target.
+    $exe=[string]$Profile.Executable
+    $native=[string]$Entry.DesktopNativeImage
+    $folder=[IO.Path]::GetFullPath($Profile.FolderPath).TrimEnd('\')+'\'
+    $directJava=$exe -in 'java','java.exe' -or $exe -match '\.jar$'
+    $target=if($directJava){
+        if($Profile.DesktopJavaPath){$Profile.DesktopJavaPath}else{$native}
+    }elseif($exe -match '\.exe$'){
+        [IO.Path]::GetFullPath([IO.Path]::Combine($folder,$exe))
+    }elseif($exe -match '\.lnk$'){$native}
+    $shells='cmd','powershell','pwsh','WindowsTerminal','OpenConsole','wscript','cscript','PalServer','FactoryServer'
+    $wrapper=$exe -match '\.(bat|cmd)$' -or ($target -and [IO.Path]::GetFileNameWithoutExtension($target) -in $shells)
+    $names=if($expected){$expected}else{[string]$Profile.ProcessName -replace '\.exe$',''}
+    $starting=$false
     $games=@();$launchers=@();$unknown=@();$details=@()
     foreach($m in $Members){
         $proc=[Diagnostics.Process]::GetProcessById($m.Pid)
@@ -8085,21 +8116,39 @@ function Get-EccOwnedGameView {
             $birth=$proc.StartTime.ToUniversalTime().Ticks
             if(($birth-($birth%10L)) -ne $m.StartedUtc -or !$Owner.VerifyMember($m.Pid,$m.StartedUtc)){throw 'Owned process changed during inspection.'}
             $name=$proc.ProcessName
-            if($name -in 'conhost','cmd','powershell','pwsh','WindowsTerminal','OpenConsole','wscript','cscript','PalServer','FactoryServer'){
+            $root=$m.Pid -eq $Owner.RootProcess.Id -and $m.StartedUtc -eq $Owner.RootStartedUtc
+            if($name -eq 'conhost' -or $name -in $shells){
                 $role='launcher';$launchers+=$m
-            }elseif($name -in $names -or (!$expected -and !$Profile.ProcessName)){
-                $role='game';$games+=$m
-            }else{$role='unclassified';$unknown+=$m}
+                if($root -and $name -ne 'conhost'){$starting=$true}
+            }else{
+                $match=$false
+                if($name -ne 'FikaHeadlessManager'){
+                    if($wrapper -and $name -in $names){
+                        $match=$name -in 'java','javaw' -or $proc.MainModule.FileName.StartsWith($folder,[StringComparison]::OrdinalIgnoreCase)
+                    }elseif(!$wrapper -and $target -and ($root -or [IO.Path]::GetFileName($native) -eq 'cmd.exe')){
+                        # ShellRedirect wraps the exact selected EXE in cmd.exe.
+                        $match=$proc.MainModule.FileName -eq $target -and (!$directJava -or ($root -and $name -eq 'java'))
+                    }
+                }
+                if($match){$role='game';$games+=$m}
+                else{$role='unclassified';$unknown+=$m}
+            }
             $safe=($name -replace '[^a-zA-Z0-9_.-]','_')
             $details+="$safe.exe PID $($m.Pid) [$role]"
         }finally{$proc.Dispose()}
     }
+    if($games.Count -gt 1){
+        $unknown+=$games
+        $games=@()
+        $details=$details -replace '\[game\]','[ambiguous]'
+    }
     if($games.Count){$Entry.DesktopObservedGame=$true}
+    $starting=$starting -and !$Entry.DesktopObservedGame -and !$unknown.Count
     # An unclassified member could be a replacement game. Do not grant offline
     # status until an observed game exited and only identified wrappers remain.
     $pending=$Entry.DesktopObservedGame -and !$games.Count -and !$unknown.Count -and $launchers.Count
-    $reason=if($games.Count){'Game process verified.'}elseif($pending){'Game exited. Launcher still owned. New starts blocked.'}elseif(!$Members.Count){'All owned processes exited.'}else{'Game identity not confirmed. Save and stop withheld.'}
-    $view=@{Stamp=$stamp;Members=$Members;Games=$games;Launchers=$launchers;Pending=$pending;Reason=$reason;Details=($details -join '; ')}
+    $reason=if($games.Count){'Game process verified.'}elseif($pending){'Game exited. Launcher still owned. New starts blocked.'}elseif($starting){'Waiting for the launcher to start a verified game.'}elseif(!$Members.Count){'All owned processes exited.'}else{'Game identity not confirmed. Save and stop withheld.'}
+    $view=@{Stamp=$stamp;Members=$Members;Games=$games;Launchers=$launchers;Pending=$pending;LauncherStarting=$starting;Reason=$reason;Details=($details -join '; ')}
     $Entry.DesktopRoleView=$view
     if($script:State.DesktopRoleNotice){
         & $script:State.DesktopRoleNotice $Prefix $view $timer.Elapsed.TotalMilliseconds
@@ -8156,6 +8205,15 @@ function _GetNativeServerStatus {
         $entry=if($binding.RuntimeEntry){$binding.RuntimeEntry}else{@{Pid=$binding.Pid;Process=$owner.RootProcess;StartTime=[datetime]::new($binding.StartedUtc,[DateTimeKind]::Utc).ToLocalTime();ServerLogPath=[string]$script:State.Profiles[$prefix].ServerLogPath}}
         $script:State.RunningServers[$prefix]=$entry
     }
+    if($script:State.DesktopTrackLaunch){
+        $view=Get-EccOwnedGameView $owner $entry $script:State.Profiles[$prefix] $prefix $members
+        if(!$view.Games.Count -and !$view.Pending){
+            return @{Running=$true;RunningKnown=$false;LauncherStarting=$view.LauncherStarting;Pid=$null;StartTime=$entry.StartTime}
+        }
+        # Preserve an owned session PID. When its launcher exits, only the
+        # verified game can replace it, even if a helper has a lower PID.
+        $members=$view.Games
+    }
     $current=$entry.Process
     $valid=$false
     if($current){try{$birth=$current.StartTime.ToUniversalTime().Ticks;$birth-=$birth%10L;$valid=$owner.VerifyMember($current.Id,$birth)}catch{$valid=$false}}
@@ -8182,8 +8240,8 @@ function _GetNativeServerStatus {
         }
         } finally {foreach($candidate in $candidates){if(-not $retained -or -not [object]::ReferenceEquals($candidate,$chosen)){$candidate.Dispose()}}}
     }
-    if($script:State.DesktopTrackLaunch){
-        $null=Get-EccOwnedGameView $owner $entry $script:State.Profiles[$prefix] $prefix $members
+    if($script:State.DesktopTrackLaunch -and !$valid -and !$retained -and !$view.Pending){
+        return @{Running=$true;RunningKnown=$false;Pid=$null;StartTime=$entry.StartTime}
     }
     return @{Running=$true;Pid=$entry.Pid;StartTime=$entry.StartTime;Uptime=(Get-Date)-$entry.StartTime}
     } finally {[Threading.Monitor]::Exit($gate)}
@@ -8586,6 +8644,9 @@ function Start-GameServer {
     # Refuse before environment/file/process changes: a later legacy capture
     # attachment must never overwrite an owner retained by failed cleanup.
     _AssertNoRetainedOutputCapture $prefix
+    # Classic automatic restarts also receive imported profiles. Check before
+    # building the command or attaching the output recorder.
+    Assert-EccDesktopServerFiles $profile.FolderPath $profile.Executable $profile.KnownGame {param($path) [IO.Path]::GetFullPath($path)}
     $exe    = $profile.Executable
     $folder = $profile.FolderPath
     $launchArgs = [string]$profile.LaunchArgs
@@ -8855,6 +8916,7 @@ function Start-GameServer {
         [void](Set-EccLaunchedProcessPriority -Process $proc -Profile $profile -SharedState $script:State -TrackDefaultLaunch:$trackWrapper)
         if($nativeOwner){
             Register-EccPriorityLaunchJob -SharedState $script:State -Prefix $prefix -Source Server -Owner $nativeOwner
+            if($script:State.DesktopTrackLaunch){$script:State.RunningServers[$prefix].DesktopNativeImage=$nativeExe}
             $script:State.PriorityLaunchJobs[$prefix+':Server'].RuntimeEntry=$script:State.RunningServers[$prefix]
             if($psi.RedirectStandardOutput){_StartNativeCapturedOutput -Prefix $prefix -Owner $nativeOwner -Path $logPath}
             if($nativeOwner.StandardInput){$script:State.StdinHandles[$prefix]=$nativeOwner.StandardInput}
@@ -13303,7 +13365,21 @@ function _InvokeEccProfileCommandCore {
     $result    = $false
     $resultMsg = ''
 
-    if ($CommandName -eq 'save' -and $cmdType -ne 'Status') {
+    # These two templates define an interactive saveworld independently of
+    # lifecycle saves. Keep Discord on its existing approved save policy.
+    $manualWorldSave = !$DiscordReply -and $CommandName -eq 'save' -and
+        $cmdType -in 'Rcon','Telnet' -and $cmdDef.Command -is [string] -and $cmdDef.Command -eq 'saveworld' -and (
+            ($cmdType -eq 'Rcon' -and (_TestProfileGame -Profile $profile -KnownGame Ark)) -or
+            ($cmdType -eq 'Telnet' -and (_TestProfileGame -Profile $profile -KnownGame 7DaysToDie)))
+    if ($manualWorldSave) {
+        if ($OperationContext) { $OperationContext.TraceDecision('profile-command-manual-saveworld',1) }
+        $serverAddress = if ($cmdType -eq 'Rcon') { $profile.RconHost } else { $profile.TelnetHost }
+        if (($serverAddress -and $serverAddress -notin '127.0.0.1','::1','localhost') -or
+            ($script:State.DesktopTrackLaunch -and !(Test-EccDesktopShutdownTarget $prefix $profile $script:State.RunningServers[$prefix]))) {
+            return @{Success=$false; Message='Manual save skipped. Verify the local command address and running game in Server Control before retrying.'}
+        }
+        _Log "[$prefix] Manual save uses the configured $cmdType command. The shutdown save policy is unchanged." -Level DEBUG
+    } elseif ($CommandName -eq 'save' -and $cmdType -ne 'Status') {
         if($OperationContext){$OperationContext.TraceDecision('profile-command-save',1)}
         try {
             if (_ShouldSendInGameAnnouncement -Prefix $prefix -Profile $profile -SharedState $state) {
@@ -13492,7 +13568,7 @@ function _InvokeEccProfileCommandCore {
                 _Log "[$($profile.GameName)] RCON -> ${rconHost}:${rconPort} commandCharacters=$($rconCmd.Length); text withheld" -Level DEBUG
                 if($OperationContext){$OperationContext.TraceDecision('command-attempt-rcon',1)}
                 $playerAttempt=if((_TestProfileGame $profile Minecraft) -and ($CommandName -eq 'players' -or $rconCmd -eq 'list')){_StartPlayerPoll $state $prefix rcon}
-                $rconResult = Invoke-RconCommand -Host $rconHost -Port $rconPort -Password $rconPass -Command $rconCmd
+                $rconResult = Invoke-RconCommand -Host $rconHost -Port $rconPort -Password $rconPass -Command $rconCmd -RequireLogin:$manualWorldSave
                 if($playerAttempt -and !$rconResult.Success){_PlayerPollResult $state $prefix transport_failed rcon $playerAttempt}
                 if ($rconResult.Success) {
                     $result    = $true
@@ -13685,7 +13761,8 @@ function _InvokeEccProfileCommandCore {
                     -Host      $telnetHost `
                     -Port      $telnetPort `
                     -Password  $telnetPass `
-                    -Command   $telnetCmd
+                    -Command   $telnetCmd `
+                    -RequireLogin:$manualWorldSave
 
                 if($playerAttempt -and !$telnetResult.Success){_PlayerPollResult $state $prefix transport_failed telnet $playerAttempt}
                 if ($telnetResult.Success) {

@@ -11,7 +11,7 @@ const profile={},nodes=[],calls=[],window={eccProfilesLoaded:true,eccOperations:
 const status={ready:true,staged:true,version:'2',offlineVersion:'3',rollbackAvailable:true,rollbackVersion:'1',
   transactions:[{timestamp:'2026-01-01',actor:'operator',version:'1',message:'Applied',outcome:'Committed',elapsedMs:123}]}
 function node(parent,tag,cls,textContent){
-  const obj={textContent,dataset:{},classList:{add(){}},isConnected:true,setAttribute(){},append(){}}
+  const obj={textContent,dataset:{},classList:{add(){}},isConnected:true,setAttribute(){},removeAttribute(){},append(){}}
   nodes.push(obj)
   return obj
 }

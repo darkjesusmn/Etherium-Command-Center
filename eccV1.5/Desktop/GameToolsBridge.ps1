@@ -6,6 +6,8 @@ $ErrorActionPreference='Stop'
 . "$PSScriptRoot\WorkerTiming.ps1"
 $eccWorkerClock=[Diagnostics.Stopwatch]::StartNew()
 $eccSetupMs=$null
+$script:toolReason=$null
+$script:toolExit=$null
 $WarningPreference='SilentlyContinue'
 $InformationPreference='SilentlyContinue'
 $utf8=[Text.UTF8Encoding]::new($false)
@@ -46,13 +48,49 @@ function Lookup {
     if(!$found){Refuse 'The saved game profile no longer exists.'}
     $found
 
-    }catch{$eccFailed=$true;throw}
+    }catch{$eccFailed=$_;throw}
     finally{
         if($script:eccWork){Complete-EccSpan 'Lookup' $eccSpan $eccFailed}
     }
 }
 function FileId($entry){
     [Ecc.ConfigFiles]::Hash($utf8.GetBytes($entry.FullName+'|'+$entry.LastWriteTimeUtc.Ticks))
+}
+# Delegated toggles need proof of the reviewed bytes, even when a replacement
+# keeps the same name, timestamp and size. Only read the requested page on the
+# game worker, inside the existing Hytale or Invoke-SptMods diagnostic span.
+function Get-ReviewedModContent([string]$path,[string]$expected=''){
+    $rootPath=Local $path
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try{
+        $pending=[Collections.Generic.Stack[string]]::new()
+        $pending.Push($rootPath)
+        $rows=[Collections.Generic.List[string]]::new()
+        while($pending.Count){
+            $next=$pending.Pop()
+            $flags=[IO.File]::GetAttributes($next)
+            if($flags -band [IO.FileAttributes]::ReparsePoint){Refuse 'The reviewed mod contains a link. Review its files manually.'}
+            $relative=$next.Substring($rootPath.Length)
+            if($flags -band [IO.FileAttributes]::Directory){
+                $rows.Add("D|$relative")
+                foreach($child in [IO.Directory]::EnumerateFileSystemEntries($next)){
+                    if($pending.Count+$rows.Count -ge 4096){Refuse 'The selected mod exceeds the delegated file review limit. Use the mod manager.'}
+                    $pending.Push($child)
+                }
+            }else{
+                $stream=[IO.File]::OpenRead($next)
+                try{
+                    $script:reviewBytes+=$stream.Length
+                    if($script:reviewBytes -gt 1GB){Refuse 'The selected page exceeds the delegated review limit of 1 GiB. Use the mod manager.'}
+                    $rows.Add("F|$relative|"+[BitConverter]::ToString($sha.ComputeHash($stream)))
+                }finally{$stream.Dispose()}
+            }
+        }
+        $rows.Sort([StringComparer]::Ordinal)
+        $digest=[BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($rows -join "`n")))).Replace('-','')
+        if($expected -and $digest -cne $expected){Refuse 'Mod contents changed after review. No toggle was sent. Refresh the installed list and review the mod again.'}
+        return $digest
+    }finally{$sha.Dispose()}
 }
 function AddListing([string]$path,[string]$kind,[string]$pattern,[int]$depth=0){
     $path=Local $path
@@ -97,7 +135,7 @@ function Fika {
     }else{$result.message=$detection.Message}
     $result.fika=@{installed=($detection.Status -eq 'Detected');path=$detection.Path;enabled=[bool]$profile.EnableFikaHeadlessManager}
 
-    }catch{$eccFailed=$true;throw}
+    }catch{$eccFailed=$_;throw}
     finally{
         if($script:eccWork){Complete-EccSpan 'Fika' $eccSpan $eccFailed}
     }
@@ -113,6 +151,9 @@ function CurseForgeOptions([switch]$Optional) {
     }
     if($key -isnot [string] -or $key -notmatch '\A[!-~]{1,512}\z'){
         if($Optional){return $null}
+        # Distinguish missing local setup from an HTTP rejection. No provider
+        # call was made here, and the credential must never enter the reply.
+        $script:toolReason='tool.curseKey'
         Refuse 'Set a valid CurseForge API key on the host under Settings > CurseForge. Then retry this action.'
     }
     @{ApiBase='https://api.curseforge.com/v1';GameId=70216;ClassId=9137;ApiKey=$key}
@@ -146,12 +187,15 @@ function HAction($name,$options=@{}){
                 $options.Prompt=[DesktopDevicePrompt]::new()
                 continue
             }
+            # Carry the provider step and numeric exit separately from any
+            # downloader output, which may include an active approval code.
+            $script:toolExit=$exitCode
             switch($cause.Data['Ecc.DownloaderFailure']){
-                version {Refuse 'No server version was recognized. Update the downloader and check again.'}
-                network {Refuse "Downloader network failure (exit $exitCode). Check connectivity and system time, then retry."}
-                storage {Refuse "Downloader storage failure (exit $exitCode). Check free space and game folder write access."}
-                {$_ -in 'authentication','refresh'} {Refuse "Downloader login was rejected (exit $exitCode). Renew the downloader login and verify account access."}
-                default {Refuse "Downloader exited with code $exitCode. Check downloader version, saved login and network access."}
+                version {$script:toolReason='tool.version';Refuse 'No server version was recognized. Update the downloader and check again.'}
+                network {$script:toolReason='tool.network';Refuse "Downloader network failure (exit $exitCode). Check connectivity and system time, then retry."}
+                storage {$script:toolReason='tool.storage';Refuse "Downloader storage failure (exit $exitCode). Check free space and game folder write access."}
+                {$_ -in 'authentication','refresh'} {$script:toolReason='tool.login';Refuse "Downloader login was rejected (exit $exitCode). Renew the downloader login and verify account access."}
+                default {$script:toolReason='tool.exit';Refuse "Downloader exited with code $exitCode. Check downloader version, saved login and network access."}
             }
         }
         if($device -and $cause -is [TimeoutException]){Refuse 'Downloader timed out. Retry and complete any browser approval before it expires.'}
@@ -356,6 +400,9 @@ function Hytale {
                     $options.ConfirmedProject=[int]$linkedId
                     $options.ConfirmedWriteTime=[IO.File]::GetLastWriteTimeUtc($mod.FilePath).Ticks
                 }
+                if($op -eq 'Toggle' -and $request.reviewHash){
+                    [void](Get-ReviewedModContent $mod.FilePath $request.reviewHash)
+                }
                 $response=HAction $op $options
                 if($op -eq 'Configs'){Start-Process -FilePath "$env:SystemRoot\explorer.exe" -ArgumentList ('"'+(Local $response.Data.Path)+'"')}
             }
@@ -409,11 +456,16 @@ function Hytale {
     $flags=@{}
     foreach($item in $snapshot.FileStatus.Data.Items){$flags[$item.Name]=[bool]$item.Exists}
     $result.hytale=@{downloader=$flags.Downloader;server=$flags['HytaleServer.jar'];assets=$flags['Assets.zip'];login=[bool]$login.Success;loginState=$login.Data.DownloaderLogin.State;folder=$folder;path=$snapshot.FileStatus.Data.DownloaderPath;all=$snapshot.FileStatus.Data.AllPresent}
+    $reviewIndex=0
     foreach($row in $snapshot.Rows){
         $entry=[IO.FileInfo]::new((Local $row.FilePath))
         $meta=$snapshot.Metadata[$row.FileName]
         $current=$row.CFStatus -eq 'Linked' -and $meta.FileId -and $meta.FileId -eq $meta.LatestKnownFileId
         $result.files.Add(@{kind='mod';fileId=(FileId $entry);name=$row.FileName;folder=$entry.DirectoryName;size=$entry.Length;notes=[string]$snapshot.Notes[$row.FileName];enabled=($row.Status -eq 'Enabled');version=$row.Version;link=$row.CFStatus;projectId=$meta.ProjectId;current=$current})
+        if($op -eq 'Files' -and $request.reviewPage -and [math]::Floor($reviewIndex/60)+1 -eq $request.reviewPage){
+            $result.files[-1].reviewHash=Get-ReviewedModContent $entry.FullName
+        }
+        $reviewIndex++
     }
     $result.message=if(!$response){$snapshot.FileStatus.Message}
         elseif($op -in 'DownloaderVersion','DownloaderCheck'){
@@ -430,7 +482,7 @@ function Hytale {
         }
         throw
     }
-    }catch{$eccFailed=$true;throw}
+    }catch{$eccFailed=$_;throw}
     finally{
         if($exeLease){$exeLease.Dispose()}
         if($jobState){$jobState.Dispose()}
@@ -444,12 +496,13 @@ try{
     [void][Reflection.Assembly]::Load([IO.File]::ReadAllBytes("$PSScriptRoot\Host\bin\Portable\Ecc.ProfileTypes.dll"))
     $manager=Import-Module "$modules\ProfileManager.psm1" -PassThru -DisableNameChecking
     $request=[Console]::In.ReadToEnd() | ConvertFrom-Json
+    $script:reviewBytes=0L
     $prefix=([string]$request.prefix).ToUpperInvariant()
     $operation=[string]$request.operation
     if($prefix -notmatch '^[A-Z0-9_-]{1,32}$' -or $operation -notin 'Inspect','FikaPreference','Hytale','PzMod','SptMod','Mod'){Refuse 'Select a saved profile and game tool.'}
     $lock=$null
     try{
-        if($operation -ne 'Inspect' -and !($operation -eq 'SptMod' -and $request.op -in 'Search','Versions','Website') -and !($operation -eq 'PzMod' -and $request.op -in 'Search','Metadata','Details','Workshop','PreviewImport')){
+        if($operation -ne 'Inspect' -and !($operation -eq 'Mod' -and $request.op -eq 'Identify') -and !($operation -eq 'SptMod' -and $request.op -in 'Search','Versions','Website') -and !($operation -eq 'PzMod' -and $request.op -in 'Search','Metadata','Details','Workshop','PreviewImport')){
             $lock=[IO.File]::Open((Local "$profiles\.ecc-game-tool-$prefix.lock"),'OpenOrCreate','ReadWrite','None')
         }
     $eccSetupMs=$eccWorkerClock.Elapsed.TotalMilliseconds
@@ -461,6 +514,14 @@ try{
         if($operation -eq 'SptMod' -and ($game -ne 'SPT' -or $request.op -cnotin 'List','Website','Search','Versions','Download','PreviewInstall','Install','Enable','Disable')){Refuse 'Choose a saved SPT profile and a supported mod action.'}
         if($operation -eq 'PzMod' -and ($game -ne 'ProjectZomboid' -or $request.op -cnotin 'Enable','Disable','Uninstall','Workshop','Search','Metadata','Details','Add','PreviewImport','Import')){Refuse 'Choose a Project Zomboid mod action.'}
         if(($operation -eq 'FikaPreference' -and $game -ne 'SPT') -or ($operation -eq 'Hytale' -and $game -ne 'Hytale')){Refuse 'This tool does not match the selected game.'}
+        # Check the saved launcher under the profile lock, before staging or changing files.
+        $modWrite=($operation -eq 'Mod' -and $request.op -in 'Apply','Restore','Manage') -or
+            ($operation -eq 'SptMod' -and $request.op -in 'Download','Install','Enable','Disable') -or
+            ($operation -eq 'PzMod' -and $request.op -in 'Enable','Disable','Uninstall','Add','Import') -or
+            ($operation -eq 'Hytale' -and $request.op -in 'Toggle','Notes','Add','Delete','Link','CheckMods','UpdateMod')
+        if($modWrite -or $operation -eq 'FikaPreference'){
+            Assert-EccDesktopServerFiles $folder $profile.Executable $game {param($path) Local $path}
+        }
         $seen=@{}
         $result=@{game=$game;message='Read local game files.';files=[Collections.Generic.List[object]]::new();profileRevision=$stored.hash}
         if($operation -eq 'Mod' -or ($game -eq 'Minecraft' -and $operation -eq 'Inspect') -or ($operation -eq 'SptMod' -and $request.op -in 'PreviewInstall','Install','Enable','Disable','List')){
@@ -472,7 +533,7 @@ try{
                 CanApply={ $lock -and $lock.CanWrite -and (Lookup).hash -ceq $stored.hash }}
         }
         if($operation -eq 'Mod'){
-            if($game -notin 'Minecraft','Hytale','SPT' -or $request.op -cnotin 'History','Restore','Search','Versions','Plan','Apply','Manage' -or
+            if($game -notin 'Minecraft','Hytale','SPT' -or $request.op -cnotin 'History','Restore','Search','Versions','Plan','Apply','Manage','Identify' -or
                ($request.op -eq 'Manage' -and $game -ne 'Minecraft') -or
                ($game -eq 'SPT' -and $request.op -notin 'History','Restore')){Refuse 'Choose a supported mod action for this profile.'}
             . "$PSScriptRoot\ModProvider.ps1"
@@ -483,7 +544,7 @@ try{
                     $policy.Cancelled={ $modCancel.WaitOne(0) }
                     $policy.Progress={param($label,$done,$total) [Console]::WriteLine("ECC-STAGE:$label $done/$total")}
                 }
-                $previewSearch=$request.op -eq 'Search' -and $request.automatic -is [bool] -and $request.automatic
+                $previewSearch=$request.op -eq 'Identify' -or ($request.op -eq 'Search' -and $request.automatic -is [bool] -and $request.automatic)
                 if($request.op -notin 'History','Restore','Manage'){$policy.Api=CurseForgeOptions -Optional:$previewSearch}
                 if($request.manual -is [bool] -and $request.manual -and $request.op -in 'Plan','Apply'){
                     $policy.ManualJar=Local $request.localJar
@@ -621,6 +682,15 @@ try{
                 }
                 . "$PSScriptRoot\PzWorkshop.ps1"
                 $inventory=Get-PzInventory -Profile $profile -Folder $folder
+                if($modWrite -and $inventory.configPath){
+                    $targets=@([IO.Path]::GetDirectoryName((Local $inventory.configPath)))
+                    if($profile.LaunchArgs -match '(?:^|\s)-cachedir(?:=|\s+)(?:"([^"]+)"|(\S+))'){
+                        $targets+=Local ([IO.Path]::Combine($folder,($Matches[1]+$Matches[2])))
+                    }
+                    if($targets -match '(?:^|[\\/])(?:backups?|archives?|archived|old|\.bak)(?:[ _.-][^\\/]*)?(?:[\\/]|$)'){
+                        Refuse 'Select the active server INI and cache outside backup or archive folders.'
+                    }
+                }
                 if($operation -eq 'PzMod'){
                     . "$PSScriptRoot\PzChanges.ps1"
                     $null=Lookup
@@ -668,7 +738,7 @@ try{
     }finally{if($lock){$lock.Dispose()}}
 }catch{
     $reason=if($_.Exception -is [IO.InvalidDataException]){$_.Exception.Message}else{"Game tool failed at line $($_.InvocationInfo.ScriptLineNumber). Check local files, permissions and game status before retrying."}
-    $reply=@{ok=$false;error=$reason}
+    $reply=@{ok=$false;error=$reason;toolReason=$script:toolReason;toolExit=$script:toolExit}
 }
 $reply.work=$script:eccWork
 $reply.workerMs=$eccWorkerClock.Elapsed.TotalMilliseconds

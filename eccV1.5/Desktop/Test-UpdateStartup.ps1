@@ -66,7 +66,7 @@ try {
     await Expect(periodic);
     Assert(EccReleaseFeed.calls==1,"Disabled startup check contacted feed");
     EccReleaseFeed.mode="wait";
-    var running=next.Check();
+    var running=next.Check(requestId:42);
     await Until(()=>EccReleaseFeed.calls==2);
     await next.Check().WaitAsync(TimeSpan.FromSeconds(1));
     try { await next.SaveAsync("Stable",true); throw new Exception("Saved while busy"); }
@@ -74,6 +74,8 @@ try {
     Assert(EccReleaseFeed.calls==2 && next.Status.busy,"Duplicate check");
     next.Cancel();
     await running.WaitAsync(TimeSpan.FromSeconds(3));
+    Assert(DesktopTrace.requests.Where(r=>r.id==42).Select(r=>r.level).SequenceEqual(new[]{"DEBUG","CONTEXT","PERF"}),
+        "Cancellation lost desktop request number");
     Assert(next.Status is {busy:false,error:false} && next.Status.message.Contains("cancel",StringComparison.OrdinalIgnoreCase)
         && EccUpdateDownload.channels.Count==1,"Cancellation");
     EccReleaseFeed.mode="offline";
@@ -83,8 +85,10 @@ try {
     EccReleaseFeed.mode="ok";
     await next.Check();
     Assert(next.Status.canDownload && EccUpdateDownload.channels.Count==1,"Disabled download");
+    await next.Download(43);
     await next.Download();
-    await next.Download();
+    Assert(DesktopTrace.requests.Where(r=>r.id==43).Select(r=>r.level).SequenceEqual(new[]{"DEBUG","CONTEXT","PERF"}),
+        "Download lost desktop request number");
     Assert(next.Status is {busy:false,error:false,version:"1.5.1-beta.1"} && EccReleaseFeed.calls==4 &&
         EccUpdateDownload.channels.SequenceEqual(new[]{"Stable","Beta"}),"Manual retry");
     File.WriteAllText(Path.Combine(root,"Config","EccUpdates.json"),"{");
@@ -130,16 +134,21 @@ try {
     Assert(legacy.Status.staged && EccUpdateDownload.channels.Count==4,"Manual check with automatic download");
     Console.WriteLine("PASS independent preferences, manual download, Later, legacy defaults, bounded history and timestamps");
     foreach(var level in new[]{"DEBUG","CONTEXT","ERROR","PERF"})
-        Assert(DesktopTrace.levels.Contains(level),"Missing "+level);
+        Assert(DesktopTrace.requests.Any(r=>r.level==level),"Missing "+level);
+    var scheduled=DesktopTrace.requests.Where(r=>r.id>=1_000_000_000).GroupBy(r=>r.id).ToArray();
+    Assert(scheduled.Length>=10 && scheduled.All(g=>g.Count(r=>r.level=="DEBUG")==1 && g.Count(r=>r.level=="PERF")==1),
+        "Background update request number missing or reused");
     Console.WriteLine("PASS simulated startup delay, periodic checks, retry cap and reset, four trace levels");
     Console.WriteLine("PASS offline startup, preferences, automatic opt-out, single-flight, cancellation, offline error and manual retry");
 } finally { stop.Cancel(); }
 
 namespace Ecc.Desktop {
     static class DesktopTrace {
-        internal static readonly System.Collections.Concurrent.ConcurrentQueue<string> levels=new();
+        internal static readonly System.Collections.Concurrent.ConcurrentQueue<(int id,string level)> requests=new();
         internal static void Log(string level,string source,string message,double elapsed=0) {
-            if(source=="ECC Updates" && message.Length>0 && elapsed>=0) levels.Enqueue(level);
+            const string prefix="ECC Updates · request ";
+            if(source.StartsWith(prefix,StringComparison.Ordinal)&&int.TryParse(source.AsSpan(prefix.Length),out int id)
+                && id>0 && message.Length>0 && elapsed>=0) requests.Enqueue((id,level));
         }
     }
     static class EccReleaseFeed {

@@ -38,6 +38,12 @@ namespace Ecc {
             if (!session.TryGetDeliveredBoundary(out end) || end <= boundary) return false;
             return ConsumeDelivered(end, current, out result);
         }
+        private InvalidOperationException DeliveryFailure(string stage) {
+            // A callback can fail after the worker's preflight check.
+            var state = correlation.Snapshot();
+            return new InvalidOperationException(state.Failed ? "Disk trace failed: " + state.Failure :
+                "Continuous " + stage + " ownership is no longer verified.");
+        }
         // Same-assembly fixtures exercise numeric accounting without asserting
         // native delivery. Production enters only through the owned reader above.
         internal bool ConsumeDelivered(long end, DiskProfileOwnership[] current, out ProfileDiskCaptureResult result) {
@@ -47,12 +53,12 @@ namespace Ecc {
             if (!baseline) {
                 DiskCorrelationBatch ignored;
                 if (!correlation.TryTakeDeliveredBatchThrough(start, current, out ignored))
-                    throw new InvalidOperationException("Continuous baseline ownership is no longer verified.");
+                    throw DeliveryFailure("baseline");
                 baseline = true;
             }
             DiskCorrelationBatch batch;
             if (!correlation.TryTakeDeliveredBatchThrough(end, current, out batch))
-                throw new InvalidOperationException("Continuous interval ownership is no longer verified.");
+                throw DeliveryFailure("interval");
             long accountingAt=Stopwatch.GetTimestamp();
             var candidate = accounting.Evaluate(batch, end, current);
             long accountedAt=Stopwatch.GetTimestamp();

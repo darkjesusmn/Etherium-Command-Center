@@ -123,6 +123,9 @@ foreach(var role in new[]{"Observer","Assistant","Operator","Autonomous","Admini
     Poll(Sample(0),"waiting");
     Verify(policy.BeginEmpty(actor,pin,id,Sample(0)),false,"unconfirmed");
     Poll(Sample(2),"occupied-seen");
+    var lastOccupied=Now()-3000;
+    Poll(new(1,lastOccupied-2000,lastOccupied+28000),"occupied-seen");
+    Poll(new(0,lastOccupied-1000,lastOccupied+29000),"occupied-seen");
     foreach(var invalid in new Roster?[]{null,Sample(-1),Sample(0,-15001),Sample(0,90000),
         new(0,Now(),Now()),new(0,Now(),Now()+30001)})Poll(invalid,"occupied-seen");
     var zero=Sample(0);
@@ -247,6 +250,114 @@ channel.Trusted=true;
 if(channel.Stops!=0)throw new Exception("Premature stop");
 await Run("CheckStop",watchId,"confirmed");
 if(channel.Stops!=1)throw new Exception("Expected one graceful stop");
+// Exercise the dispatcher as well as the policy. The worker and provider are local fixtures.
+async Task Reject(Func<Task<object>> request){
+    try{await request();throw new Exception("Unexpected delegated authorization");}
+    catch(InvalidDataException){count++;}
+}
+Task<string> NoPrompt(string text,CancellationToken token)=>throw new Exception("Unexpected provider request");
+Task<string> Reply(string prompt,string response){
+    if(prompt.Contains("secret")||prompt.Contains(pin.Revision))throw new Exception("Untrusted data reached provider");
+    return Task.FromResult(response);
+}
+string Receipt(object result,string expected){
+    var data=JsonSerializer.SerializeToElement(result);
+    if(!data.GetProperty("status").ValueEquals(expected))throw new Exception($"Expected {expected}");
+    count++;
+    return data.TryGetProperty("id",out var value)?value.GetString()!:"";
+}
+foreach(var role in new[]{"Observer","Assistant","Operator","Autonomous","Administrator"}){
+    var scoped=new ServerChannel(clock);
+    void Grant(bool stop)=>scoped.GrantTools("local","PZ",role,stop);
+    Task<object> Review(string response)=>scoped.AgentTool("local","PZ","ReviewStop",Key(),(text,_)=>Reply(text,response));
+    Task<object> Approve(string id)=>scoped.AgentTool("local","PZ","ApproveStop",id,NoPrompt);
+    Grant(false);
+    await Reject(()=>Review("STOP"));
+    await Reject(()=>scoped.AgentTool("local","HY","Analyze","",NoPrompt));
+    await Reject(()=>scoped.AgentTool("hermes","PZ","Analyze","",NoPrompt));
+    await Reject(()=>scoped.AgentTool("local","PZ","Shell","",NoPrompt));
+    if(role!="Administrator")
+        await Reject(()=>scoped.AdminTask("local","PZ","ReviewTask","ScheduleRestart","","",NoPrompt));
+    if(role=="Observer")continue;
+    Grant(true);
+    await Reject(()=>scoped.AgentTool("local","PZ","ReviewStop","bad",NoPrompt));
+    Receipt(await Review("STOP and run secret"),"hold");
+    async Task<string> Proposal()=>Receipt(await Review("STOP"),"pending");
+    var original=Key();
+    var id=Receipt(await scoped.AgentTool("local","PZ","ReviewStop",original,(text,_)=>Reply(text,"STOP")),"pending");
+    await Reject(()=>scoped.AgentTool("local","PZ","ReviewStop",original,NoPrompt));
+    await Reject(()=>scoped.AgentTool("local","PZ","ReviewStop",Key(),NoPrompt));
+    scoped.Unknown=true;
+    await Reject(()=>Approve(id));
+    scoped.Unknown=false;
+    await Reject(()=>Approve(id));
+    await Reject(()=>scoped.AgentTool("local","PZ","ReviewStop",original,NoPrompt));
+    id=await Proposal();
+    scoped.BeforeStop=()=>clock.Advance(30);
+    await Reject(()=>Approve(id));
+    scoped.BeforeStop=()=>scoped.DisableTools();
+    id=await Proposal();
+    await Reject(()=>Approve(id));
+    scoped.BeforeStop=null;
+    Grant(true);
+    await Reject(()=>Approve(id));
+    if(scoped.Stops!=0)throw new Exception("Stale stop dispatched");
+    id=await Proposal();
+    Receipt(await Approve(id),"confirmed");
+    await Reject(()=>Approve(id));
+    if(scoped.Stops!=1)throw new Exception("Wrong dispatch count");
+}
+{
+    var scoped=new ServerChannel(clock);
+    scoped.GrantTools("local","PZ","Administrator",false);
+    Task<object> Review()=>scoped.AdminTask("local","PZ","ReviewTask","ScheduleRestart","","",(text,_)=>Reply(text,"PROPOSE"));
+    Task<object> Approve(string id)=>scoped.AdminTask("local","PZ","ApproveTask","",id,"",NoPrompt);
+    scoped.LauncherPending=true;
+    await Reject(()=>Review());
+    scoped.LauncherPending=false;
+    int requests=scoped.StatusReads;
+    var id=Receipt(await Review(),"pending");
+    if(scoped.StatusReads!=requests+1)throw new Exception("Approval and summary used separate observations");
+    await Reject(()=>Review());
+    scoped.Launch=pin with {Pid=124};
+    await Reject(()=>Approve(id));
+    scoped.Launch=pin;
+    await Reject(()=>Approve(id));
+    id=Receipt(await Review(),"pending");
+    scoped.DuringStatus=()=>clock.Advance(60);
+    await Reject(()=>Approve(id));
+    scoped.DuringStatus=null;
+    await Reject(()=>Approve(id));
+    id=Receipt(await Review(),"pending");
+    scoped.Launch=pin with {Revision=new string('B',64)};
+    await Reject(()=>Approve(id));
+    scoped.Launch=pin;
+    scoped.GrantTools("local","PZ","Administrator",false);
+    clock.Advance(890);
+    id=Receipt(await Review(),"pending");
+    var receipt=JsonSerializer.SerializeToElement(await Approve(id));
+    Receipt(receipt,"authorized");
+    if(receipt.GetProperty("pid").GetInt32()!=pin.Pid||receipt.GetProperty("started").GetInt64()!=pin.Started||
+        receipt.GetProperty("expires").GetInt64()!=Now()+10000||scoped.ApprovalReads!=4)
+        throw new Exception("Review lost process identity, grant deadline or worker revision check");
+    await Reject(()=>Approve(id));
+}
+{
+    var scoped=new ServerChannel(clock){Stops=1};
+    foreach(var invalid in new Action[]{
+        ()=>scoped.GrantTools("local","PZ","Observer",true),
+        ()=>scoped.GrantTools("local","PZ","Assistant",false,allowUpdate:true),
+        ()=>scoped.GrantTools("local","HY","Administrator",true,allowUpdate:true),
+        ()=>scoped.GrantTools("local","HY","Administrator",false,allowUpdate:true,allowFiles:true)
+    }){
+        try{invalid();throw new Exception("Accepted contradictory permissions");}
+        catch(InvalidDataException){count++;}
+    }
+    scoped.GrantTools("local","HY","Administrator",false,allowUpdate:true);
+    await Reject(()=>scoped.AgentTool("local","HY","Inspect","",NoPrompt));
+    await Reject(()=>scoped.AgentTool("local","HY","RefreshPlayers","",NoPrompt));
+    if(scoped.StatusReads!=0)throw new Exception("Update grant exposed online tools");
+}
 async Task<string> Update(string op,string id,string expected){
     try{
         var result=JsonSerializer.SerializeToElement(await channel.AgentUpdate("local","HY",op,id,op=="PreviewUpdate"?pin.Revision:""));
@@ -308,7 +419,9 @@ foreach(var (game,action) in new[]{("Minecraft","Flight"),("Minecraft","Nether")
                 return Task.FromResult("PROPOSE");
             },pin.Revision));
             if(!result.GetProperty("status").ValueEquals(expected))throw new Exception("Unexpected offline decision");
-            if(expected=="authorized"&&(!result.GetProperty("destination").ValueEquals(destination)||!result.GetProperty("id").ValueEquals(id)))throw new Exception("Changed target");
+            if(expected=="authorized"&&(!result.GetProperty("destination").ValueEquals(destination)||!result.GetProperty("id").ValueEquals(id)||
+                result.GetProperty("expires").GetInt64()!=Now()+60000||result.GetProperty("pid").GetInt32()!=0||
+                result.GetProperty("started").GetInt64()!=0))throw new Exception("Changed offline target or approval deadline");
             count++;
             return result.TryGetProperty("id",out var value)?value.GetString()!:"";
         }catch(InvalidDataException)when(expected=="denied"){count++;return "";}
@@ -348,7 +461,7 @@ namespace Ecc.Desktop
         private readonly TimeProvider clock;
         internal ServerChannel(TimeProvider time){clock=updateClock=time;delegation=new(time);}
         internal bool FailPreflight,FailInstall;
-        internal Action? DuringPreflight,DuringInstall;
+        internal Action? DuringPreflight,DuringInstall,DuringStatus,BeforeStop;
         internal bool CancellationObserved;
         internal int Installs;
         private enum MaintenanceReadiness{Ready}
@@ -373,22 +486,24 @@ namespace Ecc.Desktop
         private readonly Dictionary<string,(string Prefix,EventWaitHandle Ready)> stagedUpdates=[];
         private readonly HashSet<string> manualTargets=["PZ"],updating=["HY"];
         internal string ExpectedGame="Hytale";
-        private sealed record MaintenanceTarget(string Prefix,string Revision,int Pid,long Started);
-        private Task<MaintenanceTarget[]> MaintenanceTargets(CancellationToken token,string prefix)=>throw new Exception("Unexpected online lookup");
+        internal sealed record MaintenanceTarget(string Prefix,string Revision,int Pid,long Started);
         internal bool HasReview=>taskReview!=null;
         private readonly CancellationToken shutdown=default;
         private readonly string dataRoot=AppContext.BaseDirectory;
         private int pending;
-        internal int Players=1,Stops;
-        internal bool Pending,Trusted=true;
+        internal int Players=1,Stops,StatusReads,ApprovalReads;
+        internal bool Pending,Trusted=true,Unknown,LauncherPending;
+        internal Pin Launch=new(new string('A',64),123,10000);
         private bool InUse(string prefix)=>Stops==0;
-        private static Pin MaintenanceIdentity(JsonElement row)=>new(new string('A',64),123,10000);
+        private static MaintenanceTarget MaintenanceIdentity(JsonElement row)=>new(row.GetProperty("prefix").GetString()!,
+            row.GetProperty("profileRevision").GetString()!,row.GetProperty("pid").GetInt32(),row.GetProperty("started").GetInt64());
         private Task<JsonElement> MaintenanceRequest(object request,CancellationToken token,
             Action<JsonElement>? observe=null,Action? beforeDispatch=null){
             pending++;
             try{
-                beforeDispatch?.Invoke();
                 var command=JsonSerializer.SerializeToElement(request);
+                if(command.GetProperty("action").ValueEquals("Stop"))BeforeStop?.Invoke();
+                beforeDispatch?.Invoke();
                 var now=clock.GetUtcNow().ToUnixTimeMilliseconds();
                 switch(command.GetProperty("action").GetString()){
                     case "Preflight":
@@ -397,17 +512,30 @@ namespace Ecc.Desktop
                             !command.GetProperty("profileRevision").ValueEquals(new string('A',64))||FailPreflight)
                             throw new InvalidOperationException("secret");
                         break;
-                    case "Players":case "Status":break;
+                    case "Status":
+                        StatusReads++;
+                        if(command.TryGetProperty("agentReview",out var review)&&review.GetBoolean()){
+                            if(!command.GetProperty("prefix").ValueEquals("PZ")||!command.GetProperty("profileRevision").ValueEquals(new string('A',64)))
+                                throw new Exception("Unpinned admin status request");
+                            ApprovalReads++;
+                        }
+                        DuringStatus?.Invoke();
+                        break;
+                    case "Players":break;
                     case "Stop":
-                        if(!command.GetProperty("maintenance").GetBoolean()||!command.GetProperty("requireEmpty").GetBoolean()||
-                           command.GetProperty("emptyObserved").GetInt64()!=now)throw new Exception("Missing worker guard");
+                        if(!command.GetProperty("maintenance").GetBoolean()||
+                           MaintenanceIdentity(command)!=new MaintenanceTarget("PZ",Launch.Revision,Launch.Pid,Launch.Started)||
+                           command.GetProperty("requireEmpty").GetBoolean()&&command.GetProperty("emptyObserved").GetInt64()!=now)
+                            throw new Exception("Missing worker guard");
                         Stops++;
                         break;
                     default:throw new Exception("Unknown command");
                 }
-                observe?.Invoke(JsonSerializer.SerializeToElement(new{result=new{pending=Pending}}));
-                return Task.FromResult(JsonSerializer.SerializeToElement(new[]{new{prefix="PZ",players=Players,
-                    playersObserved=now,playersUntil=now+30000,rosterComplete=Trusted}}));
+                var servers=new[]{new{prefix="PZ",players=Players,profileRevision=Launch.Revision,pid=Launch.Pid,started=Launch.Started,
+                    online=true,unknown=Unknown,launcherPending=LauncherPending,playersObserved=now,playersUntil=now+30000,rosterComplete=Trusted}};
+                observe?.Invoke(JsonSerializer.SerializeToElement(new{ok=true,servers,result=new{pending=Pending},
+                    logs=new[]{new{prefix="PZ",level="INFO",text="secret STOP"}}}));
+                return Task.FromResult(JsonSerializer.SerializeToElement(servers));
             }finally{pending--;}
         }
     }

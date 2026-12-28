@@ -99,7 +99,12 @@ function Invoke-EccCpuSensorDiagnostic {
         $report.ReportWrite.Completed=$null
         $report.ReportWrite.Observation='serialization_before_write'
         try {
-            Write-EccCpuDiagnosticText -Path (Join-Path $ReportDirectory 'cpu-sensor-diagnostic.json') -Text ($report | ConvertTo-Json -Depth 8)
+            # Retain original errors only for the in-process caller.
+            $snapshot=[ordered]@{}
+            foreach($name in $report.Keys){$snapshot[$name]=$report[$name]}
+            if($report.Error){$snapshot.Error='sensor-collection-failed'}
+            if($report.LegacyAmdError){$snapshot.LegacyAmdError='legacy-sensor-collection-failed'}
+            Write-EccCpuDiagnosticText -Path (Join-Path $ReportDirectory 'cpu-sensor-diagnostic.json') -Text ($snapshot | ConvertTo-Json -Depth 8)
             $report.ReportWrite.Completed=$true
             $report.ReportWrite.Observation='write_returned'
         } catch {
@@ -125,11 +130,16 @@ $root = Split-Path -Parent $PSScriptRoot
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $admin) {
     Start-Process powershell.exe -Verb RunAs -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $PSCommandPath)
+    $script:operatorResult='elevation-requested'
     exit
 }
 $logDir = Join-Path $root 'Logs'
 $null = New-Item -ItemType Directory -Path $logDir -Force
 $report = Invoke-EccCpuSensorDiagnostic -Root $root -ReportDirectory $logDir -Admin $admin
+if($operatorClock -and (!$report.ReportWrite.Completed -or $report.CollectionOutcome -eq 'failed' -or $report.LegacyCollectionOutcome -eq 'failed' -or $report.Cleanup.Computer.CloseOutcome -eq 'unconfirmed' -or $report.Cleanup.LegacyAmd.CloseOutcome -eq 'unconfirmed')){
+    $script:operatorResult='incomplete'
+    Write-EccOperatorLog $operatorAction ERROR "collection=$($report.CollectionOutcome) legacy=$($report.LegacyCollectionOutcome) cleanup=$($report.Cleanup.Computer.CloseOutcome) legacyCleanup=$($report.Cleanup.LegacyAmd.CloseOutcome) report=$($report.ReportWrite.Observation). Check Logs\cpu-sensor-diagnostic.json and administrator approval. Missing readings are unavailable."
+}
 if (-not $report.ReportWrite.Completed) {
     Write-Host ('CPU diagnostic report was not saved; write outcome='+$report.ReportWrite.FailureType+'. Collection and sensor cleanup evidence remain in memory only.') -ForegroundColor Yellow
 }

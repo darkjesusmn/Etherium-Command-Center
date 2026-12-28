@@ -35,10 +35,11 @@ internal sealed partial class ServerChannel
         if(allowRecording&&(role!="Observer"||allowStop||allowUpdate||allowFiles))
             throw new InvalidDataException("Choose Observer with no action permissions for host recording inspection.");
         bool canUpdate=role=="Administrator"&&allowUpdate;
+        bool offline=allowUpdate||allowFiles;
         if(role is not ("Observer" or "Assistant" or "Operator" or "Autonomous" or "Administrator")||
-            !running.Contains(prefix)&&!canUpdate&&!allowFiles||updateCall!=null||
-            allowFiles&&(allowStop||allowUpdate||role!="Administrator"||InUse(prefix)))
-            throw new InvalidDataException("Choose a running server or grant Administrator access to update offline Hytale.");
+            updateCall!=null||allowStop&&role=="Observer"||
+            (offline ? role!="Administrator"||allowStop||allowUpdate&&allowFiles||InUse(prefix) : !running.Contains(prefix)))
+            throw new InvalidDataException("Choose a running server or grant Administrator one offline file or update permission.");
         var scope=new Scope("DesktopOwner",agent,prefix,role,true,role!="Observer"&&allowStop);
         Require(delegation.Grant(scope));
         taskReview=null;
@@ -52,11 +53,20 @@ internal sealed partial class ServerChannel
         delegated=scope;
         return new{status="granted",prefix,role,canPropose=scope.CanAct,canUpdate,canEditFiles=allowFiles,canReadRecording=allowRecording,minutes=15};
     }
+    private static MaintenanceTarget AgentTarget(JsonElement rows,string prefix)
+    {
+        var matches=rows.EnumerateArray().Where(r=>r.GetProperty("prefix").GetString()==prefix).Take(2).ToArray();
+        if(matches.Length!=1||matches[0].TryGetProperty("unknown",out var unknown)&&unknown.ValueKind!=JsonValueKind.False||
+           matches[0].TryGetProperty("launcherPending",out var launcher)&&launcher.ValueKind!=JsonValueKind.False)
+            throw new InvalidDataException("Refresh the server and verify its running process before requesting an action.");
+        return MaintenanceIdentity(matches[0]);
+    }
+
     internal async Task<object> AgentTool(string agent,string prefix,string op,string id,
-        Func<string,CancellationToken,Task<string>> ask,int page=1)
+        Func<string,CancellationToken,Task<string>> ask,int page=1,string? requestArea=null,Action<MaintenanceTarget>? reviewed=null)
     {
         var scope=delegated;
-        if(scope==null||fileGrant!=null||agent!=scope.Agent||prefix!=scope.Profile)
+        if(scope==null||fileGrant!=null||updateGrant!=null||agent!=scope.Agent||prefix!=scope.Profile)
             throw new InvalidDataException("Grant access to this provider and profile on the desktop first.");
         if(op=="CancelStop"){
             var cancel=delegation.Cancel(scope,id);
@@ -72,7 +82,7 @@ internal sealed partial class ServerChannel
         if(op=="InspectRecording"){
             if(!ReferenceEquals(scope,recordingGrant)||analyzing||id!=""&&recordingCursor?.Ticket!=id)
                 throw new InvalidDataException("Grant Observer host recording access and use the latest page.");
-            var area=$"DesktopOwner/{scope.Agent}/{scope.Role} [{prefix}]";
+            var area=requestArea??$"DesktopOwner/{scope.Agent}/{scope.Role} [{prefix}]";
             var cursor=id==""?null:recordingCursor;
             recordingCursor=null;
             DesktopTrace.Log("DEBUG",area,"Checking the local recording lease and segment identity.");
@@ -83,12 +93,18 @@ internal sealed partial class ServerChannel
                 DesktopTrace.Log("CONTEXT",area,$"Inspected {frames.Length} local recording samples. No provider request.");
                 return new{status="observed",frames,next=next?.Ticket};
             }catch(Exception ex)when(ex is IOException or UnauthorizedAccessException or JsonException){
-                DesktopTrace.Log("ERROR",area,"Recording inspection unavailable ("+ex.GetType().Name+").");
-                throw new InvalidDataException("Close recording or export and retry from the newest sample. Check file integrity and permissions.");
+                // The request owner reports one incident. Never forward exception text
+                // from the recording file, which can contain paths or recorded data.
+                throw new InvalidDataException(ex switch {
+                    UnauthorizedAccessException=>"Recording access denied. Check read permissions on Logs/Desktop/Recordings, then inspect the newest sample.",
+                    FileNotFoundException or DirectoryNotFoundException=>"Recording unavailable. Finish a recording in Settings, then inspect its newest sample.",
+                    JsonException=>"Recording data is incomplete or malformed. Close REC and inspect the newest complete recording.",
+                    _=>"Close recording or export and retry from the newest sample. The local recording was locked, changed or could not be read."
+                });
             }
         }
         if(op=="InspectActivity"){
-            if(analyzing||updateGrant!=null||page is <1 or >52)
+            if(analyzing||page is <1 or >52)
                 throw new InvalidDataException("Choose a valid activity page under a running profile grant.");
             var area=$"DesktopOwner/{scope.Agent}/{scope.Role} [{prefix}]";
             DesktopTrace.Log("DEBUG",area,"Inspecting local reservations and history.");
@@ -117,11 +133,10 @@ internal sealed partial class ServerChannel
                     AgentObservation.Project(packet,prefix):null,beforeDispatch:Check);
             Check();
             if(op=="Inspect")return new{status="observed",snapshot};
-            var matches=rows.EnumerateArray().Where(r=>r.GetProperty("prefix").GetString()==prefix).Take(2).ToArray();
-            if(matches.Length!=1)throw new InvalidDataException("The reviewed server is no longer running. No action was taken.");
-            var target=MaintenanceIdentity(matches[0]);
+            var target=AgentTarget(rows,prefix);
             var pin=new Pin(target.Revision,target.Pid,target.Started);
             if(op is "Analyze" or "ReviewStop"){
+                if(op=="ReviewStop")Require(delegation.CanReview(scope,pin,id));
                 using var call=CancellationTokenSource.CreateLinkedTokenSource(shutdown);
                 providerCall=call;
                 call.CancelAfter(TimeSpan.FromSeconds(60));
@@ -130,7 +145,10 @@ internal sealed partial class ServerChannel
                     JsonSerializer.Serialize(snapshot),call.Token);
                 Check();
                 call.Token.ThrowIfCancellationRequested();
-                if(op=="Analyze")return new{status="analyzed",snapshot,text};
+                if(op=="Analyze"){
+                    reviewed?.Invoke(target);
+                    return new{status="analyzed",snapshot,text};
+                }
                 if(text.Trim()!="STOP")return new{status="hold",snapshot};
                 var proposal=delegation.Propose(scope,pin,"Stop",id);
                 Require(proposal);
@@ -155,8 +173,8 @@ internal sealed partial class ServerChannel
                         Require(delegation.Query(scope,pin,watchId));
                     });
                 Check();
-                var current=updated.EnumerateArray().Single(r=>r.GetProperty("prefix").GetString()==prefix);
-                if(MaintenanceIdentity(current)!=target)throw new InvalidDataException("Server changed during player refresh.");
+                if(AgentTarget(updated,prefix)!=target)throw new InvalidDataException("Server changed during player refresh.");
+                var current=updated.EnumerateArray().First(r=>r.GetProperty("prefix").GetString()==prefix);
                 if(complete&&current.TryGetProperty("rosterComplete",out var trusted)&&trusted.ValueKind==JsonValueKind.True&&
                     current.TryGetProperty("players",out var count)&&count.TryGetInt32(out var number)&&
                     current.TryGetProperty("playersObserved",out var at)&&at.TryGetInt64(out var observed)&&
@@ -180,7 +198,7 @@ internal sealed partial class ServerChannel
             done=!InUse(prefix);
             return new{status=done?"confirmed":"unconfirmed",prefix};
         }catch{
-            if(op=="CheckStop"&&!began&&ReferenceEquals(delegated,scope))delegation.Cancel(scope,id);
+            if((op=="CheckStop"||op=="ApproveStop")&&!began&&ReferenceEquals(delegated,scope))delegation.Cancel(scope,id);
             throw;
         }finally{
             if(began)delegation.Finish(id,done);

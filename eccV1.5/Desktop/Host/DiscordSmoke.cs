@@ -36,6 +36,22 @@ internal sealed partial class DesktopWindow
     }
 
     private async Task CheckDiscord(DirectoryInfo fixture,string folder,CancellationToken token){
+        // Fixture assertions must not be mistaken for delivery to real Discord.
+        const string area="Discord fixture";
+        var timer=System.Diagnostics.Stopwatch.StartNew();
+        DesktopTrace.Log("DEBUG",area,"Beginning offline bridge checks with the synthetic Discord and AI transports.");
+        try{
+            await CheckDiscordRoutes(fixture,folder,token);
+            DesktopTrace.Log("CONTEXT",area,"The isolated bot and reply fixtures completed, including route migration and rollback.");
+        }catch(OperationCanceledException) when(token.IsCancellationRequested){
+            DesktopTrace.Log("CONTEXT",area,"Offline Discord verification was cancelled. No real delivery was attempted.");
+            throw;
+        }catch{
+            DesktopTrace.Log("ERROR",area,"Offline Discord verification stopped before all assertions passed. Check the failing fixture assertion and the last channel route before rerunning with fresh test data.");
+            throw;
+        }finally{DesktopTrace.Log("PERF",area,"Duration of the simulated multi-channel Discord checks",timer.Elapsed.TotalMilliseconds);}
+    }
+    private async Task CheckDiscordRoutes(DirectoryInfo fixture,string folder,CancellationToken token){
         if(!File.Exists(Path.Combine(fixture.FullName,"Desktop","DiscordBridge.ps1")))return;
         var core=view.CoreWebView2;
         await core.ExecuteScriptAsync("discordNav.click()");

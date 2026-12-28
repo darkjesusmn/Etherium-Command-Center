@@ -24,9 +24,46 @@ foreach($case in 'fresh','occupied','old','expired','future','wrong launch','cha
     $entry.StartTime=$now.AddMinutes(-1)
 }
 'PASS 10 worker roster gate cases'
-$base=[IO.Directory]::CreateDirectory("$PSScriptRoot/Host/obj").FullName
+$base=[IO.Directory]::CreateDirectory("$PSScriptRoot/Host/obj/phaseH/grant").FullName
 $folder=[IO.Directory]::CreateDirectory((Join-Path $base ('ECC-F02-'+[guid]::NewGuid().ToString('N')))).FullName
 try {
+    # Exercise the actual worker's read-only Status branch without starting its pipe or a game.
+    & {
+        $Root=$folder
+        . "$PSScriptRoot/LocalGuards.ps1"
+        if(!('Ecc.ConfigFiles' -as [type])){Add-Type -Path "$PSScriptRoot/../Modules/ConfigFiles.cs"}
+        foreach($file in "$PSScriptRoot/ServerBridge.ps1","$PSScriptRoot/../Modules/ProfileManager.psm1"){
+            $errors=$null
+            $ast=[Management.Automation.Language.Parser]::ParseFile($file,[ref]$null,[ref]$errors)
+            if($errors){throw $errors[0]}
+            foreach($node in $ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                $n.Name -in 'Execute','LoadProfile','ConvertTo-Hashtable'},$false)){
+                . ([scriptblock]::Create($node.Extent.Text))
+            }
+        }
+        $profiles=[IO.Directory]::CreateDirectory("$Root/Profiles").FullName
+        $path=Join-Path $profiles 'Fixture.json'
+        [IO.File]::WriteAllText($path,'{"Prefix":"PZ","Name":"one"}')
+        $stamp=[IO.File]::GetLastWriteTimeUtc($path)
+        $size=[IO.FileInfo]::new($path).Length
+        $status=@{action='Status';prefix='PZ';profileRevision=[Ecc.ConfigFiles]::Read($path,$null).Hash;agentReview=$true}
+        Execute $status
+        [IO.File]::WriteAllText("$path.next",'{"Prefix":"PZ","Name":"two"}')
+        [IO.File]::SetLastWriteTimeUtc("$path.next",$stamp)
+        [IO.File]::Replace("$path.next",$path,"$path.original")
+        if([IO.FileInfo]::new($path).Length -ne $size -or [IO.File]::GetLastWriteTimeUtc($path) -ne $stamp){throw 'Replacement metadata changed'}
+        Execute @{action='Status'}
+        try{Execute $status;throw 'Accepted stale saved bytes'}catch [IO.InvalidDataException]{
+            if($_.Exception.Message -notlike 'Profile changed.*'){throw}
+        }
+        $status.profileRevision=[Ecc.ConfigFiles]::Read($path,$null).Hash
+        Execute $status
+        [IO.File]::Copy($path,(Join-Path $profiles 'Conflict.json'))
+        try{Execute $status;throw 'Accepted ambiguous profile'}catch [IO.InvalidDataException]{
+            if($_.Exception.Message -notlike 'Profile changed.*'){throw}
+        }
+        'PASS worker approval checks for current, replaced and duplicate saved profiles and ordinary status'
+    }
     Copy-Item -LiteralPath "$PSScriptRoot/Host/AgentDelegation.cs" -Destination $folder
     Copy-Item -LiteralPath "$PSScriptRoot/Host/AgentTools.cs" -Destination $folder
     # Compile the actual server dispatcher without the WebView desktop class.
@@ -50,7 +87,7 @@ try {
   </PropertyGroup>
 </Project>
 "@ | Set-Content -LiteralPath "$folder/Policy.csproj" -Encoding utf8
-    dotnet run --project "$folder/Policy.csproj" -- $folder
+    dotnet run --disable-build-servers --project "$folder/Policy.csproj" -- $folder
     if($LASTEXITCODE){ throw 'F02 policy failed.' }
 } finally {
     $resolved=(Resolve-Path -LiteralPath $folder).Path

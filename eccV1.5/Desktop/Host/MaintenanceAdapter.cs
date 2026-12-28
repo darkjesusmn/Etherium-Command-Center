@@ -72,6 +72,9 @@ internal sealed partial class ServerChannel
                     "Backup checks require a configured local Hytale backup directory." or "The configured backup folder is missing." =>
                         "Backup checks need an existing local Hytale backup folder.",
                     "Automatic game updates are only supported for Hytale." => "Select Hytale for automatic game updates.",
+                    "No supported startup readiness check for this game." => "This game has no supported joinability check.",
+                    "Enable a supported player notice command or turn off player notices before scheduling." =>
+                        "Player notices are unavailable for this server.",
                     "The maintenance save request failed. No stop command was sent. Check the game console." =>
                         "The save request failed. No stop command was sent. Check the game console.",
                     _=>"Maintenance refused. Check the saved profile, process ownership and game console before recovery."
@@ -82,8 +85,29 @@ internal sealed partial class ServerChannel
         }finally{pending--;}
     }
 
+    // Reading a stored ZIP entry to EOF can succeed even with damaged contents.
+    // Compare every expanded entry against the archive's CRC-32 without extracting it.
+    private static class BackupChecksum
+    {
+        private static readonly uint[] table=Build();
+        private static uint[] Build()
+        {
+            var values=new uint[256];
+            for(uint i=0;i<values.Length;i++){
+                uint value=i;
+                for(int bit=0;bit<8;bit++)value=(value>>1)^((value&1)==0?0u:0xEDB88320u);
+                values[i]=value;
+            }
+            return values;
+        }
+        internal static uint Append(uint crc,ReadOnlySpan<byte> data)
+        {
+            foreach(byte value in data)crc=table[(crc^value)&255]^(crc>>8);
+            return crc;
+        }
+    }
+
     // The native worker supplies the candidate directly. No path enters the view, plan or journal.
-    // .NET 10 verifies the CRC when each stream is read to EOF. Do not extract into game folders.
     internal static void VerifyMaintenanceBackup(JsonElement candidate,CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
@@ -112,12 +136,14 @@ internal sealed partial class ServerChannel
                entry.IsEncrypted||entry.Length>remaining||directory&&entry.Length!=0)throw new InvalidDataException();
             using var input=entry.Open();
             long actual=0;
+            uint crc=uint.MaxValue;
             int count;
             while((count=input.Read(buffer))>0){
                 token.ThrowIfCancellationRequested();
                 if((actual+=count)>entry.Length)throw new InvalidDataException();
+                crc=BackupChecksum.Append(crc,buffer.AsSpan(0,count));
             }
-            if(actual!=entry.Length)throw new InvalidDataException();
+            if(actual!=entry.Length||~crc!=entry.Crc32)throw new InvalidDataException();
             remaining-=actual;
             data|=actual!=0;
         }
@@ -142,12 +168,16 @@ internal sealed partial class ServerChannel
             token.ThrowIfCancellationRequested();
             var prefix=step.Prefix;
             var profileRevision=step.Revision;
+            bool noSaveCommand=false;
             string message=$"Scheduled maintenance in {step.Minutes} minute(s). Please log out safely.";
             DesktopTrace.Log("DEBUG",area,"Checking the pinned launch and saved profile.");
             Task<JsonElement> Check(string action,Action<JsonElement>? backup=null)=>MaintenanceRequest(new {
                 action,prefix,profileRevision,maintenance=true,kind=step.Kind,pid=step.Pid,started=step.Started,
                 backup=step.Backup,update=step.Update,players=step.Players,mode="chat",text=message
-            },token,backup);
+            },token,backup,reply=>{
+                if(step.Kind=="Preflight"&&reply.TryGetProperty("noSaveCommand",out var skipped))
+                    noSaveCommand=skipped.GetBoolean();
+            });
             switch(step.Kind){
                 case "Preflight":
                 case "Announce":
@@ -159,7 +189,10 @@ internal sealed partial class ServerChannel
                         await discord.MaintenanceEmbed(step,message,token);
                     }
                     // Stop-GameServer owns the single save, wait and graceful exit. Never send a second save here.
-                    if(step.Kind=="Save")return new(true,"Save and stop ownership checked. ECC will use the game's configured save policy during shutdown.");
+                    if(step.Kind=="Save"){
+                        DesktopTrace.Log("CONTEXT",area,"Ownership checked. Configured save commands run during shutdown.");
+                        return new(true,"Save and stop ownership checked.");
+                    }
                     break;
                 case "Notice":
                     ConfirmMaintenanceTarget(await Check("Maintenance"),step);
@@ -209,8 +242,8 @@ internal sealed partial class ServerChannel
                     break;
                 default:return new(false,"Unsupported maintenance action.");
             }
-            DesktopTrace.Log("CONTEXT",area,"The requested maintenance step was confirmed.");
-            return new(true,$"{step.Kind} confirmed for {prefix}.");
+            DesktopTrace.Log("CONTEXT",area,noSaveCommand?"No separate save command is configured. The game controls saving.":"The requested maintenance step was confirmed.");
+            return new(true,$"{step.Kind} confirmed for {prefix}.",NoSaveCommand:noSaveCommand);
         }catch(MaintenanceRefusal ex){
             DesktopTrace.Log("ERROR",area,ex.Message);
             return new(false,ex.Message);

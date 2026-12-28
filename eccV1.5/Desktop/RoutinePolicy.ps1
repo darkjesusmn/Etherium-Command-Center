@@ -119,7 +119,7 @@ function Invoke-DesktopRoutine($Key,[datetime]$Now=[datetime]::UtcNow) {
         Write-DesktopRoutineNotice $Key PERF ("Automatic maintenance took {0} ms." -f $clock.ElapsedMilliseconds)
     }
 
-    }catch{$eccFailed=$true;throw}
+    }catch{$eccFailed=$_;throw}
     finally{
         if($script:eccWork){Complete-EccSpan 'Invoke-DesktopRoutine' $eccSpan $eccFailed}
     }

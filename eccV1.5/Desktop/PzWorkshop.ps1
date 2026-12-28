@@ -152,9 +152,16 @@ function Get-PzInventory {
         if($skipped){$warnings.Add("$skipped linked, invalid, oversized or unreadable entries were skipped. Check the mod folders before editing.");$result.complete=$false}
         $result.mods=$mods.ToArray()
         $result.warnings=$warnings.ToArray()
-        $failed=!$result.complete
+        $failed=$false
+        if(!$result.complete){
+            # Preserve the partial inventory and warnings for the editor.
+            $failed=[Management.Automation.ErrorRecord]::new(
+                [IO.InvalidDataException]::new('Incomplete mod inventory.'),
+                'IncompleteInventory',[Management.Automation.ErrorCategory]::InvalidData,$null)
+        }
         return $result
-    }finally{
+    }catch{$failed=$_;throw}
+    finally{
         if($script:eccWork){Complete-EccSpan 'Get-PzInventory' $timer $failed}
     }
 }

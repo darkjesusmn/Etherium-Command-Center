@@ -16,7 +16,17 @@ function _ImageStatus($State, [string]$Message) {
 }
 
 function _ImageWriteJson($Path, $Value) {
-    [IO.File]::WriteAllText($Path, ($Value | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+    $classicStart=[Diagnostics.Stopwatch]::GetTimestamp()
+    $classicOutcome='failed'
+    try{
+        [IO.File]::WriteAllText($Path, ($Value | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+        $classicOutcome='completed'
+    }finally{
+        try{
+            $classicSink=[AppDomain]::CurrentDomain.GetData('Ecc.ClassicOperation')
+            if($classicSink){$classicSink.Invoke('GameImages.psm1','Write the image manifest to the staging folder','The staged image manifest could not be written. Check the staging folder and available disk space before rebuilding images.',$classicStart,$classicOutcome)}
+        }catch{}
+    }
 }
 
 function _ImageCopy($InputPath, $OutputPath) {

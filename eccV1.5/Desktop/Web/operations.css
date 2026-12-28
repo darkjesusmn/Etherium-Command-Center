@@ -82,7 +82,13 @@
 .ecc-ops .eo-recording{display:flex;align-items:center;gap:.75rem;padding:.45rem .75rem;border:1px solid var(--cyan);border-radius:.65rem;background:color-mix(in srgb,var(--cyan) 6%,transparent);font-size:.85rem}
 .eo-recording strong{color:var(--cyan);white-space:nowrap}
 .eo-recording span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.eo-recording.eo-rec-status span{white-space:normal;overflow-wrap:anywhere;max-height:5lh;overflow:auto}
 .ecc-ops .eo-recording[hidden]{display:none}
+/* Preserve desktop queue space when the REC summary shares the view with Live Logs. */
+#operations.ecc-ops{gap:.25rem}
+#operations .eo-bar button,#operations .eo-tools :is(button,input,select),#operations .eo-rec-status{padding-block:.22rem}
+#operations .eo-scroll th{padding-block:.2rem}
+#operations .eo-row td{padding-block:0}
 .eo-maintenance .eo-maint-body{display:flex;flex-direction:column;gap:.72rem;flex:1;overflow-wrap:anywhere}
 .eo-maintenance output:empty,.eo-maintenance small:empty{display:none}
 .eo-maintenance .p12-split{grid-template-columns:minmax(0,1.8fr) minmax(18rem,1fr)}

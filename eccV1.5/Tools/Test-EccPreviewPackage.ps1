@@ -42,7 +42,7 @@ foreach($module in 'ServerManager.psm1','ProcessPriority.psm1','PriorityDescenda
 foreach($module in 'Transcript.psm1','TranscriptCapture.psm1','ProfileStore.psm1','SettingsStore.psm1','ProfileManager.psm1','CatalogCache.psm1','Diagnostics.psm1','Diagnostics.cs','Operations.psm1','Operations.cs','UiTheme.psm1','UiTheme.cs','DiagnosticPolicy.psm1','LaunchTokens.cs','ConfigFiles.cs'){
     $dependencies+='Modules\'+$module
 }
-$dependencies+=@('Tools\EccUpdateWorker.ps1','Tools\Recover-EccUpdate.ps1','Desktop\Host\Ecc.UpdateFiles.txt','Tools\EccUpdateBackup.ps1','Tools\EccUpdateTransaction.ps1','Tools\OperatorTrace.ps1','Tools\CreateEccShortcut.ps1','Check CPU Sensors.bat','Tools\CheckCpuSensors.ps1','Check Profile Drive Capture.bat',
+$dependencies+=@('Tools\EccUpdateWorker.ps1','Tools\EccUpdateWindow.ps1','Tools\Recover-EccUpdate.ps1','Desktop\Host\Ecc.UpdateFiles.txt','Tools\EccUpdateBackup.ps1','Tools\EccUpdateTransaction.ps1','Tools\OperatorTrace.ps1','Tools\CreateEccShortcut.ps1','Check CPU Sensors.bat','Tools\CheckCpuSensors.ps1','Check Profile Drive Capture.bat',
     'Tools\ReadDiagnostics.ps1','Tools\DiagnosticGapContext.psm1','Tools\DiagnosticUiSpanContext.psm1')
 $dependencies+=@('Modules\HardwareSensors\PawnIO_setup.exe')
 foreach($module in 'HardwareSetup','ProfilePerformance','PerformanceHistory','ProfileDiskWorker','DiskTraceSession','ProfileDiskActivity'){

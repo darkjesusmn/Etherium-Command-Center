@@ -134,6 +134,21 @@ namespace Ecc {
             entries.Add(new Entry(metric,handle,kind));
         }
         public bool ConfigureDrives(string[] drives) {
+            long started=System.Diagnostics.Stopwatch.GetTimestamp();
+            string outcome="failed";
+            try {
+                var result=ConfigureDrivesCore(drives);
+                outcome=result?"completed":String.Empty;
+                return result;
+            } finally {
+                if(outcome.Length!=0)try {
+                    var report=System.AppDomain.CurrentDomain.GetData("Ecc.ClassicOperation") as System.Action<string,string,string,long,string>;
+                    if(report!=null)report("PerformanceCounterReader.cs","Configure the CPU and drive counters for performance monitoring",
+                        "ECC could not configure the requested counters. Check drive letters and Windows performance counter availability, then restart monitoring.",started,outcome);
+                } catch { }
+            }
+        }
+        private bool ConfigureDrivesCore(string[] drives) {
             Check();if(drives==null)throw new ArgumentNullException("drives");
             var names=new SortedSet<string>(StringComparer.Ordinal);
             foreach(string input in drives){

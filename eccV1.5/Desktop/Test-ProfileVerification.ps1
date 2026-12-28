@@ -2,7 +2,9 @@
 $ErrorActionPreference='Stop'
 Push-Location (Split-Path $PSScriptRoot)
 $previous=@{}
-$root=Join-Path $PWD ('Backups\verify-eight-'+[guid]::NewGuid().ToString('N'))
+$previousWork=[AppDomain]::CurrentDomain.GetData('Ecc.WorkerTiming')
+$previousModule=[AppDomain]::CurrentDomain.GetData('Ecc.ModuleTiming')
+$root=Join-Path $PWD ('Desktop\Host\obj\verify-eight-'+[guid]::NewGuid().ToString('N'))
 try {
     $dll=Join-Path $PWD 'Desktop/Host/bin/Portable/Ecc.ProfileTypes.dll'
     if([IO.File]::Exists($dll)){[void][Reflection.Assembly]::LoadFrom($dll)}
@@ -59,6 +61,18 @@ try {
         Write-Output "PASS $($row.id) $mode $severity $action"
     }
 
+    . ./Desktop/WorkerTiming.ps1
+    . ./Desktop/ProfileDiscovery.ps1
+    $env:PATH="$root\bad*entry;$root\missing;$root"
+    [IO.File]::WriteAllText("$root\java.exe",'inert')
+    foreach($game in 'Minecraft','Hytale'){
+        $resources=Find-DesktopProfileResources @{KnownGame=$game;FolderPath=$root}
+        if(!$resources.javaOnPath -or $resources.java -ne "$root\java.exe" -or $script:eccWork.LocalPath.errors){throw "$game optional Java discovery"}
+    }
+    try{LocalPath "$root\bad*entry";throw 'Invalid saved path accepted'}catch [IO.InvalidDataException]{}
+    if($script:eccWork.LocalPath.errors -ne 1){throw 'Saved path failure was not recorded'}
+    $env:PATH=$root
+    [IO.File]::Delete("$root\java.exe")
     New-Fixture mc Minecraft run.bat RCON 25575
     Write-Fixture server.properties "enable-rcon=false`nrcon.password=`nrcon.port=25575"
     Test-Fixture optional credentials offline config
@@ -125,8 +139,10 @@ try {
     Test-Fixture ready
     Test-Fixture untested connections connection
 } finally {
+    [AppDomain]::CurrentDomain.SetData('Ecc.WorkerTiming',$previousWork)
+    [AppDomain]::CurrentDomain.SetData('Ecc.ModuleTiming',$previousModule)
     foreach($variable in $previous.Keys){[Environment]::SetEnvironmentVariable($variable,$previous[$variable])}
-    if([IO.Directory]::Exists($root) -and (Split-Path $root) -eq (Join-Path $PWD Backups) -and (Split-Path $root -Leaf) -match '^verify-eight-[a-f0-9]{32}$'){
+    if([IO.Directory]::Exists($root) -and (Split-Path $root) -eq (Join-Path $PWD Desktop\Host\obj) -and (Split-Path $root -Leaf) -match '^verify-eight-[a-f0-9]{32}$'){
         Remove-Item -LiteralPath $root -Recurse -Force
     }
     Pop-Location

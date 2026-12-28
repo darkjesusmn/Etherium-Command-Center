@@ -131,7 +131,7 @@
     picker.onchange=async()=>{
       const file=picker.files[0];picker.value=''
       if(!file)return
-      const clock=performance.now()
+      const clock=performance.now();log('DEBUG','Validating the selected reply import before review.')
       try{
         if(file.size>(remote?6:64)*1024*1024)throw Error(remote?'Use desktop ECC for imports over 6 MiB.':'Reply file exceeds 64 MiB.')
         const data=JSON.parse(await file.text())
@@ -139,8 +139,8 @@
         const change={mode:'add',rules:data.rules}
         const delta=merge(rules,change).length-rules.length
         log('DEBUG','Checked imported reply fields and IDs.')
-        confirm(change,'Import '+delta+' new rules · '+(data.rules.length-delta)+' matching IDs. Existing order is preserved.')
-      }catch(e){notice.textContent=e instanceof SyntaxError?'Invalid JSON. Choose an ECC reply export.':e.message;log('ERROR','Rejected a reply import before saving.')}
+        confirm(change,'Import '+delta+' new rules · '+(data.rules.length-delta)+' matching IDs. Existing order is preserved.');log('CONTEXT','Reply changes are ready for review. Nothing has been saved.')
+      }catch(e){notice.textContent=e instanceof SyntaxError?'Invalid JSON. Choose an ECC reply export.':e.message;log('CONTEXT','ECC could not prepare this reply import. Saved replies were left unchanged.');log('ERROR','Rejected a reply import before saving. Check the validation message and choose an ECC reply export.')}
       finally{log('PERF','Validated reply import',performance.now()-clock)}
     }
     for(const action of ['Enable','Disable','Delete'])buttons.push(btn(bulk,action,()=>{

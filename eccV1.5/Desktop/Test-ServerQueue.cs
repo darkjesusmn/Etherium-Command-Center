@@ -6,7 +6,8 @@ internal sealed partial class ServerChannel
     static int Main(string[] args)
     {
         SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
-        var check=File.Exists(Path.Combine(args[1],"SyntheticGame","maintenance.fixture"))
+        var check=args.Length==3 && args[2]=="transport" ? VerifyTransport(args[0],args[1]) :
+            File.Exists(Path.Combine(args[1],"SyntheticGame","maintenance.fixture"))
             ?VerifyCycle(args[0],args[1]):VerifyQueue(args[0],args[1]);
         var limit=Environment.TickCount64+90000;
         while(!check.IsCompleted){
@@ -39,6 +40,24 @@ internal sealed partial class ServerChannel
         void Clear(){
             Require(!channel.Working && !channel.Busy && channel.manualTargets.Count==0
                 && channel.gate.CurrentCount==1 && replies.Count==0,"Reservation, gate or response leaked");
+        }
+        // Keep startup and uncertain delivery distinguishable even for identical transport errors.
+        foreach(var phase in new[]{"server.spawn","server.pipe","server.delivery","server.disconnected"})
+            Require(ChannelCode(new IOException("private fixture text"),phase,false)==phase,"Lost communication phase");
+        Require(ChannelCode(new OperationCanceledException(),"server.pipe",false)=="server.connectTimeout","Startup deadline");
+        Require(ChannelCode(new OperationCanceledException(),"server.delivery",false)=="server.timeout","Delivery deadline");
+        Require(ChannelCode(new EndOfStreamException(),"server.disconnected",true)=="server.exit","Observed exit");
+        Require(ChannelCode(new OperationCanceledException(),"server.pipe",true)=="server.bootstrap","Exited before connection");
+        Require(ChannelCode(new JsonException(),"server.disconnected",false)=="server.invalid","Damaged reply");
+        // A stale status refresh must not claim every game stopped or start a second worker.
+        using(var lost=new ServerChannel(source,fixture,cancel.Token)){
+            lost.failed=true;
+            JsonElement answer=default;
+            await lost.DispatchManual("server.status",JsonSerializer.SerializeToElement(new{requestId=42,profile=new{}}),lost.page,
+                json=>answer=JsonSerializer.Deserialize<JsonElement>(json));
+            Require(!answer.GetProperty("ok").GetBoolean() && answer.GetProperty("serverLost").GetBoolean()
+                && !string.IsNullOrWhiteSpace(answer.GetProperty("error").GetString())
+                && lost.worker==null && lost.gate.CurrentCount==1,"Lost worker reported as a healthy snapshot");
         }
         Require(channel.UpdateBlocker()==null && !await channel.ConfirmUpdateIdleAsync(),"Missing shutdown reservation");
         foreach(var packet in new object[]{new{ok=false,servers=Array.Empty<int>(),recoveries=Array.Empty<int>()},

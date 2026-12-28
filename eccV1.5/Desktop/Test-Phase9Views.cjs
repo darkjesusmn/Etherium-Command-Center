@@ -30,6 +30,7 @@ const fixture=require('./Test-Phase8Library.cjs')
         if(args.operation==='Inspect')return {result:{mc,hy,pz}[p.id]}
         if(args.operation==='Mod'){
           requests.push(structuredClone(args))
+          if(args.op==='Identify')return {result:{items:[]}}
           const kind=p.id==='mc'?'Minecraft':'Hytale'
           if(args.op==='History')return {result:{history:[
             {Id:'fixture',Kind:kind,Files:2,Status:'Installed',CanRestore:true,RestartRequired:true,CreatedUtc:'2026-01-01T01:02:03Z',
@@ -159,7 +160,9 @@ const fixture=require('./Test-Phase8Library.cjs')
     await view('Discover')
     await host.getByLabel('Search Steam Workshop or enter item ID').waitFor()
     const calls=await page.evaluate(()=>modCalls)
-    assert(calls.every(op=>['Inspect','Search','Metadata','Versions','Apply','Restore','Plan','History'].includes(op)))
+    const lookups=await requests('Identify')
+    assert(lookups.length>0&&lookups.every(x=>x.automatic===true&&!x.job&&!x.token))
+    assert(calls.every(op=>['Inspect','Identify','Search','Metadata','Versions','Apply','Restore','Plan','History'].includes(op)))
     assert.deepEqual(errors,[])
     console.log('PASS offline Minecraft, Hytale and Zomboid views, dependency previews, stop gate, server packs, updates, recovery and escaped metadata')
   }finally{await browser.close()}

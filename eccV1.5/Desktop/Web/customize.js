@@ -25,7 +25,7 @@
       arrange()
       log('CONTEXT',reason)
     }catch(error){
-      log('ERROR','Could not apply the shortcut layout. Check desktop personalization.')
+      log('CONTEXT','ECC could not finish updating the desktop shortcuts. Their saved positions may differ from the display.');log('ERROR','Could not apply the shortcut layout. Check desktop personalization and compare shortcut positions before retrying.')
       throw error
     }finally{log('PERF','Applied shortcut layout locally.',performance.now()-started)}
   }
@@ -43,15 +43,20 @@
     const prefs=preferences()
     const buttons=Array.from(rack.children)
     const visible=buttons.filter(b=>!prefs.hidden.includes(b.dataset.shortcut))
-    const width=Math.max(1,desktop.clientWidth-16), height=Math.max(1,desktop.clientHeight-16)
+    const width=Math.max(1,desktop.clientWidth-16), available=Math.max(1,desktop.clientHeight-16)
+    // Reserve the default control window only for automatic packing. Dragging
+    // still uses the desktop width and never writes a temporary reflow to disk.
+    const compact=width>=760&&(width<1320||available<420)&&available>=184
+    const height=compact?available-32:available
+    const pack=compact?width-Math.max(308,innerWidth*.25)-16:width
     // Keep the default three columns clear of the game title and Server Control.
     // Shrink the tiles on exceptionally small desktops rather than losing rows.
     let size=sizes[prefs.size]
     let dx,dy,cols,rows
     do {
-      dx=Math.min(width,Math.max(86,size+44))
+      dx=Math.min(width,Math.max(compact?74:86,size+44))
       dy=Math.min(height,size+48)
-      cols=Math.floor(width/dx)
+      cols=Math.floor(pack/dx)
       rows=Math.floor(height/dy)
       if(cols*rows>=visible.length||size<=28)break
       size-=4
@@ -61,9 +66,11 @@
     // follow every pixel, including when the shortcut styles need no update.
     const previous=geometry
     const regular=!Object.keys(prefs.positions).length&&across*rows>=visible.length
-    geometry={width,height,dx,dy,size,across,regular,icons:window.eccLayout.get().icons}
-    if(resizing===true&&regular&&previous?.regular&&previous.icons===geometry.icons&&previous.dx===dx&&
+    geometry={width,height,dx,dy,size,across,regular,compact,icons:window.eccLayout.get().icons}
+    if(resizing===true&&regular&&previous?.regular&&previous.compact===compact&&previous.icons===geometry.icons&&previous.dx===dx&&
        previous.dy===dy&&previous.size===size&&previous.across===across)return
+    desktop.classList.toggle('compact-grid',compact)
+    rack.classList.toggle('tight-labels',dx<86)
     rack.style.width=across*dx+'px'
     rack.style.setProperty('--tile-size',size+'px')
     rack.style.setProperty('--tile-width',dx+'px')

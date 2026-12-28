@@ -20,7 +20,7 @@ internal sealed class DesktopRecording
     private static long Free(string path)=>GetDiskFreeSpaceEx(path+Path.DirectorySeparatorChar,out var free,IntPtr.Zero,IntPtr.Zero)
         ?free:throw new IOException("Cannot determine recording space.");
     private static long NextBudget=>(DesktopPreferences.MultiDayBudget?4L:1L)<<30;
-    private sealed record SampleRow(byte[] Data,int Events);
+    private sealed record SampleRow(byte[] Data,int Events,bool Debug);
     private readonly Channel<SampleRow> samples=Channel.CreateBounded<SampleRow>(32);
     private const string Folder="Logs/Desktop/Recordings/";
     private sealed record Session(Guid sessionId,DateTime startedUtc,DateTime? endedUtc,DateTime? lastWriteUtc,
@@ -99,10 +99,19 @@ internal sealed class DesktopRecording
     private readonly string root,directory;
     private long next,retained,budget,dropped,retries;
     private volatile bool closing;
+    // A stop is a recording boundary even before the first hardware sample.
+    // Capture only bounded metadata here. Encoding and disk work stay on the writer.
+    private sealed record StopBatch(object[] Events,bool Debug,DateTime Utc);
+    private readonly Channel<StopBatch> stops=Channel.CreateBounded<StopBatch>(32);
+    private bool Stopping=>stops.Reader.Count!=0;
+    private readonly object admission=new();
+    private long usableBytes=-1;
     private int retry;
     private sealed record Health(string State,string Message);
     private volatile Health health=new("Off","Recording is off.");
-    internal bool Idle=>!DesktopPreferences.Recording && current==null && health.State=="Off" && samples.Reader.Count==0 && !writer.IsCompleted;
+    private int failedStops;
+    internal int FailedStops=>Volatile.Read(ref failedStops);
+    internal bool Idle=>!DesktopPreferences.Recording && !Stopping && samples.Reader.Count==0 && current==null && health.State=="Off" && !writer.IsCompleted;
 
     internal DesktopRecording(string root,Func<string,long>? available=null,Action<FileStream>? flush=null)
     {
@@ -110,6 +119,7 @@ internal sealed class DesktopRecording
         this.flush=flush??(output=>output.Flush(true));
         this.root=Path.GetFullPath(root);
         directory=Path.Combine(this.root,"Logs","Desktop","Recordings");
+        DesktopTrace.OpenRecordingCapture();
         writer=Task.Run(Write);
     }
     internal object Status(bool includeHistory=true)
@@ -117,7 +127,7 @@ internal sealed class DesktopRecording
         var h=health;
         bool enabled=!closing&&DesktopPreferences.Recording;
         if(enabled&&h.State=="Off")h=new("Pending","Waiting for the first host sample.");
-        if(!enabled&&h.State!="Off")h=new("Stopping","Closing the current recording.");
+        if(Stopping||!enabled&&h.State!="Off")h=new("Stopping","Closing the current recording.");
         var prior=history;
         var item=current??(!enabled?prior.FirstOrDefault():null);
         var since=Interlocked.Read(ref pendingSince);
@@ -128,7 +138,9 @@ internal sealed class DesktopRecording
             "Active" when item?.lastWriteUtc is DateTime stamp&&DateTime.UtcNow-stamp<TimeSpan.FromSeconds(5)=>"Recording",
             _=>"Idle"
         };
+        long availableBytes=Interlocked.Read(ref usableBytes);
         return new {sessionId=item?.sessionId,startedUtc=item?.startedUtc,endedUtc=item?.endedUtc,
+            usableBytes=availableBytes<0?(long?)null:availableBytes,
             elapsedSeconds=item?.elapsedSeconds??0,categories=item?.categories??[],eventCount=item?.eventCount??0,
             diagnosticEvents=item?.eventCount??0,bytesWritten=item?.bytesWritten??0,destination=item?.destination??Folder,
             lastWriteUtc=item?.lastWriteUtc,outcome,history=includeHistory?prior:null,enabled,state=h.State,message=h.Message,retainedBytes=Interlocked.Read(ref retained),
@@ -138,17 +150,35 @@ internal sealed class DesktopRecording
     }
     internal void Retry()
     {
+        if(!DesktopPreferences.Recording)RequestStop();
         Interlocked.Exchange(ref retry,1);
         wake.Writer.TryWrite(true);
+    }
+    private void RequestStop()
+    {
+        lock(admission){
+            if(closing)return;
+            var events=DesktopTrace.TakeRecordingEvents();
+            if(events.Length==0&&Stopping)return;
+            if(!stops.Writer.TryWrite(new(events,DesktopTrace.DebugEnabled,DateTime.UtcNow))){
+                Interlocked.Increment(ref failedStops);
+                Interlocked.Increment(ref dropped);
+                DesktopTrace.MonitorError("Desktop recording","Recording stop queue full. The last event batch was lost. Wait for storage to recover before toggling REC again.");
+            }
+        }
     }
     internal void Sample(object host,string? eccDrive=null)
     {
         if(closing)return;
         if(!DesktopPreferences.Recording){
             next=0;
-            if(current!=null||health.State!="Off")wake.Writer.TryWrite(true);
+            if(current!=null||health.State!="Off"){
+                RequestStop();
+                wake.Writer.TryWrite(true);
+            }
             return;
         }
+        if(Stopping)return;
         long now=Environment.TickCount64;
         if(now<next)return;
         long elapsed=next==0?0:now-next+1950;
@@ -192,12 +222,12 @@ internal sealed class DesktopRecording
         if(!samples.Writer.TryWrite(Encode(row)))Interlocked.Increment(ref dropped);
         wake.Writer.TryWrite(true);
     }
-    private static SampleRow Encode(Dictionary<string,object> row)=>new(
+    private static SampleRow Encode(Dictionary<string,object> row,bool? debug=null)=>new(
         Encoding.UTF8.GetBytes(JsonSerializer.Serialize(row)+Environment.NewLine),
-        row.GetValueOrDefault("journal.events") is Array events?events.Length:0);
+        row.GetValueOrDefault("journal.events") is Array events?events.Length:0,debug??DesktopTrace.DebugEnabled);
     internal Task Finish()
     {
-        closing=true;
+        lock(admission)closing=true;
         samples.Writer.TryComplete();
         wake.Writer.TryWrite(true);
         return writer;
@@ -291,27 +321,33 @@ internal sealed class DesktopRecording
             catch(Exception ex){Report("Off","Recording history unavailable ("+ex.GetType().Name+").","WARN");}
             while(await wake.Reader.WaitToReadAsync()){
                 wake.Reader.TryRead(out _);
-                bool stop=closing||!DesktopPreferences.Recording;
+                bool finishing=closing;
+                stops.Reader.TryPeek(out var cut);
+                bool final=finishing&&cut==null;
+                bool stop=final||cut!=null;
                 bool manual=Interlocked.Exchange(ref retry,0)!=0;
                 if(!stop&&!manual&&Environment.TickCount64<retryAfter)continue;
-                if(current==null&&!samples.Reader.TryPeek(out _)){
-                    if(closing)break;
+                if(final)cut=new(DesktopTrace.TakeRecordingEvents(final:true),DesktopTrace.DebugEnabled,DateTime.UtcNow);
+                if(current==null&&!samples.Reader.TryPeek(out _) && !(cut?.Events.Length>0)){
+                    if(final)break;
                     if(manual){
                         try{Refresh();Report("Off","Recording is off.");}
                         catch(Exception ex){Report("Off","Recording history unavailable ("+ex.GetType().Name+").","WARN");}
+                    }
+                    if(cut!=null){
+                        stops.Reader.TryRead(out _);
+                        if(closing||Stopping)wake.Writer.TryWrite(true);
                     }
                     continue;
                 }
                 if(current==null){
                     budget=NextBudget;
-                    current=new(Guid.NewGuid(),DateTime.UtcNow,null,null,0,0,0,Folder,"Recording",DesktopTrace.DebugEnabled);
+                    current=new(Guid.NewGuid(),cut?.Utc??DateTime.UtcNow,null,null,0,0,0,Folder,"Recording",cut?.Debug??DesktopTrace.DebugEnabled);
                 }
                 bool flushing=false;
                 SampleRow? tail=null;
-                if(stop){
-                    object[] events=DesktopTrace.TakeRecordingEvents();
-                    if(events.Length>0)tail=Encode(new(){{"utc",DateTime.UtcNow},{"journal.events",events}});
-                }
+                if(cut is {Events.Length:>0})
+                    tail=Encode(new(){{"utc",cut.Utc},{"journal.events",cut.Events}},cut.Debug);
                 try{
                     if(retryAfter!=0)Interlocked.Increment(ref retries);
                     if(owner==null){
@@ -328,18 +364,21 @@ internal sealed class DesktopRecording
                     while(samples.Reader.TryPeek(out var queued)||tail!=null){
                         var sample=queued??tail!;
                         var data=sample.Data;
-                        if(available(directory)<Reserve+data.Length)
+                        Interlocked.Exchange(ref usableBytes,-1);
+                        long free=Math.Max(0,available(directory)-Reserve);
+                        Interlocked.Exchange(ref usableBytes,free);
+                        if(free<data.Length)
                             throw new Blocked("Low space. Keep 256 MiB free beyond the next sample. Retrying with buffered samples.");
                         if(retained+data.Length>budget){
                             path=null;
                             Archive();
                             if(retained+data.Length>budget)throw new Blocked("Review Recordings and RecordingArchive before retrying.");
                         }
-                        if(path==null||size+data.Length>SegmentBytes||current.debug!=DesktopTrace.DebugEnabled){
+                        if(path==null||size+data.Length>SegmentBytes||current.debug!=sample.Debug){
                             string name=$"Performance-{DateTime.UtcNow:yyyyMMdd-HHmmssfff}-{Guid.NewGuid():N}.jsonl";
                             string target=Path.Combine(directory,name);
                             using(new FileStream(target,FileMode.CreateNew,FileAccess.Write,FileShare.Read)){}
-                            var checkpoint=current with {destination=Folder+name,debug=DesktopTrace.DebugEnabled};
+                            var checkpoint=current with {destination=Folder+name,debug=sample.Debug};
                             Save(checkpoint,history);
                             current=checkpoint;
                             path=target;
@@ -364,6 +403,7 @@ internal sealed class DesktopRecording
                         flushing=false;
                         size+=data.Length;
                         retained+=data.Length;
+                        Interlocked.Exchange(ref usableBytes,free-data.Length);
                         current=current with {written=current.written+1,eventCount=current.eventCount+sample.Events,
                             bytesWritten=current.bytesWritten+data.Length,lastWriteUtc=DateTime.UtcNow};
                         if(queued!=null)samples.Reader.TryRead(out _);
@@ -396,13 +436,16 @@ internal sealed class DesktopRecording
                         message="Recording history could not be saved. "+Failure(ex,true);
                         prior=Prepend(finished with {outcome="Failed"});
                     }
+                    if(prior[0].outcome=="Failed")Interlocked.Increment(ref failedStops);
                     history=prior;
-                    current=null;
                     Interlocked.Exchange(ref pendingSince,0);
                     Release();
+                    current=null;
                     retryAfter=0;
                     Report("Off",message,prior[0].outcome=="Failed"?"ERROR":"CONTEXT");
-                    if(closing)break;
+                    if(final)break;
+                    stops.Reader.TryRead(out _);
+                    if(closing||Stopping)wake.Writer.TryWrite(true);
                 }
             }
         }finally{Release();}
