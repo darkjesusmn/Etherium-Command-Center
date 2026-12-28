@@ -180,6 +180,16 @@
     return {docs,cap,portKey,s,baseline:{args,executable},drafts:{}}
   }
   window.initializePreviewEditor=p=>p.editor??=initial(p)
+  function applySavedSettings(state,p,edits){
+    for(const key of Object.keys(edits))state.s[key]=p.setup[key]
+    // ECC regenerates its Palworld arguments when port or capacity changes.
+    // Keep both the next Launcher edit and Original on the saved argument line.
+    if(p.id==='pw'&&!Object.hasOwn(edits,'args')&&('port' in edits||'capacity' in edits)){
+      const args=p.setup.argsHidden?'':p.setup.args
+      if(state.baseline.args===state.s.args)state.baseline.args=args
+      state.s.args=args
+    }
+  }
   // Generated fields replace the original value spans. Preserve comments, ordering and custom keys.
   function parse(doc){
     const text=doc.draft,fields=[]
@@ -1366,6 +1376,8 @@
               }
               for(const [other,values] of Object.entries(state.drafts)){
                 if(other!==name&&Object.keys(edits).some(k=>Object.hasOwn(values,k)))return status('Conflicting draft in '+other+'. Discard one draft before saving.')
+                if(other!==name&&p.id==='pw'&&('port' in edits||'capacity' in edits)&&Object.hasOwn(values,'args'))
+                  return status('Save or discard the launch arguments in '+other+' before changing the port or slots.')
               }
             }
             const doc=state.docs[0]
@@ -1385,7 +1397,7 @@
               for(const el of editorsFor(p))el.inert=true
               try{
                 if(Object.keys(edits).length)p.setup=await window.updateStoredProfile(p,edits)
-                for(const key of Object.keys(edits))s[key]=p.setup[key]
+                applySavedSettings(state,p,edits)
                 if(Object.hasOwn(edits,'config'))doc.displayPath=s.config||doc.file
                 if(apply){
                   try{

@@ -61,10 +61,20 @@ internal sealed partial class ServerChannel(string root, string dataRoot, Cancel
     internal bool Working => MaintenanceBusy || pending!=0 || updating.Count!=0;
     internal bool LostWorker => failed || worker is {HasExited:true};
     private volatile string[] recoveryKeys=[];
+    // A stopped profile can share its config directory with a running game.
+    // Hold new launches until the worker checks these owners and finishes the restore.
+    private bool restoringConfig;
+    internal string[] ConfigOwners()=>running.Concat(recoveryKeys).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
     private bool InUse(string prefix)=>running.Contains(prefix)||recoveryKeys.Contains(prefix,StringComparer.OrdinalIgnoreCase);
-    internal bool BeginProfileChange(string prefix) =>
-        !MaintenanceBusy && !failed && pending==0 && !InUse(prefix) && !Exiting && updating.Add(prefix);
-    internal void EndProfileChange(string prefix) => updating.Remove(prefix);
+    internal bool BeginProfileChange(string prefix,bool restore=false){
+        if(restoringConfig || MaintenanceBusy || failed || pending!=0 || InUse(prefix) || Exiting ||
+           (restore && (LostWorker || PausedForRecovery || updating.Count!=0)) || !updating.Add(prefix))return false;
+        restoringConfig=restore;
+        return true;
+    }
+    internal void EndProfileChange(string prefix){
+        if(updating.Remove(prefix))restoringConfig=false;
+    }
     internal async Task<string> ChangeIdentity(string key,string? next,string action,int requestId,Func<Task<string>> execute){
         if(next!=null && (InUse(next)||!updating.Add(next)))
             return JsonSerializer.Serialize(new{requestId,ok=false,error="The destination profile is busy."});
@@ -142,7 +152,7 @@ internal sealed partial class ServerChannel(string root, string dataRoot, Cancel
                 }
                 changing=action!="Status";
                 if (changing) pending++;
-                if(action is "Start" or "Restart" or "Preflight" && updating.Contains(Field("prefix")?.GetString()??"")){
+                if(action is "Start" or "Restart" or "Preflight" && (restoringConfig||updating.Contains(Field("prefix")?.GetString()??""))){
                     Refuse("Wait until the game tool finishes updating the profile. Confirm the installed version before starting.");
                     return;
                 }
@@ -164,7 +174,7 @@ internal sealed partial class ServerChannel(string root, string dataRoot, Cancel
                 }
                 if(changing)DesktopTrace.Log("DEBUG",area,"Queued for the server worker. Process ownership will be checked before delivery.");
                 var line=JsonSerializer.Serialize(new {action,prefix=Field("prefix"),profileRevision=Field("profileRevision"),
-                    pid=Field("pid"),started=Field("started"),mode=Field("mode"),text=Field("text"),op=Field("op"),
+                    pid=Field("pid"),started=Field("started"),gameIdentity=Field("gameIdentity"),mode=Field("mode"),text=Field("text"),op=Field("op"),
                     verbose=(action is "Transport" or "Send") && Field("verbose")?.ValueKind==JsonValueKind.True,
                     protocol=action=="Transport"?Field("protocol"):null,route=action=="Send"?Field("route"):null});
                 await gate.WaitAsync(shutdown);

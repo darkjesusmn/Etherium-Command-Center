@@ -467,7 +467,9 @@ namespace Ecc.Desktop
         private enum MaintenanceReadiness{Ready}
         private MaintenanceReadiness CheckMaintenanceAccess()=>MaintenanceReadiness.Ready;
         private sealed record MaintenanceStep(string Prefix,string Revision,string Kind,int Minutes,bool Discord,bool Players,bool Update,bool Backup,int Pid,long Started);
-        private Task MaintenanceHytale(MaintenanceStep step,bool install,string area,CancellationToken token){
+        private bool restoringConfig=false;
+        private Task<string?> MaintenanceHytale(MaintenanceStep step,bool install,string area,CancellationToken token,string? downloaderReview=null){
+            if(downloaderReview!=(install?new string('B',64):""))throw new Exception("Unpinned downloader");
             token.ThrowIfCancellationRequested();
             if(step.Prefix!="HY"||step.Revision!=new string('A',64)||!step.Update||step.Kind!="Update")
                 throw new Exception("Unpinned update");
@@ -478,7 +480,7 @@ namespace Ecc.Desktop
                 token.ThrowIfCancellationRequested();
                 if(FailInstall)throw new InvalidOperationException("secret");
             }
-            return Task.CompletedTask;
+            return Task.FromResult<string?>(new string('B',64));
         }
         private const bool Exiting=false,PausedForRecovery=false,UpdateClosing=false,LostWorker=false,
             planningClosed=false,MaintenanceHeld=false,Working=false;

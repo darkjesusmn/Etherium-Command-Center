@@ -7,12 +7,37 @@ using Microsoft.Web.WebView2.Core;
 namespace Ecc.Desktop;
 
 internal sealed partial class DiscordChannel(string root,string dataRoot,CancellationToken shutdown,
-    Func<string,string,string,string,Action<string>,Task<string>> command,System.Net.Http.HttpMessageHandler? aiTestHandler,
+    Func<string,string,string,DiscordOrigin,Action<string>,Task<string>> command,System.Net.Http.HttpMessageHandler? aiTestHandler,
     System.Net.Http.HttpMessageHandler? webhookTestHandler=null) : IDisposable
 {
     private readonly SemaphoreSlim gate=new(1);
     private readonly List<JsonElement> messages=[];
     private readonly List<JsonElement> newRows=[];
+    // Keep claims across worker swaps, independently of the short chat history.
+    private readonly HashSet<string> claimedCommands=[];
+    private readonly Queue<string> commandOrder=new();
+    private DiscordOrigin? ClaimCommand(JsonElement action,string channel){
+        if(!action.TryGetProperty("messageId",out var id)||id.ValueKind!=JsonValueKind.String||
+           id.GetString() is not string key||key.Length is <1 or >20||!key.All(char.IsAsciiDigit)||
+           !action.TryGetProperty("sentAt",out var time)||time.ValueKind!=JsonValueKind.Number||!time.TryGetInt64(out var stamp)||
+           !action.TryGetProperty("channelId",out var source)||source.GetString()!=channel||
+           !action.TryGetProperty("authorId",out var user)||!account.settings.allowedUsers.Contains(user.GetString())){
+            DesktopTrace.Log("ERROR","Discord","Skipped a command with missing message details or an unapproved sender or channel.");
+            return null;
+        }
+        var origin=new DiscordOrigin(key,stamp,action.TryGetProperty("requester",out var who)?who.GetString()??"":"");
+        if(!origin.Fresh(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())){
+            DesktopTrace.Log("ERROR","Discord","Skipped a command outside the allowed message time window. Check the system clock and server state.");
+            return null;
+        }
+        if(!claimedCommands.Add(key)){
+            DesktopTrace.Log("DEBUG","Discord","Ignored a duplicate command message.");
+            return null;
+        }
+        commandOrder.Enqueue(key);
+        if(commandOrder.Count>8192)claimedCommands.Remove(commandOrder.Dequeue());
+        return origin;
+    }
     private readonly SortedDictionary<int,string> failedPolls=new();
     private string ListenerStatus()=>failedPolls.Count==0?"Connected":
         "Polling interrupted for configured channel(s) "+string.Join(", ",failedPolls.Keys)+
@@ -323,6 +348,13 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
                         break;
                     case "Outbox":
                         if(!outbox.TryPeek(out var queued))return;
+                        if(!NoticeAllowed(queued)){
+                            outbox.Dequeue();
+                            DesktopTrace.Log("DEBUG",area,"Queued notice failed the current destination, route or profile revision check.");
+                            DesktopTrace.Log("CONTEXT",area,"Discord settings changed. ECC discarded the old notice without sending it.");
+                            DesktopTrace.Log("PERF",area,"Queued notice permission check",watch.Elapsed.TotalMilliseconds);
+                            return;
+                        }
                         if(queued.channel=="webhook"){
                             bool checkDestination=queued.botChannels is {Length:>0};
                             if(Environment.TickCount64<webhookRetry||checkDestination&&resolvingWebhook){
@@ -336,9 +368,11 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
                                     return;
                                 }
                             }
+                            if(queued.grant is {Destination:""} approval&&webhookChannelId.Length>0)
+                                queued=queued with {grant=approval with {Destination=webhookChannelId}};
                             try{await SendWebhook(queued.text);}
                             catch(Notice) when(Environment.TickCount64<webhookRetry){
-                                if(QueueDelivery(queued.channel,queued.text,botChannels:queued.botChannels))
+                                if(QueueDelivery(queued))
                                     DesktopTrace.Log("CONTEXT",area,"Webhook rate limited. Delivery deferred.");
                             }
                             break;
@@ -348,7 +382,7 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
                         outbox.Dequeue();
                         try{await Send(queued.channel,queued.text,queued.embed);}
                         catch(Notice ex) when(connected&&ex.SafeToRetry){
-                            if(QueueDelivery(queued.channel,queued.text,queued.embed))
+                            if(QueueDelivery(queued))
                                 DesktopTrace.Log("CONTEXT",area,"Bot rate limited. Delivery deferred.");
                         }
                         changed=true;
@@ -390,13 +424,14 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
                                    !account.revisions.TryGetValue(prefix,out var revision))continue;
                                 // Send the existing RECEIVED response while the server worker runs.
                                 // Wait for its receipt before the next use of the Discord pipe.
+                                var message=ClaimCommand(action,route.id);
+                                if(message==null)continue;
                                 var ui=TaskScheduler.FromCurrentSynchronizationContext();
                                 Task ack=Task.CompletedTask;
-                                var requester=action.TryGetProperty("requester",out var who)?who.GetString()??"":"";
-                                text=await command(prefix,name,revision,requester,content=>{
+                                text=await command(prefix,name,revision,message,content=>{
                                     ack=Task.Factory.StartNew(async ()=>{
                                         if(connected&&!disconnectRequested&&!disposed){
-                                            await Send(route.id,RenderReply("received_"+name,content,prefix,name,requester),null);
+                                            await Send(route.id,RenderReply("received_"+name,content,prefix,name,message.Requester),null);
                                             await PushChanges(generation);
                                         }
                                     },shutdown,TaskCreationOptions.None,ui).Unwrap();

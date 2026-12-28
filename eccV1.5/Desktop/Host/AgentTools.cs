@@ -109,7 +109,7 @@ internal sealed partial class ServerChannel
             var area=$"DesktopOwner/{scope.Agent}/{scope.Role} [{prefix}]";
             DesktopTrace.Log("DEBUG",area,"Inspecting local reservations and history.");
             // Snapshot profile reservations on the dispatcher before any disk I/O.
-            bool manual=manualTargets.Contains(prefix),editing=updating.Contains(prefix),
+            bool manual=manualTargets.Contains(prefix),editing=restoringConfig||updating.Contains(prefix),
                 staged=stagedUpdates.Values.Any(x=>x.Prefix==prefix);
             var status=AgentRecordingStatus?.Invoke();
             var activity=await Task.Run(()=>AgentObservation.Activity(dataRoot,prefix,page,status,manual,editing,staged),shutdown);

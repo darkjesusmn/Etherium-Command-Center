@@ -315,15 +315,21 @@ internal sealed class LanAccounts(string root)
     internal LanGrant? Resolve(string token)
     {
         if(token is not {Length:64})return null;
+        lock(gate)return Resolve(token,Accounts);
+    }
+
+    // The desktop relay must never wait on account file I/O. Its session has
+    // already been resolved once. Re-read the latest published policy on each hop.
+    internal LanGrant? ResolveCurrent(string token)=>state is {} snapshot?Resolve(token,snapshot):null;
+    private static LanGrant? Resolve(string token,Account[] snapshot)
+    {
         var digest=Digest(token);
-        lock(gate){
-            foreach(var account in Accounts){
-                if(account.Disabled)continue;
-                var session=account.Devices.FirstOrDefault(s=>s.Digest==digest&&Active(s));
-                if(session!=null)return account.Grant(session.Id);
-            }
-            return null;
+        foreach(var account in snapshot){
+            if(account.Disabled)continue;
+            var session=account.Devices.FirstOrDefault(s=>s.Digest==digest&&Active(s));
+            if(session!=null)return account.Grant(session.Id);
         }
+        return null;
     }
 
     // UI dispatch must never wait for disk writes or password verification.

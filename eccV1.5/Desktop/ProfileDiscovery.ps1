@@ -87,15 +87,19 @@ function Find-DesktopProfileResources($Profile){
         switch($game){
             Minecraft {$files='server.properties';$logs+='logs';$patterns='latest.log'}
             Hytale {$files='config.json';$roots+='Server';$logs+='logs','Server\logs';$patterns='*_server.log'}
-            '7DaysToDie' {
-                $files='serverconfig.xml'
-                if($Profile.LaunchArgs -match '(?:^|\s)-configfile(?:\s+|=)"?([\w.-]+\.xml)(?:"|\s|$)'){$files=$Matches[1]}
-                $patterns='output_log_dedi__*.txt'
-            }
-            ProjectZomboid {
-                $files='servertest.ini'
-                if($Profile.LaunchArgs -match '(?:^|\s)-servername(?:\s+|=)(?:"([\w .()-]+)"|([\w.-]+))(?:\s|$)'){$files=($Matches[1]+$Matches[2])+'.ini'}
-                $roots+='%USERPROFILE%\Zomboid\Server';$logs+='%USERPROFILE%\Zomboid\Logs'
+            {$_ -in '7DaysToDie','ProjectZomboid'} {
+                # Never suggest an alternate copy after a missing or conflicting selection.
+                $roots=@()
+                if($game -eq '7DaysToDie'){$patterns='output_log_dedi__*.txt'}
+                else{$logs+='%USERPROFILE%\Zomboid\Logs'}
+                try{
+                    . "$PSScriptRoot\Credentials.ps1"
+                    $candidate=Resolve-CredentialConfig $Profile $game
+                    if([IO.File]::Exists($candidate)){
+                        $result.config=$candidate
+                        $result.ConfigRoot=[IO.Path]::GetDirectoryName($candidate)
+                    }
+                }catch{} # Verify reports the failure. Other discovery is still useful.
             }
             Palworld {
                 $files='PalWorldSettings.ini'

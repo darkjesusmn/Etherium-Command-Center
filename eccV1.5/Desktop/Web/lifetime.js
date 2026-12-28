@@ -308,7 +308,7 @@
         return await emergencyExit('ECC cannot verify all server processes. Check the game consoles before exiting.')
       if(state.busy&&(state.lost||serverStatusError||!profiles.some(p=>p.online)))
         return await error('Cannot confirm server status','Review Program logs and check running processes. ECC will stay open.')
-      const selected=profiles.filter(p=>p.online).map(p=>({p,pid:p.pid,started:p.started,revision:p.setup?.revision}))
+      const selected=profiles.filter(p=>p.online).map(p=>({p,pid:p.pid,started:p.started,gameIdentity:p.gameIdentity,revision:p.setup?.revision}))
       const action=restart?'Restart':'Exit'
       const list=selected.map(({p})=>p.profile+' ['+p.prefix+'] · '+(p.players??'unknown')+' players').join('\n')
       const warning=state.lost?'ECC cannot confirm a stop. Automatic actions will be paused on the next startup.':list?'ECC must stop these servers first. Players will disconnect and unsaved progress may be lost.\n'+list:'No managed servers are currently reported online.'

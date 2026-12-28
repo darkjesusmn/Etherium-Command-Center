@@ -36,6 +36,10 @@ function ReadProfile {
     $profileDir=LocalFolder ([IO.Path]::Combine($Root,'Profiles'))
     if(!$profileDir){Reject 'Open a saved local profile first.'}
     $found=$null
+    $pendingOwners=@{}
+    if($Action -eq 'Revert'){
+        foreach($owner in $request.activeOwners){$pendingOwners[$owner]=$true}
+    }
     foreach($file in [IO.DirectoryInfo]::new($profileDir).EnumerateFiles('*.json')){
         # Match ProfileBridge eligibility. Keep identity and revision failures outside this catch.
         try{
@@ -44,10 +48,22 @@ function ReadProfile {
             if(!$source.Text.TrimStart().StartsWith('{')){continue}
             $p=ConvertFrom-Json -InputObject $source.Text
         }catch{continue}
-        if($p.Prefix -isnot [string] -or $p.Prefix -ne $request.prefix){continue}
+        if($p.Prefix -isnot [string]){continue}
+        if($pendingOwners.ContainsKey($p.Prefix)){
+            if(!$pendingOwners[$p.Prefix]){Reject 'Duplicate running profile. Resolve the profile conflict before restoring.'}
+            $pendingOwners[$p.Prefix]=$false
+            # Resolve the same config inventory the sibling's editor would use.
+            # File IDs are case-sensitive hashes. Compare the actual Windows paths.
+            $ownerProfile=@{KnownGame=$p.KnownGame;GameName=$p.GameName;ConfigRoot=$p.ConfigRoot;ConfigRoots=$p.ConfigRoots;FolderPath=$p.FolderPath}
+            foreach($other in (ConfigFilesFor $ownerProfile)){
+                $siblingPaths[[IO.Path]::Combine($other.folder,$other.name)]=$true
+            }
+        }
+        if($p.Prefix -ne $request.prefix){continue}
         if($found -or $source.Hash -cne $request.profileRevision){Reject 'The profile changed. Reload ECC before editing its files.'}
         $found=@{KnownGame=$p.KnownGame;GameName=$p.GameName;ConfigRoot=$p.ConfigRoot;ConfigRoots=$p.ConfigRoots;FolderPath=$p.FolderPath}
     }
+    if($pendingOwners.Values -contains $true){Reject 'Cannot verify a running profile. Resolve recovery or stop it before restoring a shared config.'}
     if(!$found){Reject 'The selected profile no longer exists. Reload ECC.'}
     $found
 }
@@ -307,7 +323,13 @@ function SaveWithHistory($entry,$source,$save){
         $stream.Flush($true)
         # Parsing or preparing a large document may have taken time.
         $null=ReadProfile
-        $saved=(Invoke-EccConfigAction Save $save).Data
+        try{$saved=(Invoke-EccConfigAction Save $save).Data}
+        catch{
+            if($_.Exception.Data['Ecc.ConfigSaveReceipt'].Conflict){
+                Reject 'The file changed during this operation. Keep your draft and reload the file before retrying.'
+            }
+            throw
+        }
         try{
             if($saved.Hash -cne $expected){throw 'Unexpected serialization'}
             if($saved.Backup -cnotmatch '\.ecc-([a-f0-9]{32})\.bak\z'){throw 'Invalid backup'}
@@ -368,7 +390,7 @@ function OpenConfig($entry){
             }
             try{$saved=SaveWithHistory $entry $source $save}
             catch{
-                if($_.Exception -is [IO.InvalidDataException] -and $_.Exception.Message.StartsWith('The file was saved but')){throw}
+                if($_.Exception -is [IO.InvalidDataException] -and $_.Exception.Message -match '^(The file was saved but|The file changed during this operation\.)'){throw}
                 $receipt=$_.Exception.Data['Ecc.ConfigSaveReceipt']
                 if($receipt.Verification -eq 'verified'){Reject 'Saved on disk, but rebuilding the editor failed. Reload to inspect the saved file.'}
                 if($receipt.DocumentPhase -eq 'preparation'){Reject 'Invalid JSON or XML. Correct the syntax before saving.'}
@@ -401,11 +423,15 @@ try{
     if($request.prefix -isnot [string] -or $request.prefix -notmatch '^[a-z0-9_-]{1,32}$' -or
        $request.profileRevision -isnot [string]){Reject 'Select a saved profile before opening configs.'}
     $eccSetupMs=$eccWorkerClock.Elapsed.TotalMilliseconds
+    $siblingPaths=@{}
     $files=@(ConfigFilesFor (ReadProfile))
     if($Action -eq 'List'){$reply=@{ok=$true;files=$files}}
     else{
         $selected=@($files | Where-Object {$_.fileId -ceq $request.fileId})
         if($selected.Count -ne 1){Reject 'File unavailable. Refresh the config list.'}
+        if($Action -eq 'Revert' -and $siblingPaths.ContainsKey([IO.Path]::Combine($selected[0].folder,$selected[0].name))){
+            Reject 'Another running or recovering server shares this file. Stop that server and finish recovery before restoring this config.'
+        }
         $reply=@{ok=$true;document=(OpenConfig $selected[0])}
     }
 }catch{

@@ -354,15 +354,21 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
                     long waited=timer.ElapsedMilliseconds;
                     var key=maintenance || identity || action=="Revert" ? payload.GetProperty("prefix").GetString()! : "";
                     bool reserve=identity || action=="Revert" || maintenance && payload.GetProperty("mode").GetString()!="inspect";
-                    if(reserve && !servers.BeginProfileChange(key)){
+                    if(reserve && !servers.BeginProfileChange(key,action=="Revert")){
                         DesktopTrace.Log("ERROR",area,"Profile change blocked by Server Control.");
                         response=JsonSerializer.Serialize(new { requestId,ok=false,error="Stop this server and wait for active operations to finish." });
                     }else{
                         try{
+                            var owners=action=="Revert"?servers.ConfigOwners():null;
                             Task<string> Execute()=>Task.Run(()=>{
                                 var input=hasBody?payload.GetRawText():"";
                                 if(config&&(action is "Save" or "Revert")&&payload.EnumerateObject().Any(k=>k.Name.Equals("lanActor",StringComparison.OrdinalIgnoreCase)))
                                     throw new InvalidDataException();
+                                if(owners!=null){
+                                    var fields=new Dictionary<string,object>(StringComparer.OrdinalIgnoreCase){{"activeOwners",owners}};
+                                    foreach(var field in payload.EnumerateObject())fields.Add(field.Name,field.Value);
+                                    input=JsonSerializer.Serialize(fields);
+                                }
                                 return Run(config,action,input,requestId,area);
                             },token);
                             if(identity){

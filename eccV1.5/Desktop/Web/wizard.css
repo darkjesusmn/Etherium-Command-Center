@@ -69,7 +69,12 @@
  #setupForm:has(.wGames) span{overflow-wrap:anywhere}
 }
 #profileStatus.profile-warning:not([hidden]),#profilesLibrary .profile-warning{color:var(--gold,#ffd166);overflow-wrap:anywhere}
-#profilesLibrary:not([hidden]){display:flex;flex-direction:column;min-width:0;min-height:0;gap:.55rem;padding:.55rem .75rem;container-type:inline-size}
+#profilesLibrary:is(:not([hidden]),[data-measure-view]){display:flex;flex-direction:column;min-width:0;min-height:0;gap:.55rem;padding:.55rem .75rem;container-type:inline-size}
+/* A real click removes hidden immediately and takes precedence over idle layout. */
+main>:is(#profilesLibrary,#fleetPerformance)[hidden][data-measure-view]{
+ display:flex;position:fixed;inset:var(--header-height,90px) 0 var(--logs-height,24vh) clamp(155px,11.6vw,225px);
+ visibility:hidden;pointer-events:none;contain:strict
+}
 #profilesLibrary [hidden]{display:none!important}
 .pl-heading,.pl-tools,.pl-health,.pl-rename{display:flex;align-items:center;gap:.5rem}
 .pl-heading{flex-wrap:wrap}

@@ -1,9 +1,15 @@
 'use strict'
 // Standalone Chromium test. Only synthetic observations and local graph assets.
-const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),{spawn}=require('node:child_process')
+const fs=require('node:fs'),path=require('node:path'),{spawn}=require('node:child_process')
 const wait=ms=>new Promise(r=>setTimeout(r,ms))
-const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'ecc-graph-test-'))
-const child=spawn(process.env.ECC_TEST_CHROME||process.env.CHROME||path.join(process.env.ProgramFiles,'Google','Chrome','Application','chrome.exe'),['--headless=new','--disable-background-networking','--no-first-run','--disable-sync','--no-default-browser-check','--remote-debugging-port=0','--user-data-dir='+tmp,'about:blank'],{windowsHide:true,stdio:'ignore'})
+const roots=[process.env.ProgramFiles,process.env['ProgramFiles(x86)'],process.env.LOCALAPPDATA].filter(Boolean)
+const browser=['Google/Chrome/Application/chrome.exe','Microsoft/Edge/Application/msedge.exe']
+  .flatMap(name=>roots.map(root=>path.join(root,name))).find(file=>fs.existsSync(file))
+if(!browser)throw Error('Graph test requires a local Chrome or Edge installation. No graph measurements were taken.')
+const scratch=path.join(__dirname,'Host','obj')
+fs.mkdirSync(scratch,{recursive:true})
+const tmp=fs.mkdtempSync(path.join(scratch,'ecc-graph-test-'))
+const child=spawn(browser,['--headless=new','--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND','--no-first-run','--disable-sync','--no-default-browser-check','--remote-debugging-port=0','--user-data-dir='+tmp,'about:blank'],{windowsHide:true,stdio:'ignore',env:{...process.env,TEMP:tmp,TMP:tmp,TMPDIR:tmp}})
 async function run(){
   const info=path.join(tmp,'DevToolsActivePort')
   for(let i=0;i<100&&!fs.existsSync(info);i++)await wait(100)
@@ -38,7 +44,9 @@ async function run(){
     await js('document.head.appendChild(document.createElement("style")).textContent='+JSON.stringify(read('performance.css')))
     await js('window.ico=()=>"";window.metrics=[];window.eccDiagnostic=(level,area,msg,ms)=>metrics.push({level,area,msg,ms})')
     await js(read('performance.js'))
-    console.log(await js('('+exercise.toString()+')()'))
+    const test=process.argv.includes('--stream')?stream:exercise
+    const result=await js('('+test.toString()+')()')
+    console.log(process.argv.includes('--json')?JSON.stringify(result):result)
     if(errors.length)throw Error(errors.join('\n'))
   }finally{
     await call('Browser.close').catch(()=>{})
@@ -153,7 +161,7 @@ function boardFixture(){
   // Do not let the six-second stale cutoff turn the last resize cases into
   // tests of empty placeholders on a slower browser.
   Date.now=()=>start
-  const disks=[{drive:'C:',mediaType:'SSD',busType:'NVMe',free:320,busy:5,read:15,write:4},{drive:'D:',mediaType:'HDD',busType:'SATA',free:500,busy:8,read:8,write:2}]
+  const disks=[{drive:'C:',mediaType:'SSD',busType:'NVMe',free:320,total:1000,busy:5,read:15,write:4},{drive:'D:',mediaType:'HDD',busType:'SATA',free:500,total:2000,busy:8,read:8,write:2}]
   window.nextPoint=i=>({
     time:start+i*500,players:24,disk:disks[0],
     host:{cpuName:'AMD Ryzen 9 7950X 16-Core Processor',cpu:35+11*Math.sin(i*.05)+3*Math.sin(i*.83),cpuTemp:63,
@@ -186,6 +194,8 @@ async function boardInteractions(){
   eccPerformance.sample({...nextPoint(0),time:Date.now()})
   await settle()
   const drive=perfPage.querySelector('.pf-drive select')
+  const diskCard=perfPage.querySelector('.pf-curves [data-tip="Open 30-minute Disk history"]')
+  if(!diskCard.textContent.includes('320 GiB free · 1000 GiB total'))throw Error('Wrong automatic drive capacity')
   drive.value='D:'
   drive.dispatchEvent(new Event('change'))
   click('Preview curve')
@@ -195,6 +205,17 @@ async function boardInteractions(){
   for(const label of ['SATA HDD','DDR5','6000 MT/s','30-36-36-76','2250 MHz','1400 MHz','Players 24','63 °C','50 °C',midpoint]){
     if(!perfPage.textContent.includes(label))throw Error('Missing '+label+' in '+perfPage.textContent)
   }
+  const selected='500 GiB free · 2000 GiB total'
+  if(!diskCard.textContent.includes(selected))throw Error('Wrong selected drive capacity')
+  diskCard.click()
+  await settle()
+  if(!perfPage.querySelector('dialog[open] .pf-card')?.textContent.includes(selected))throw Error('Wrong disk detail capacity')
+  click('Close')
+  const missing=nextPoint(0)
+  missing.host.disks[1]={...missing.host.disks[1],total:undefined}
+  eccPerformance.sample(missing)
+  await settle()
+  if(!diskCard.textContent.includes('500 GiB free · Capacity unavailable')||diskCard.textContent.includes('GiB total'))throw Error('Missing total retained an old capacity')
   let draws=0
   const clear=CanvasRenderingContext2D.prototype.clearRect
   CanvasRenderingContext2D.prototype.clearRect=function(...args){
@@ -237,6 +258,64 @@ async function boardInteractions(){
   eccPerformance.resetBrowser()
   await settle()
   if(eccPerformance.hostSummary().samples.length||perfPage.children.length)throw Error('Browser retained active detail')
+}
+// Measure a warm tab separately from cold browser startup. No pixel reads or
+// clock overrides during the measured interval. Exercise the real chart renderer.
+async function stream(){
+  const assert=(ok,why)=>{if(!ok)throw Error(why)}
+  const raf=()=>new Promise(resolve=>requestAnimationFrame(resolve))
+  const root=document.body.appendChild(document.createElement('section'))
+  root.id='fleetPerformance'
+  root.style.height='780px'
+  root.textContent='Dashboard'
+  const ready=performance.now()
+  while(!performance.getEntriesByType('paint').length&&performance.now()-ready<1500)await raf()
+  const base=Date.now()
+  function feed(time,i){
+    eccPerformance.sample({time,host:{cpu:50+40*Math.sin(i),cpuTemp:50+i%10,ram:4+i%17/10,ramTotal:16,
+      gpu:i===30?99:i===31?1:45,gpuTemp:55,vram:2,vramTotal:8,networkIn:i%12,networkOut:i%3},
+      disk:{drive:'D',read:i%5,write:i%7}})
+  }
+  for(let i=0;i<3600;i++)feed(base-(3600-i)*500,i)
+  const opened=performance.now()
+  eccPerformance.mount(root)
+  const completed=()=>metrics.filter(m=>m.msg.startsWith('Rendered performance charts'))
+  while(!completed().length){
+    await raf()
+    assert(performance.now()-opened<2500,'Timed out waiting for first graph batch')
+  }
+  const firstBoardMs=performance.now()-opened
+  ;[...root.querySelectorAll('button')].find(el=>el.textContent==='30m').click()
+  for(let i=0;i<6;i++)await raf()
+  const costsAtStart=completed().length
+  const intervals=[]
+  let last=await raf(),next=last,sent=0
+  while(sent<8||last<next){
+    const current=await raf()
+    intervals.push(current-last)
+    last=current
+    if(sent<8&&current>=next){
+      feed(Date.now(),3600+sent++)
+      next+=500
+    }
+  }
+  const costs=completed().slice(costsAtStart).map(m=>m.ms)
+  assert(costs.length>=sent,'Missing refresh during steady sampling')
+  const beforeBurst=completed().length
+  for(let i=0;i<12;i++){feed(Date.now(),3800+i);await raf()}
+  const duringBurst=completed().length-beforeBurst
+  for(let i=0;i<7;i++)await raf()
+  assert(duringBurst>0,'New samples repeatedly canceled the last chart')
+  assert(root.querySelector('.pf-key>span').textContent===+(50+40*Math.sin(3811)).toFixed(1)+'%','Latest reading not displayed')
+  // Check both ends of a one-sample spike/trough in the compressed history.
+  const card=root.querySelector('.pf-gpu'),plot=card.querySelector('canvas')
+  assert(card.textContent.includes('Min 1%')&&card.textContent.includes('Max 99%'),'Compressed statistics lost a reading')
+  const pixels=plot.getContext('2d').getImageData(0,0,Math.ceil(plot.width*.02),plot.height)
+  const stroke=(from,to)=>pixels.data.slice(4*pixels.width*from,4*pixels.width*to).some((v,i)=>i%4===3&&v>160)
+  assert(stroke(0,Math.ceil(plot.height*.2))&&stroke(Math.floor((plot.height-18)*.85),plot.height),'Compressed extrema missing')
+  assert(!metrics.some(m=>m.level==='ERROR'),'Unexpected stream error')
+  return {firstBoardMs:+firstBoardMs.toFixed(2),samples:sent,renderMs:costs.map(n=>+n.toFixed(2)),duringBurst,
+    intervals:intervals.length,over16_67:intervals.filter(n=>n>16.67).length,maxMs:+Math.max(...intervals).toFixed(2)}
 }
 async function exercise(){
   const assert=(condition,reason)=>{if(!condition)throw Error(reason)}
@@ -291,7 +370,15 @@ async function exercise(){
     return false
   }
   sample(0)
-  eccPerformance.mount(root);await settle()
+  const opened=performance.now()
+  eccPerformance.mount(root)
+  // Count the whole wait, including graphics startup and every board callback.
+  // Pixel probes below are deliberately outside this first paint measurement.
+  while(!metrics.some(m=>m.msg.startsWith('Rendered performance charts'))){
+    assert(performance.now()-opened<2500,'First graph paint never completed')
+    await raf()
+  }
+  const firstBoardMs=performance.now()-opened
   const charts=()=>[...root.querySelectorAll('canvas[role=img]')]
   assert(charts().length===5,'Expected five initial host charts')
   assert(charts()[0].getAttribute('aria-label').includes('62 °C'),'Missing CPU temperature')
@@ -424,7 +511,16 @@ async function exercise(){
   eccGraphs.paint(svg,preview,100)
   assert(svg.lastElementChild.getAttribute('d').startsWith('M0 '),'Preview normalization')
   assert(!metrics.some(m=>m.level==='ERROR'),'Chart error')
-  return {passed:'Full-width first samples, compressed 10m/30m peaks and hover, network lanes, rolling bounds, gaps, statistics, compositor motion, pause/resume, detail, servers, AI, ranges, hidden panel, preview',renderMs:metrics.filter(m=>m.msg.startsWith('Rendered')).map(m=>Number(m.ms.toFixed(2)))}
+  const before=metrics.length
+  eccPerformance.sample({host:{cpu:99}})
+  assert(metrics.slice(before).some(m=>m.level==='ERROR'&&/sample time/i.test(m.msg)),'Missing timestamp error')
+  for(const level of ['DEBUG','CONTEXT','PERF'])assert(metrics.some(m=>m.level===level),'Missing graph diagnostic '+level)
+  const timings=metrics.filter(m=>m.level==='PERF')
+  assert(timings.every(m=>Number.isFinite(m.ms)&&m.ms>=0),'Missing performance duration')
+  return {passed:'Full-width first samples, compressed 10m/30m peaks and hover, network lanes, rolling bounds, gaps, statistics, compositor motion, pause/resume, detail, servers, AI, ranges, hidden panel, preview',
+    firstBoardMs:+firstBoardMs.toFixed(2),pagePaintMs:performance.getEntriesByType('paint')[0]?.startTime,
+    openedMs:+opened.toFixed(2),renderMs:timings.filter(m=>m.msg.startsWith('Rendered')).map(m=>Number(m.ms.toFixed(2))),
+    timings:timings.map(m=>[m.msg,+m.ms.toFixed(2)])}
 }
 run().catch(e=>{console.error(e);child.kill();process.exitCode=1}).finally(async()=>{
   if(child.exitCode===null&&child.signalCode===null)await new Promise(resolve=>child.once('exit',resolve))

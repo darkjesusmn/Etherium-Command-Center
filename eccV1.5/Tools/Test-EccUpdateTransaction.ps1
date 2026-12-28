@@ -35,6 +35,7 @@ try {
     $id=[guid]::NewGuid().ToString('N')
     New-EccUpdateBackup -Root $app -Destination "$store\$id"
     $hash=Get-EccBackupDigest "$store\$id\Manifest.txt"
+    [IO.File]::WriteAllText("$store\$id\Automatic.txt","$id $hash")
     [IO.File]::WriteAllText("$store\Pending.txt","$id $hash")
     & $apply
     try {

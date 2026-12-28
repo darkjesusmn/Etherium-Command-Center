@@ -100,6 +100,7 @@ try {
     Test-Fixture blocked connections
 
     New-Fixture pz ProjectZomboid StartServer64.bat RCON 27015
+    Write-Fixture StartServer64.bat '".\jre64\bin\java.exe" -Xmx2G zombie.network.GameServer %1 %2'
     $profile.ConfigRoot=$profile.FolderPath
     $profile.LaunchArgs='-servername TestWorld'
     Test-Fixture pending

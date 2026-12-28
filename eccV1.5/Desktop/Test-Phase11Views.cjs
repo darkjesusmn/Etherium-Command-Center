@@ -43,7 +43,10 @@ const path=require('node:path'),{pathToFileURL}=require('node:url')
       }
       window.lanTask=(op,args)=>new Promise(resolve=>{
         const h=chrome.webview,id=crypto.randomUUID(),post=h.postMessage
-        h.postMessage=m=>{if(m.type==='lan.result'&&m.id===id){h.postMessage=post;resolve(m.result)}else post(m)}
+        h.postMessage=m=>{
+          if(m.op==='CheckWorkspace')h.dispatchEvent(new MessageEvent('message',{data:{...m,result:{allowed:m.workspace===id}}}))
+          else if(m.type==='lan.result'&&m.id===id){h.postMessage=post;resolve(m.result)}else post(m)
+        }
         h.dispatchEvent(new MessageEvent('message',{data:{type:'lan.dispatch',id,action:'workspace',prefix:'',expires:Date.now()+5000,
           revision:JSON.stringify({family:'integration',op,device:'sample',args})}}))
       })

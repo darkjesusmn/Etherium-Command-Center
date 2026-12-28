@@ -369,6 +369,7 @@ internal sealed class LanConsole(string root, LanAccounts accounts, LanEndpoint 
                     if(change)DesktopTrace.Log("CONTEXT",Area,"Accepted owner request for "+op+".");
                     await r.WriteAsJsonAsync(new{ok=true,view},cancel.Token);
                     if(op is "StopAccess" or "InstallUpdate"){
+                        var disconnected=c.RequestAborted;
                         var finish=JsonSerializer.SerializeToElement(new{op="Finish"+op,version=op=="InstallUpdate"?Read("version"):""});
                         r.OnCompleted(()=>{
                             // Listener shutdown waits for outstanding requests, including this one.
@@ -376,8 +377,11 @@ internal sealed class LanConsole(string root, LanAccounts accounts, LanEndpoint 
                                 try{
                                     // Acknowledgement is not execution. The Owner may sign out
                                     // while this response is still crossing the network.
-                                    if(OwnerActive())await worker(finish,OwnerActive,CancellationToken.None);
-                                    else DesktopTrace.Log("CONTEXT",Area,op+" cancelled after acknowledgement. Owner access expired or was revoked before dispatch.");
+                                    if(!disconnected.IsCancellationRequested&&OwnerActive())await worker(finish,OwnerActive,CancellationToken.None);
+                                    else{
+                                        DesktopTrace.Log("CONTEXT",Area,op+" cancelled before dispatch. Host settings were left unchanged.");
+                                        DesktopTrace.Log("ERROR",Area,disconnected.IsCancellationRequested?"The browser disconnected before acknowledgement.":"Owner access expired or was revoked before dispatch.");
+                                    }
                                 }
                                 catch(Exception ex){DesktopTrace.Log("ERROR",Area,op+" interrupted ("+ex.GetType().Name+"). Review host status.");}
                                 finally{Interlocked.Exchange(ref hostChanging,0);}
@@ -447,7 +451,7 @@ internal sealed class LanConsole(string root, LanAccounts accounts, LanEndpoint 
                 try{
                     // Allow the 90 s provider deadline and 105 s desktop relay to report before the browser gives up.
                     cancel.CancelAfter(TimeSpan.FromSeconds(110));
-                    bool Current()=>disposed==0&&!cancel.IsCancellationRequested&&Authorized(accounts.Resolve(token));
+                    bool Current()=>disposed==0&&!cancel.IsCancellationRequested&&Authorized(accounts.ResolveCurrent(token));
                     var audit=$"{grant.Username} device {grant.Device} · {family}/{op} {prefix} · {taskId}";
                     DesktopTrace.Log("DEBUG",Area,audit+" sent for desktop validation.");
                     if(family=="phone"){

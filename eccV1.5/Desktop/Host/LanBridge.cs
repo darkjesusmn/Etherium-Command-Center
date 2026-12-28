@@ -10,7 +10,7 @@ internal sealed partial class DesktopWindow
 {
     private volatile LanConsole? lan;
     private readonly SemaphoreSlim lanGate=new(1);
-    private readonly ConcurrentDictionary<string,TaskCompletionSource<string>> lanPending=new();
+    private readonly ConcurrentDictionary<string,(TaskCompletionSource<string> Result,Func<bool>? WorkspaceActive)> lanPending=new();
     private readonly LanTickets lanTickets=new();
     private LanAccounts? browserAccounts;
     private Func<Task>? restoreBrowserAccess;
@@ -74,7 +74,7 @@ internal sealed partial class DesktopWindow
         var previous=lan;
         lan=null;
         lanTickets.Clear();
-        foreach(var item in lanPending.Values)item.TrySetCanceled();
+        foreach(var item in lanPending.Values)item.Result.TrySetCanceled();
         if(previous!=null){
             try{await previous.DisposeAsync();}
             finally{if(browserAccounts!=null)await Task.Run(browserAccounts.Stop);}
@@ -97,7 +97,7 @@ internal sealed partial class DesktopWindow
             var id=Guid.NewGuid().ToString("N");
             var result=new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
             var expires=DateTimeOffset.UtcNow.AddSeconds(5).ToUnixTimeMilliseconds();
-            lanPending[id]=result;
+            lanPending[id]=(result,action=="workspace"?()=>lan==sender&&valid():null);
             try{
                 var message=JsonSerializer.Serialize(new {type="lan.dispatch",id,action,prefix,revision,expires,peer=grant.Username,device=grant.Device});
                 BeginInvoke(new Action(()=>{
@@ -128,27 +128,23 @@ internal sealed partial class DesktopWindow
             candidate=new LanConsole(root,accounts,settings,(a,p,r,g,check)=>Dispatch(candidate!,a,p,r,g,check));
             candidate.ProgramNotices=DesktopTrace.BrowserNotices;
             candidate.UpdateWorker=BrowserUpdateAsync;
-            bool stopping=false;
             candidate.AccessWorker=(input,active,cancel)=>
                 InvokeAsync<object>(async ct=>{
                     var op=input.GetProperty("op").GetString();
                     await lanGate.WaitAsync(ct);
                     try{
                         if(lan!=candidate||token.IsCancellationRequested||updateClosing)throw new InvalidOperationException();
-                        if(op=="FinishStopAccess"&&stopping){
-                            if(!active()){stopping=false;throw new InvalidOperationException();}
-                            await CloseListener();
-                            return new {running=false};
-                        }
                         void CheckOwner(){
                             ct.ThrowIfCancellationRequested();
-                            if(stopping||updateReview||updateClosing||token.IsCancellationRequested||
+                            if(updateReview||updateClosing||token.IsCancellationRequested||
                                 !interfaceReady||!Local(core.Source)||!active())throw new InvalidOperationException();
                         }
                         CheckOwner();
-                        if(op is not ("AccessStatus" or "SaveAccess" or "StopAccess"))throw new InvalidOperationException();
+                        // LanConsole serializes changes through acknowledgement. Do not
+                        // leave a second lock or persist a stop when that response fails.
+                        if(op is not ("AccessStatus" or "SaveAccess" or "StopAccess" or "FinishStopAccess"))throw new InvalidOperationException();
                         var endpoint=await Task.Run(()=>LanEndpoint.Load(root),ct);
-                        var addresses=await Task.Run(LanConsole.Addresses,ct);
+                        var addresses=op=="FinishStopAccess"?Array.Empty<string>():await Task.Run(LanConsole.Addresses,ct);
                         var message="";
                         if(op=="SaveAccess"){
                             var selected=new LanEndpoint(input.GetProperty("ip").GetString()!,input.GetProperty("port").GetInt32(),
@@ -161,23 +157,27 @@ internal sealed partial class DesktopWindow
                             if(!check.StartsWith(bound?"ECC is using this port.":"The port was available.",StringComparison.Ordinal))
                                 throw new LanAccountException(check);
                             message="Saved for the next listener start. The current browser address is unchanged.";
-                        }else if(op=="StopAccess"){
+                        }else if(op is "StopAccess" or "FinishStopAccess"){
                             endpoint=endpoint with {AutoStart=false};
-                            message="Automatic start disabled. Browser access is closing.";
+                            message="Browser access will close after acknowledgement.";
                         }
                         CheckOwner();
-                        if(op!="AccessStatus"){
+                        if(op is "SaveAccess" or "FinishStopAccess"){
                             await Task.Run(()=>{
                                 ct.ThrowIfCancellationRequested();
                                 if(token.IsCancellationRequested||!active())throw new InvalidOperationException();
                                 endpoint.Save(root);
                             },ct);
                             automatic=endpoint.AutoStart?endpoint:null;
-                            stopping=op=="StopAccess";
+                            if(op=="FinishStopAccess"){
+                                CheckOwner();
+                                await CloseListener();
+                                message="Automatic start disabled. Browser access is closed.";
+                            }
                             DesktopTrace.Log("CONTEXT","Browser access",message);
                         }
                         return new {addresses,ip=endpoint.Ip,port=endpoint.Port,aliases=endpoint.Aliases,autoStart=endpoint.AutoStart,
-                            url=candidate.Url,urls=settings.Urls,fingerprint=candidate.Fingerprint,running=!stopping,message};
+                            url=candidate.Url,urls=settings.Urls,fingerprint=candidate.Fingerprint,running=op is not ("StopAccess" or "FinishStopAccess"),message};
                     }finally{lanGate.Release();}
                 },cancel);
             if(profileChannel is {} profiles)candidate.ConfigWorker=profiles.BrowserConfig;
@@ -241,10 +241,22 @@ internal sealed partial class DesktopWindow
                 if(!msg.TryGetProperty("type",out var type)||type.GetString() is not ("lan.result" or "lan.settings"))return;
                 id=msg.GetProperty("id").GetString()!;
                 if(type.GetString()=="lan.result"){
-                    if(lanPending.TryGetValue(id,out var waiter))waiter.TrySetResult(msg.GetProperty("result").GetRawText());
+                    if(lanPending.TryGetValue(id,out var waiter))waiter.Result.TrySetResult(msg.GetProperty("result").GetRawText());
                     return;
                 }
                 var op=msg.GetProperty("op").GetString();
+                if(op=="CheckWorkspace"){
+                    DesktopTrace.Log("DEBUG",area,"Rechecking the browser session and tool permissions before dispatch.");
+                    var key=msg.GetProperty("workspace").GetString()!;
+                    var allowed=interfaceReady&&Local(core.Source)&&lanPending.TryGetValue(key,out var pending)&&
+                        !pending.Result.Task.IsCompleted&&pending.WorkspaceActive?.Invoke()==true;
+                    if(!allowed){
+                        DesktopTrace.Log("CONTEXT",area,"ECC blocked the next browser tool request. Refresh the browser before trying again.");
+                        DesktopTrace.Log("ERROR",area,"The pending workspace request, session or permission is no longer active.");
+                    }
+                    if(Local(core.Source))core.PostWebMessageAsJson(JsonSerializer.Serialize(new{type="lan.settings",id,result=new{allowed}}));
+                    return;
+                }
                 DesktopTrace.Log("DEBUG",area,"Checking local browser access settings.");
                 await lanGate.WaitAsync(token);
                 try{
