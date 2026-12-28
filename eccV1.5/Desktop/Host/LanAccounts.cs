@@ -327,6 +327,21 @@ internal sealed class LanAccounts(string root)
     }
 
     // UI dispatch must never wait for disk writes or password verification.
+    internal bool ConfirmOwner(string token,LanGrant grant,string password)
+    {
+        if(password.Length is <12 or >256||!IsOwnerSession(token,grant))return false;
+        var candidate=state?.FirstOrDefault(a=>Owner(a)&&a.Username==grant.Username);
+        if(candidate==null)return false;
+        var started=Stopwatch.GetTimestamp();
+        var hash=Derive(password,candidate.Salt);
+        try{
+            return CryptographicOperations.FixedTimeEquals(hash,candidate.Hash)&&
+                IsOwnerSession(token,grant)&&state!.Any(a=>a.Username==grant.Username&&a.Hash==candidate.Hash);
+        }finally{
+            CryptographicOperations.ZeroMemory(hash);
+            DesktopTrace.Log("PERF",Area,"Owner confirmation",Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+        }
+    }
     internal bool IsOwnerSession(string token,LanGrant grant)
     {
         if(token is not {Length:64}||state is not {} snapshot)return false;

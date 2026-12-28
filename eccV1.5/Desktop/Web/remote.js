@@ -1,5 +1,10 @@
 'use strict'
+;globalThis.eccScriptTrace?.('start','remote.js')
 ;(()=>{
+  // The authenticated desktop loads this file as lan-session.js before diagnostics.
+  const boot=performance.now()
+  const desktopSession=location.pathname==='/desktop'
+  if(desktopSession)window.eccSessionStartup={boot}
   const channel=typeof BroadcastChannel==='function'?new BroadcastChannel('ecc-session'):null
   const back=()=>{document.documentElement.hidden=true;location.replace('/ecc')}
   async function post(op,payload={},timeout=9000){
@@ -15,25 +20,32 @@
     if(!data.ok)throw Error(data.error||'Request declined.')
     return data
   }
-  if(location.pathname!=='/desktop'){
+  if(!desktopSession){
     const id=name=>document.getElementById(name)
     const login=id('login'),connect=id('connect'),failure=id('failure')
     id('host').textContent=location.host
     const enter=()=>location.replace('/desktop')
     id('openEcc').onclick=enter
+    let sequence=0
     async function check(payload){
+      const start=performance.now(),request='remote.js #'+(++sequence)+' '+(payload?'sign in':'session check')
+      const report=(level,detail)=>console.debug('[ECC]',level,request,detail,Math.round(performance.now()-start))
+      report('DEBUG','Checking access. Attempt 1.')
       connect.disabled=true;failure.textContent=''
       try{
         if(payload){await post('login',payload);channel?.postMessage('login')}
         const data=await post('status')
-        if(!data.ecc&&data.ecc!==undefined){id('noAccess').hidden=false;login.hidden=false;return}
+        if(!data.ecc&&data.ecc!==undefined){id('noAccess').hidden=false;login.hidden=false;report('CONTEXT','Access refused. Sign-in remains available.');return}
+        report('CONTEXT','Session confirmed. Opening the authorized view.')
         if(location.pathname==='/'){login.hidden=true;id('chooser').hidden=false}
         else enter()
       }catch(e){
+        report('CONTEXT','Session unconfirmed. The sign-in form remains available.')
+        if(payload)report('ERROR','Sign-in failed. Check credentials and connection, then select Sign in and verify access.')
         login.hidden=false
         id('link').textContent='Sign in'
         failure.textContent=payload?'Could not sign in. Check your credentials and connection.':''
-      }finally{connect.disabled=false}
+      }finally{connect.disabled=false;report('PERF','Session check elapsed ms')}
     }
     login.onsubmit=e=>{
       e.preventDefault()
@@ -83,11 +95,28 @@
   }
   if(channel)channel.onmessage=disconnect
   const title=a=>a[0].toUpperCase()+a.slice(1)
-  const number=(v,unit='')=>Number.isFinite(v)?Number(v.toFixed(1))+unit:'—'
+
   const text=(node,value)=>{if(node.textContent!==value)node.textContent=value}
   // Fixed-size aggregates travel on the authenticated timing request. Keep
   // free text, tool arguments and exceptions entirely out of the payload.
   const events=new Uint16Array(12)
+  // Deferred scripts can fail before account hydration. Keep only bounded
+  // package codes on this page and deliver via the authenticated sample.
+  // Append only. LanConsole maps these indexes independently. The status
+  // response negotiates support and binds reports to the signed-in session.
+  const reportActions='unknown startup click change submit start stop restart startAll stopAll addProfile serverAuth openJournal copy clear collapse send updateBadge confirm connect openEcc save cancel apply refresh'.split(' ')
+  const reportReasons='unknown resource load initialize execute reject TypeError ReferenceError SyntaxError RangeError Error deliveryUnknown refreshFailed'.split(' ')
+  const failures=new Map()
+  let timingSession
+  function queueFailure(entry){
+    if(expired||failures.size>=4)return false
+    failures.set(entry.join('-'),entry)
+    return true
+  }
+  lan.interfaceFailure=(code,operation,reason,request=0)=>{
+    if(!Number.isInteger(code)||code<0||code>=500||!Number.isInteger(request)||request<0||request>2147483647)return false
+    return queueFailure([code,Math.max(0,reportActions.indexOf(operation)),Math.max(0,reportReasons.indexOf(reason)),request])
+  }
   const levels=['DEBUG','CONTEXT','ERROR','PERF']
   window.eccDiagnostic=lan.diagnostic=(level,area,message,ms)=>{
     const index=levels.indexOf(level)
@@ -221,7 +250,7 @@
       }
     }finally{box.inert=false}
   }
-  el('personal').onclick=()=>{closePanel();showPage();personal('Me')}
+
   el('personalDialog').oncancel=e=>{e.preventDefault();closePanel()}
   el('closeAccount').onclick=closePanel
   el('preferences').onsubmit=e=>{
@@ -362,7 +391,7 @@
       })
       return {providers}
     }catch(error){
-      if(op==='Save')throw Error('Saved. Reload before making another change.')
+      if(op==='Save')throw Object.assign(Error('Saved. Reload before making another change.'),{reported:!!(error?.reported||error?.hostReported)})
       throw error
     }
   }
@@ -556,7 +585,7 @@
     if(!device||!account||goodUntil<=Date.now())throw Error('Refresh your session before continuing.')
     const controller=new AbortController(),start=performance.now()
     activeTasks.add(controller)
-    const timeout=setTimeout(()=>controller.abort(),96000)
+    const timeout=setTimeout(()=>controller.abort(),115000)
     const label=family+' · '+op
     trace('DEBUG','Requested '+label)
     try{
@@ -565,14 +594,19 @@
         body:JSON.stringify({family,op,prefix:prefix||'',args,id:crypto.randomUUID(),device})})
       if(device!==ownerDevice)throw Error()
       if(response.status===401||response.status===403)disconnect('Access changed. Sign in again.')
-      if(!response.ok)throw Error()
+      if(response.status===409&&((family==='integration'&&['providers','provider-save'].includes(op))||(family==='social'&&['agents-list','agents-chat'].includes(op)))){
+        trace('CONTEXT','The host declined '+label+'. Check the host Journal.')
+        throw Object.assign(Error(op==='agents-chat'?'Chat was not confirmed. Check the host Journal and provider connection before retrying.':'Refresh AI Agents and check the host Journal for provider settings errors.'),{hostReported:true})
+      }
+      if(!response.ok)throw Object.assign(Error('Host request interrupted. Check the Journal before retrying.'),{hostReported:[503,504].includes(response.status)&&response.headers?.get('X-ECC-Reported')==='1'})
       const data=await response.json()
       if(!data.ok||device!==ownerDevice)throw Error()
       trace('CONTEXT',label+' completed.')
       return data.view
-    }catch{
+    }catch(error){
+      if(error.hostReported)throw error
       trace('ERROR',label+' unconfirmed.')
-      throw Error('Operation unconfirmed. Refresh and check the current state before retrying.')
+      throw Object.assign(Error('Operation unconfirmed. Refresh and check the current state before retrying.'),{reported:true})
     }finally{
       activeTasks.delete(controller)
       clearTimeout(timeout)
@@ -649,11 +683,23 @@
       if(elapsed>=120000)return
       const counts=Array.from(events)
       events.fill(0)
+      const reports=Array.from(failures.values())
+      failures.clear()
+      const sample={frames,slow,elapsed,inputCount,inputP95,missed,peak:Math.round(peak*10)/10,counts}
+      if(timingSession!==undefined&&reports.length){
+        sample.timingSession=timingSession
+        sample.page=Math.floor(performance.timeOrigin)
+        reports.forEach(([code,operation,reason,request],i)=>{
+          sample['failure'+i]=code;sample['operation'+i]=operation
+          sample['reason'+i]=reason;sample['request'+i]=request
+        })
+      }else Array.from(new Set(reports.map(row=>row[0]))).forEach((code,i)=>sample['failure'+i]=code)
       fetch('/api/timing',{method:'POST',mode:'same-origin',redirect:'error',
-        headers:{'Content-Type':'application/json'},body:JSON.stringify({frames,slow,elapsed,inputCount,inputP95,missed,peak:Math.round(peak*10)/10,counts})})
+        headers:{'Content-Type':'application/json'},body:JSON.stringify(sample)})
         .then(response=>{if(!response.ok)throw Error()})
         .catch(()=>{
           if(epoch!==generation||!account)return
+          reports.forEach(queueFailure)
           counts.forEach((n,i)=>events[i]=Math.min(65535,n+events[i]))
           trace('ERROR','Browser timing delivery interrupted. Counts will be included in the next sample.')
         })
@@ -665,8 +711,13 @@
     trace('CONTEXT','Host-only operation unavailable in this browser.')
     throw Error('This action requires the desktop host.')
   }
-  lan.account=()=>{closePanel();personal('Me')}
+  lan.account=()=>{closePanel();showPage();personal('Me')};el('personal').onclick=lan.account
   lan.users=()=>{if(lan.state?.canManage)el('manage').click()}
+  lan.host=async(op,args={})=>{
+    if(!lan.state?.canHost||lan.state.role!=='Owner'||expired||Date.now()>=goodUntil)
+      throw Error('An active Owner connection is required.')
+    return (await post('host',{...args,op},30000)).view
+  }
   lan.overview=()=>showDashboard()
   lan.fullscreen=()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen()
   lan.disconnect=async()=>{
@@ -787,19 +838,40 @@
   lan.previewTheme=name=>{previewTheme=name===savedTheme?'':name;lan.applyTheme?.(name)}
   lan.themeNames=Array.from(el('theme').options,o=>o.value)
   let scope
+  // One outstanding result per profile in this page only. Reloading or
+  // changing accounts must never replay a previous user's notification.
+  const pendingActions=new Map()
   function snapshot(data){
     if(!data.ecc||!data.username||!Array.isArray(data.servers))return disconnect()
-    const next=JSON.stringify([data.username,data.role,data.workspaceDevice,data.canManage,data.showLogs,
+    const next=JSON.stringify([data.username,data.role,data.workspaceDevice,data.timingSession,data.canManage,data.canHost,data.showLogs,data.canJournal,
       data.servers.map(s=>[s.prefix,s.allowed,s.tools,s.canLogs,s.canControl])])
     if(scope&&scope!==next)return disconnect(true)
     scope=next
+    timingSession=Number.isSafeInteger(data.timingSession)&&data.timingSession>=0?data.timingSession:undefined
     account=data.username;ownerDevice=data.workspaceDevice;isOwner=data.role==='Owner'&&!!ownerDevice
     lan.performanceRead=isOwner?(op,args)=>browserTask('performance',op,'',args):null
+    lan.readJournal=data.canJournal?()=>post('journal'):null
+    document.getElementById('openJournal').classList.toggle('available',!!lan.readJournal)
     el('manage').hidden=!data.canManage
     savedTheme=data.theme||'ECC Original'
     goodUntil=Date.now()+8000
     cards.clear()
-    for(const server of data.servers)cards.set(server.prefix,{server})
+    for(const server of data.servers){
+      cards.set(server.prefix,{server})
+      const pending=pendingActions.get(server.prefix)
+      if(!pending)continue
+      const outcome=server.outcome
+      const matches=outcome?.revision===pending.revision&&outcome.action===pending.action
+      if(!matches&&Date.now()<pending.until)continue
+      pendingActions.delete(server.prefix)
+      const state=matches?outcome.state:'unconfirmed'
+      const result=server.prefix+' · '+title(pending.action)+' '+state
+      const advice=state==='completed'?'.':state==='unconfirmed'?'. Check server status before retrying.':' before dispatch. No command was sent.'
+      note(result+advice,state!=='completed')
+      trace('CONTEXT','Server action result · '+state)
+      if(state==='unconfirmed')trace('ERROR','ECC could not confirm the server action. Review Operations and the current process state before retrying.')
+      trace('PERF','Time to observe server action result',pending.start)
+    }
     for(const [body,clean] of mounts)if(!body.isConnected&&!profiles.some(p=>p.windows?.some(w=>w.contains(body)))){clean();mounts.delete(body)}
     lan.state=data
     window.eccOperations.acceptLan?.(data)
@@ -825,20 +897,40 @@
     })
     return flight
   }
+  let actionSequence=0
   lan.action=async(prefix,action,revision)=>{
-    const s=cards.get(prefix)?.server
-    if(!s||!s.canControl||!['start','stop','restart'].includes(action)||!s['can'+title(action)]||!revision||s.revision!==revision||
-      document.hidden||goodUntil<=Date.now()||s.allowed&&!s.allowed.includes(action))throw Error('Server state changed. Refresh and retry.')
     const t=performance.now()
-    trace('DEBUG','Requesting server action.')
+    const operation=['start','stop','restart'].includes(action)?action:'unknown'
+    const request=++actionSequence
+    const id='web-'+Math.floor(performance.timeOrigin)+' remote.js #'+request+' '+operation+' '
+    const s=cards.get(prefix)?.server
+    trace('DEBUG',id+'Checking permission and current revision. Attempt 1.')
+    if(!s||!s.canControl||operation==='unknown'||!s['can'+title(action)]||!revision||s.revision!==revision||
+      document.hidden||goodUntil<=Date.now()||s.allowed&&!s.allowed.includes(action)){
+      trace('CONTEXT',id+'Refused locally. No command sent. Refresh the server view and check access.')
+      trace('PERF',id+'Refused before delivery. Retries=0',t)
+      throw Error('Server state changed. Refresh and retry.')
+    }
+    let accepted=false
     try{
       const result=await post('action',{prefix,action,revision},30000)
+      pendingActions.set(prefix,{action,revision,start:t,until:Date.now()+600000})
+      accepted=true
       if(flight)await flight
       if(!await poll())throw Error('Check server status before retrying.')
-      trace('CONTEXT','Server action accepted and status refreshed.')
+      trace('CONTEXT',id+'Server action accepted and status refreshed.')
       return result
-    }catch(e){trace('ERROR','Server action unconfirmed.');note('Outcome unknown. Check server activity before retrying.',true);throw e}
-    finally{trace('PERF','Server action duration',t)}
+    }catch(e){
+      const state=accepted?'Accepted, but status refresh failed.':'No acceptance confirmed. Delivery unknown.'
+      trace('CONTEXT',id+state+' No automatic retry.')
+      const detail=id+state+' Open Server overview and verify activity before repeating.'
+      // Use the negotiated report instead of also incrementing the generic error counter.
+      if(timingSession!==undefined&&window.eccReportServerFailure?.(operation,accepted,request))
+        console.debug('[ECC LAN]','ERROR','Browser',detail)
+      else trace('ERROR',detail)
+      note(state+' Check server activity before retrying.',true)
+      throw e
+    }finally{trace('PERF',id+'Server action duration. Retries=0',t)}
   }
   document.addEventListener('visibilitychange',()=>{
     if(document.hidden){clearTimeout(refresh);goodUntil=0;admin.close();closePanel();el('toolReview').close('cancel')}
@@ -848,4 +940,6 @@
   window.addEventListener('pagehide',()=>{expired=true;document.documentElement.hidden=true;clearTimeout(refresh)})
   setInterval(sample,30000)
   document.addEventListener('DOMContentLoaded',poll,{once:true})
+  window.eccSessionStartup.elapsed=performance.now()-boot
 })()
+;globalThis.eccScriptTrace?.('finish','remote.js')

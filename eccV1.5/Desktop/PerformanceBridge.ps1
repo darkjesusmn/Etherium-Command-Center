@@ -94,12 +94,21 @@ function ConvertFrom-EccMonitorRoots([string]$wire){
     }
     return $roots
 }
-function Read-EccMonitorCpu($key){
+function Read-EccMonitorCpu($key,[ref]$readState){
+    # A missing publication permits local fallback. A corrupt one needs a
+    # separate diagnosis even if the local provider supplies a temperature.
+    if($readState){$readState.Value='unavailable'}
     try{
         $access=Open-EccMonitorView $key
         try{
             $raw=Read-EccMetricBlock $access 32768 8192 16
-            if($raw){return ConvertFrom-Json -InputObject $raw}
+            if($raw){
+                if($readState){$readState.Value='invalid'}
+                $reading=ConvertFrom-Json -InputObject $raw -ErrorAction Stop
+                if($null -eq $reading -or !$reading.Status){return $null}
+                if($readState){$readState.Value='read'}
+                return $reading
+            }
         }finally{$access.Dispose()}
     }catch{return $null}
 }

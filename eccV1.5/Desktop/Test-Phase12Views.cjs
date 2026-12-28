@@ -118,7 +118,7 @@ async function run(){
     await page.selectOption(scope+' [name=prefix]','MC')
     assert.equal(await page.isDisabled(scope+' [name=update]'),true)
     await click(scope,'Review maintenance')
-    await page.evaluate(()=>profiles.find(p=>p.prefix==='MC').pid++)
+    await page.evaluate(()=>{window.fixturePid={MC:++profiles.find(p=>p.prefix==='MC').pid}})
     await click('.eo-editor','Schedule maintenance')
     await page.getByText(/no longer current/).waitFor()
     await click('.eo-editor','Back')

@@ -50,8 +50,12 @@ try{
             if((Invoke-JoinFixture).detail.port -ne 12345){throw 'Runtime layout'}
             $lock=[IO.File]::Open($http,'Open','ReadWrite','None')
             try{if((Invoke-JoinFixture).error -notmatch 'Cannot read'){throw 'Locked config'}}finally{$lock.Dispose()}
-            '{"port":12345,"ip":"127.0.0.1"}'|Set-Content $http
-            if((Invoke-JoinFixture).error -notmatch 'Local connections only'){throw 'Loopback'}
+            foreach($bind in '127.0.0.1','[::1]','localhost'){
+                @{port=12345;ip=$bind}|ConvertTo-Json|Set-Content $http
+                $local=Invoke-JoinFixture
+                if(!$local.ok -or !$local.detail.localOnly -or $local.detail.status -notmatch 'Local connections only' -or
+                    $local.detail.addresses.Count -or $local.detail.publicHost -or $local.detail.port -ne 12345){throw 'Loopback'}
+            }
             '{"adminPort":40000,"password":"private-admin"}'|Set-Content $http
             if((Invoke-JoinFixture).error -notmatch 'Invalid http'){throw 'Missing port'}
             Move-Item -LiteralPath $http -Destination "$root\backup.json"

@@ -112,10 +112,10 @@ function buildDashboard(){
     while(rows.length<profiles.length)rows.push(addRow(profiles[rows.length]))
     const active=profiles.filter(p=>p.online)
     const running=serverStatusError?'Status unavailable':active.length+' / '+profiles.length+' running'
-    const players=totalPlayers()+' players'
+    const count=totalPlayers(),players=count+(count===1?' player':' players')
     if(runningTotal.textContent!==running)runningTotal.textContent=running
     if(playerTotal.textContent!==players)playerTotal.textContent=players
-    const blocked=!!(serverBatch||serverStatusError)
+    const blocked=!profiles.length||!!(serverBatch||serverStatusError)
     const noStart=nativeProfiles?blocked:!profiles.some(ready)
     const noStop=nativeProfiles?blocked:!active.length
     if(startAll.disabled!==noStart)startAll.disabled=noStart
@@ -157,7 +157,7 @@ function openFleetPerformance(){
     sample(now,true)
     timer=setInterval(()=>{if(!document.hidden)sample(Date.now(),true)},500)
     log('CONTEXT','Offline preview shows example readings. No system sensors are queried.')
-  }catch{log('ERROR','Could not prepare the offline graph preview.')}
+  }catch{log('CONTEXT','Sample graphs may be incomplete. Preview mode does not read system sensors.');log('ERROR','Could not prepare the offline graph preview. Reload the preview and reopen Performance.')}
   finally{log('PERF','Prepared simulated chart history',performance.now()-start)}
 }
 

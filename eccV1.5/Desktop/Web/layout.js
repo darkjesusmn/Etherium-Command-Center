@@ -7,7 +7,7 @@
   const layoutKey=p=>window.eccLan?'ecc.lan.layout.'+JSON.stringify([window.eccLan.state.username,p.id,p.prefix]):id(p)
   const log=(level,detail,duration)=>window.eccDiagnostic(level,'Desktop personalization',detail,duration)
   function failure(){
-    log('ERROR','Layout storage unavailable. Check Config folder access or browser storage.')
+    log('CONTEXT','ECC could not confirm the saved desktop positions. Changes may last only until this window closes.');log('ERROR','Layout storage unavailable. Check Config folder access or browser storage and reopen Desktop personalization.')
     record('Desktop layout storage unavailable. Changes may only last until this window closes.','ERROR','Program')
   }
   async function load(bridge){

@@ -29,14 +29,14 @@ const code=[
   'try{',device+'return false;',guards.replace('r.StatusCode=413;return;', 'return false;'),authorized,
   'return Authorized(grant)&&Authorized(grant with {Role=current});}catch(JsonException){return false;}}',
   'public static void Run(){',
-  'foreach(var op in new[]{"list","search","details","download","install","enable","disable","check","link","update"}){',
+  'foreach(var op in new[]{"list","identify","search","details","download","install","enable","disable","check","link","update"}){',
   'if(!Allowed("Owner",op,"MC","dev","Owner"))throw new Exception("Owner denied "+op);',
   'foreach(var role in new[]{"Administrator","Operator","Moderator","Observer","Viewer"})',
   'if(Allowed(role,op,"MC","dev",role)||Allowed("Owner",op,"MC","dev",role))throw new Exception("Permission mismatch "+op);',
   'if(Allowed("Owner",op,"MC","other","Owner")||Allowed("Owner",op,"","dev","Owner")||Allowed("Owner",op,"bad/name","dev","Owner"))throw new Exception("Scope mismatch");}',
   'foreach(var op in new[]{"manage","restore","apply","uninstall","import","preview","Manage","Mod"})',
   'if(Allowed("Owner",op,"MC","dev","Owner"))throw new Exception("Unexpected LAN action "+op);',
-  'Console.WriteLine("PASS compiled LAN role, scope and device predicates for ten allowlisted mod operations, role changes and unsupported actions.");}}'
+  'Console.WriteLine("PASS compiled LAN role, scope and device predicates for eleven allowlisted mod operations, role changes and unsupported actions.");}}'
 ].join('\n')
 const check=spawnSync('pwsh.exe',['-NoProfile','-NonInteractive','-Command',
   "$ErrorActionPreference='Stop'; Add-Type -TypeDefinition ([Console]::In.ReadToEnd()); [Ecc.Desktop.LanPolicyFixture]::Run()"],
@@ -54,7 +54,10 @@ const window={eccDiagnostic(){},async toolRequest(tool,p,payload){
   assert.equal(tool,'game')
   calls.push({p,payload:structuredClone(payload)})
   const result={profileRevision:p.setup.revision}
-  if(p.id==='mc')result.minecraft={mods:[{name:p.prefix+'.jar',size:42,enabled:true,folder:'private-folder',projectId:1,managed:true}]}
+  if(p.id==='mc')result.minecraft={version:'1.20',loader:'Forge',mods:[{name:p.prefix+'.jar',size:42,enabled:true,folder:'private-folder',projectId:1,managed:true,version:'2.0',providerFileId:'12'}]}
+  if(p===mc2&&payload.operation==='Inspect')for(let i=1;i<5000;i++)result.minecraft.mods.push({name:i+'.jar',enabled:true})
+  if(payload.op==='Identify')result.items=[{name:'60.jar',author:'Alice',release:'2',description:'Details',projectId:4,
+    fileId:5,latestId:6,status:'Update available',update:true,folder:'private-folder'},{name:'unknown.jar',author:'private-author'}]
   if(p.id==='mc'&&payload.op==='Search')Object.assign(result,{items:[{id:'123',name:'Sample',source:'private-source',thumbnail:'private-image',summary:'token=private-secret',loaders:['Forge'],gameVersions:['1.20'],side:'Both'}],more:true})
   if(p.id==='mc')Object.assign(result.minecraft,{protectedPack:true,packProjectId:'18',packFileId:'19',
     packName:p===mc?'Test pack':'C:\\private-folder',packVersion:'1.2',packVersionSource:'folder'})
@@ -65,7 +68,8 @@ const window={eccDiagnostic(){},async toolRequest(tool,p,payload){
     result.inventory.installed.push({scope:'Server',folder:'Protected',enabled:true,warning:'protected',canToggle:false},
       {scope:'Server',folder:'Off',enabled:false,canToggle:true})
     result.downloads=[{modId:'9',versionId:'7',name:'One',version:'2',hash:'private-hash'}]
-    result.forge={items:[{id:'9',name:'One'}],versions:[{id:'7',version:'2',url:'private-url'}]}
+    result.forge={items:[{id:'9',name:'One',summary:'SPT listing',downloads:125}],versions:[{id:'7',version:'2',url:'private-url',required:[{id:8,name:'Core'}],fika:'Compatible'},
+      {id:'8',version:'3',restricted:true,reason:'Publisher restricted',description:'Review before use'}]}
   }
   if(p.id==='pz'){
     result.pz={configHash:'private-hash',mods:[
@@ -77,9 +81,12 @@ const window={eccDiagnostic(){},async toolRequest(tool,p,payload){
     result.item={name:'New',workshopId:payload.workshopId,mods:[{id:'New'}],dependencies:[payload.workshopId==='22'?'99':'11'],warnings:[]}
   }
   if(p.id==='hy'){
+    if(payload.op==='Identify')result.items=[{name:'Other.jar',disabled:true,status:'Unchecked'}]
     result.files=[{kind:'mod',name:'Example.jar',fileId:'private-id',enabled:true,projectId:42,version:'1',current:false},
-      {kind:'mod',name:'Other.jar',fileId:'private-off',enabled:false,projectId:2,current:true}]
+      {kind:'mod',name:'Other.jar',fileId:'private-off',enabled:false,projectId:2,current:true},
+      {kind:'mod',name:'Other.jar',fileId:'private-on',enabled:true,projectId:3,current:true}]
     result.projects=[{projectId:101,name:'Project'}]
+    if(payload.operation==='Mod'&&payload.op==='Search')result.items=[{id:101,name:'Project'}]
     result.failedChecks=2
   }
   if(payload.op==='History'){
@@ -120,6 +127,20 @@ async function denied(...args){
 }
 const selected=(v,i=0)=>({version:v.version,key:v.items[i].key,confirmed:true,scope:'Client',folder:'other',prefix:'MC2',fileId:'other',projectId:3})
 async function run(){
+  for(const p of [mc,hy,spt,pz]){
+    const {version}=await allowed(p,'list')
+    if(p===hy){
+      const inventory=await allowed(p,'list',{version})
+      const matched=await allowed(p,'identify',{version},{operation:'Mod',op:'Identify',gameVersion:'',loader:'',automatic:true})
+      assert.deepEqual([matched.items[0].key,matched.items[0].status],[inventory.items[1].key,'Unchecked'])
+    }else if(p!==mc)await denied(p,'identify',{version})
+    const request={op:'Search',query:'',page:1,...(p===pz?{operation:'PzMod',category:'All'}:
+      p===spt?{operation:'SptMod'}:{operation:'Mod',packs:false,automatic:true})}
+    const result=await allowed(p,'search',{version,query:''},request)
+    assert(result.items.length)
+    if(p===spt)assert.equal(result.items[0].description,'SPT listing')
+    await denied(p,'search',{version,query:'token=private-secret'})
+  }
   for(const p of [mc,hy,spt]){
     const {version}=await allowed(p,'list')
     const args={version,section:'Downloads',transactionId:'ignored',op:'Restore'}
@@ -138,6 +159,23 @@ async function run(){
     assert.equal(v.pack.name,p===mc?'Test pack':'')
     assert(v.pack.inferred&&v.pack.projectId===18&&v.pack.fileId===19)
     assert(!v.editable&&!v.items[0].canToggle)
+    assert.deepEqual([v.items[0].release,v.items[0].bytes,v.items[0].fileId],['2.0',42,12])
+    if(p===mc2){
+      const version=v.version,before=calls.length
+      await denied(p,'list',{version,page:2},'other')
+      await denied(p,'identify',{version},'other')
+      const second=await allowed(p,'list',{version,page:2})
+      const last=await allowed(p,'list',{version,page:84})
+      assert.deepEqual([last.version,last.total,last.items.length,last.more],[version,5000,20,false])
+      assert.equal(second.version,version)
+      assert.equal((await allowed(p,'list',{version})).items[0].key,v.items[0].key)
+      assert.equal(calls.length,before)
+      const identified=await allowed(p,'identify',{version,loader:'Fabric',file:'private-file'},
+        {operation:'Mod',op:'Identify',gameVersion:'1.20',loader:'Forge',automatic:true})
+      assert.equal(identified.items.length,1)
+      const match=identified.items[0]
+      assert.deepEqual([match.key,match.author,match.description,match.projectId,match.update],[second.items[0].key,'Alice','Details',4,true])
+    }
     const search={version:v.version,query:'Sample',page:2,operation:'Apply',folder:'private-folder'}
     const market=await allowed(p,'search',search,{operation:'Mod',op:'Search',query:'Sample',page:2,packs:false})
     assert(market.more&&market.items[0].id==='123'&&market.items[0].loader==='Forge')
@@ -171,6 +209,13 @@ async function run(){
   await allowed(spt,'disable',chosen,{operation:'SptMod',op:'Disable',folder:'Same',scope:'Server'})
   await denied(spt,'disable',chosen)
   await allowed(spt,'enable',selected(await allowed(spt,'list'),5),{operation:'SptMod',op:'Enable',folder:'Off',scope:'Server'})
+  const limited=await allowed(spt,'list')
+  const restricted=await allowed(spt,'details',{version:limited.version,listing:limited.items[0].key})
+  assert.equal(restricted.releases[0].required[0],'Core')
+  assert.equal(restricted.releases[0].fika,'Compatible')
+  assert.equal(restricted.releases[1].reason,'Publisher restricted')
+  assert.equal(restricted.releases[1].description,'Review before use')
+  await denied(spt,'download',{version:limited.version,key:restricted.releases[1].key,confirmed:true})
   const dl=await allowed(spt,'list')
   const market=await allowed(spt,'search',{version:dl.version,query:'One'},{operation:'SptMod',op:'Search',query:'One',page:1})
   const detail=await allowed(spt,'details',{version:dl.version,listing:market.items[0].key},{operation:'SptMod',op:'Versions',modId:'9'})

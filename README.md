@@ -1,6 +1,8 @@
 # Etherium Command Center (ECC)
 
-Current GUI version: `v0.9`
+> ECC is an unofficial, independent tool for Minecraft and other dedicated servers. Mojang and Microsoft have no affiliation with ECC and have not approved it. Discord does not sponsor or endorse ECC.
+
+This guide covers Classic ECC v0.9. For eccV1.5, see the [beta release notes](https://github.com/darkjesusmn/Etherium-Command-Center/releases).
 
 Etherium Command Center, or ECC, is a Windows desktop app for running and managing local dedicated game servers from one control panel.
 

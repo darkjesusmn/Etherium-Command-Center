@@ -1,6 +1,12 @@
 /* Shared desktop and LAN composer. The message stays in place when guides disappear. */
 .edc-dialog.edc-large:has(.ee-form){width:min(51rem,95vw)}
-form.ee-form,.edc-dialog.edc-large form.ee-form{grid-template-columns:minmax(0,1fr)}
+form.ee-form,.edc-dialog.edc-large form.ee-form{display:grid;grid-template-columns:minmax(0,1fr);align-items:start;justify-items:stretch}
+.edc-card form.ee-form{width:100%;max-width:56rem;margin-inline:auto;box-sizing:border-box;gap:.85rem;padding:0;border:0;box-shadow:none;background:none}
+.edc-card form.ee-form>label{display:grid;gap:.4rem;min-width:0}
+.edc-card form.ee-form>label>select{min-width:0;width:100%}
+.edc-card form.ee-form>button{justify-self:end}
+.edc-card:is(.edc-embed-editor,.edc-replies)>div:has(>form.ee-form){flex:none;display:block;width:100%;min-width:0}
+.ee-shell .ee-count{white-space:nowrap}
 .ee-form>*{min-width:0}
 .ee-shell{container-type:inline-size;min-width:0;overflow-wrap:anywhere;--ee-line:#405c81;--ee-copy:#e9f1ff;--ee-muted:#a1bad9}
 .ee-shell [hidden],.ee-shell .ee-alert:empty,.ee-fields:empty,.ee-shell:not(.ee-clean) .ee-render,

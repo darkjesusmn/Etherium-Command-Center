@@ -49,17 +49,25 @@ internal sealed record LanEndpoint(string Ip,int Port,string[] Aliases,bool Auto
                 if(results.Length==0)return name+" did not resolve.";
                 if(!results.All(address.Equals))return name+" points to a different or additional address.";
                 return "";
-            }catch(SocketException){return name+" did not resolve.";}
+            }catch(SocketException error){
+                return error.SocketErrorCode switch {
+                    SocketError.HostNotFound or SocketError.NoData=>name+" did not resolve. Check the local DNS entry.",
+                    SocketError.TimedOut=>name+" lookup timed out. Check the DNS server and retry.",
+                    _=>name+" did not resolve because the DNS lookup failed ("+error.SocketErrorCode+"). Check local DNS service and retry."
+                };
+            }
             catch(OperationCanceledException) when(!token.IsCancellationRequested){return name+" lookup timed out.";}
         })).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
         if(!IsAvailable())return "The adapter changed during the check. Check again.";
         var problems=string.Join(" ",checks.Where(s=>s.Length>0));
         DesktopTrace.Log(problems==""?"CONTEXT":"WARN","Browser access",problems==""?"Local address checks passed.":"Local DNS checks failed.");
-        if(problems!="")return problems+" In local DNS, map each name only to "+Ip+".";
+        if(problems!="")return problems+" In local DNS, map each name only to "+Ip+"."+ (alreadyBound?" Use "+Urls[0]+" while checking the name.":"");
         return (alreadyBound?"ECC is using this port.":"The port was available.")+
             (Aliases.Length>0?" All names resolved locally.":"")+" Verify HTTPS and the certificate fingerprint from a second device.";
     }
+    // A stopped listener has no active name. Show the saved selection for the next start.
+    internal static LanEndpoint ForDisplay(LanEndpoint saved,LanEndpoint? active)=>active??saved;
     private static string Local(string root,string name){
         string dir=Path.Combine(root,"Config");
         Directory.CreateDirectory(dir);

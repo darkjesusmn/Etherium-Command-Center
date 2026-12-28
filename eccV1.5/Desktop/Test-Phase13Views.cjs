@@ -23,8 +23,12 @@ function bridge(){
       case 'StopWhenEmpty':result={status:'waiting',id:hostId,seenPlayers:false,expiresInSeconds:300};break
       case 'CheckStop':result={status:'waiting',id:hostId,seenPlayers:true};break
       case 'ReviewAction':result={status:'analyzed',snapshot,text:attack};break
-      case 'ReviewTask':result=window.task={status:'pending',kind:p.kind,destination:p.destination,prefix:p.prefix,id:hostId,expiresInSeconds:60};break
-      case 'ApproveTask':result={...window.task,status:'authorized',revision:'B'.repeat(64)};break
+      case 'ReviewTask':result=window.task={status:'pending',kind:p.kind,destination:p.destination,prefix:p.prefix,id:crypto.randomUUID().replaceAll('-',''),expiresInSeconds:60};break
+      case 'ApproveTask':{
+        const target=profiles.find(row=>row.prefix===task.prefix)
+        result={...window.task,status:'authorized',revision:'B'.repeat(64),expires:Date.now()+60000,pid:target.pid||0,started:target.started||0}
+        break
+      }
       case 'PreviewUpdate':result={status:'pending',prefix:p.prefix,id:hostId,expiresInSeconds:60};break
       case 'ApproveUpdate':result={status:'confirmed'};break
       case 'Inspect':result={status:'observed',snapshot};break
@@ -74,6 +78,12 @@ async function run(){
     await page.goto(pathToFileURL(path.join(__dirname,'Web/index.html')).href)
     await page.waitForFunction(()=>window.eccProfilesLoaded&&profiles.some(p=>p.online))
     await page.evaluate(bridge)
+    await page.waitForFunction(()=>requests.length===1)
+    assert.deepEqual(await page.evaluate(async()=>{
+      const results=await Promise.all([agentRequest('Get'),agentRequest('Get'),agentRequest('Get')])
+      const reads=requests.splice(1)
+      return [reads.length,results[0].providers!==results[1].providers]
+    }),[1,true])
     const click=id=>page.click('#at-'+id)
     const ops=()=>page.evaluate(()=>requests.map(p=>p.op))
     await page.click('.ea-modes [data-mode=tools]')
@@ -205,6 +215,7 @@ async function run(){
       profiles.push(...['mc','pz','hy','spt'].map(id=>({id,prefix:'OFF'+id.toUpperCase(),profile:'Offline',checked:true,observedAt:Date.now(),online:false,setup:{revision:'B'.repeat(64)}})))
       window.settingsText='pvp=true\r\nforce-gamemode=false\r\nallow-flight=false\r\nallow-nether=true\r\nlevel-name=unchanged\r\n'
       window.hyId='reviewed'
+      window.reviewHash='C'.repeat(64)
       window.sptVersion='1.0'
       window.configRequest=async(op,p,arg)=>{
         if(op==='list')return {files:[{name:'server.properties',fileId:'file1'}]}
@@ -213,9 +224,10 @@ async function run(){
         return {document:{backup:'ok',text:arg.text}}
       }
       window.toolRequest=async(op,p,arg)=>{
-        if(arg.op==='Files')return {result:{files:[{kind:'mod',fileId:hyId,name:'Sample.jar',enabled:true},{kind:'config',fileId:'bad',name:'config.json'}]}}
+        if(['Files','List'].includes(arg.op)&&arg.reviewPage!==1)throw Error('Missing requested review page')
+        if(arg.op==='Files')return {result:{files:[{kind:'mod',fileId:hyId,name:'Sample.jar',enabled:true,reviewHash},{kind:'config',fileId:'bad',name:'config.json'}]}}
         if(arg.op==='List')return {result:{inventory:{installed:[
-          {scope:'Server',canToggle:true,folder:'ServerMod',version:sptVersion,enabled:false},
+          {scope:'Server',canToggle:true,folder:'ServerMod',version:sptVersion,enabled:false,reviewHash},
           {scope:'Server',canToggle:true,warning:'Protected',folder:'Protected',enabled:true},
           {scope:'Client',canToggle:true,folder:'ClientMod',enabled:true},
           {scope:'Headless',canToggle:true,folder:'HeadlessMod',enabled:true}
@@ -251,8 +263,8 @@ async function run(){
     assert.equal(saved[1].body.modId,'M1')
     assert.equal(saved[1].body.configHash,'fixture')
     assert.equal(saved[1].body.op,'Enable')
-    assert.deepEqual(saved[3].body,{operation:'Hytale',op:'Toggle',fileId:'reviewed'})
-    assert.deepEqual(saved[4].body,{operation:'SptMod',op:'Enable',folder:'ServerMod',scope:'Server'})
+    assert.deepEqual(saved[3].body,{operation:'Hytale',op:'Toggle',fileId:'reviewed',reviewHash:'C'.repeat(64)})
+    assert.deepEqual(saved[4].body,{operation:'SptMod',op:'Enable',folder:'ServerMod',scope:'Server',reviewHash:'C'.repeat(64)})
     assert.equal(saved[5].body.text,original.replace('allow-flight=false','allow-flight=true'))
     assert.equal(saved[6].body.text,original.replace('allow-nether=true','allow-nether=false'))
     await page.evaluate(async()=>{
@@ -264,14 +276,29 @@ async function run(){
       for(const prefix of ['OFFHY','OFFSPT']){
         const {items}=await agentFileChoices(prefix)
         if(items.length!==1)throw Error('Unexpected mod choices')
-        const receipt={...items[0],prefix,status:'authorized'}
+        const receipt={...items[0],prefix,status:'authorized',id:crypto.randomUUID().replaceAll('-',''),expires:Date.now()+60000,pid:0,started:0}
         if(prefix==='OFFHY')hyId='replacement'
         else sptVersion='2.0'
-        await denied(()=>applyAgentReceipt(receipt))
+        await denied(()=>applyAgentReceipt(receipt,()=>true))
         hyId='reviewed'
         sptVersion='1.0'
-        await denied(()=>applyAgentReceipt(receipt))
+        await denied(()=>applyAgentReceipt(receipt,()=>true))
+        const newChoice=(await agentFileChoices(prefix)).items[0]
+        reviewHash='D'.repeat(64)
+        await denied(()=>applyAgentReceipt({...receipt,...newChoice,id:crypto.randomUUID().replaceAll('-','')},()=>true))
+        reviewHash='C'.repeat(64)
       }
+      const live=profiles.find(row=>row.prefix==='MC')
+      const notice={prefix:'MC',kind:'DiscordNotice',destination:'123456789012345678',revision:live.setup.revision,
+        status:'authorized',id:crypto.randomUUID().replaceAll('-',''),expires:Date.now()+60000,pid:live.pid,started:live.started}
+      let allowed=true
+      const transport=window.discordRequest
+      window.discordRequest=async(...args)=>{allowed=false;return transport(...args)}
+      await denied(()=>applyAgentReceipt(notice,()=>allowed))
+      window.discordRequest=transport
+      await denied(()=>applyAgentReceipt(notice,()=>true))
+      await denied(()=>applyAgentReceipt({...notice,id:hostId,started:notice.started-1},()=>true))
+      await denied(()=>applyAgentReceipt({...notice,id:hostId,expires:Date.now()-1},()=>true))
       settingsText+='Allow-Flight=true\r\n'
       await denied(()=>agentFileChoices('OFFMC'))
       if(writes.length!==before)throw Error('Stale or duplicate action wrote files')

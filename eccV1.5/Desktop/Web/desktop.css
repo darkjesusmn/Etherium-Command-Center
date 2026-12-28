@@ -27,6 +27,10 @@ nav button:disabled{opacity:.84}
 nav .game{position:relative;padding-right:1.35rem}
 nav .game>span:last-child{overflow:hidden;text-overflow:ellipsis;min-width:0}
 nav .game[data-state="Running"]{--signal:var(--green)}
+@media(min-width:931px){
+  nav .game[data-state="Running"][data-current-players]:not([data-current-players="—"]){padding-right:3.8rem}
+  nav .game[data-state="Running"][data-current-players]:not([data-current-players="—"])::before{content:attr(data-current-players);position:absolute;right:1.55rem;color:var(--green);font-variant-numeric:tabular-nums}
+}
 nav .game[data-state="Pending"]{--signal:#ffc65d}
 nav .game[data-state="Attention"]{--signal:var(--red)}
 nav .game:is([data-state="Running"],[data-state="Pending"],[data-state="Attention"])::after{content:"";position:absolute;right:.52rem;width:8px;height:8px;border-radius:50%;background:var(--signal);box-shadow:0 0 6px var(--signal);pointer-events:none}
@@ -178,7 +182,7 @@ body:not(.collapsed):has(#composer.discord:not([hidden]) #message[rows="3"]) dia
 #logs:has(#composer:not([hidden])) #latestLog{bottom:4.2rem}
 .collapsed #latestLog,#latestLog[hidden]{display:none}
 #feed>.log-lines{flex:none;min-height:100%}
-.log-block{content-visibility:auto;contain-intrinsic-block-size:auto 24lh}
+.log-block{content-visibility:auto;contain-intrinsic-block-size:auto 12lh}
 /* The live tail can have just one row. Its real height must be available
    on the first layout of the bottom-anchored drawer, even on tab changes. */
 .log-block:last-child{content-visibility:visible;contain:layout paint style}
@@ -188,6 +192,8 @@ body:not(.collapsed):has(#composer.discord:not([hidden]) #message[rows="3"]) dia
   #feed,.results{font-size:clamp(12px,round(nearest,.95vw,1px),17px)}
 }
 .entry{display:grid;grid-template-columns:22ch 8ch 17ch auto;white-space:pre-wrap;overflow-wrap:anywhere}
+.entry [data-journal-request]{cursor:pointer;text-decoration:underline dotted var(--cyan);text-underline-offset:3px}
+.entry [data-journal-request]:focus-visible{outline:1px solid var(--cyan)}
 #channels{position:relative}
 .entry time{color:#b6cae1}.entry b{color:var(--green)}.entry em{color:var(--cyan);font-style:normal}.entry.chat b{color:#df8bff}.entry.warn b{color:#ffcd61}
 .window{position:absolute;display:flex;flex-direction:column;min-width:min(305px,100%);min-height:min(200px,100%);width:min(540px,93%);max-width:100%;max-height:100%;overflow:hidden;animation:appear .17s ease-out}
@@ -233,7 +239,7 @@ dialog{width:min(410px,95%);color:white;padding:1.5rem}dialog[open]{animation:ap
 .lanNotice.error{color:var(--red);border-color:currentColor}
 @media(max-width:540px){.lanDialog #preferences{grid-template-columns:1fr}}
 .lanDesktop :is(#sessionBar button,#accountMenu,#metrics .metric,nav button,#logs,#composer)[hidden],
-.lanDesktop :is(#updateBadge,#recStatus,#openJournal){display:none!important}
+.lanDesktop :is(#updateBadge,#recStatus,#openJournal:not(.available)){display:none!important}
 .lanDesktop body:has(#logs[hidden]){--logs-height:0px;--logs-chat:0px;--logs-multiline:0px}
 .lanDesktop body.compact nav button{height:2.1rem}
 .lanDesktop body.compact #feed{line-height:1.3}
@@ -294,3 +300,7 @@ dialog{width:min(410px,95%);color:white;padding:1.5rem}dialog[open]{animation:ap
 .logStudio [hidden]{display:none}
 .logStudio .lxLatest{position:absolute;bottom:1.3rem;right:2rem;background:#323480}
 .entry.debug b{color:#aebffd}.entry.context b{color:var(--cyan)}.entry.perf b{color:#dc9fff}
+/* Use instant selection and color on the sidebar. Blending two large
+   shadows across the old and new selection triggers cold raster work. */
+nav button{transition:color .14s,border-color .14s}
+nav button.current,nav button:not(:disabled):hover{box-shadow:none;background-color:#07243f;border-color:var(--cyan);color:var(--cyan)}

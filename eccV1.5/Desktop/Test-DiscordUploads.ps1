@@ -1,10 +1,11 @@
 param([switch]$Native)
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot
-$test=Join-Path $PSScriptRoot ("Host\obj\discord-media-"+[guid]::NewGuid().ToString("N"))
+$test=Join-Path $PSScriptRoot ("Host\obj\phaseH\embed\discord-media-"+[guid]::NewGuid().ToString("N"))
 $hostPath=Join-Path $test 'Desktop\Host'
 $fixture=Join-Path $test 'Fixture'
-New-Item -ItemType Directory -Path $hostPath,"$fixture\Desktop","$fixture\Modules","$fixture\Config\Branding","$test\Modules" | Out-Null
+New-Item -ItemType Directory -Path $hostPath,"$fixture\Desktop","$fixture\Modules","$fixture\Config\Branding","$test\Modules","$test\Tools" | Out-Null
+Copy-Item "$root\Tools\EccUpdate*.ps1" "$test\Tools"
 Copy-Item "$PSScriptRoot\Host\*.cs","$PSScriptRoot\Host\Ecc.Desktop.csproj","$PSScriptRoot\Host\Ecc.UpdateFiles.txt","$PSScriptRoot\Test-DiscordUploads.cs" $hostPath
 Copy-Item "$PSScriptRoot\Ecc.Version.props" (Split-Path $hostPath)
 Copy-Item "$root\Modules\PerformanceCounterReader.cs","$root\Modules\BoundedLogReader.cs" "$test\Modules"

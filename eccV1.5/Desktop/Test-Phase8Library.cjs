@@ -4,6 +4,9 @@ const {chromium}=require('playwright')
 const path=require('node:path'),assert=require('node:assert/strict')
 const {pathToFileURL}=require('node:url')
 function fixture(){
+  // Keep one identity for a simulated process across status polls. Recomputing
+  // started on every poll incorrectly invalidates in-flight maintenance reviews.
+  const started=Date.now()-300000
   window.eccProfileStore=true
   const host=window.chrome.webview=new EventTarget()
   window.calls=[]
@@ -22,7 +25,7 @@ function fixture(){
     if(type==='settings.request')reply.result.values={Theme:'High Contrast'}
     if(type==='profiles.list')Object.assign(reply,{profiles:rows,defaults:[],issues:window.fixtureIssues||[]})
     if(type==='profiles.join')Object.assign(reply,{profile,detail:{addresses:['192.0.2.10'],port:25565,source:'Offline example',joinPassword:'None'}})
-    if(type==='server.status'&&!window.mockConfig)reply.servers=rows.slice(0,2).map((p,i)=>({...p,online:true,pid:1200+i,started:Date.now()-300000}))
+    if(type==='server.status'&&!window.mockConfig)reply.servers=rows.slice(0,2).map((p,i)=>({...p,online:true,pid:(window.fixturePid?.[p.prefix]??(1200+i)),started}))
     if(type.startsWith('config.')&&window.mockConfig)Object.assign(reply,window.mockConfig(type,profile))
     if(type==='profiles.verify'){
       const {severity}=rows.find(p=>p.prefix===profile.prefix)
@@ -31,7 +34,7 @@ function fixture(){
     }
     if(type==='profiles.recoveries')reply.copies=[]
     if(type==='profiles.create'){
-      reply.profile={...profile,revision:'created'}
+      reply.profile={...profile,revision:'created',severity:rows.length===8?'ready':'blocked'}
       rows.push(reply.profile)
     }
     if(type==='profiles.remove')reply.error='Simulated write failure.'
@@ -116,8 +119,7 @@ if(require.main===module)(async()=>{
     assert.equal(await rows.count(),8)
     assert.equal(await page.isVisible('#profileWizard'),false)
     assert.deepEqual(await logs(),before)
-    await mark('verify all')
-    await click('Verify all')
+    await mark('automatic verification')
     await page.waitForFunction(()=>document.querySelector('.pl-summary').textContent.includes('8 reviewed'))
     assert.equal(await page.locator('.pl-info [data-severity=ready]').count(),4)
     assert.equal(await page.evaluate(()=>calls.filter(c=>c.type==='profiles.verify').length),8)
@@ -245,6 +247,10 @@ if(require.main===module)(async()=>{
       await wizard.locator('[name=directory]').fill('C:\\Disposable')
       for(let i=0;i<4;i++)await wizard.locator('[type=submit]').click()
       await wizard.locator('[type=submit]').click()
+      if(duplicate){
+        await wizard.getByText('Launcher missing.',{exact:true}).waitFor()
+        await wizard.getByRole('button',{name:'Done'}).click()
+      }
       await wizard.waitFor({state:'hidden'})
       await nav('Profiles')
     }
@@ -252,6 +258,9 @@ if(require.main===module)(async()=>{
     assert.equal(await page.evaluate(()=>calls.filter(c=>c.type==='profiles.create'&&!c.profile.boot).length),2)
     await page.evaluate(()=>window.fixtureIssues=[{file:'Survival-backup.json',message:'Duplicate profile prefix. Give each profile a unique prefix.'}])
     await click('Recheck files')
+    // Actions are also disabled during the pending read. Wait for the result
+    // before asserting the completed error state on a busy test machine.
+    await pageRoot.locator('output').filter({hasText:/1 file needs attention/}).waitFor()
     assert.equal(await page.locator('.pl-info [data-severity=untested]').count(),10)
     assert(await pageRoot.getByRole('button',{name:'＋ Create profile'}).isDisabled())
     assert(await pageRoot.getByRole('button',{name:'Import'}).isDisabled())

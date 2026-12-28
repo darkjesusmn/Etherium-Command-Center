@@ -1,7 +1,7 @@
 # Exercise the real desktop worker with inert local trees and its JSON protocol.
 # This never starts a game, requests connection tests or loads saved personal profiles.
 $ErrorActionPreference='Stop'
-$base=[IO.Path]::GetFullPath((Join-Path (Split-Path $PSScriptRoot) 'Backups'))
+$base=[IO.Path]::GetFullPath((Join-Path (Split-Path $PSScriptRoot) 'Desktop\Host\obj'))
 $root=Join-Path $base ('phase8-profiles-'+[guid]::NewGuid().ToString('N'))
 $profiles=Join-Path $root 'Profiles'
 $games=[ordered]@{
@@ -37,7 +37,7 @@ function Invoke-ProfileWorker($action,$body=@{},$expectedError=''){
         if($expectedError){
             Assert-ProfileTest ($reply.ok -eq $false -and $reply.error -match $expectedError) "$action expected $expectedError. Received $($reply.error)"
         }else{
-            Assert-ProfileTest ($reply.ok -eq $true) "$action failed. $($reply.error)"
+            Assert-ProfileTest ($reply.ok -eq $true) "$action failed for $($body.id). $($reply.error)"
         }
         return $reply
     }finally{

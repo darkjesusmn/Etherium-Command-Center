@@ -70,7 +70,7 @@ internal sealed partial class DesktopWindow
                     Report("PERF",$"Cycles {i+1} hostHandles {proc.HandleCount} hostPrivateBytes {proc.PrivateMemorySize64} {stats}");
                 }
             }
-        }catch(Exception ex){Report("ERROR","Display fixture interrupted "+ex.GetType().Name);throw;}
+        }catch(Exception ex){Report("ERROR",$"Display fixture interrupted ({ex.GetType().Name}). Check the last reported display, scaling and page errors before rerunning.");throw;}
         finally{Opacity=0;Report("PERF","Display fixture released.");}
     }
 }

@@ -35,10 +35,20 @@ function Complete-EccImageResolution {
         }elseif($owner.Active -and $Scope.Outcome -eq 'returned'){$notice='later_return';$owner.Active=$false}
         if($normalNotice){$owner.LastNotice=$owner.Clock.ElapsedMilliseconds;$owner.NoticeSeen=$true}
         if($Scope.Outcome -ne 'returned'){$Scope.Result='not_assessed'}
-        $row=@{id=$Scope.Id;observerId=$owner.Id;role=$Scope.Role;outcome=$Scope.Outcome;result=$Scope.Result;notice=$notice;normalNotice=$normalNotice;calls=$owner.Calls;issueScopes=$owner.Issues;suppressedScopes=$owner.Suppressed;
-            elapsedMs=$Scope.Clock.Elapsed.TotalMilliseconds;observedUtc=[datetime]::UtcNow.ToString('o');sourceCoverageVerified=$false;previewDecodeVerified=$false}
-        foreach($entry in $Scope.Counts.GetEnumerator()){$row[$entry.Key]=[long]$entry.Value}
-        $Scope.Receipt=$row
+        $classicStart=[Diagnostics.Stopwatch]::GetTimestamp()
+        $classicOutcome='failed'
+        try{
+            $row=@{id=$Scope.Id;observerId=$owner.Id;role=$Scope.Role;outcome=$Scope.Outcome;result=$Scope.Result;notice=$notice;normalNotice=$normalNotice;calls=$owner.Calls;issueScopes=$owner.Issues;suppressedScopes=$owner.Suppressed;
+                elapsedMs=$Scope.Clock.Elapsed.TotalMilliseconds;observedUtc=[datetime]::UtcNow.ToString('o');sourceCoverageVerified=$false;previewDecodeVerified=$false}
+            foreach($entry in $Scope.Counts.GetEnumerator()){$row[$entry.Key]=[long]$entry.Value}
+            $Scope.Receipt=$row
+            $classicOutcome='completed'
+        }finally{
+            try{
+                $classicSink=[AppDomain]::CurrentDomain.GetData('Ecc.ClassicOperation')
+                if($classicSink){$classicSink.Invoke('ImageResolution.psm1','Summarize image lookup counters for the resolution receipt','ECC could not assemble the image lookup receipt. Check the resolution counters and repeat the lookup before relying on its statistics.',$classicStart,$classicOutcome)}
+            }catch{}
+        }
         try{if($State){
             $latest=@{};foreach($role in @('archive_mc','archive_hy')){if($State.ImageResolutionEvidence -and $State.ImageResolutionEvidence[$role]){$latest[$role]=$State.ImageResolutionEvidence[$role]}}
             $prior=$null;if($latest[$Scope.Role]){$prior=$latest[$Scope.Role].Latest}

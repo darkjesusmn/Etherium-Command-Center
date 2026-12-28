@@ -9,7 +9,7 @@ function headerStatusFresh(p,error,now){
 function confirmedPlayerCount(p,now){
   return p.online&&Number.isSafeInteger(p.players)&&p.players>=0&&
     Number.isFinite(p.playersObserved)&&Number.isFinite(p.playersUntil)&&
-    p.playersObserved<=now&&now<p.playersUntil&&now-p.playersObserved<30000?p.players:null
+    (!p.started||p.playersObserved>=(p.rosterStart??p.started))&&p.playersObserved<=now&&now<p.playersUntil&&now-p.playersObserved<30000?p.players:null
 }
 
 function headerPlayerSummary(rows,error,now){
@@ -200,7 +200,11 @@ function attachMetricSource(strip,detail,lan,series,outboundSeries,paintPlots){
     detail(0,'Host CPU including ECC · '+fmt(h.cpu,'%',1)+' · '+(h.cpuSource||'Unavailable')+'\n'+
       (h.cpuTempStatus==='NeedsDriver'?'CPU temperature requires the PawnIO driver':fmt(h.cpuTemp,' °C',1)+' · '+(h.cpuTempSource||'Unavailable')+' · '+(h.cpuTempStatus||'Unavailable'))+' · '+age)
     pair(1,fmt(h.ram)+' / '+fmt(h.ramTotal,' GiB'),fmt(used,'% used'))
-    detail(1,'Host physical memory · Windows GlobalMemoryStatusEx\nUsed '+fmt(h.ram,' GiB',2)+' ('+fmt(used,'%',1)+') · Available '+fmt(h.ramAvailable,' GiB',2)+' · Usable '+fmt(h.ramTotal,' GiB',2))
+    const rateLabel=h.ramSpeedSource==='Mixed'?'Mixed speeds':h.ramSpeedMts>0?
+      [h.ramSpeedSource,h.ramSpeedMts,'MT/s'].filter(Boolean).join(' '):'Data rate unavailable'
+    detail(1,'Host physical memory · '+(h.ramType||'Type unavailable')+' · '+rateLabel+
+      '\nCL–tRCD–tRP–tRAS · '+(h.ramTimings||'Not reported by host')+
+      '\nUsed '+fmt(h.ram,' GiB',2)+' ('+fmt(used,'%',1)+') · Available '+fmt(h.ramAvailable,' GiB',2)+' · Usable '+fmt(h.ramTotal,' GiB',2))
     pair(2,fmt(h.gpu,'%')+' · '+fmt(h.gpuTemp,' °C'),'VRAM '+fmt(h.vram,'',1)+' / '+fmt(h.vramTotal,' GiB'))
     detail(2,(h.gpuName||'Unknown adapter')+' · '+(h.gpuSource||'Unavailable')+' · '+age+'\nHost GPU '+fmt(h.gpu,'%',1)+' · '+fmt(h.gpuTemp,' °C',1)+' · Dedicated VRAM '+fmt(h.vram,'',2)+' / '+fmt(h.vramTotal,' GiB',2))
     const rate=n=>n>=1024?fmt(n/1024,' GiB/s',1):fmt(n,' MiB/s',n>=100?0:1)
@@ -258,11 +262,11 @@ function attachShellCaption(bar,mode,host){
   actions.setAttribute('role','group')
   actions.setAttribute('aria-label','ECC window controls')
   function send(action){
-    const start=performance.now()
+    const start=performance.now();window.eccDiagnostic?.('DEBUG','Window','Dispatching frame.'+action+' to the desktop bridge.')
     try{
-      host.postMessage('frame.'+action)
+      host.postMessage('frame.'+action);window.eccDiagnostic?.('CONTEXT','Window','ECC posted a request to '+(action==='state'?'report the window state':action==='toggle'?'change the window size':action+' the window')+'. Check the window for the result.')
     }catch(error){
-      window.eccDiagnostic?.('ERROR','Window','Could not send the '+action+' request to the desktop host.')
+      window.eccDiagnostic?.('CONTEXT','Window','ECC could not confirm the window request. The current window state may be unchanged.');window.eccDiagnostic?.('ERROR','Window','Could not send the '+action+' request to the desktop host. Check the taskbar and window state before retrying.')
     }finally{
       window.eccDiagnostic?.('PERF','Window','Dispatching '+action+' to the desktop host.',performance.now()-start)
     }
@@ -539,3 +543,26 @@ function buildHeader(){
   log('CONTEXT','ECC hints are available on hover and keyboard focus.')
 })()
 ;globalThis.eccScriptTrace?.('finish','header.js');
+
+// The deferred header is shared by both entry documents. If the first
+// script never loaded, it cannot report its own failure. Use the host's
+// fixed vocabulary once here, without adding a timer or per-frame work.
+if(typeof globalThis.eccScriptTrace!=='function'&&document.querySelector('script[src="diagnostics.js"]')){
+  const elapsed=performance.now()
+  const entries=[
+    ['DEBUG','Interface startup','Emergency check · load diagnostics.js attempt=1'],
+    ['CONTEXT','Interface startup','Could not load diagnostics.js · Normal interface diagnostics unavailable. Verify Desktop/Web/diagnostics.js on the server PC and reload ECC.'],
+    ['ERROR','Interface failure','Desktop load diagnostics.js'],
+    ['PERF','Interface startup','Time since navigation at emergency check · load diagnostics.js',elapsed]
+  ]
+  for(const [level,area,description,durationMs=0] of entries){
+    try{
+      // Load stage 1, diagnostics.js asset 21. Never send text to a LAN endpoint.
+      if(level==='ERROR'&&window.eccLan?.interfaceFailure)window.eccLan.interfaceFailure(121,'startup','load')
+      else if(!window.eccLan&&window.eccProfileStore&&window.chrome?.webview){
+        window.chrome.webview.postMessage({type:'desktop.diagnostic',level,area,description,durationMs})
+      }
+    }catch{ /* A disconnected host must not prevent local evidence. */ }
+    console.debug('[ECC]',level,area,description,durationMs)
+  }
+}

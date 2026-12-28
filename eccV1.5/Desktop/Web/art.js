@@ -38,7 +38,21 @@ const {gameBadge, gameArt} = (() => {
   }
 
   function gameArt(id){
-    if(!palettes[id])return ''
+    const known=Object.hasOwn(palettes,id)
+    const stage=known?(gameArt.sample==='fallback'?'next':'initial'):'fallback'
+    if(gameArt.sample!=='next' && stage!==gameArt.sample && typeof globalThis.eccDiagnostic==='function'){
+      gameArt.sample=stage
+      const started=performance.now()
+      const cached=cache.has(id)
+      const elapsed=performance.now()-started
+      try{
+        eccDiagnostic('DEBUG','Wallpaper',cached?'Checked a cached scene.':'Checked a scene without cached artwork.')
+        eccDiagnostic('CONTEXT','Wallpaper',known?'The game palette is available.':'No matching palette. Skipping generated artwork for this desktop.')
+        if(!known)eccDiagnostic('ERROR','Wallpaper','Unknown wallpaper palette. Choose a supported desktop background in Appearance.')
+        eccDiagnostic('PERF','Wallpaper','Scene cache lookup time.',elapsed)
+      }catch{}
+    }
+    if(!known)return ''
     if(cache.has(id))return cache.get(id)
     const [title,...colors]=palettes[id]
     const [night,dusk,haze,light,far,mid,ink,accent]=colors.map(v=>'#'+v)

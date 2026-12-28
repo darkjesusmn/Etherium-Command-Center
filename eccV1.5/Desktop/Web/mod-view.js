@@ -43,6 +43,14 @@
   const text=value=>value==null?'':String(value).trim()
   const refs=value=>Array.isArray(value)?value.map(item=>text(item?.name||item?.key||item)).filter(Boolean).join(', ')||'None listed':text(value)
   const format=new Intl.NumberFormat()
+  const sizeFormat=new Intl.NumberFormat(undefined,{maximumFractionDigits:2})
+  function fileSize(bytes){
+    if(!Number.isFinite(bytes)||bytes<0)return ''
+    const units=['B','KiB','MiB','GiB','TiB','PiB']
+    let unit=0
+    while(bytes>=1024&&unit<units.length-1){bytes/=1024;unit++}
+    return sizeFormat.format(bytes)+' '+units[unit]
+  }
   const downloads=value=>Number.isSafeInteger(value)&&value>=0?format.format(value):text(value)
   const backgrounds=new Map()
   function backdrop(id){
@@ -51,6 +59,7 @@
     if(!backgrounds.has(id))backgrounds.set(id,'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(gameArt(id)))
     return backgrounds.get(id)
   }
+  const failedCovers=new Map()
   function thumbnail(parent,row){
     const holder=add(parent,'span','mv-thumb'),src=row.thumbnail
     holder.setAttribute('aria-hidden','true')
@@ -58,6 +67,11 @@
       /^https:\/\/files\.sp-mod\.com\/mods\/[A-Za-z0-9_-]{1,128}\.(?:png|jpe?g|webp)$/.test(src)||
       /^https:\/\/(?:media|mediafilez)\.forgecdn\.net\/avatars\/[A-Za-z0-9_./%-]+\.(?:png|jpe?g|webp)$/.test(src)&&
       !/(?:\.\.|%(?:2e|2f|5c|25))/i.test(src))
+    if(remote&&failedCovers.get(src)>performance.now()){
+      icon(holder,row.icon)
+      holder.title='Cover unavailable'
+      return
+    }
     if(remote||typeof src==='string'&&src.length<=1048576&&/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(src)){
       const image=add(holder,'img')
       image.alt=''
@@ -65,6 +79,11 @@
       image.loading='lazy'
       image.referrerPolicy='no-referrer'
       image.onerror=()=>{
+        if(remote){
+          if(failedCovers.size>=256)failedCovers.delete(failedCovers.keys().next().value)
+          failedCovers.set(src,performance.now()+60000)
+          diagnostics('DEBUG','Provider artwork unavailable. Using the mod icon for one minute.')
+        }
         image.remove();icon(holder,row.icon)
         holder.title='Cover unavailable'
         const warning=parent.closest('.mv-details')?.querySelector('.mv-cover-note')
@@ -121,7 +140,7 @@
         return
       }
       prepared=true
-      const began=performance.now()
+      const began=performance.now();diagnostics('DEBUG','Preparing a cached banner for this mod catalog.')
       try{
         const canvas=document.createElement('canvas')
         canvas.className='mv-scene'
@@ -137,7 +156,7 @@
         diagnostics('CONTEXT','Mod selections and window resizes now reuse the rendered banner.')
       }catch{
         if(!image.hasAttribute('src'))image.src=art
-        diagnostics('ERROR','Could not cache the mod banner. Keeping the original image.')
+        diagnostics('CONTEXT','The mod catalog kept the original image. Mod selections were not changed.');diagnostics('ERROR','Could not cache the mod banner. Reopen the catalog to check the original image.')
       }finally{
         diagnostics('PERF','Rendered the mod banner.',performance.now()-began)
       }
@@ -210,17 +229,19 @@
           option.dataset.id=row.id
           option.setAttribute('role','option')
           option.setAttribute('aria-posinset',i+1)
-          if(slot>=0){
-            const [,labels,meta,state]=option.children
-            labels.firstChild.textContent=text(row.name)||'Unnamed mod'
-            labels.lastChild.textContent=text(row.author)||'Author unavailable'
-            meta.textContent=text(row.category)||text(row.version)
-            state.textContent=text(row.status)||text(row.version)
-          }else{
+          if(slot<0){
             identity(option,row)
-            add(option,'span','mv-meta',text(row.category)||text(row.version))
-            add(option,'span','mv-state',text(row.status)||text(row.version))
+            add(option,'span','mv-meta')
+            add(option,'span','mv-state')
           }
+          const [,labels,meta,state]=option.children
+          labels.firstChild.textContent=text(row.name)||'Unnamed mod'
+          labels.lastChild.textContent=[fileSize(row.bytes),text(row.author)].filter(Boolean).join(' · ')||'Author unavailable'
+          meta.textContent=text(row.category)||text(row.version)
+          state.textContent=text(row.updateStatus)||text(row.status)||text(row.version)
+          state.title=state.textContent
+          state.classList.toggle('mv-update',!!row.updateStatus)
+          if(row.updateStatus&&row.status)add(state,'small','',text(row.status))
           mounted.set(i,option)
           spacer.insertBefore(option,previous?previous.nextSibling:spacer.firstChild)
         }
@@ -257,6 +278,13 @@
         add(pair,'dd','',value||'Unavailable')
       }
       field('Version',text(row.version))
+      if(row.updateStatus)field('Update status',text(row.updateStatus))
+      if(row.providerProjectId||row.projectId)field('Project ID',text(row.providerProjectId||row.projectId))
+      if(row.displayFileId||row.providerFileId)field('File ID',text(row.displayFileId||row.providerFileId))
+      if(row.confidence)field('Match',text(row.confidence))
+      if(row.latestVersion)field('Latest version',text(row.latestVersion))
+      if(fileSize(row.bytes))field('File size',fileSize(row.bytes))
+      if(row.searchName&&row.searchName!==row.name)field('Local name',text(row.searchName))
       field('Game / loader',[text(row.game),text(row.loader)].filter(Boolean).join(' · '))
       if(row.category)field('Category',text(row.category))
       if(row.side)field('Installation',text(row.side))
@@ -303,17 +331,17 @@
       if(typeof next==='number'){e.preventDefault();choose(next,e.key==='Enter'||e.key===' ')}
     }
     async function continueList(){
-      if(!more||loading||visible!==rows)return
+      if(!more||loading)return
       loading=true
       list.setAttribute('aria-busy','true')
       try{
         const next=await more()
         if(!root.isConnected||!next?.length)return
         rows.push(...next)
-        if(visible===rows){
+        if(!filters.oninput){
           count.textContent=format.format(rows.length)
           draw(true)
-        }else filters.oninput()
+        }else root.refreshMetadata()
       }finally{
         loading=false
         list.removeAttribute('aria-busy')
@@ -369,21 +397,41 @@
       const sort=dropdown(filters,'Sort by',rows.some(row=>row.downloads!=null)?['Default order','Name','Downloads']:['Default order','Name'])
       const loader=dropdown(filters,'Loader',['All loaders',...loaders])
       loader.hidden=!loaders.length||search==='provider'
+      let indexed=rows.length
       filters.oninput=()=>{
+        // Later pages can introduce new categories. Keep the active filters and scroll position.
+        if(indexed<rows.length){
+          for(const [control,key,known] of [[category,'category',categories],[loader,'loader',loaders]]){
+            for(const row of rows.slice(indexed)){
+              const value=text(row[key])
+              if(value&&!known.includes(value)){known.push(value);add(control,'option','',value)}
+            }
+            control.hidden=!known.length||search==='provider'
+          }
+          indexed=rows.length
+        }
         const query=input.value.trim().toLowerCase()
         visible=!query&&!category.selectedIndex&&!loader.selectedIndex&&!sort.selectedIndex?rows:
-          rows.filter(row=>(!query||(text(row.name)+' '+text(row.author)).toLowerCase().includes(query))&&
+          rows.filter(row=>(!query||(text(row.name)+' '+text(row.author)+' '+text(row.searchName)).toLowerCase().includes(query))&&
           (!category.selectedIndex||text(row.category)===category.value)&&(!loader.selectedIndex||text(row.loader)===loader.value))
         if(sort.selectedIndex===1)visible.sort((a,b)=>text(a.name).localeCompare(text(b.name)))
         if(sort.selectedIndex===2)visible.sort((a,b)=>(Number(b.downloads)||0)-(Number(a.downloads)||0))
         paint(false)
       }
     }else filters.remove()
+    root.refreshMetadata=()=>{
+      const top=list.scrollTop,open=root.classList.contains('mv-open')
+      if(filters.oninput)filters.oninput()
+      else paint(false)
+      if(open&&visible.length)root.classList.add('mv-open')
+      list.scrollTop=top
+      draw(true)
+    }
     paint(true)
     diagnostics('DEBUG','Rendered '+rows.length+' mod records using a windowed list.')
     diagnostics('PERF','Mod catalog initial render',performance.now()-start)
     return root
   }
-  window.eccModView=Object.freeze({tabs,catalog})
+  window.eccModView=Object.freeze({tabs,catalog,fileSize})
 })()
 ;globalThis.eccScriptTrace?.('finish','mod-view.js')

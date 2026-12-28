@@ -11,6 +11,7 @@ internal sealed class AgentDelegation(TimeProvider? time=null)
     private sealed record Proposal(Scope Owner,Pin Target,string Id,long Created,long? Approved=null,long? Began=null,
         long? WatchFrom=null,long? LastPoll=null,long? Positive=null,long? Empty=null);
     private readonly TimeProvider clock=time??TimeProvider.System;
+    private static readonly TimeSpan GrantLifetime=TimeSpan.FromMinutes(15);
     private readonly object gate=new();
     private readonly HashSet<Guid> seen=[];
     private readonly Queue<long> recent=[];
@@ -73,7 +74,7 @@ internal sealed class AgentDelegation(TimeProvider? time=null)
     private string? Check(Scope current,long now,bool action)
     {
         if(grant is not {} g)return "disabled";
-        if(clock.GetElapsedTime(granted,now)>=TimeSpan.FromMinutes(15)){
+        if(clock.GetElapsedTime(granted,now)>=GrantLifetime){
             Clear(now,"expired");
             return "expired";
         }
@@ -92,6 +93,11 @@ internal sealed class AgentDelegation(TimeProvider? time=null)
         return null;
     }
 
+    internal TimeSpan Remaining(Scope scope)
+    {
+        lock(gate)return ReferenceEquals(scope,grant)?GrantLifetime-clock.GetElapsedTime(granted):TimeSpan.Zero;
+    }
+
     internal Decision Read(Scope scope)
     {
         lock(gate){
@@ -101,7 +107,11 @@ internal sealed class AgentDelegation(TimeProvider? time=null)
         }
     }
 
-    internal Decision Propose(Scope scope,Pin target,string action,string requestId)
+    // Reject duplicate or conflicting requests before a summary leaves the host.
+    // Propose rechecks after the provider returns and alone creates a review ticket.
+    internal Decision CanReview(Scope scope,Pin target,string requestId)=>CheckProposal(scope,target,"Stop",requestId,true);
+    internal Decision Propose(Scope scope,Pin target,string action,string requestId)=>CheckProposal(scope,target,action,requestId,false);
+    private Decision CheckProposal(Scope scope,Pin target,string action,string requestId,bool preview)
     {
         lock(gate){
             var now=clock.GetTimestamp();
@@ -116,6 +126,7 @@ internal sealed class AgentDelegation(TimeProvider? time=null)
             if(recent.Count>=5)return Deny("rate-limited");
             // Never evict an accepted request ID during a session.
             if(seen.Count>=256)return Deny("capacity");
+            if(preview)return Audit(now,scope,"review Stop",true,"allowed");
             seen.Add(request);
             recent.Enqueue(now);
             pending=new(scope,target,Guid.NewGuid().ToString("N"),now);
@@ -195,11 +206,16 @@ internal sealed class AgentDelegation(TimeProvider? time=null)
             if(Check(scope,now,watchId!=null) is string denial)return Audit(now,scope,"Players",false,denial);
             if(scope.Role is not ("Operator" or "Autonomous" or "Administrator")||!Valid(target))return Audit(now,scope,"Players",false,"denied");
             if(watchId==null)return Audit(now,scope,"Players",true,Fresh(target,roster)?"observed":"pending");
-            if(pending is not {WatchFrom:long start,LastPoll:not null,Began:null} p||p.Id!=watchId||p.Target!=target)
+            if(pending is not {WatchFrom:long start,LastPoll:not null,Began:null} p||p.Id!=watchId)
                 return Audit(now,scope,"Players",false,"unknown");
+            if(p.Target!=target){
+                pending=null;
+                return Audit(now,scope,"Players",false,"stale",p);
+            }
             pending=p with {LastPoll=null};
             if(roster!=null&&Fresh(target,roster)&&roster.Observed>=start){
-                if(roster.Count>0)pending=pending with {Positive=roster.Observed};
+                // A delayed occupied sample cannot move the departure threshold backwards.
+                if(roster.Count>0)pending=pending with {Positive=Math.Max(p.Positive??start,roster.Observed)};
                 else if(roster.Observed>p.Positive)pending=pending with {Empty=roster.Observed};
             }
             return Audit(now,scope,"Players",true,pending.Empty!=null?"empty":pending.Positive!=null?"occupied-seen":"waiting",pending);
@@ -211,8 +227,13 @@ internal sealed class AgentDelegation(TimeProvider? time=null)
         lock(gate){
             var now=clock.GetTimestamp();
             if(Check(scope,now,true) is string denial)return Audit(now,scope,"conditional Stop",false,denial);
-            if(pending is not {WatchFrom:not null,Positive:not null,Began:null} p||p.Id!=id||p.Target!=target||
-                p.Empty!=roster.Observed||roster.Count!=0||!Fresh(target,roster))
+            if(pending is not {WatchFrom:not null,Positive:not null,Began:null} p||p.Id!=id)
+                return Audit(now,scope,"conditional Stop",false,"unconfirmed");
+            if(p.Target!=target){
+                pending=null;
+                return Audit(now,scope,"conditional Stop",false,"stale",p);
+            }
+            if(p.Empty!=roster.Observed||roster.Count!=0||!Fresh(target,roster))
                 return Audit(now,scope,"conditional Stop",false,"unconfirmed");
             pending=p with {Began=now};
             return Audit(now,scope,"begin Stop after confirmed departure",true,"running",pending);

@@ -174,8 +174,8 @@ function Import-PzLocal {
         $committed=$true
         $failed=$false
         return $change
-    }catch [IO.InvalidDataException]{throw}
-    catch{Refuse 'Could not import the local mod. Check the download, free space, paths and access permissions.'}
+    }catch [IO.InvalidDataException]{$failed=$_;throw}
+    catch{$failed=$_;Refuse 'Could not import the local mod. Check the download, free space, paths and access permissions.'}
     finally{
         try{
             if($archive){$archive.Dispose()}
@@ -189,7 +189,8 @@ function Import-PzLocal {
                 $null=Local $stage
                 [IO.Directory]::Delete($stage,$true)
             }
-        }finally{
+        }catch{$failed=$_;throw}
+        finally{
             if($script:eccWork){Complete-EccSpan 'Import-PzLocal' $clock $failed}
         }
     }

@@ -38,7 +38,7 @@ window.eccPlanning=(()=>{
         result.confidence==='Insufficient'?'Insufficient evidence to project the full launch.':'Compared profile peaks with current host load.')
       return result
     }catch{
-      log('ERROR','Capacity check unavailable. Refresh Performance and check profile revisions.')
+      log('CONTEXT','ECC could not estimate launch capacity. The estimate is unavailable and no server was started.');log('ERROR','Capacity check unavailable. Refresh Performance and check profile revisions.')
       return {confidence:'Insufficient',headline:'Estimate unavailable',detail:'Check host metrics and saved profiles before launching.'}
     }finally{log('PERF','Capacity estimate round trip',start)}
   }

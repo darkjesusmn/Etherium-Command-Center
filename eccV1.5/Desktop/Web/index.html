@@ -50,7 +50,7 @@
 <body>
 <header><img id="shellPatch" alt="Patch"><h1>Etherium Command Center</h1><span>eccV1.5</span><i></i><strong>Desktop preview</strong><span>Simulated server</span></header>
 <main>
-<nav aria-label="ECC"></nav>
+<nav aria-label="ECC pages and game desktops"></nav>
 <section id="metrics" aria-label="Host telemetry"></section>
 <section id="dashboard" aria-label="Dashboard">
   <div class="overview">
@@ -58,7 +58,7 @@
       <h2 data-icon="Profiles">Server overview</h2>
       <strong id="runningTotal"></strong><strong id="playerTotal"></strong>
       <i></i>
-      <button id="addProfile" class="primary">＋ Add profile</button>
+      <button id="addProfile" class="primary" aria-label="Add profile">＋ Add profile</button>
       <button id="startAll" data-icon="play">Start all</button>
       <button id="stopAll" data-icon="stop">Stop all</button>
     </div>
@@ -74,15 +74,15 @@
 <section id="desk" aria-label="Game desktop" hidden>
 <div id="wallpaper" aria-hidden="true"><img src="landscape.svg" alt=""></div>
 <div id="gameTitle" aria-hidden="true">Minecraft</div>
-<div id="shortcuts"></div>
+<div id="shortcuts" role="group" aria-label="Game desktop shortcuts"></div>
 <aside id="control" class="window" data-name="Server Control" aria-label="Server Control">
 <div class="winhead"><b data-icon="Profiles"></b>Server Control<i></i><button data-tip="Maximize or restore" data-icon="maximize"></button><button data-tip="Close" data-icon="close"></button></div>
 <div class="controlBody">
-<div id="identity"><div class="tile"></div><div><h3>Minecraft</h3><span id="profile">Survival [MC]</span><strong id="status" role="status"></strong></div></div>
+<div id="identity"><div class="tile"></div><div><h3>Minecraft</h3><span id="profile">Survival [MC]</span><strong id="status" role="status" aria-label="Server status"></strong></div></div>
 <section class="joinInfo" aria-label="Player connection"><button type="button" data-tip="Refresh player connection details" aria-label="Refresh player connection details">↻</button><strong>Player connection</strong><div></div></section>
 <div id="readings"></div>
 </div>
-<div id="actions"><button id="start" data-icon="play">Start</button><button id="stop" data-icon="stop">Stop</button><button id="restart" data-icon="refresh">Restart</button><button id="serverAuth" hidden>Login</button></div>
+<div id="actions" role="group" aria-label="Server actions"><button id="start" data-icon="play">Start</button><button id="stop" data-icon="stop">Stop</button><button id="restart" data-icon="refresh">Restart</button><button id="serverAuth" hidden>Login</button></div>
 </aside>
 </section></main>
 <section id="logs" aria-label="Live logs">

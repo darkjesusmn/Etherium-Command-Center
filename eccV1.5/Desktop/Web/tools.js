@@ -586,7 +586,7 @@ function nativeGameTool(body,name,p,log,ui){
       diagnostic('CONTEXT',context+(s.busy?' dispatched. Waiting for the worker.':' handled locally.'))
       return result
     }catch(error){
-      diagnostic('ERROR',context+' failed in the tool window. Review the current draft before retrying.')
+      diagnostic('CONTEXT',context+' did not finish in the tool window. A worker request may still be running.');diagnostic('ERROR',context+' failed in the tool window. Review the current draft and worker status before retrying.')
       throw error
     }finally{
       diagnostic('PERF',context+' · UI dispatch',Math.round((performance.now()-started)*10)/10)
@@ -655,7 +655,7 @@ function nativeGameTool(body,name,p,log,ui){
     },tab===s.tab?'on':'',true,icons?.[tab]))))
   }
   async function server(action,payload={}){
-    if(!active())throw Error('Start this server and wait for Server Control to finish.')
+    if(!active()||!profiles.includes(p)||lan?.live&&!lan.live())throw Error('Start this server and wait for Server Control to finish.')
     const expected=identity()
     let reply
     try{
@@ -675,38 +675,51 @@ function nativeGameTool(body,name,p,log,ui){
     finally{
       if(expected!==identity()||!p.online||!profiles.includes(p))throw Error('Stale response ignored. The server changed. Check Live Logs before retrying.')
     }
+    const row=reply?.servers?.find(x=>x.prefix===p.prefix)
+    if(row&&(!row.online||row.pid!==p.pid||row.started!==p.started))
+      throw Error('Stale response ignored. The server changed. Check Live Logs before retrying.')
     return reply?.result
   }
+  // Share one confirmed roster per server. Spawners still own their individual selections.
+  const rosterState=p.tools
   function roster(){
-    if(state.roster?.session!==identity()||performance.now()>=state.roster.until)return []
-    return state.roster.players
+    if(rosterState.roster?.session!==identity()||performance.now()>=rosterState.roster.until)return []
+    return rosterState.roster.players
   }
   function refreshPlayers(){
     run('Refresh players',async()=>{
-      delete state.roster
+      const ticket=rosterState.roster={}
       const expected=identity()
       for(let i=0;i<4;i++){
         if(i)await new Promise(resolve=>setTimeout(resolve,1000))
-        if(expected!==identity())throw Error('The server changed during refresh.')
+        if(expected!==identity()||ticket!==rosterState.roster)throw Error('The server or player list changed during refresh.')
         const result=await server('players')
+        if(ticket!==rosterState.roster)return 'A newer player refresh replaced this request.'
         if(result.pending&&i<3)continue
         if(result.pending)throw Error(result.note||'Still waiting for a player list. Refresh again.')
         const players=result.players.filter(player=>typeof player==='string'&&player.trim())
-        state.roster={players,session:expected,until:performance.now()+30000,
+        rosterState.roster={players,session:expected,received:Date.now(),until:performance.now()+30000,
           observed:result.observed||[],ids:new Map((result.playerIds||[]).map(x=>[x.name,x.id]))}
         if(!state.manual&&!players.includes(state.target))delete state.target
-        for(const other of ['Players','Server Commands'])if(other!==name&&!state[other]?.busy)state[other]?.paint?.()
+        for(const other of ['Players','Server Commands',...Object.keys(commandApps)])
+          if(other!==name&&!rosterState[other]?.busy&&other!=='Connection Checks')rosterState[other]?.paint?.()
         return result.note||players.length+' players online.'
       }
     })
   }
   function players(){
-    body.append(row(el('strong','gt-grow','Online players'),btn('Refresh players',refreshPlayers,'',active(),'refresh')))
-    const recent=state.roster?.session===identity()&&performance.now()<state.roster.until
-    if(recent&&state.roster.observed.length)body.append(read('Recent joins · unconfirmed',state.roster.observed.join(', ')))
+    const count=p.nav?.dataset.currentPlayers??'—'
+    const heading=rosterState.playerHeading=el('strong','gt-grow','Online players · '+count)
+    heading.dataset.currentPlayers=count
+    s.body=body
+    rosterState.playerPanel=s
+    body.append(row(heading,btn('Refresh players',refreshPlayers,'',active(),'refresh')))
+    const list=rosterState.roster
+    const recent=list?.session===identity()&&performance.now()<list.until
+    if(recent&&list.observed.length)body.append(read('Recent joins · unconfirmed',list.observed.join(', ')))
     if(!roster().length)return body.append(el('p','gt-talk',!(lan?lan.overview?.online:p.online)?'Server offline.':recent?'No confirmed players returned.':'Refresh to query this server.'))
-    for(const player of roster())body.append(row(el('span','gt-grow gt-read',player+(state.roster.ids.has(player)?' · ID '+state.roster.ids.get(player):'')),(!lan||lan.commands)&&btn(state.target===player?'Targeted':'Target',()=>{
-      if(!roster().includes(player))return note('Refresh the player list first.',true)
+    for(const player of roster())body.append(row(el('span','gt-grow gt-read',player+(list.ids.has(player)?' · ID '+list.ids.get(player):'')),(!lan||lan.commands)&&btn(state.target===player?'Targeted':'Target',()=>{
+      if(list!==rosterState.roster||!roster().includes(player))return note('Refresh the player list first.',true)
       state.target=player
       state.manual=false
       app('Server Commands')
@@ -727,15 +740,18 @@ function nativeGameTool(body,name,p,log,ui){
       if(!available())return note('Server unavailable. Your draft is retained.',true)
       if(!text||text.length>2048||/[\x00-\x1f\x7f]/.test(text))return note('Enter one command of up to 2,048 characters.',true)
       const recipient=!chat&&s.recipient
-      const validTarget=()=>!recipient||((state.manual||roster().includes(recipient))&&recipient===(state.manual||state.target))
+      const validTarget=()=>!recipient||recipient.session===identity()&&(recipient.manual?
+        recipient.name===state.manual:!state.manual&&recipient.name===state.target&&
+        roster().includes(recipient.name)&&recipient.id===rosterState.roster.ids.get(recipient.name))
       if(!validTarget())return note('Refresh the target player and insert the command again.',true)
       if(!chat&&/\{(?:player|user|quantity)\}|<(?:player|username)>/i.test(text))return note('Replace the remaining placeholders before sending.',true)
       const route=s.route||'Auto'
       confirm('Send to '+p.profile+' ['+p.prefix+']'+(lan?'':' · PID '+p.pid)+' · '+route+'?\n'+text,'Send',()=>run(chat?'Send chat':'Send command',async()=>{
-        if(!validTarget())return note('Refresh the target player and insert the command again.',true)
+        if(!validTarget())throw Error('Refresh the target player and insert the command again.')
+        if(s[draft]?.trim()!==text||s.paint!==draw)throw Error('The draft changed. Review it again.')
         const result=await server('send',{mode:chat?'chat':'command',text,route,verbose:!!s.verbose})
         if(result?.outcome!=='adapter_returned'||!lan&&!result.route)throw Error('Missing command result. Delivery uncertain. Check server output before retrying.')
-        s[draft]='';if(!chat)s.recipient=null
+        if(s[draft]?.trim()===text){s[draft]='';if(!chat)s.recipient=null}
         const message=(result.route||'Server')+' adapter returned. Check server output for execution.'
         log(name+' · '+message)
         reportCommand(message+(result.reply?' · '+result.reply:''),result.elapsedMs,result.detail)
@@ -911,7 +927,10 @@ function nativeGameTool(body,name,p,log,ui){
     const insert=btn('Insert command',()=>{
       if(!command())return
       s.draft=command()
-      s.recipient=spawn?(state.manual||state.target):null
+      const player=state.manual||state.target
+      const targeted=spawn||/\{(?:player|user)\}|<(?:player|username)>/i.test(s.selected.command)
+      s.recipient=targeted&&player?{name:player,manual:!!state.manual,session:identity(),
+        id:state.manual?null:rosterState.roster?.ids?.get(player)}:null
       draw()
       body.querySelector('.gt-command-line')?.focus()
     })
@@ -1294,8 +1313,53 @@ function nativeGameTool(body,name,p,log,ui){
   }
   function modCatalog(rows,provider,empty,actions,search=true,more){
     const id=s.modTab==='Discover'&&s.cfReleases?'selectedRelease':'selectedMod:'+s.modTab
-    return window.eccModView.catalog(body,{rows,provider,empty,actions,search,more,title:s.modTab,gameId:p.id,
+    const enrich=s.modTab==='Installed'&&rows.length&&['mc','hy'].includes(p.id)
+    const source=lan?s.inventory:s.data
+    if(enrich&&source){
+      if(s.identification?.source!==source)s.identification={source}
+      for(const item of rows)item.updateStatus='Checking…'
+    }
+    const view=window.eccModView.catalog(body,{rows,provider,empty,actions,search,more,title:s.modTab,gameId:p.id,
       selected:s[id],onSelect:item=>{s[id]=item.id}})
+    if(enrich&&source&&view)identifyInstalled(s.identification,rows,view)
+    return view
+  }
+  async function identifyInstalled(scan,rows,view){
+    const revision=p.setup.revision
+    if(!scan.task)scan.task=(async()=>{
+      const started=performance.now()
+      diagnostic('DEBUG','Checking installed file identities with CurseForge.')
+      try{
+        const reply=lan?await lan.mods('identify',{version:scan.source.version}):
+          (await window.toolRequest('game',p,{operation:'Mod',op:'Identify',automatic:true,
+            gameVersion:s.gameVersion||'',loader:p.id==='hy'?'Hytale':s.modLoader||''})).result
+        if(!Array.isArray(reply?.items))throw Error('No provider response')
+        diagnostic('CONTEXT','Completed read-only CurseForge inventory lookup for '+rows.length+' files.')
+        return reply
+      }catch{
+        diagnostic('ERROR','CurseForge lookup unavailable. Installed files remain unchanged.')
+        return {items:[],message:'CurseForge lookup unavailable. Check your API key and connection, then refresh installed mods.'}
+      }finally{diagnostic('PERF','CurseForge inventory lookup',performance.now()-started)}
+    })()
+    const result=await scan.task
+    if(!view.isConnected||scan!==s.identification||revision!==p.setup.revision)return
+    const matches=new Map(result.items.map(m=>[lan?m.key:(m.disabled?'off:':'on:')+m.name,m]))
+    for(const item of rows){
+      const filename=item.searchName||item.name
+      const match=matches.get(lan?item.key:(item.status==='Disabled'?'off:':'on:')+filename)
+      item.updateStatus=match?.status||'Unchecked'
+      if(!match?.projectId)continue
+      item.searchName=filename
+      item.name=match.displayName||item.name
+      item.author=match.author||item.author
+      item.version=match.release||item.version
+      item.latestVersion=match.latest
+      item.providerProjectId=match.projectId;item.displayFileId=match.fileId;item.confidence='Exact fingerprint and SHA-1 match'
+      item.description=[match.description,filename,'CurseForge project '+match.projectId+' · File '+match.fileId].filter(Boolean).join(' · ')
+    }
+    const message=result.needsKey?'Save a CurseForge API key on the host to identify files and check updates.':result.message
+    if(message)view.before(el('small','gt-talk',message))
+    view.refreshMetadata?.()
   }
   // Re-read the worker's transaction journal on entry. Never infer ownership
   // from filenames, cached archives or provider search results.
@@ -1333,6 +1397,10 @@ function nativeGameTool(body,name,p,log,ui){
         if(revision!==p.setup.revision)throw Error('The profile changed. Check the new inventory and history.')
         if(!result||(ok===false&&!result.cancelled))throw Error('The desktop did not confirm this operation. Review Downloads before retrying.')
         if(!write)return result.cancelled?'Preview cancelled. No changes applied.':receive(result)
+        // Keep cancelled or unconfirmed choices available for a fresh preview.
+        if(op==='Apply'&&!result.cancelled&&!params.packs&&s.reviewSelection?.revision===revision){
+          for(const target of params.targets||[])s.reviewSelection.ids.delete(String(target.projectId))
+        }
         const completion=result.cancelled?'Change cancelled. Review recovery status in Downloads.':
           result.message||(op==='Restore'?'Backup restored.':'Changes applied.')
         log('Mods · '+(result.cancelled?'Cancelled. Review Downloads.':op==='Restore'?'Restored. Check files before restarting.':'Applied. Review Downloads before starting.'),result.cancelled?'WARN':'INFO')
@@ -1409,7 +1477,7 @@ function nativeGameTool(body,name,p,log,ui){
   function minecraftBarrier(){
     if(p.id!=='mc')return ''
     const mc=s.data?.minecraft
-    if(mc?.protectedPack)return 'Protected modpack. Keep the existing files intact and use the pack’s own update instructions.'
+    if(mc?.protectedPack)return 'Protected modpack. Use Update modpack to review a complete server release.'
     if(mc?.loader==='Vanilla')return 'Vanilla cannot load mod JARs. Set up Forge, NeoForge, Fabric or Quilt in a separate profile first. ECC leaves the launcher unchanged.'
     if(mc?.loader==='Mixed')return 'Multiple loaders detected. Verify the active server and keep each loader in a separate profile before adding JARs.'
     return ''
@@ -1437,10 +1505,11 @@ function nativeGameTool(body,name,p,log,ui){
     if(find)fields.append(btn('Filter releases',find))
     body.append(fields)
   }
-  function previewChanges(targets,packs=false,optional=[],manualFile){
+  function previewChanges(targets,packs=false,optional=[],manualFile,updatePack=false){
     const gameVersion=packs?'':(s.gameVersion||'').trim()
     const loader=packs?'':p.id==='hy'?'Hytale':s.modLoader
     const params={targets,packs,gameVersion,loader,optional}
+    if(updatePack)params.updatePack=true
     const problem=compatibilityIssue(params)
     if(problem)return note(problem,true)
     if(manualFile){
@@ -1474,10 +1543,11 @@ function nativeGameTool(body,name,p,log,ui){
     const back=()=>{s.modPlan=null;draw()}
     body.append(row(btn('Back',back),el('strong','gt-grow','Review changes · '+p.profile)),
       read('Destination',plan.destination||'Unavailable'),
-      el('div','gt-talk',params.packs?'Separate server pack folder. ECC will not run scripts or replace the existing server.':
+      el(params.updatePack?'pre':'div',params.updatePack?'gt-code gt-log':'gt-talk',params.updatePack?packWarning(plan,params.targets[0].projectId):
+        params.packs?'Separate server pack folder. ECC will not run scripts or replace the existing server.':
         params.gameVersion+' · '+params.loader+' · Required dependencies are included. Existing files are checked before replacement. Restart to load changes.'))
     const panel=el('div','mv-plan')
-    if(manualFile)panel.append(el('div','mv-guidance','Selected local JAR · '+manualFile.name+' · '+manualFile.size.toLocaleString()+' bytes'))
+    if(manualFile)panel.append(el('div','mv-guidance','Selected local JAR · '+manualFile.name+' · '+window.eccModView.fileSize(manualFile.size)))
     if(!matched&&plan.ok)panel.append(el('div','gt-alert','The release no longer matches the selected file. Go back and choose the original JAR again.'))
     for(const issue of plan.issues)panel.append(el('div','gt-alert',issue))
     if(!plan.changes.length&&!plan.issues.length)panel.append(el('div','gt-talk','No changes are required.'))
@@ -1487,7 +1557,7 @@ function nativeGameTool(body,name,p,log,ui){
       const required=dependencies(item.required)
       const fileId=item.priorFileId?'File '+item.priorFileId+' → '+item.fileId:'File '+item.fileId
       const change=read(item.action+' · '+item.name+(item.manual?' · Local JAR':''),[item.version,item.path,'Project '+item.projectId,fileId,
-        Number.isFinite(item.bytes)?item.bytes.toLocaleString()+' bytes':'',required?'Requires '+required:''].filter(Boolean).join(' · '))
+        window.eccModView.fileSize(item.bytes),required?'Requires '+required:''].filter(Boolean).join(' · '))
       if(item.action==='update'||item.priorFileId){
         const added=dependencies(item.addedRequired),removed=dependencies(item.removedRequired)
         if(added)change.append(el('div','mv-added','New requirements · '+added))
@@ -1518,10 +1588,19 @@ function nativeGameTool(body,name,p,log,ui){
       panel.append(label)
     }
     body.append(panel,el('small','gt-talk',stopped()?'Only install trusted mods. Mods can execute code.':'Stop the server before applying changes.'),
-      row(btn('Cancel',back),btn('Confirm changes',()=>{
+      row(btn('Cancel',back),btn(params.updatePack?'Back up and update server':'Confirm changes',()=>{
         if(!ready||!stopped()||expected!==identity()||compatibilityIssue(params)){back();return note('Status changed. Stop the server and preview again.',true)}
+        if(params.updatePack&&plan.requiresProjectConfirmation)params.confirmedProjectId=String(params.targets[0].projectId)
         modRequest('Apply',{...params,token:plan.token})
       },'primary',ready&&stopped())))
+  }
+  function packWarning(plan,id){
+    const count=plan.oldJarCount,zip=plan.zip||plan.changes?.[0]?.fileId
+    const removals=plan.removedJars||[]
+    return (plan.requiresProjectConfirmation?'No verified local project ID. Check the publisher before confirming.\n':'')+
+      'Confirm CurseForge project '+id+' for '+p.profile+' · Server ZIP '+zip+' · Minecraft '+plan.packGameVersion+' · '+plan.packLoader+
+      '\nECC will back up changed files and replace the active mod set ('+count+
+      ' JARs). Existing configs and worlds stay in place. No launcher scripts will run.\nJARs to remove · '+removals.length+'\n'+removals.join('\n')
   }
   function cfDiscover(mods){
     const title=p.id==='mc'?'Minecraft':'Hytale'
@@ -1536,7 +1615,7 @@ function nativeGameTool(body,name,p,log,ui){
     }
     function projectRow(m){
       const side=Object.hasOwn(guidance,m.side)?m.side:'Unknown'
-      return {id:String(m.id),name:m.name,description:m.summary,game:title,author:m.author,
+      return {id:String(m.id),providerProjectId:m.id,name:m.name,description:m.summary,game:title,author:m.author,
         category:m.category,downloads:m.downloads,status:'Project '+m.id,providerMeta:true,
         thumbnail:m.thumbnail,source:sourceUrl(m.source),side,guidance:packs?'Server pack · Separate folder only.':guidance[side],
         version:strings(m.gameVersions).join(', '),loader:strings(m.loaders).join(', ')}
@@ -1554,7 +1633,9 @@ function nativeGameTool(body,name,p,log,ui){
       body.append(row(btn('Back',()=>{s.cfReleases=null;draw()}),el('strong','gt-grow',name+' · '+project.id)))
       if(packs&&s.cfReleases.comparison)body.append(el('div','mv-guidance',s.cfReleases.comparison))
       if(!packs)cfCompatibility(()=>releases(project))
-      else body.append(el('small','gt-talk','Choose a server file or a release with a paired server pack. ECC installs to an empty ECC-ServerPacks/'+project.id+' folder only.'))
+      else body.append(el('small','gt-talk',p.id==='mc'&&s.data?.minecraft?.protectedPack?
+        'Update this server downloads the ZIP for review. Confirm to download again, back up and apply. Review install uses a separate folder.':
+        'Choose a server file or a release with a paired server pack. ECC installs to an empty ECC-ServerPacks/'+project.id+' folder only.'))
       const rows=versions.map(v=>{
         const side=Object.hasOwn(guidance,v.side)?v.side:project.side
         const available=v.available===true&&(packs||side!=='Client')
@@ -1565,13 +1646,19 @@ function nativeGameTool(body,name,p,log,ui){
         if(!available)reasons.push(project.source?'Copy the publisher URL for manual steps and the release changelog.':'Look up this project ID on CurseForge for instructions and the changelog.')
         if(!packs)reasons.push(minecraftBarrier()||guidance[side])
         else reasons.push('Only the dedicated server archive will be installed. Review publisher setup instructions before use.')
-        return {...project,id:String(v.id),name:v.name,version:strings(v.versions).join(', '),side,
+        return {...project,id:String(v.id),providerFileId:v.id,name:v.name,version:strings(v.versions).join(', '),side,
           loader:strings(v.loaders).join(', ')||project.loader,guidance:reasons.join(' '),
           description:[project.description,'CurseForge file '+v.id,v.description].filter(Boolean).join('\n'),
           status:available?(packs&&v.comparison||'Available'):manual?'Local JAR':side==='Client'?'Client only':'Unavailable',available,manual,required:v.required,optional:v.optional,conflicts:v.conflicts}
       })
       return modCatalog(rows,'CurseForge','No matching releases. Verify the exact game version and loader, or clear the filters.',v=>{
         const targets=[{projectId:project.id,fileId:v.id}]
+        if(packs&&p.id==='mc'&&s.data?.minecraft?.protectedPack){
+          const mc=s.data.minecraft
+          return row(btn('Update this server',()=>previewChanges(targets,true,[],null,true),'primary',
+            v.available&&!mc.packConflict&&v.status!=='Recorded release'&&(!mc.packProjectId||String(mc.packProjectId)===String(project.id))),
+            btn('Review install in separate folder',()=>previewChanges(targets,true),'',v.available))
+        }
         const source=copySource(project.source,v.available?'Copy source URL':'Copy publisher URL')
         if(!v.manual)return row(btn('Review install',()=>previewChanges(targets,packs),'primary',v.available&&(packs||!minecraftBarrier())),source)
         const picker=el('input')
@@ -1659,7 +1746,7 @@ function nativeGameTool(body,name,p,log,ui){
     const revision=p.setup.revision
     async function more(){
       const previous=s.discovery
-      if(!s.cfMore||s.busy||!previous||previous.length>=100||!query.isConnected||s.cfFilters?.query!==query.value.trim())return
+      if(!s.cfMore||s.busy||!previous||previous.length>=5000||!query.isConnected||s.cfFilters?.query!==query.value.trim())return
       const page=s.cfPage+1,start=performance.now()
       next.disabled=true
       pageLabel.textContent='Loading page '+page+'…'
@@ -1672,7 +1759,7 @@ function nativeGameTool(body,name,p,log,ui){
         const added=result.items.filter(item=>{
           if(ids.has(String(item.id)))return false
           ids.add(String(item.id));return true
-        }).slice(0,100-previous.length)
+        })
         s.discovery.push(...added)
         s.cfPage=page;s.cfMore=!!result.more&&page<200
         diagnostic('CONTEXT','Loaded '+added.length+' additional catalog projects.')
@@ -1713,22 +1800,48 @@ function nativeGameTool(body,name,p,log,ui){
         if(mod.State==='Disabled'||mod.State==='Removed')continue
         projects.set(projectId,{id:'managed:'+projectId,name:mod.Name||'Project '+projectId,
           game:entry.Kind,category:'Managed',version:'File '+mod.FileId,status:'Review available releases',
-          projectId,description:'Recorded installation · '+mod.Path+'. Preview the latest compatible files before updating.'})
+          projectId,providerFileId:mod.FileId,description:'Recorded installation · '+mod.Path+'. Preview the latest compatible files before updating.'})
       }
     }
     const entries=[...projects.values()]
+    // Selection belongs to this profile revision. Never trust a stale ID after a history refresh.
+    if(s.reviewSelection?.revision!==p.setup.revision||s.reviewSelection?.prefix!==p.prefix||!s.reviewSelection)
+      s.reviewSelection={revision:p.setup.revision,prefix:p.prefix,ids:new Set()}
+    const selected=s.reviewSelection.ids
+    if(Array.isArray(s.modHistory))for(const id of selected)if(!projects.has(id))selected.delete(id)
     if(entries.length){
       cfCompatibility()
-      const batches=Array.from({length:Math.ceil(entries.length/64)},(_,i)=>'Projects '+(i*64+1)+'–'+Math.min(entries.length,(i+1)*64))
-      const batch=select('Projects to review',batches,batches[0])
-      body.append(row(batches.length>1&&batch,btn(batches.length===1?'Review all updates':'Review group',()=>{
-        const start=batch.selectedIndex*64
-        previewChanges(entries.slice(start,start+64).map(m=>({projectId:m.projectId})))
-      },'primary',!minecraftBarrier()),
-        el('small','gt-talk','Recorded projects only. Manually installed files and server packs stay separate.')))
+      const review=btn('Review selected ('+selected.size+')',()=>{
+        const group=entries.filter(m=>selected.has(m.projectId)).slice(0,64)
+        diagnostic('CONTEXT','Mods · Checking up to 64 selected projects for compatible releases before confirmation.')
+        if(group.length)previewChanges(group.map(m=>({projectId:m.projectId})))
+      },'primary',selected.size>0&&!minecraftBarrier())
+      const clear=btn('Clear selection',()=>{selected.clear();draw()},'',selected.size>0)
+      const controls={selected,review,clear}
+      for(const entry of entries)entry.review=controls
+      body.append(row(review,clear,entries.length<=64&&btn('Review all updates',()=>{
+        previewChanges(entries.map(m=>({projectId:m.projectId})))
+      },'',!minecraftBarrier())),
+        el('small','gt-talk','Choose managed projects in any order. Review up to 64 at a time in inventory order. Confirm each group separately. Manual files and packs stay separate.'))
     }
     body.append(row(btn('Refresh history',loadModHistory),!s.modHistory&&el('small','gt-talk','Refresh to verify managed projects.')))
     return entries
+  }
+  function reviewAction(m){
+    const {selected,review,clear}=m.review
+    const allowed=!minecraftBarrier()
+    const toggle=btn(selected.has(m.projectId)?'Remove from review':'Select for review',()=>{
+      if(selected.has(m.projectId))selected.delete(m.projectId)
+      else selected.add(m.projectId)
+      toggle.textContent=selected.has(m.projectId)?'Remove from review':'Select for review'
+      toggle.setAttribute('aria-pressed',String(selected.has(m.projectId)))
+      review.textContent='Review selected ('+selected.size+')'
+      review.disabled=!allowed||!selected.size
+      clear.disabled=!selected.size
+      diagnostic('CONTEXT','Mods · '+selected.size+' projects selected for review. Installed files are unchanged.')
+    },'',allowed)
+    toggle.setAttribute('aria-pressed',String(selected.has(m.projectId)))
+    return row(btn('Review update',()=>previewChanges([{projectId:m.projectId}]),'primary',allowed),toggle)
   }
   function minecraftMods(files){
     const mc=s.data?.minecraft||{}
@@ -1751,7 +1864,7 @@ function nativeGameTool(body,name,p,log,ui){
       else if(mc.packProjectId&&mc.packFileId)details.push('CurseForge project '+mc.packProjectId+' · File '+mc.packFileId)
       const summary=row(el('strong','gt-grow',details.join(' · ')))
       if(s.modTab==='Installed'||s.modTab==='Updates'){
-        summary.append(btn('Compare server releases',()=>{
+        summary.append(btn('Update modpack',()=>{
           clearTimeout(s.cfTimer)
           s.modTab='Discover';s.cfPacks=true;s.cfSearched=false;s.cfReleases=null;s.discovery=null
           s.cfCategory='';s.cfCategories=[];s.cfMore=false;s.cfFirst=s.cfPage=1
@@ -1791,18 +1904,18 @@ function nativeGameTool(body,name,p,log,ui){
         const origin=managed?'ECC managed':f.origin==='pack'?'Modpack':f.origin==='manual'?'Manual':'Unverified'
         const context=managed?'Verified project '+f.projectId+' · Release '+f.providerFileId:
           f.origin==='pack'?'Pack ownership · '+(f.packName||f.packId||mc.packName||'Protected'):'No verified project match. Filenames do not establish provider identity.'
-        return {id:f.name,name:f.name,file:f,origin,category:origin,status:f.enabled?'Enabled':'Disabled',
+        return {id:f.name,name:f.name,file:f,origin,providerProjectId:managed?f.projectId:null,providerFileId:managed?f.providerFileId:null,category:origin,status:f.enabled?'Enabled':'Disabled',
           side:f.side||'Unknown',guidance:managed&&!stopped()?'Stop the server before changing managed files.':
             f.side==='Client'?'Client-only JAR. Verify its location with the publisher before starting the server.':'',
           version:f.version,loader:f.loader||mc.loader,game:'Minecraft '+(verifiedVersion||'· Version unavailable'),
-          description:Number(f.size).toLocaleString()+' bytes · '+context}
+          bytes:f.size,description:context}
       }),
         'Server files','No local JARs found in this server’s mods folder.',controls)
     }
     if(s.modTab==='Discover')return cfDiscover(mods)
     if(s.modTab==='Downloads')return modHistory()
     return modCatalog(managedUpdates(),'CurseForge','No recorded projects. Existing manual JARs are unchanged.',
-      m=>btn('Review update',()=>previewChanges([{projectId:m.projectId}]),'primary',!warning))
+      m=>reviewAction(m))
   }
 
   function inspectView(){
@@ -2320,7 +2433,7 @@ function nativeGameTool(body,name,p,log,ui){
       const offset=s.fileOffset||0
       list.replaceChildren(row(el('small','gt-grow',matches.length+' files'),btn('Previous',()=>{s.fileOffset=offset-40;render()},'',offset>0),btn('Next',()=>{s.fileOffset=offset+40;render()},'',offset+40<matches.length)))
       for(const f of matches.slice(offset,offset+40)){
-        const info=group('gt-read gt-grow',el('strong','',f.name),el('small','',(f.size!=null?Number(f.size).toLocaleString()+' bytes · ':'')+(f.folder||'')))
+        const info=group('gt-read gt-grow',el('strong','',f.name),el('small','',(f.size!=null?window.eccModView.fileSize(f.size)+' · ':'')+(f.folder||'')))
         list.append(row(info))
       }
     }
@@ -2390,11 +2503,11 @@ function nativeGameTool(body,name,p,log,ui){
           const managed=updates?managedUpdates():[]
           if(updates)body.append(row(check(),el('small','gt-talk','Last saved status. Stop the server to check linked mods.')))
           const entries=updates?mods.filter(f=>f.projectId&&!managed.some(m=>m.projectId===String(f.projectId))):mods
-          return modCatalog([...managed,...entries.map(f=>({id:f.fileId,name:f.name,version:f.version,game:'Hytale',
-            status:updates?cfStatus(f):f.enabled?'Enabled':'Disabled',category:f.projectId?'CurseForge':'Local',
+          return modCatalog([...managed,...entries.map(f=>({id:f.fileId,name:f.name,bytes:f.size,version:f.version,game:'Hytale',
+            providerProjectId:f.projectId,status:updates?cfStatus(f):f.enabled?'Enabled':'Disabled',category:f.projectId?'CurseForge':'Local',
             description:[f.notes,cfStatus(f),f.projectId?'Project '+f.projectId:'Manual JAR'].filter(Boolean).join(' · ')}))],
             updates?'CurseForge':'Server files',updates?'No linked mods. Select an installed JAR and use Link Mod CF.':'No mods installed. Add a local JAR under Downloads.',
-            m=>m.projectId?btn('Review update',()=>previewChanges([{projectId:m.projectId}]),'primary'):
+            m=>m.projectId?reviewAction(m):
               btn('Manage',()=>discard(()=>{s.mod=m.id;draw()}),'primary'))
         }
         modHistory()
@@ -2635,7 +2748,7 @@ function nativeGameTool(body,name,p,log,ui){
       hint('Check SPT compatibility and dependencies on The Forge. ECC previews one server mod, one BepInEx plugin or both together. Prepatchers and unmarked DLLs need manual review.')
       const rows=versions.map(v=>{
         const saved=downloads.some(d=>String(d.modId)===String(modId)&&String(d.versionId)===String(v.id))
-        return {id:String(v.id),name:'Version '+(v.version||v.id),game:'SPT',version:v.version,providerMeta:true,
+        return {id:String(v.id),name:'Version '+(v.version||v.id),game:'SPT',version:v.version,providerProjectId:modId,providerFileId:v.id,providerMeta:true,
           source:sourceUrl(metadata.url||project?.url),author:metadata.author||project?.author,category:metadata.category||project?.category,
           thumbnail:metadata.thumbnail||project?.thumbnail,downloads:v.downloads??metadata.downloads,
           description:[metadata.description||project?.description||project?.summary,v.description].filter(Boolean).join('\n\n'),
@@ -2650,7 +2763,7 @@ function nativeGameTool(body,name,p,log,ui){
       if(s.localCheck)hint('Comparing '+s.localCheck.folder+' · '+(s.localCheck.version||'version unknown')+'. Select the matching author and project to compare releases.')
       if(s.results?.length)body.append(row(btn('Previous',()=>find(s.page-1,s.last),'',s.page>1),
         el('small','','Page '+s.page),btn('Next',()=>find(s.page+1,s.last),'',!!s.more)))
-      const rows=(s.results||[]).map(m=>({id:String(m.id),name:m.name,game:'SPT',description:m.description||m.summary,
+      const rows=(s.results||[]).map(m=>({id:String(m.id),providerProjectId:m.id,name:m.name,game:'SPT',description:m.description||m.summary,
         providerMeta:true,thumbnail:m.thumbnail,source:sourceUrl(m.url),author:m.author,category:m.category,downloads:m.downloads}))
       return catalog(rows,'The Forge',s.results?'No matching mods. Try another name.':'Search The Forge to browse SPT mods.',
         m=>row(btn('Releases',()=>request('Versions',{modId:m.id},s.localCheck),'primary'),copySource(m.source)),'filters')
@@ -2660,7 +2773,7 @@ function nativeGameTool(body,name,p,log,ui){
     const installed=(s.installed||[]).map(item=>{
       const components=(item.components||[]).map(c=>[c.file,c.product,c.version||'version unknown',c.origin,c.author].filter(Boolean).join(' · '))
       return {...item,id:item.scope+':'+(item.enabled?'active:':'disabled:')+item.folder,
-        name:item.folder,game:'SPT',category:item.scope,providerMeta:!!item.source,source:sourceUrl(item.source),
+        name:item.folder,game:'SPT',providerProjectId:item.projectId,category:item.scope,providerMeta:!!item.source,source:sourceUrl(item.source),
         description:[item.target,item.warning,item.review,item.receiptVerified&&('Forge project '+item.projectId+' · Receipt and entry points verified'),item.versionSource&&('Version from '+item.versionSource),...components].filter(Boolean).join('\n'),
         status:item.enabled?'Enabled':'Disabled'}
     })
@@ -2691,7 +2804,7 @@ function nativeGameTool(body,name,p,log,ui){
       modHistory()
       const rows=downloads.map(d=>({id:d.modId+':'+d.versionId,name:d.name||'Mod '+d.modId,version:d.version||d.versionId,
         guidance:s.restricted?.get(d.modId+':'+d.versionId)||(d.restricted?d.reason||'The Forge restricts this release.':''),
-        loader:d.spt,game:'SPT',status:(d.bytes/1048576).toFixed(2)+' MB',modId:d.modId,versionId:d.versionId}))
+        loader:d.spt,game:'SPT',bytes:d.bytes,status:'Downloaded',modId:d.modId,versionId:d.versionId}))
       return catalog(rows,'Downloads','Download a release from The Forge to install it here.',d=>
         btn('Install',()=>request('PreviewInstall',{modId:d.modId,versionId:d.versionId}),'primary',stopped()&&!!d.modId&&!!d.versionId&&!d.guidance))
     }
@@ -2776,12 +2889,23 @@ function nativeGameTool(body,name,p,log,ui){
       if(s.modTab==='Downloads')s.modHistory=s.journal.items
     }
     const refreshHistory=page=>run('Read mod history',()=>readHistory(page))
-    const load=async page=>{
+    const load=async()=>{
       s.market=s.project=s.target=s.inventory=null
-      s.inventory=await lan.mods('list',{page})
+      const data=await lan.mods('list',{page:1})
+      let page=1,more=data.more
+      while(more){
+        const next=await lan.mods('list',{page:++page,version:data.version})
+        if(next.version!==data.version||next.page!==page||(!next.items.length&&!next.downloads?.length))
+          throw Error('The inventory changed. Refresh installed mods to try again.')
+        data.items.push(...next.items)
+        if(next.downloads?.length)data.downloads.push(...next.downloads)
+        more=next.more
+      }
+      data.more=false
+      s.inventory=data
       if(usesHistory(s.modTab))await readHistory()
     }
-    const list=(page=1)=>run('Refresh installed',()=>load(page))
+    const list=()=>run('Refresh installed',load)
     const pages=(data,go)=>data&&(data.page>1||data.more)&&row(
       btn('Previous',()=>go(data.page-1),'',data.page>1),el('span','gt-talk','Page '+data.page),
       btn('Next',()=>go(data.page+1),'',!!data.more))
@@ -2794,7 +2918,7 @@ function nativeGameTool(body,name,p,log,ui){
       s.market=s.project=s.target=s.inventory=null
       const result=await lan.mods(op,{version:inventory.version,...args,confirmed:true})
       s.modTab=op==='download'?'Downloads':op==='check'?'Updates':'Installed'
-      try{await load(op==='download'?1:inventory.page)}
+      try{await load()}
       catch{throw Error('Change applied. Refresh to reload the list.')}
       return result.failed?result.failed+' project checks failed. Review linked projects.':'Change applied.'
     })
@@ -2804,9 +2928,8 @@ function nativeGameTool(body,name,p,log,ui){
       draw()
       if(inventory&&usesHistory(tab))refreshHistory()
     },views)
-    body.append(row(action('list','Refresh installed',()=>list(inventory?.page)),
-      inventory&&el('small','gt-talk',inventory.editable?'Installed · '+inventory.total:'Read-only inventory · '+inventory.total),
-      inventory&&s.modTab!=='Discover'&&(!usesHistory(s.modTab)||spt||hy&&s.modTab==='Updates')&&pages(inventory,list)))
+    body.append(row(action('list','Refresh installed',list),
+      inventory&&el('small','gt-talk',inventory.editable?'Installed · '+inventory.total:'Read-only inventory · '+inventory.total)))
     if(!inventory){
       if(!s.started){s.started=true;queueMicrotask(()=>list())}
       return
@@ -2816,13 +2939,20 @@ function nativeGameTool(body,name,p,log,ui){
       'Local JAR imports require file access on the server PC. Use Updates here for linked releases.':pz?
       'Workshop changes download through Steam at startup. Review local files and imports on the server PC.':spt?
       'Use Downloads here. Review bundle contents, client files and installation on the server PC.':
-      'Use Discover here. Review server packs and installation on the server PC before running mod code.'))
+      'Use Discover for individual mods. Use Update modpack for a detected server pack.'))
+    function searchPack(text,page=1){
+      run('Search server packs',async()=>{
+        s.modTab='Discover';s.packMode=true;s.query=text;s.project=s.market=null
+        s.market={...await lan.mods('search',{version,query:text,page,packs:true}),text}
+      })
+    }
     if(p.id==='mc'&&inventory.pack){
       const m=inventory.pack
       body.append(el('div','mv-guidance',['Protected pack',m.name,m.release,m.inferred&&'Inferred from folder',
         m.minecraft&&'Minecraft '+m.minecraft,m.loader,m.loaderVersion,
         m.conflict?'Conflicting metadata. Verify manually.':m.projectId&&m.fileId&&('CurseForge project '+m.projectId+' · File '+m.fileId),
-        'Compare server releases on the server PC.'].filter(Boolean).join(' · ')))
+        !inventory.stageAllowed&&!m.conflict&&'Stop the server and refresh before applying updates.'].filter(Boolean).join(' · ')))
+      if(s.modTab!=='Discover')body.append(btn('Update modpack',()=>searchPack(String(m.projectId||m.name||'')),'primary',!m.conflict))
     }
     const details=args=>run('Read listing',async()=>{
       s.project=null
@@ -2855,7 +2985,7 @@ function nativeGameTool(body,name,p,log,ui){
       query.maxLength=100
       query.oninput=()=>{s.query=query.value}
       const search=(page=1,text=query.value.trim())=>{
-        if(!text)return note('Enter a project name or ID.',true)
+        if(mc&&s.packMode)return searchPack(text,page)
         if(pz&&/^[1-9]\d{0,19}$/.test(text))return details({workshopId:text})
         run('Search '+provider,async()=>{
           s.market=s.project=null
@@ -2863,13 +2993,37 @@ function nativeGameTool(body,name,p,log,ui){
         })
       }
       query.onkeydown=e=>{if(e.key==='Enter'&&!e.repeat&&!e.isComposing)search()}
+      const opening=!s.market&&!s.project&&!s.busy&&s.browseVersion!==version
+      if(opening){
+        queueMicrotask(()=>{
+          if(!query.isConnected||s.busy||s.modTab!=='Discover'||s.inventory!==inventory)return
+          s.browseVersion=version
+          search()
+        })
+      }
       const project=s.project
+      if(mc&&s.packMode&&project){
+        body.append(el('small','gt-talk','Update this server downloads a temporary copy for review. Confirm to download again, back up and apply.'),row(btn('Back to packs',()=>{s.project=null;draw()}),el('strong','',project.name)),
+          el('p','gt-talk',project.comparison||'Check the project and version against your installed pack.'))
+        return modCatalog(project.items,provider,'No dedicated server archives found.',v=>
+          btn('Update this server',()=>run('Update Minecraft modpack',async()=>{
+            const plan=await lan.mods('details',{version,section:'ServerPack',key:v.key})
+            if(plan.blocked)throw Error(plan.reason)
+            if(!await lan.review(project.name+' · '+v.name+' · File '+v.id+'\n'+packWarning(plan,plan.project)))return
+            s.inventory=s.project=s.market=null;s.packMode=false;s.modTab='Installed'
+            const result=await lan.mods('install',{version,section:'ServerPack',key:plan.key,confirmed:true})
+            if(!result.updated)throw Error('Update unconfirmed. Review Downloads before retrying.')
+            await load(1)
+            return 'Modpack updated. Check Downloads for the backup and start the server when ready.'
+          }),'primary',v.available))
+      }
       if(project){
         body.append(row(btn('Back',()=>{s.project=null;draw()}),el('strong','gt-grow',project.name)))
         if(spt){
-          const releases=project.releases.map(v=>({...v,id:v.versionId,version:v.release,loader:v.spt,name:project.name}))
+          const releases=project.releases.map(v=>({...v,id:v.versionId,providerProjectId:project.modId,providerFileId:v.versionId,version:v.release,loader:v.spt,name:project.name,
+            status:v.restricted?'Restricted':'Available',guidance:v.restricted?v.reason||'Publisher restrictions prevent this download.':'Download only. Review and install on the server PC.'}))
           return modCatalog(releases,provider,'No releases available.',v=>editable&&action('download','Download',()=>
-            change('download',{key:v.key},'Download '+project.name+' '+v.release+'? Preview and install on the server PC.')))
+            change('download',{key:v.key},'Download '+project.name+' '+v.release+'? Preview and install on the server PC.'),!v.restricted))
         }
         if(project.updated)body.append(read('Workshop release',new Date(project.updated*1000).toLocaleString()))
         for(const warning of project.warnings)body.append(el('p','gt-alert',warning))
@@ -2899,26 +3053,33 @@ function nativeGameTool(body,name,p,log,ui){
         local.onchange=()=>{s.target=local.value;draw()}
         body.append(field('Installed mod',local))
       }
-      body.append(row(query,action('search','Search',()=>search()),pages(s.market,page=>search(page,s.market.text))))
+      body.append(row(query,action('search','Search',()=>search()),btn('Browse all',()=>{s.query=query.value='';search()}),pages(s.market,page=>search(page,s.market.text))))
+      if(!s.market)return body.append(el('p','gt-talk',s.busy||opening?'Loading '+provider+'…':'Catalog unavailable. Select Browse all to retry.'))
+      if(s.market.needsKey)return body.append(el('p','gt-talk','Set up the CurseForge API key on the server PC, then select Browse all.'))
       if(mc){
-        body.append(el('p','gt-talk',s.market?.needsKey?'Set up the CurseForge API key on the server PC. Credentials stay on that computer.':
-          'Review releases and install on the server PC. Minecraft mods run code and require a local file review.'))
-        const rows=(s.market?.items||[]).map(m=>({...m,status:'Project '+m.id,providerMeta:true}))
-        return modCatalog(rows,provider,s.market?'No matches.':'Search CurseForge by project name or ID.')
+        if(inventory.pack)body.append(btn(s.packMode?'Browse individual mods':'Browse server packs',()=>{
+          s.packMode=!s.packMode;s.query='';s.market=s.project=null;s.browseVersion=null;draw()
+        }))
+        body.append(el('p','gt-talk',s.packMode?'Select the publisher’s project. Update this server downloads the ZIP for review before a second download and installation on confirmation.':'Review individual mod installations on the server PC.'))
+        const rows=(s.market?.items||[]).map(m=>({...m,providerProjectId:m.id,status:'Project '+m.id,providerMeta:true}))
+        return modCatalog(rows,provider,s.market?'No matches.':'Search CurseForge by project name or ID.',s.packMode?
+          m=>btn('Review releases',()=>run('Compare server releases',async()=>{
+            s.project={...await lan.mods('details',{version,section:'ServerPack',listing:m.key}),name:m.name}
+          }),'primary'):undefined)
       }
-      const results=(s.market?.items||[]).map(m=>({...m,id:String(m.id),status:provider}))
+      const results=(s.market?.items||[]).map(m=>({...m,id:String(m.id),providerProjectId:m.id,status:provider}))
       return modCatalog(results,provider,s.market?'No matches.':'Search '+provider+' for mods.',m=>{
         if(!hy)return action('details',spt?'Versions':'Details',()=>details({listing:m.key}))
         const target=inventory.items.find(file=>file.key===s.target&&file.canToggle)
         return editable&&action('link','Link project',()=>change('link',{key:target.key,listing:m.key},
           'Replace the update source for '+target.name+' with '+m.name+' ('+m.id+')? Future updates use this project.'),!!target)
-      },false)
+      },'filters')
     }
     if(updates&&hy&&editable)body.append(action('check','Check for updates',()=>change('check',{},
       'Check all linked projects and save updated CurseForge metadata?')))
     const rows=inventory.items.filter(m=>!updates||spt||m.projectId).map((m,i)=>({
       ...m,id:[m.scope,m.name,m.modId,i].join('|'),searchName:m.name,name:m.scope?m.scope+' · '+m.name:m.name,version:m.release,
-      side:m.scope,status:p.id==='mc'?(Number.isFinite(m.bytes)?m.bytes+' bytes':'Read only'):m.enabled?'Enabled':'Disabled',
+      providerProjectId:m.forgeId||m.workshopId||m.projectId,providerFileId:mc?m.fileId:null,side:m.scope,status:mc?'Read only':m.enabled?'Enabled':'Disabled',
       description:spt?[m.forgeId&&('Forge project '+m.forgeId+(m.receiptVerified?' · Receipt and entry points verified':'')),m.review,
         ...((m.components||[]).map(c=>[c.product,c.version].filter(Boolean).join(' ')))].filter(Boolean).join(' · '):
         pz?[m.modId,m.workshopId,m.installed?'Installed':'Missing',m.subscribed?'Subscribed':''].filter(Boolean).join(' · '):
@@ -2929,17 +3090,17 @@ function nativeGameTool(body,name,p,log,ui){
       for(const d of inventory.downloads)if(d.listing)rows.push({...d,id:d.listing,status:'Downloaded',version:d.release})
       return modCatalog(rows,provider,'No installed or downloaded releases on this page.',m=>
         m.listing||m.forgeId?action('details','Check releases',()=>details({listing:m.listing||m.key})):
-          action('discover','Find on Forge',()=>{s.query=m.searchName.slice(0,100);s.market=null;s.modTab='Discover';draw()}))
+          action('discover','Find on Forge',()=>{s.query=m.searchName.slice(0,100);s.market=s.project=s.browseVersion=null;s.modTab='Discover';draw()}))
     }
     if(updates)for(const item of s.journal?.items||[])rows.push({id:'managed:'+item.id,name:item.name,
-      category:'Managed',status:'Project '+item.id,version:item.fileId?'File '+item.fileId:'',managedId:item.id})
+      category:'Managed',providerProjectId:item.id,providerFileId:item.fileId,status:'Project '+item.id,version:item.fileId?'File '+item.fileId:'',managedId:item.id})
     modCatalog(rows,provider,updates?'No linked projects on this page.':'No installed mods on this page.',m=>{
-      if(m.managedId)return action('discover','Find project',()=>{s.query=m.managedId;s.market=s.target=null;s.modTab='Discover';draw()})
+      if(m.managedId)return action('discover','Find project',()=>{s.query=m.managedId;s.market=s.target=s.project=s.browseVersion=null;s.packMode=false;s.modTab='Discover';draw()})
       if(!editable||!m.canToggle)return
       const op=m.enabled?'disable':'enable',label=m.enabled?'Disable':'Enable'
       return row(!updates&&action(op,label,()=>change(op,{key:m.key},label+' '+m.name+' on the next start?'+
         (pz&&m.workshopId?(m.enabled?' Keep the Workshop subscription.':' Include Workshop item '+m.workshopId+'.'):''))),
-        hy&&!updates&&action('discover','Link project',()=>{s.target=m.key;s.modTab='Discover';draw()}),
+        hy&&!updates&&action('discover','Link project',()=>{s.target=m.key;s.project=s.browseVersion=null;s.modTab='Discover';draw()}),
         hy&&m.projectId&&!m.failed&&!m.current&&action('update','Update',()=>change('update',{key:m.key},
           'Update '+m.name+' from project '+m.projectId+'? Only install trusted code.')))
     })

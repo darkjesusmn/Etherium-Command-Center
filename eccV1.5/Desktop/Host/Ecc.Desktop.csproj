@@ -5,7 +5,9 @@
     <!-- A release must not disclose the developer's absolute PDB path. -->
     <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
     <DebugSymbols Condition="'$(Configuration)' == 'Release'">false</DebugSymbols>
-    <PathMap>$(MSBuildProjectDirectory)\..\..=/_/ECC</PathMap>
+    <!-- The compiler compares normalized source paths. A literal .. would
+         leave the builder's machine path in CallerFilePath attributes. -->
+    <PathMap>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/../..'))=/_/ECC</PathMap>
     <UseWindowsForms>true</UseWindowsForms>
     <OutputType>WinExe</OutputType>
     <UseAppHost>false</UseAppHost>
@@ -21,6 +23,8 @@
   <ItemGroup>
     <EmbeddedResource Include="../Web/lan-users.*" LogicalName="%(Filename)%(Extension)" />
     <EmbeddedResource Include="Ecc.UpdateFiles.txt" LogicalName="Ecc.UpdateFiles.txt" />
+    <EmbeddedResource Include="..\..\Tools\EccUpdateWorker.ps1;..\..\Tools\EccUpdateBackup.ps1;..\..\Tools\EccUpdateTransaction.ps1;..\..\Tools\EccUpdateWindow.ps1"
+                      LogicalName="ECC.Updater.%(Filename)%(Extension)" />
     <EmbeddedResource Include="Ecc.UpdateNextPublicKey.pem" LogicalName="Ecc.UpdateNextPublicKey.pem" Condition="Exists('Ecc.UpdateNextPublicKey.pem')" />
     <EmbeddedResource Include="Ecc.UpdatePublicKey.pem" LogicalName="Ecc.UpdatePublicKey.pem" Condition="Exists('Ecc.UpdatePublicKey.pem')" />
     <Compile Include="..\..\Modules\PerformanceCounterReader.cs" Link="PerformanceCounterReader.cs" />

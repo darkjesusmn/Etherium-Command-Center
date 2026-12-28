@@ -88,7 +88,7 @@ internal sealed partial class ServerChannel
         var input=body.GetProperty("profile");
         string op=input.GetProperty("op").GetString()??"";
         bool metrics=op is "History" or "Capacity";
-        string area=metrics?"Resource planning":"Maintenance";
+        string area=DesktopTrace.Context(metrics?"Resource planning":"Maintenance",id,default);
         long start=Stopwatch.GetTimestamp();
         string response;
         try{
@@ -100,9 +100,11 @@ internal sealed partial class ServerChannel
                 try{
                     response=await Task.Run(()=>{
                         var result=ResourcePlanning.Read(history,op,input,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                        if(result is ResourcePlanning.Estimate {warning:true} estimate)
-                            foreach(var target in input.GetProperty("targets").EnumerateArray())
-                                DesktopTrace.LaunchPressure(target.GetProperty("prefix").GetString()!,estimate.headline);
+                        if(result is ResourcePlanning.Estimate {warning:true} estimate){
+                            var targets=input.GetProperty("targets");
+                            var scope=targets.GetArrayLength()==1?targets[0].GetProperty("prefix").GetString()!:"MULTI";
+                            DesktopTrace.LaunchPressure(scope,estimate.headline);
+                        }
                         return JsonSerializer.Serialize(new {requestId=id,ok=true,result});
                     },shutdown);
                 }finally{historyRequests--;}
@@ -112,10 +114,16 @@ internal sealed partial class ServerChannel
                 response=JsonSerializer.Serialize(new {requestId=id,ok=true,result});
             }
             if(op!="List")DesktopTrace.Log("CONTEXT",area,metrics?"Prepared observed data. Missing readings remain unknown.":"Saved the maintenance decision. Check Operations for its status.");
-        }catch(OperationCanceledException) when(shutdown.IsCancellationRequested){return;}
+        }catch(OperationCanceledException) when(shutdown.IsCancellationRequested){
+            DesktopTrace.Log("CONTEXT",area,metrics?"Shutdown cancelled the history read. No new estimate was displayed.":"Shutdown cancelled the response. Recheck the maintenance plan in Operations after restart.");
+            return;
+        }
         catch(Exception ex){
             var error=ex is InvalidOperationException&&ex.Source==typeof(ServerChannel).Assembly.GetName().Name?
                 ex.Message:"Request unavailable. Refresh the view and check the current profile and operation.";
+            DesktopTrace.Log("CONTEXT",area,metrics?"ECC could not prepare a new estimate. Previous readings are unchanged.":"ECC could not confirm the maintenance decision. Check Operations before submitting it again.");
+            if(metrics&&ex is InvalidDataException)
+                error="Refresh the view in Performance, select the history range and choose each current profile only once.";
             DesktopTrace.Log("ERROR",area,"Desktop request rejected ("+ex.GetType().Name+"). Check saved profiles and the operation state.");
             response=JsonSerializer.Serialize(new{requestId=id,ok=false,error});
         }finally{

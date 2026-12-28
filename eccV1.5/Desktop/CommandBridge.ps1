@@ -157,7 +157,7 @@ function Get-DesktopCommandCatalog($request){
     }
     @{entries=$rows.ToArray();total=$total;note=$note;details=$details;iniFiles=$candidates}
 
-    }catch{$eccFailed=$true;throw}
+    }catch{$eccFailed=$_;throw}
     finally{
         if($script:eccWork){Complete-EccSpan 'Get-DesktopCommandCatalog' $eccSpan $eccFailed}
     }
@@ -245,9 +245,20 @@ function Test-DesktopTransport($key,$request){
     }
 }
 
+function Reset-DesktopRosterSource($tail,$source){
+    $entry=$state.RunningServers[$tail.Key]
+    if(!$entry -or ![object]::ReferenceEquals($tail.Launch,$entry)){return}
+    $probe=$script:desktopRosters[$tail.Key]
+    if($probe -and [object]::ReferenceEquals($probe.source,$source)){$probe.invalid=$true}
+    if($entry.DesktopRoster -and [object]::ReferenceEquals($entry.DesktopRoster.source,$source)){
+        $entry.DesktopRoster=$null
+        if($entry.DesktopIdle){$entry.DesktopIdle.emptySince=$null}
+    }
+}
+
 function Observe-DesktopPlayers($key,[string]$line,$source=$null){
     $probe=$script:desktopRosters[$key]
-    if($probe.game -eq 'Hytale' -and $line.Length -gt 8192){$probe.invalid=$true}
+    if($probe -and $line.Length -gt 8192 -and [object]::ReferenceEquals($source,$probe.source)){$probe.invalid=$true}
     if($line.Length -gt 8192){return}
     if($state.Profiles[$key].KnownGame -eq 'Valheim'){
         # Classic GameLogParser observations are advisory. Never populate the
@@ -271,7 +282,7 @@ function Observe-DesktopPlayers($key,[string]$line,$source=$null){
     # confirmed count or a command target. No disk scans or background polling.
     $eventLine=$line -match 'joined (?:the game|world)|left the game|fully connected|disconnect|Connection remove|Removing player|PlayerSpawnedInWorld|left with reason'
     if(!$eventLine -and !$probe){return}
-    if($line -match '(?i)(password|secret|token|authorization)\W' -or $line -match '<[^>]+>\s'){
+    if($line -match '(?i)(password|secret|token|authorization)\W' -or $line -match '<[^>]+>\s|[\r\n]|\[[^\]]*\bchat\b'){
         if($probe.game -eq 'Hytale' -and $line -match '\(\s*\d+\s*\)\s*:'){$probe.invalid=$true}
         return
     }
@@ -281,11 +292,12 @@ function Observe-DesktopPlayers($key,[string]$line,$source=$null){
         $name='';$id='';$joined=$false
         switch($state.Profiles[$key].KnownGame){
             Minecraft {
-                if($line -match '^(?:\[[^\]]+\]\s*:?\s*)*([A-Za-z0-9_]{1,16}) (joined|left) the game\s*$'){
+                if($line -match '^(?:\[[\d:./ -]+\]\s*)?(?:\[Server thread/INFO\]\s*:?\s*)?([A-Za-z0-9_]{1,16}) (joined|left) the game\s*$'){
                     $name=$Matches[1];$joined=$Matches[2] -eq 'joined'
                 }
             }
             ProjectZomboid {
+                if($line -notmatch '^\[[\d:./ -]+\]\s+'){break}
                 if($line -match '^\[[^\]]+\]\s+(\d{1,20})\s+"([^"]+)"\s+fully connected\b'){
                     $id=$Matches[1];$name=$Matches[2];$joined=$true
                 }elseif($entry.DesktopObserved -and $line -match '^\[[^\]]+\]\s+Connection (?:disconnect|remove)\b.*?\bid=(\d{1,20})\b'){
@@ -294,6 +306,7 @@ function Observe-DesktopPlayers($key,[string]$line,$source=$null){
                 }elseif($line -match '^\[[^\]]+\]\s+"([^"]+)"\s+disconnected\b'){$name=$Matches[1]}
             }
             '7DaysToDie' {
+                if($line -notmatch '^(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\s+\S+ INF )?(?:GMSG:|PlayerSpawnedInWorld\b|Player disconnected:)'){break}
                 if($line -match "(?:^| INF )GMSG:\s+Player\s+'([^']+)'\s+(joined|left) the game\b"){
                     $name=$Matches[1];$joined=$Matches[2] -eq 'joined'
                 }elseif($line -match "(?:^| INF )(PlayerSpawnedInWorld|Player disconnected:).*?PlayerName='([^']+)'"){
@@ -301,11 +314,26 @@ function Observe-DesktopPlayers($key,[string]$line,$source=$null){
                 }
             }
             Hytale {
+                if($line -notmatch '^\s*(?:\[[\d:./ -]+\s+INFO\]\s*)?\[(?:World\||Universe\|P\]|Hytale\])'){break}
                 if($line -match "\[World\|[^\]]+\]\s+Player\s+'([^']+)'\s+joined world\b"){$name=$Matches[1];$joined=$true}
                 elseif($line -match "\[Universe\|P\]\s+Removing player\s+'([^']+)'" -or $line -match '\[Hytale\].*? - (.+?) at .+ left with reason:'){$name=$Matches[1]}
             }
         }
         if($name -match '^[\p{L}\p{N}_. -]{1,64}$' -and $name.Trim()){
+            if($source){
+                if(!$source.ActivityEligible -and !$source.ReadyEligible){return}
+                $current=$false
+                foreach($tail in $tails){
+                    if(!$tail.Closed -and $tail.Key -eq $key -and [object]::ReferenceEquals($tail.Launch,$entry) -and
+                       $tail.Readers.ContainsValue($source)){$current=$true;break}
+                }
+                if(!$current -or $source.History){return}
+                # Keep the visit on the launch even if both edges fell between
+                # polls or a manual refresh replaces the roster before a tick.
+                if($joined){$entry.DesktopVisit=$true}
+                $entry.DesktopActivityAt=[datetime]::UtcNow
+                if($entry.DesktopIdle){$entry.DesktopIdle.emptySince=$null}
+            }
             $entry.DesktopRoster=$null
             if($probe){$script:desktopRosters.Remove($key)}
             if(!$entry.DesktopObserved){$entry.DesktopObserved=@{}}
@@ -319,22 +347,45 @@ function Observe-DesktopPlayers($key,[string]$line,$source=$null){
             return
         }
     }
-    if(!$probe -or [datetime]::UtcNow -gt $probe.until){return}
+    if(!$probe -or $probe.invalid -or [datetime]::UtcNow -gt $probe.until){return}
+    if(![object]::ReferenceEquals($source,$probe.source)){return}
+    if($source -and $source.Reader.ResetReason -in 'Replaced','Truncated'){$probe.invalid=$true;return}
     if($probe.lines.Count -ge 512 -or $probe.length+$line.Length -gt 65536){$probe.invalid=$true;return}
-    if($probe.game -eq 'Hytale'){
-        if(![object]::ReferenceEquals($source,$probe.source) -or $source.Reader.ResetReason -in 'Replaced','Truncated'){
-            $probe.invalid=$true
-            return
+    if($probe.game -in 'Minecraft','7DaysToDie'){
+        # The shared display parsers accept a final summary and deduplicate
+        # names. Require a single explicit total for a complete desktop reply.
+        $summary=if($probe.game -eq 'Minecraft'){
+            $line -match '^(?:\[[\d:./ -]+\]\s*)?(?:\[(?:Server thread/)?INFO\]\s*:?\s*)?(?:\[minecraft/MinecraftServer\]:\s*)?There are (\d+) of a max of \d+ players? online:\s*(.*)$'
+        }else{
+            $line -match '^(?:\[TELNET\]\s*)?(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\s+\S+\s+\w+\s+)?(?:Total of (\d+) in the game|Players? online:\s*(\d+))\.?\s*$'
         }
-        if($line -match '^\s*[^\[]+\('){$probe.settle=[datetime]::UtcNow.AddMilliseconds(400)}
+        if($summary){
+            if($null -ne $probe.expected){$probe.invalid=$true;return}
+            $value=if($Matches[1]){$Matches[1]}else{$Matches[2]}
+            $total=0
+            if(![int]::TryParse($value,[ref]$total)){$probe.invalid=$true;return}
+            $probe.expected=$total
+            if(!$probe.expected -and $probe.game -eq 'Minecraft' -and $Matches[2]){$probe.invalid=$true;return}
+        }
+    }
+    if($probe.game -eq 'Hytale'){
+        if($line -match '^\s*(?:\[\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\s+INFO\]\s*)?\[CommandManager\]\s+Console executed command:\s*(.*)$'){
+            if($probe.who){$probe.invalid=$true;return}
+            if($Matches[1].Trim() -eq 'who'){$probe.who=$true}
+        }
+        if($probe.who -and $line -match '^\s*([\p{L}\p{N}_.-][\p{L}\p{N}_. -]{0,127}?)\s*\('){
+            $probe.worlds[$Matches[1].Trim()]=$true
+            $probe.settle=[datetime]::UtcNow.AddMilliseconds(400)
+        }
     }
     if($probe.game -eq 'ProjectZomboid'){
-        if($line -match '(?:^|>\s*)Players connected\s*\((\d{1,4})\):'){
+        $line=$line -replace '^(?:\[[\d:./ -]+\]\s*)?LOG\s*:\s*General\b[^<>]*>\s*',''
+        if($line -match '^Players connected\s*\((\d{1,4})\):\s*$'){
+            if($null -ne $probe.expected){$probe.invalid=$true;return}
             $probe.expected=[int]$Matches[1]
-            $probe.lines.Clear()
             return
         }
-        if($null -eq $probe.expected -or $line -notmatch '(?:^|>\s*)-\s*(.+)$'){return}
+        if($null -eq $probe.expected -or $line -notmatch '^-\s*(.+)$'){return}
         $line=$Matches[1].Trim().TrimEnd('.')
     }
     $probe.lines.Add($line)
@@ -361,7 +412,8 @@ function Get-DesktopPlayers($key,$request){
     if(!$profile -or $profile.EccDesktop.protocol -eq 'Disabled'){Refuse 'Enable the server command connection before refreshing players.'}
     $game=& $manager {param($p) _GetProfileKnownGame $p} $profile
     $probe=$script:desktopRosters[$key]
-    if($probe -and ($probe.owner -ne $request.started -or $probe.process -ne $request.pid)){
+    if($probe -and ($probe.owner -ne $request.started -or $probe.process -ne $request.pid -or
+        ![object]::ReferenceEquals($probe.launch,$entry))){
         $script:desktopRosters.Remove($key)
         $probe=$null
     }
@@ -376,9 +428,24 @@ function Get-DesktopPlayers($key,$request){
             $address=if($p.RestHost){$p.RestHost}else{'127.0.0.1'}
             $port=if($p.RestPort){$p.RestPort}else{8212}
             if($address -eq '::1'){$address='[::1]'}
-            Invoke-PalworldRestRequest -RestHost $address -Port $port -Password $p.RestPassword -Endpoint '/v1/api/players' -Method GET -Profile $p -ReturnMeta -DesktopLocal
+            try {
+                Invoke-PalworldRestRequest -RestHost $address -Port $port -Password $p.RestPassword -Endpoint '/v1/api/players' -Method GET -Profile $p -ReturnMeta -DesktopLocal
+            } catch {
+                throw 'Palworld roster refresh failed during REST request.'
+            }
         } $profile
-        if(!$body.Success){Refuse 'Palworld did not confirm its roster. Check the REST settings.'}
+        if(!$body.Success){
+            # Never forward response text, URLs or transport exceptions to the idle log.
+            switch ([string]$body.Status){
+                '401' {Refuse 'Palworld rejected REST authentication (401). Check the saved admin credentials.'}
+                '403' {Refuse 'Palworld denied roster access (403). Check the REST credentials and permissions.'}
+                '404' {Refuse 'Palworld player endpoint missing (404). Check the REST port and server version.'}
+                default {
+                    if([string]$body.Status -match '^[1-5][0-9]{2}$'){Refuse "Palworld roster returned HTTP $($body.Status). Check the server REST log."}
+                    Refuse 'Palworld REST did not respond successfully. Check the protocol, certificate trust and server readiness.'
+                }
+            }
+        }
         if($body.Parsed.players -isnot [array]){Refuse 'The REST response did not contain a player list.'}
         $names=@($body.Parsed.players|ForEach-Object {$_.name})
         if($names.Count -ne $body.Parsed.players.Count -or @($names|Where-Object {$_ -isnot [string] -or !$_.Trim()}).Count){Refuse 'Invalid REST player record.'}
@@ -412,14 +479,15 @@ function Get-DesktopPlayers($key,$request){
         if(!$probe){
             $command=@{Minecraft='list';Hytale='who';ProjectZomboid='players';'7DaysToDie'='listplayers'}[$game]
             if(!$command){Refuse 'This server does not provide a supported online player list.'}
-            $probe=@{game=$game;owner=$request.started;process=$request.pid;until=[datetime]::UtcNow.AddSeconds(8);lines=[Collections.Generic.List[string]]::new();length=0}
-            if($game -eq 'Hytale'){
+            $probe=@{game=$game;owner=$request.started;process=$request.pid;launch=$entry;sent=$observed;until=$observed.AddSeconds(8);lines=[Collections.Generic.List[string]]::new();length=0}
+            if($game -eq 'Hytale'){$probe.worlds=@{}}
+            if($game -in 'Hytale','Minecraft' -or (!$profile.TelnetPassword -and !$profile.RconPassword)){
                 # Do not consume a previous command from unread log bytes.
                 foreach($tail in $tails){
                     if($tail.Closed -or $tail.Key -ne $key -or ![object]::ReferenceEquals($tail.Launch,$entry)){continue}
                     foreach($path in $tail.Readers.Keys){
                         $candidate=$tail.Readers[$path]
-                        if($candidate.ReadyEligible -and !$candidate.Reader.BufferedChars -and !$candidate.Reader.Error -and
+                        if($candidate.ReadyEligible -and !$candidate.History -and !$candidate.Reader.BufferedChars -and !$candidate.Reader.Error -and
                            [IO.File]::Exists($path) -and $candidate.Reader.Position -eq [IO.FileInfo]::new($path).Length){
                             $probe.source=$candidate
                             $probe.tail=$tail
@@ -428,13 +496,18 @@ function Get-DesktopPlayers($key,$request){
                         }
                     }
                 }
-                if(!$probe.source){Refuse 'Hytale who paused. Check that the active server log is readable and caught up.'}
+                if(!$probe.source -and $game -eq 'Hytale'){Refuse 'Hytale who paused. Check that the active server log is readable and caught up.'}
             }
             $script:desktopRosters[$key]=$probe
             try{
                 $response=Send-DesktopServerMessage $key @{mode='command';text=$command}
-                if($response.route -ne 'STDIN'){
+                if($response.route -eq 'STDIN'){
+                    if(!$probe.source){Refuse 'Roster paused. Check that the active server log is readable and caught up.'}
+                }else{
+                    $probe.source=$null
+                    $probe.direct=$true
                     $text=$response.reply
+                    if($text.Length -ge 4099 -and $text.EndsWith('...')){Refuse 'The roster response was truncated.'}
                     $label="[$($response.route)] $($profile.GameName): "
                     if($text.StartsWith($label,[StringComparison]::OrdinalIgnoreCase)){$text=$text.Substring($label.Length)}
                     foreach($line in ($text -split '\r?\n')){Observe-DesktopPlayers $key $line}
@@ -447,7 +520,14 @@ function Get-DesktopPlayers($key,$request){
             }
         }
         # Freshness starts at command dispatch, not when a slow reader returns.
-        $observed=$probe.until.AddSeconds(-8)
+        $observed=$probe.sent
+        if($probe.invalid -or ($probe.source -and ($probe.tail.Closed -or
+           ![object]::ReferenceEquals($probe.source,$probe.tail.Readers[$probe.path]) -or
+           $probe.source.Reader.ResetReason -in 'Replaced','Truncated'))){
+            $script:desktopRosters.Remove($key)
+            if($game -eq 'Hytale'){Refuse 'Hytale who interrupted. Check for a rotated log or oversized response.'}
+            Refuse 'Roster interrupted. Check for a rotated log or incomplete response.'
+        }
         $parsed=& $manager {
             param($probe)
             $text=$probe.lines -join [environment]::NewLine
@@ -458,20 +538,31 @@ function Get-DesktopPlayers($key,$request){
                 ProjectZomboid {@{Available=($null -ne $probe.expected -and $probe.lines.Count -eq $probe.expected);Count=$probe.expected;Names=$probe.lines.ToArray()}}
             }
         } $probe
+        if($game -in 'Minecraft','7DaysToDie' -and ($null -eq $probe.expected -or $probe.expected -ne $parsed.Count)){
+            $parsed.Available=$false
+        }
+        if($probe.source -and ($probe.source.Reader.BufferedChars -or $probe.source.Reader.Error -or
+            $probe.source.Reader.Position -ne [IO.FileInfo]::new($probe.path).Length)){$parsed.Available=$false}
         if($game -eq 'Hytale'){
             $entry.DesktopWhoNote=$parsed.Note
-            if($probe.invalid -or $probe.tail.Closed -or ![object]::ReferenceEquals($probe.source,$probe.tail.Readers[$probe.path])){
-                $script:desktopRosters.Remove($key)
-                Refuse 'Hytale who interrupted. Check for a rotated log or oversized response.'
+            # A quiet gap between batches is insufficient when this launch
+            # previously reported another world. Wait for all known rows.
+            if($entry.DesktopWhoWorlds){
+                foreach($world in $entry.DesktopWhoWorlds.get_Keys()){
+                    if(!$probe.worlds.ContainsKey($world)){$parsed.Available=$false;break}
+                }
             }
-            # Multiple world rows may arrive in separate reader batches.
-            if(!$probe.settle -or [datetime]::UtcNow -lt $probe.settle -or $probe.source.Reader.BufferedChars -or
-               $probe.source.Reader.Error -or $probe.source.Reader.Position -ne [IO.FileInfo]::new($probe.path).Length){
+            if(!$parsed.Available -or !$probe.settle -or [datetime]::UtcNow -lt $probe.settle){
                 $parsed.Available=$false
                 $entry.DesktopWhoNote='Waiting for complete Hytale who output. Check the active log for all world counts.'
             }
         }
         if(!$parsed.Available -or $parsed.Count -ne $parsed.Names.Count){
+            # Keep the continuity deadline private while awaiting STDIN.
+            # Draining, targeting and explicit stops must lose the old roster.
+            if($entry.DesktopRoster){$probe.priorUntil=$entry.DesktopRoster.Until}
+            $entry.DesktopRoster=$null
+            if($probe.direct){$script:desktopRosters.Remove($key);Refuse 'No complete roster was received.'}
             if($request.action -eq 'Players' -and $observations.Count -and [datetime]::UtcNow -ge $observed.AddSeconds(2)){
                 $entry.DesktopRoster=$null
                 return @{pending=$false;players=@();playerIds=@();observed=@($observations.name);note='No complete roster yet. Recent joins are unconfirmed.'}
@@ -483,18 +574,7 @@ function Get-DesktopPlayers($key,$request){
             Refuse 'No complete roster was received. Check Live Logs and refresh again.'
         }
         $script:desktopRosters.Remove($key)
-        # Classic also recognizes loose "no players" phrases for display.
-        # Only a structured, complete command reply can authorize idle actions.
-        if($parsed.Count -eq 0){
-            $text=$probe.lines -join "`n"
-            $structured=switch($probe.game){
-                Minecraft {$text -match '(?im)^(?:\[[^\]\r\n]+\]\s*:?\s*)*There are 0 of a max of \d+ players? online:\s*$'}
-                '7DaysToDie' {$text -match '(?im)^(?:\[TELNET\]\s*)?(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\s+\S+\s+\w+\s+)?(?:Total of 0 in the game|Players? online:\s*0)\.?\s*$'}
-                Hytale {$parsed.Available}
-                ProjectZomboid {$null -ne $probe.expected -and $probe.expected -eq 0}
-            }
-            if(!$structured){Refuse 'No confirmed empty player list. Idle actions are paused.'}
-        }
+        if($game -eq 'Hytale'){$entry.DesktopWhoWorlds=$probe.worlds}
         $names=$parsed.Names
         if($game -eq '7DaysToDie'){
             foreach($line in $probe.lines){
@@ -516,7 +596,9 @@ function Get-DesktopPlayers($key,$request){
     $players=@($unique.get_Values()|Where-Object {$_}|Sort-Object)
     if($game -ne 'Satisfactory'){$confirmedCount=$names.Count}
     if($null -ne $confirmedCount -and $state.RunningServers[$key]){
-        $state.RunningServers[$key].DesktopRoster=@{Count=[int]$confirmedCount;Observed=$observed;Until=$observed.AddSeconds(30)}
+        if(![object]::ReferenceEquals($state.RunningServers[$key],$entry) -or $observed -lt $entry.StartTime -or
+           $observed -lt [datetime]::UtcNow.AddSeconds(-15)){Refuse 'The roster belongs to an expired query or a previous launch.'}
+        $entry.DesktopRoster=@{Count=[int]$confirmedCount;Observed=$observed;Until=$observed.AddSeconds(30);source=$probe.source}
     }
     if($names.Count -gt $players.Count){$note='Some names could not be used safely as command targets.'}
     $idUses=@{}
@@ -530,7 +612,7 @@ function Get-DesktopPlayers($key,$request){
     @{players=$players;note=$note;pending=$false;playerIds=$playerIds;observed=@()}
 
     }catch{
-        $eccFailed=$true
+        $eccFailed=$_
         if($entry){$entry.DesktopRoster=$null}
         throw
     }

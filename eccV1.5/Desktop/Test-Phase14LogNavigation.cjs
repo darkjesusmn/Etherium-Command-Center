@@ -130,7 +130,24 @@ const {pathToFileURL}=require('node:url')
     await latest.waitFor({state:'visible'})
     await latest.click()
     assert.equal(await feed.evaluate(el=>el.scrollTop),0)
+    await page.evaluate(()=>{
+      const area='Global Settings · Save · request 11'
+      window.diagnosticsRequest=async()=>({writer:{message:'Fixture'},events:[
+        {time:Date.now(),area,level:'ERROR',detail:'Draft refused.'},
+        {time:Date.now(),area:area+'0',level:'ERROR',detail:'Different request.'}
+      ]})
+      appendEntry(area+' · Draft refused.','ERROR','Program','12:34:56')
+    })
+    const link=feed.locator('[data-journal-request]').last()
+    for(const key of ['Enter','click']){
+      if(key==='click')await link.click()
+      else await link.press(key)
+      const dialog=page.locator('.ecc-journal')
+      await dialog.getByText('Draft refused.',{exact:true}).waitFor({timeout:3000})
+      assert.equal(await dialog.getByText('Different request.').count(),0)
+      await dialog.getByRole('button',{name:'Close',exact:true}).click()
+    }
     assert.deepEqual(errors,[])
-    console.log('PASS offline log navigation, follow, review and retention across two profiles and All',expected.length)
+    console.log('PASS offline log navigation, matching Journal links, follow, review and retention across two profiles and All',expected.length)
   }finally{await browser.close()}
 })().catch(error=>{console.error(error);process.exitCode=1})

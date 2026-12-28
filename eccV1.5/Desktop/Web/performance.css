@@ -84,7 +84,8 @@ section#fleetPerformance{width:auto;min-width:0;min-height:0;display:flex;flex-d
 .pf-network .pf-key{min-width:0;max-width:100%;gap:.2rem .85rem}
 .pf-network .pf-key>span{white-space:nowrap}
 .pf-network .pf-chart{min-height:106px}
-.pf-network .pf-track:before{background-size:25% 100%;background-image:linear-gradient(to right,#223c5d 1px,transparent 1px),linear-gradient(#23eeff0a 0 calc(50% - 7px),#223c5d calc(50% - 7px) calc(50% - 6px),transparent calc(50% - 6px) calc(50% + 6px),#223c5d calc(50% + 6px) calc(50% + 7px),#ce81ff0a calc(50% + 7px))}
+/* Draw the network lane boundaries with rules rather than a multi-stop raster fill. */
+.pf-network .pf-track:before{background:none;border-block:1px solid #223c5d;inset:calc(50% - 12px) 0 auto;height:13px;box-shadow:none}
 .pf-network .pf-receive-low,.pf-network .pf-send-high{right:calc(100% - var(--pf-axis) + 6px);transform:translateY(-50%)}
 .pf-network .pf-receive-low{top:calc(50% - 12px)}
 .pf-network .pf-send-high{top:calc(50% + 2px)}
@@ -179,9 +180,17 @@ section#fleetPerformance{container-type:size}
  #fleetPerformance[data-view=Host] .pf-curves{grid-template-columns:minmax(0,1fr)}
  #fleetPerformance[data-view=Host]>.pf-bar .pf-primary{display:none}
 }
-@media(prefers-reduced-motion:no-preference){
- body.pf-active #fleetPerformance[data-view=Host] .pf-curves .pf-card{animation:pf-arrive .16s ease-out}
- body.pf-restored header #metrics .metric:nth-child(-n+5){animation:pf-return .16s ease-out}
- @keyframes pf-arrive{from{transform:translateY(-.55rem);opacity:.72}}
- @keyframes pf-return{from{transform:translateY(.55rem);opacity:.72}}
+/* Keep each rounded chart edge a single color. Moving every chart onto
+   a separate fading layer stalls first paint and the header's return. */
+#fleetPerformance .pf-card:not(.pf-main){border-color:color-mix(in srgb,var(--ink) 40%,#284365)}
+#fleetPerformance[data-view=Host] .pf-main,
+#fleetPerformance .pf-live:before,
+#fleetPerformance .pf-switch button[aria-pressed=true]{box-shadow:none}
+/* Navigation hints can appear while the new view is painting. Keep the
+   cyan outline without a large blurred surface over the moving graphs. */
+.metric-detail.ecc-hint{box-shadow:none;transition:none}
+@container (min-width:720px){
+ #fleetPerformance[data-view=Host] .pf-curves{grid-auto-flow:row dense}
+ #fleetPerformance[data-view=Host] .pf-curves .pf-card.pf-gpu{grid-column:span 2}
 }
+.pf-vram,.pf-temp{white-space:nowrap}

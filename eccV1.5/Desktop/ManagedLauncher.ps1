@@ -25,7 +25,7 @@ function Merge-DesktopVendorOptions([string]$Command,[string]$Tail,[string]$Argu
     }
     return $result
 }
-function New-DesktopBatchText($Profile,[string]$Text){
+function New-DesktopBatchText($Profile,[string]$Text,[hashtable]$Dependencies=@{}){
     $probe=$Profile.Clone()
     $probe.PzHeapOverrideEnabled=$true
     $memory=Get-EccProfileMemoryPlan $probe
@@ -62,7 +62,8 @@ function New-DesktopBatchText($Profile,[string]$Text){
         $safe=if($memory.Mode -eq 'PzBatch'){$line.Replace('%PZ_CLASSPATH%','CLASSPATH')}else{$line}
         if($safe -match '[%&|<>^!()]' -or ($line.Split('"').Length % 2) -eq 0){throw 'Ambiguous invocation.'}
         if($memory.Mode -ne 'PzBatch' -and $line -match '^\s*@?java(?:\.exe)?\s+'){
-            if($line -match '^\s*@?java(?:\.exe)?\s+@user_jvm_args\.txt\s+@libraries[/\\][\w./\\-]+[/\\]win_args\.txt\s*$'){
+            if($line -match '^\s*@?java(?:\.exe)?\s+@user_jvm_args\.txt\s+@(libraries[/\\][\w./\\-]+[/\\]win_args\.txt)\s*$'){
+                $Dependencies.winArgs=$Matches[1]
                 if($Profile.MinRamGB -or $Profile.MaxRamGB -or $Profile.LaunchArgs -match '@|-Xm[sx]' -or $line.Contains('..')){throw 'External JVM options conflict.'}
                 $lines[$i]=$line.TrimEnd()+' %*'
                 continue
@@ -151,7 +152,17 @@ function Invoke-DesktopLauncher {
         $source=[Ecc.ConfigFiles]::PathFor($folder,$exe)
         $data=[Ecc.ConfigFiles]::Read($source,$null)
         if($data.Text.Length -gt 65536 -or $data.Text -match '[^\x09\x0a\x0d\x20-\x7e]' -or $data.Hash -cne [Ecc.ConfigFiles]::Hash([Text.Encoding]::ASCII.GetBytes($data.Text))){throw 'Unsupported encoding.'}
-        $text=New-DesktopBatchText $Profile $data.Text
+        $dependencies=@{}
+        $text=New-DesktopBatchText $Profile $data.Text $dependencies
+        # Keep argument contents and absolute paths out of portable receipts.
+        $argumentHashes=@{}
+        if($dependencies.winArgs -and ($active -or $Operation -eq 'Apply')){
+            $dependencies.jvmArgs='user_jvm_args.txt'
+            foreach($key in $dependencies.Keys){
+                $argPath=LocalPath ([IO.Path]::Combine($folder,$dependencies[$key]))
+                $argumentHashes[$key]=([Ecc.ConfigFiles]::Read($argPath,$null)).Hash
+            }
+        }
         # Only infer parameter use after validating the single server command.
         # Ignore comments, echo and other lines that may mention parameters.
         if(!$active){
@@ -179,6 +190,7 @@ function Invoke-DesktopLauncher {
             try{$out.Write($bytes,0,$bytes.Length);$out.Flush($true)}finally{$out.Dispose()}
             if(([Ecc.ConfigFiles]::Read($source,$null)).Hash -cne $data.Hash -or ([Ecc.ConfigFiles]::Read($path,$null)).Hash -cne $hash){throw 'Verification failed.'}
             $receipt=@{file=$name;source=$exe;vendorHash=$data.Hash;copyHash=$hash}
+            if($argumentHashes.Count){$receipt.argumentHashes=$argumentHashes}
             if(!$meta){$meta=@{};$Profile.EccDesktop=$meta}
             $meta.managedLauncher=$receipt
             $meta.launch='Managed copy'
@@ -189,7 +201,10 @@ function Invoke-DesktopLauncher {
         if(!$active){$result.message='Apply to forward profile arguments after the vendor options. The original BAT stays unchanged.';return $result}
         if(!$receipt){$result.state='Pending';$result.message='Apply the managed copy or restore the original before starting.';return $result}
         $result.state='Changed'
-        $result.message='Launcher or heap settings changed. Review and reapply, or restore the original.'
+        $result.message='Launcher, Java argument files or heap settings changed. Review and reapply, or restore the original.'
+        foreach($key in $argumentHashes.Keys){
+            if(!$receipt.argumentHashes -or $receipt.argumentHashes.$key -cne $argumentHashes[$key]){return $result}
+        }
         if($receipt.file -notmatch '^\.ecc-managed-[0-9a-f]{32}\.bat$' -or $receipt.source -cne $exe -or $receipt.vendorHash -cne $data.Hash -or $receipt.copyHash -cne $hash){return $result}
         $path=[Ecc.ConfigFiles]::PathFor($folder,$receipt.file)
         if(![IO.File]::Exists($path) -or ([Ecc.ConfigFiles]::Read($path,$null)).Hash -cne $hash){return $result}
@@ -202,12 +217,12 @@ function Invoke-DesktopLauncher {
     }catch{
         $result.state='Unsupported'
         $result.canApply=$false
-        $result.message='ECC cannot safely generate a managed copy. Check the local BAT, single server command, arguments and Java heap bounds.'
+        $result.message='ECC cannot safely generate a managed copy. Check the local BAT, single server command, arguments, Java argument files and heap bounds.'
         if($Operation -ne 'Inspect'){throw [IO.InvalidDataException]::new($result.message)}
         return $result
     }finally{$result.durationMs=$watch.ElapsedMilliseconds}
 
-    }catch{$eccFailed=$true;throw}
+    }catch{$eccFailed=$_;throw}
     finally{
         if($script:eccWork){Complete-EccSpan 'Invoke-DesktopLauncher' $eccSpan $eccFailed}
     }

@@ -11,22 +11,36 @@ internal sealed partial class DiscordChannel
             =>throw new InvalidOperationException("No network in the reply fixture.");
     }
     public static async Task Main(string[] args){
-        string path=args.Single();
-        if(Directory.Exists(Path.Combine(path,"Config"))||!File.Exists(Path.Combine(path,"Modules","DiscordListener.psm1")))
-            throw new Exception("Run via Test-Phase11Rules.ps1 in an empty fixture.");
+        bool restart=args is [_, "--restart"];
+        string path=restart?args[0]:args.Single();
+        if(Directory.Exists(Path.Combine(path,"Config"))!=restart||!File.Exists(Path.Combine(path,"rules.fixture")))
+            throw new Exception("Run via Test-Phase11Rules.ps1 in its isolated fixture.");
         using(var trace=new DesktopTrace(path,true)){
-            await ExerciseRules(path);
+            if(!restart){
+                await ExerciseRules(path);
+            }else{
+                using var reopened=Open(path);
+                if(!File.Exists(reopened.ConfigFile()))throw new Exception("Protected settings missing after restart.");
+                reopened.Load();
+                var rules=reopened.account.settings.replies;
+                if(rules.Length!=1000||rules.Select(r=>r.id).Distinct().Count()!=1000||
+                   !rules[3].enabled||rules[3].response!="new response"||!rules[^1].ai||
+                   rules[^1].response!="offline fallback"||reopened.RenderReply("help","test")!="Edited test")
+                    throw new Exception("Process restart lost the saved rules or connected edit.");
+                Console.WriteLine("PASS - fresh process reopened 1,000 protected rules including the connected edit and AI fallback.");
+            }
         }
+        if(!restart)return;
         var lines=Directory.EnumerateFiles(Path.Combine(path,"Logs","Desktop")).SelectMany(File.ReadLines).ToArray();
         if(lines.Length>150||new[]{"DEBUG","ERROR","CONTEXT","PERF"}.Any(level=>!lines.Any(l=>l.Contains("["+level+"]")&&l.Contains("Discord")))||
            lines.Any(l=>l.Contains("fixture-private")||l.Contains("500000000000000005")||l.Contains("rule-1000")))
             throw new Exception("Unexpected journal volume, category or private content.");
         Console.WriteLine($"PASS - {lines.Length} journal lines, four Discord categories and no fixture markers.");
     }
+    private static DiscordChannel Open(string path)=>new(path,path,CancellationToken.None,(_,_,_,_,_)=>throw new Exception("No server dispatch."),new Offline());
     private static async Task ExerciseRules(string path){
         const string channel="200000000000000002",role="500000000000000005";
-        DiscordChannel Open()=>new(path,path,CancellationToken.None,(_,_,_,_,_)=>throw new Exception("No server dispatch."),new Offline());
-        using var x=Open();
+        using var x=Open(path);
         x.Persist(new Account(new Settings(channel,"!",false,[],[],[],[]),"fixture-private-000000000",new()));
         x.Load();
         string response="";
@@ -60,12 +74,19 @@ internal sealed partial class DiscordChannel
         var elapsed=watch.ElapsedMilliseconds;
         var bytes=new FileInfo(x.ConfigFile()).Length;
         if(bytes<=4000000||bytes>MaxSettingsBytes)throw new Exception("Expected a large protected file.");
-        using(var reopened=Open()){
+        using(var reopened=Open(path)){
             watch.Restart();
             reopened.Load();
             var reload=watch.ElapsedMilliseconds;
             if(JsonSerializer.Serialize(reopened.account.settings)!=JsonSerializer.Serialize(settings)||
                reopened.RenderReply("help","test")!="Edited test")throw new Exception("Reload changed the rule set or built-ins.");
+            JsonElement Variant(int index)=>JsonSerializer.SerializeToElement(new {
+                @event="starting",index,fields=new { GameName="Test {GameName}" },readiness="Wait.",aside="Aside."
+            });
+            if(reopened.RenderVariant("start","original",Variant(0))!="Starting Test {GameName} Wait. Aside."||
+               reopened.RenderVariant("start","original",Variant(1))!="original"||
+               reopened.RenderReply("online","unchanged")!="unchanged")
+                throw new Exception("Rotating reply changed another line or lost context.");
             var exported=JsonSerializer.SerializeToUtf8Bytes(reopened.account.settings.replies);
             var imported=JsonSerializer.Deserialize<Rule[]>(exported)!;
             await SaveRules(settings with {replies=imported},x.settingsRevision);

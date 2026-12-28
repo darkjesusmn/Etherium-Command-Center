@@ -41,11 +41,22 @@ function adapter(root,profiles){
   }}
   const window={eccDiagnostic(){},async toolRequest(tool,p,data){
     const operation=data.operation+(data.op?'/'+data.op:'')
-    const allowed={mc:['Inspect'],hy:['Hytale/Files','Hytale/Toggle'],pz:['Inspect','PzMod/Disable','PzMod/Enable'],
+    const allowed={mc:['Inspect','Mod/Search','Mod/Identify'],hy:['Hytale/Files','Hytale/Toggle','Mod/Identify'],pz:['Inspect','PzMod/Disable','PzMod/Enable'],
       spt:['SptMod/List','SptMod/Disable','SptMod/Enable']}
-    if(p.id==='mc')minecraftCalls++
+    if(p.id==='mc')minecraftCalls.push(p.prefix+' '+operation)
     if(!allowed[p.id].includes(operation))unexpectedCalls++
     assert(tool==='game'&&hostProfiles.includes(p)&&allowed[p.id].includes(operation))
+    // The page can read provider metadata. Keep provider work entirely in
+    // memory and verify the actual command routed through the host adapter.
+    if(operation==='Mod/Search'){
+      assert.deepEqual({...data},{operation:'Mod',op:'Search',query:'fixture',page:1,packs:false})
+      return {result:{items:[{id:123,name:'Fixture match',author:'Fixture',unapproved:'PRIVATE_CANARY'}],more:false}}
+    }
+    if(operation==='Mod/Identify'){
+      assert.equal(data.automatic,true)
+      assert.deepEqual(Object.keys(data).sort(),['automatic','gameVersion','loader','op','operation'])
+      return {result:{items:[],needsKey:true}}
+    }
     if(p.id==='spt'&&data.op!=='List')assert.equal(data.scope,'Server')
     const input=JSON.stringify({...data,prefix:p.prefix,profileRevision:p.setup.revision})
     const child=spawnSync(path.join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe'),
@@ -67,7 +78,8 @@ function adapter(root,profiles){
     hostReceive({data:{type:'lan.dispatch',action:'workspace',id:webcrypto.randomUUID(),prefix,revision:input,expires:Date.now()+5000}})
   }
 }
-let minecraftCalls=0,unexpectedCalls=0
+const minecraftCalls=[]
+let unexpectedCalls=0
 async function run({root,url,password,profiles}){
   assert(/^https:\/\/127\.0\.0\.1:\d+$/.test(url))
   assert(/^lan10-[a-f0-9]{32}$/.test(path.basename(path.dirname(root))))
@@ -115,7 +127,7 @@ async function run({root,url,password,profiles}){
     assert.deepEqual(admin.servers,['HY'])
     stage='role denials'
     for(const session of [scoped,admin]){
-      for(const op of ['list','search','details','download','install','enable','disable','check','link','update']){
+      for(const op of ['list','identify','search','details','download','install','enable','disable','check','link','update']){
         assert.equal((await task(session,session.servers[0],op)).status,403)
       }
       await session.page.context().close()
@@ -135,12 +147,18 @@ async function run({root,url,password,profiles}){
     const mc=await task(owner,'MC','list')
     assert.equal(mc.status,200)
     assert.equal(mc.view.editable,false)
-    const reads=minecraftCalls
-    for(const op of ['search','details','download','install','enable','disable','check','link','update']){
+    assert.deepEqual(minecraftCalls,['MC Inspect'])
+    const search=await task(owner,'MC','search',{version:mc.view.version,query:'fixture'})
+    assert.equal(search.status,200)
+    assert.equal(search.view.items[0].name,'Fixture match')
+    assert(!JSON.stringify(search.view).includes('PRIVATE_CANARY'))
+    const reads=['MC Inspect','MC Mod/Search']
+    assert.deepEqual(minecraftCalls,reads)
+    for(const op of ['details','download','install','enable','disable','check','link','update']){
       const attempt=await task(owner,'MC',op,{version:mc.view.version,confirmed:true,query:'fixture',key:'unused'})
       assert.equal(attempt.status,409)
+      assert.deepEqual(minecraftCalls,reads)
     }
-    assert.equal(minecraftCalls,reads)
     const page=owner.page
     await other.page.context().close()
     await page.bringToFront()
@@ -216,6 +234,7 @@ async function run({root,url,password,profiles}){
     stage='logout'
     assert.equal(file('MC','mods/MC.jar'),'inert fixture')
     assert.equal(file('MC2','mods/MC2.jar'),'inert fixture')
+    assert.deepEqual(minecraftCalls,[...reads,'MC Inspect','MC Mod/Identify','MC2 Inspect','MC2 Mod/Identify'])
     await page.click('#accountMenu summary')
     await page.click('#disconnect')
     await page.waitForURL(url+'/ecc')
@@ -223,7 +242,7 @@ async function run({root,url,password,profiles}){
     assert.equal((await task(owner,'MC','list')).status,401)
     assert.deepEqual(errors,[])
     assert.equal(unexpectedCalls,0)
-    console.error('PASS Edge loopback sign-in, 20 non-owner denials, replay/device/profile boundaries, cancellation, two read-only Minecraft inventories and nine Owner refusals, SPT/PZ/Hytale disable and enable, client and peer file preservation, logout.')
+    console.error('PASS Edge loopback sign-in, 22 non-owner denials, replay/device/profile boundaries, cancellation, two read-only Minecraft inventories, Inspect, offline Mod/Search and Mod/Identify, eight Owner refusals, SPT/PZ/Hytale disable and enable, client and peer file preservation, logout.')
   }finally{await browser.close()}
 }
 lines.once('line',line=>run(JSON.parse(line)).then(()=>process.exit(0)).catch(error=>{

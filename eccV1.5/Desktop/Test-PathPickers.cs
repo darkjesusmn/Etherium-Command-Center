@@ -164,10 +164,11 @@ internal static class PickerTests
         await Check(launch,async()=>{Click(await Dialog(prompt),7);Type(await Dialog(dir),client);},
             "draft.value==='--path \"'+client+'\"'");
         Console.WriteLine("PASS V043 No");
-        var unsupported=Directory.CreateDirectory(Path.Combine(server,"[unavailable]"));
-        await Check(launch,async()=>{Click(await Dialog(prompt),6);Type(await Dialog(file),Path.Combine(unsupported.FullName,"new.cache"));},
-            "draft.value==='--path '&&!reply.ok&&!!failure");
-        Console.WriteLine("PASS V044 unsupported launch file parent reports error, argument unchanged");
+        // Square brackets are literal in local paths. A launch output file need not exist yet.
+        var bracketed=Directory.CreateDirectory(Path.Combine(server,"[unavailable]"));
+        await Check(launch,async()=>{Click(await Dialog(prompt),6);Type(await Dialog(file),Path.Combine(bracketed.FullName,"new.cache"));},
+            "reply.ok&&!failure&&reply.directory===server+'\\\\[unavailable]\\\\new.cache'&&draft.value==='--path \"'+reply.directory+'\"'");
+        Console.WriteLine("PASS V044 literal bracket path with a new launch output file accepted and quoted");
         const string ini="Select the active Project Zomboid server INI";
         const string chooseIni="draft.value=server+'\\\\game.ini';browseProfileFolder(choose,draft,m=>failure=m,true)";
         await Check(chooseIni,async()=>Type(await Dialog(ini),"game.ini"),"draft.value===reply.directory&&reply.directory===server+'\\\\game.ini'");

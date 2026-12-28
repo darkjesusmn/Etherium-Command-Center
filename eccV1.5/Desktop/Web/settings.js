@@ -136,7 +136,7 @@ window.eccSettings=(()=>{
       return true
     }catch(e){
       if(token===session)notice((e?.message||'Unable to save settings.')+' Your edits are still here.','error')
-      log('ERROR','Settings save failed. The draft was kept for review.')
+      log('CONTEXT','Settings save failed. The draft was kept for review.');if(!e?.reported)log('ERROR','ECC could not confirm the settings save. The draft was kept for review. Check the validation message and saved revision before retrying.')
       return false
     }finally{
       if(token===session){busy=false;refresh()}
@@ -207,10 +207,31 @@ window.eccSettings=(()=>{
   }
   const badge=document.getElementById('updateBadge')
   badge.onclick=()=>mount(settingsPage,'updates')
+  function confirmHost(panel,message){
+    return new Promise(resolve=>{
+      const dialog=node(panel,'dialog','gs-dialog')
+      node(dialog,'p','gs-hint',message)
+      const password=input(dialog,'Owner password','password')
+      password.autocomplete='off'
+      password.required=true
+      const actions=node(dialog,'div','gs-actions')
+      action(actions,'Cancel',null,()=>dialog.close())
+      action(actions,'Confirm',null,()=>{if(password.reportValidity())dialog.close('confirm')},'primary')
+      dialog.onclose=()=>{
+        resolve(dialog.returnValue==='confirm'?password.value:null)
+        password.value=''
+        dialog.remove()
+      }
+      dialog.showModal()
+      password.focus()
+    })
+  }
   function releaseCheck(){
+    const lan=window.eccLan
     const installed=installedVersion?'Installed version '+installedVersion+' · ':''
     const panel=card('ECC updates','refresh',installed+'Preferences apply immediately. Verified packages stay in Requirements/Updates. Installing or rolling back requires confirmation and restarts ECC.')
-    if(!nativeProfiles||!window.diagnosticsRequest){
+    if(lan)panel.querySelector('p').textContent=installed+'Installation restarts ECC and disconnects browsers. Offline packages and rollback require the server PC.'
+    if(!lan&&(!nativeProfiles||!window.diagnosticsRequest)){
       node(panel,'p','gs-hint','Open the desktop app to check for ECC releases.')
       return
     }
@@ -239,8 +260,13 @@ window.eccSettings=(()=>{
     const install=action(tools,'Install download','',()=>review('download',install))
     const local=action(tools,'Install offline','',()=>review('offline',local))
     const rollback=action(tools,'Roll back','',()=>review('rollback',rollback))
+    if(lan)for(const item of [offline,local,rollback])item.remove()
     const status=node(panel,'output','gs-status')
     status.setAttribute('role','status')
+    const progress=node(panel,'progress')
+    progress.setAttribute('aria-label','ECC update download')
+    progress.max=100
+    progress.hidden=true
     const verification=node(panel,'output','gs-status')
     verification.setAttribute('role','status')
     const release=node(panel,'details')
@@ -266,6 +292,17 @@ window.eccSettings=(()=>{
       lock(true)
       clearTimeout(timer)
       ++sequence
+      if(lan){
+        try{
+          const password=await confirmHost(panel,'Install ECC '+version+' and restart the host? All browsers will disconnect. Reconnection requires browser access to start automatically.')
+          if(!password)return
+          status.textContent='Requesting installation…'
+          const result=await lan.host('InstallUpdate',{version,password})
+          status.textContent=result.message
+        }catch(error){status.textContent=error.message}
+        finally{timer=setTimeout(()=>request('UpdateStatus'),5000)}
+        return
+      }
       const rollback=source==='rollback'
       const op=rollback?'RollbackUpdate':'InstallUpdate'
       const trace=(level,text,ms)=>window.eccDiagnostic?.(level,'ECC updates',op+' · '+source+' · '+text,ms)
@@ -280,7 +317,7 @@ window.eccSettings=(()=>{
         if(reason)throw Error(reason)
         const choice=await window.eccPatch.ask({
           title:button.textContent,
-          message:'Keep servers stopped and turn off REC and browser access. ECC will check the files, then ask for final approval to replace its application files and restart.',
+          message:'Keep servers stopped and browser access off. ECC will check the files and ask for final approval. Only after you confirm will ECC automatically stop any active REC recording, replace its application files and restart.',
           choices:[{label:'Cancel',value:'cancel'},{label:'Review and verify',value:'yes'}]
         })
         if(choice!=='yes'||!panel.isConnected||root.hidden||current!=='updates'){
@@ -320,7 +357,14 @@ window.eccSettings=(()=>{
           verification.textContent=result.message
           return
         }
-        const r=await window.diagnosticsRequest(op,input)
+        let args
+        if(lan&&op==='SaveUpdatePreferences'){
+          const password=await confirmHost(panel,'Save '+input.channel+' update preferences for the ECC host?')
+          if(!panel.isConnected)return
+          if(password)args={...input,password}
+          else op='UpdateStatus'
+        }
+        const r=lan?await lan.host(op,args):await window.diagnosticsRequest(op,input)
         if(id!==sequence||!panel.isConnected)return
         if(r.badge)updateDisplayText(badge,r.badge)
         channel.value=r.channel
@@ -337,6 +381,10 @@ window.eccSettings=(()=>{
         updateDisplayText(detail,'Last successful check · '+date(r.lastSuccess))
         status.dataset.kind=r.error?'error':''
         updateDisplayText(status,(r.version?'v'+r.version+' · ':'')+r.message)
+        progress.hidden=!r.busy||!/^Downloading ECC update\b/.test(r.message)
+        const percent=/^Downloading ECC update \((\d{1,3})%/.exec(r.message)
+        if(percent)progress.value=Number(percent[1])
+        else progress.removeAttribute('value')
         updateDisplayText(notes,r.notes||'No release notes available.')
         updateDisplayText(history,transactions.map(t=>[date(t.timestamp),t.actor,t.version,t.outcome,t.message,t.elapsedMs+' ms'].join(' · ')).concat((r.history||[]).map(entry=>
           date(entry.timestamp)+' · '+entry.channel+(entry.version?' v'+entry.version:'')+
@@ -346,6 +394,7 @@ window.eccSettings=(()=>{
       }catch(error){
         if(id!==sequence||!panel.isConnected)return
         delay=1000
+        progress.hidden=true
         const output=op==='VerifyOffline'?verification:status
         output.dataset.kind='error'
         output.textContent=error.message||'Update request failed.'
@@ -359,6 +408,79 @@ window.eccSettings=(()=>{
     install.hidden=local.hidden=rollback.hidden=true
     fetchPackage.hidden=later.hidden=cancel.hidden=true
     queueMicrotask(()=>request('UpdateStatus'))
+  }
+  function input(parent,label,type='text',value=''){
+    const wrap=node(parent,'label','gs-access-field',label)
+    const control=node(wrap,type==='select'?'select':'input')
+    if(type!=='select')control.type=type
+    if(type==='checkbox'){wrap.classList.add('gs-check');control.checked=!!value}
+    else control.value=value
+    return control
+  }
+  // Both clients preview the next listener. Never send draft names to DNS
+  // or put a pasted URL, address or certificate into diagnostic messages.
+  function addressPreview(parent,picker,port,aliases){
+    const preview=node(parent,'span','gs-lan-wide gs-url')
+    const hint=node(parent,'span','gs-lan-wide gs-hint')
+    preview.setAttribute('aria-live','polite')
+    let ready=[]
+    function update(){
+      ready=[]
+      aliases.setCustomValidity('')
+      try{ready=eccLanNames(aliases.value)}catch(error){aliases.setCustomValidity(error.message)}
+      const valid=picker.value&&port.validity.valid
+      preview.textContent=valid?[...ready,picker.value].map(s=>'https://'+s+':'+port.value+'/').join(' · '):''
+      hint.textContent=aliases.validationMessage||(!valid?'Select a server address and an HTTPS port from 1024 to 65535.':
+        'ECC uses the selected HTTPS port even when you paste a different port. '+(ready.length?
+        'ECC adds .home.arpa. In local DNS on your router, point '+ready.join(', ')+' to '+picker.value+'. From another device on this LAN, open the name above. If the name is unknown (NXDOMAIN), use the numeric link, check that mapping and retry.':
+        'Try My Game Room → my-game-room.home.arpa. Leave blank to connect by IP without setting up a name.'))
+    }
+    for(const control of [picker,port,aliases])control.oninput=update
+    update()
+    return function names(){return ready}
+  }
+  function ownerAccess(panel){
+    const status=node(panel,'output','gs-status')
+    const fields=node(panel,'div','gs-lan')
+    async function request(op,args={}){
+      for(const control of fields.querySelectorAll('button,input,select'))control.disabled=true
+      try{
+        if(op!=='AccessStatus'){
+          const password=await confirmHost(panel,op==='StopAccess'?
+            'Stop browser access and disable automatic startup? Everyone will disconnect. Restart access on the server PC.':
+            'Save these settings for the next start? Changing the address or disabling automatic startup may require access to the server PC.')
+          if(!password)return
+          args.password=password
+        }
+        status.textContent=op==='StopAccess'?'Stopping browser access…':'Contacting ECC…'
+        const r=await lan.host(op,args)
+        fields.replaceChildren()
+        status.textContent=[r.message,r.url].filter(Boolean).join(' · ')
+        if(op==='StopAccess')return
+        const ip=input(fields,'Server LAN address','select')
+        for(const address of r.addresses)ip.add(new Option(address,address))
+        ip.value=r.ip
+        ip.required=true
+        const port=input(fields,'HTTPS port','number',r.port)
+        Object.assign(port,{min:1024,max:65535,required:true})
+        const aliases=input(fields,'Browser names (comma separated)','text',r.aliases.join(', '))
+        const auto=input(fields,'Start automatically when ECC opens','checkbox',r.autoStart)
+        if(r.fingerprint)node(fields,'span','gs-lan-wide gs-address','Current certificate SHA-256 · '+r.fingerprint)
+        node(fields,'p','gs-lan-wide gs-hint','Addresses below apply on the next start. Check the new certificate fingerprint on the server PC before trusting it. Stop disconnects everyone immediately.')
+        const names=addressPreview(fields,ip,port,aliases)
+        action(fields,'Save browser access',null,()=>{
+          if(!ip.reportValidity()||!port.reportValidity()||!aliases.reportValidity())return
+          request('SaveAccess',{ip:ip.value,port:port.valueAsNumber,aliases:names(),autoStart:auto.checked})
+        },'primary')
+        action(fields,'Stop browser access','stop',()=>request('StopAccess'))
+      }catch(error){
+        status.textContent=error.message
+        if(!fields.childElementCount)action(fields,'Retry','refresh',()=>request('AccessStatus'))
+      }finally{
+        for(const control of fields.querySelectorAll('button,input,select'))control.disabled=false
+      }
+    }
+    request('AccessStatus')
   }
   function browserAccess(){
     const panel=card('Browser access','net','Start HTTPS on a trusted private network. Stop disconnects browsers and turns off automatic startup. Revoke devices separately to forget saved sign-ins.')
@@ -377,14 +499,6 @@ window.eccSettings=(()=>{
     node(steps,'li','','Open the exact HTTPS address shown here. Compare the certificate SHA-256 fingerprint with this PC before trusting a self-signed certificate. If it differs, close the page. Check again after changing addresses or names.')
     node(steps,'li','','Sign in separately on each new hostname. Remember only personal devices. Sign out on shared PCs.')
     node(help,'p','gs-hint','If needed, allow the selected TCP port for ECC on the Windows Private network profile, scoped to the local subnet. Do not forward the port on your router.')
-    function input(parent,label,type='text',value=''){
-      const wrap=node(parent,'label','gs-access-field',label)
-      const control=node(wrap,type==='select'?'select':'input')
-      if(type!=='select')control.type=type
-      if(type==='checkbox'){wrap.classList.add('gs-check');control.checked=!!value}
-      else control.value=value
-      return control
-    }
     function connection(result){
       if(result.running){
         action(tools,'Stop browser access','stop',()=>change('Stop'))
@@ -399,6 +513,7 @@ window.eccSettings=(()=>{
           })
         }
         node(tools,'span','gs-lan-wide gs-address','Certificate SHA-256 · '+result.fingerprint)
+        if(result.pendingUrls?.length)node(tools,'p','gs-lan-wide gs-hint','Saved for the next start only · '+result.pendingUrls.join(' · '))
       }else if(result.hasOwner&&result.addresses.length){
         const picker=input(tools,'Server LAN address','select')
         for(const address of result.addresses)picker.add(new Option(address,address))
@@ -407,22 +522,7 @@ window.eccSettings=(()=>{
         const aliases=input(tools,'Browser name (optional, up to six separated by commas)','text',(result.aliases||[]).join(', '))
         aliases.placeholder='My Game Room'
         const auto=input(tools,'Start automatically when ECC opens','checkbox',result.autoStart)
-        const preview=node(tools,'span','gs-lan-wide gs-url')
-        const hint=node(tools,'span','gs-lan-wide gs-hint')
-        preview.setAttribute('aria-live','polite')
-        let ready=[]
-        const names=()=>ready
-        function update(){
-          ready=[]
-          aliases.setCustomValidity('')
-          try{ready=eccLanNames(aliases.value)}catch(error){aliases.setCustomValidity(error.message)}
-          preview.textContent=[...ready,picker.value].map(s=>'https://'+s+':'+port.value+'/').join(' · ')
-          hint.textContent=aliases.validationMessage||(ready.length?
-            'ECC adds .home.arpa. In local DNS on your router, point '+ready.join(', ')+' to '+picker.value+'. Without that mapping, use the numeric link.':
-            'Try My Game Room → my-game-room.home.arpa. Leave blank to connect by IP without setting up a name.')
-        }
-        for(const control of [picker,port,aliases])control.oninput=update
-        update()
+        const names=addressPreview(tools,picker,port,aliases)
         action(tools,'Check address',null,()=>{
           if(port.reportValidity()&&aliases.reportValidity())change('CheckAddress',picker.value,{port:port.valueAsNumber,aliases:names()})
         })
@@ -533,21 +633,29 @@ window.eccSettings=(()=>{
   if(!nativeProfiles)recStatus.textContent='REC · Preview'
   const mib=n=>(Number(n||0)/1048576).toFixed(1)+' MiB'
   function recordingSummary(r){
-    const when=t=>t?new Date(t).toLocaleTimeString():'—'
+    const when=t=>t?new Date(t).toLocaleString():'—'
     const duration=new Date(Math.max(0,r.elapsedSeconds||0)*1000).toISOString().slice(11,19)
-    return [r.outcome||r.state,'Started '+when(r.startedUtc),Math.floor((r.elapsedSeconds||0)/86400)+'d '+duration,
+    // History has no writer totals or drive snapshot. Keep current counters out of past sessions.
+    const storage=n=>n==null?'unknown':n<1048576?n.toLocaleString()+' bytes':mib(n)
+    const current=r.enabled===undefined?[]:[
+      'Host session skipped events '+(latestWriter?.skipped??'unknown')+' / dropped records '+(r.dropped??'unknown'),
+      'Budget remaining '+storage(r.budgetBytes==null||r.retainedBytes==null?null:Math.max(0,r.budgetBytes-r.retainedBytes)),
+      'Last usable disk space after reserve '+storage(r.usableBytes)]
+    return [[...new Set([r.state,r.outcome].filter(Boolean))].join(' / '),'Started '+when(r.startedUtc),Math.floor((r.elapsedSeconds||0)/86400)+'d '+duration,
       (r.eventCount||0)+' events',(r.written||0)+' samples',(r.bytesWritten||0).toLocaleString()+' bytes',
-      'Last write '+when(r.lastWriteUtc),(r.categories||[]).join(' / '),r.destination].filter(Boolean).join(' · ')
+      'Last write '+when(r.lastWriteUtc),(r.categories||[]).join(' / '),...current,r.destination].filter(Boolean).join(' · ')
   }
   function paintHealth(){
     const w=latestWriter,r=latestRecording
+    const problem=['Failed','Blocked','Retrying'].includes(r?.state)
+    const alert=problem||r?.outcome==='Delayed'||r?.dropped>0||w?.skipped>0
     if(r){
-      const label='REC · '+(r.enabled?r.outcome||r.state:r.state)+(r.dropped>0?' · '+r.dropped+' dropped':'')
+      const label='REC · '+(r.enabled&&!problem?r.outcome||r.state:r.state)+(r.dropped>0?' · '+r.dropped+' dropped':'')
       if(recStatus.textContent!==label){
         recStatus.textContent=label
-        recStatus.dataset.active=String(r.enabled)
-        recStatus.classList.toggle('diag-alert',['Failed','Blocked','Retrying'].includes(r.state)||r.dropped>0)
       }
+      if(recStatus.dataset.active!==String(r.enabled))recStatus.dataset.active=String(r.enabled)
+      recStatus.classList.toggle('diag-alert',alert)
     }
     const journal=document.getElementById('journal-health'),rec=document.getElementById('recording-health')
     if(journal&&w){
@@ -556,11 +664,12 @@ window.eccSettings=(()=>{
     }
     if(rec&&r){
       rec.textContent=recordingSummary(r)+' · '+r.message+' · '+mib(r.retainedBytes)+' retained · Budget '+mib(r.budgetBytes)+' · Queued '+r.queued+' · Dropped '+r.dropped+' · Retries '+r.retries
-      rec.classList.toggle('diag-alert',['Failed','Blocked'].includes(r.state)||r.dropped>0)
+      rec.classList.toggle('diag-alert',alert)
     }
   }
   // A request goes directly to the diagnostic snapshot, never into the game worker queue.
-  function openJournal(){
+  function openJournal(request=''){
+    if(lan&&!lan.readJournal)return
     const modal=node(document.body,'dialog','ecc-journal')
     modal.setAttribute('aria-labelledby','ecc-journal-title')
     const top=node(modal,'div','ej-tools')
@@ -578,6 +687,7 @@ window.eccSettings=(()=>{
     const controls=node(modal,'div','ej-tools')
     const search=node(controls,'input')
     search.type='search'
+    search.value=request
     search.placeholder='Find a profile, action or message…'
     search.setAttribute('aria-label','Search Desktop Journal')
     const filter=node(controls,'select')
@@ -593,8 +703,9 @@ window.eccSettings=(()=>{
     const count=node(foot,'span')
     const prev=action(foot,'Newer',null,()=>{page--;render()})
     const next=action(foot,'Older',null,()=>{page++;render()})
-    node(modal,'small','','128 incident groups · Last 8 changes per group · 384 activity entries · Full logs in Logs/Desktop')
-    let events=[],incidents=[],page=0,mode=0
+    if(lan)tabs[0].hidden=tabs[2].hidden=true
+    node(modal,'small','',lan?'Latest 384 activity entries · Full logs in Logs/Desktop on the host':'128 incident groups · Last 8 changes per group · 384 activity entries · Full logs in Logs/Desktop')
+    let events=[],incidents=[],page=0,mode=lan||request?1:0
     function destination(r){
       const area=r.area.replace(/\[[^\]]+\]$/,'')
       const p=r.profile&&profiles.find(item=>item.prefix.toUpperCase()===r.profile.toUpperCase())
@@ -652,6 +763,9 @@ window.eccSettings=(()=>{
       rows.setAttribute('aria-label',tabs[mode].textContent)
       const q=search.value.trim().toLowerCase()
       const matches=(mode===1?events:incidents).filter(r=>
+        // A search for request 11 must not match request 110.
+        (!request||search.value!==request||mode!==1||
+          (lan?r.detail.startsWith(request+' · '):r.area===request))&&
         (mode===1?(!filter.selectedIndex||filter.value===r.level):mode===2?(r.resolved||r.history?.length):
           [!r.resolved,!r.acknowledged&&!r.resolved,r.acknowledged&&!r.resolved,r.resolved,true][state.selectedIndex])&&
         (!q||(r.area+' '+r.detail+' '+(r.profile||'')).toLowerCase().includes(q)))
@@ -671,7 +785,9 @@ window.eccSettings=(()=>{
         node(body,'strong','',r.area)
         node(body,'div','',r.detail+(Number.isFinite(r.ms)?' · '+r.ms+' ms':''))
       }
-      if(!batch.length)node(fragment,'p','',q?'No matches.':mode===0?'No incidents in this view.':mode===2?'No changes or completed operations yet.':'No recent events.')
+      if(!batch.length)node(fragment,'p','',request&&search.value===request&&mode===1?
+        'This request is outside the available activity. Check Logs/Desktop on the host for the request number.':
+        q?'No matches.':mode===0?'No incidents in this view.':mode===2?'No changes or completed operations yet.':'No recent events.')
       rows.replaceChildren(fragment)
       rows.scrollTop=0
       count.textContent=matches.length?(start+1)+'–'+(start+batch.length)+' of '+matches.length:'0 entries'
@@ -680,7 +796,7 @@ window.eccSettings=(()=>{
     }
     async function read(change){
       if(reload.disabled)return
-      if(!window.diagnosticsRequest){
+      if(!lan&&!window.diagnosticsRequest){
         status.textContent='Open ECC Desktop to read the local journal. Browser previews have no journal access.'
         reload.disabled=true
         render()
@@ -689,6 +805,14 @@ window.eccSettings=(()=>{
       reload.disabled=true
       status.textContent='Reading session activity…'
       try{
+        if(lan){
+          const data=await lan.readJournal()
+          if(!modal.open)return
+          events=data.events.map(r=>({time:r.stamp,level:r.level,area:'Program',detail:r.text})).reverse()
+          page=0
+          status.textContent='Host activity · Updated '+new Date().toLocaleTimeString()
+          return
+        }
         const data=change?await window.diagnosticsRequest('Incident',change):await window.diagnosticsRequest('Journal')
         if(!modal.open)return
         events=data.events.slice().reverse()
@@ -706,7 +830,10 @@ window.eccSettings=(()=>{
     search.focus()
     read()
   }
-  document.getElementById('openJournal').onclick=openJournal
+  document.getElementById('openJournal').onclick=()=>openJournal()
+  // Browser permissions arrive after script initialization and can change mid-session.
+  // Check again on every open, even if the row was drawn before a revocation.
+  window.eccOpenRequestJournal=openJournal
   async function health(){
     if(checking||!window.diagnosticsRequest)return
     checking=true
@@ -859,6 +986,14 @@ window.eccSettings=(()=>{
     glyph(node(body,'h2','gs-heading',heading),symbol)
     let section
     if(lan&&!['general','appearance','about'].includes(page)){
+      if(lan.state?.canHost&&lan.state.role==='Owner'){
+        if(page==='updates')return releaseCheck()
+        if(page==='browser'){
+          section=card(heading,symbol,'Manage HTTPS access on the server PC.')
+          if(lan.state.canManage)link(section,'Users & permissions','people',lan.users)
+          return ownerAccess(section)
+        }
+      }
       section=card(heading,symbol,'Manage host settings on the server PC. Browser sessions keep personal preferences separate and cannot change system permissions or read stored credentials.')
       if(page==='browser'&&lan.state?.canManage)link(section,'Users & permissions','people',lan.users)
       if(page==='discord'||page==='agents'){
@@ -1000,7 +1135,7 @@ window.eccSettings=(()=>{
         section=card('Game server updates','refresh','Use the tools on each server desktop to manage supported game updates. Hytale Manager handles downloader and server updates separately.')
         break
       case 'about':{
-        section=card('Etherium Command Center','Dashboard')
+        section=card('Etherium Command Center','Dashboard','ECC is an unofficial, independent tool for Minecraft and other dedicated servers. Mojang and Microsoft have no affiliation with ECC and have not approved it. Discord does not sponsor or endorse ECC.')
         const mark=node(section,'div','gs-author')
         const patch=node(mark,'img')
         patch.alt='Patch'
@@ -1061,15 +1196,16 @@ window.eccSettings=(()=>{
       action(buttons,'Restore defaults','refresh',reset,'gs-reset')
       action(buttons,'Discard',null,discard,'gs-discard')
       action(buttons,'Save changes','save',save,'gs-save primary')
-      notice(lan?'Changes apply to your browser account only.':nativeProfiles?'Global changes apply after saving.':'Preview only. Changes stay in this browser.')
+      notice(lan?'Save changes applies to your account preferences only.':nativeProfiles?'Global changes apply after saving.':'Preview only. Changes stay in this browser.')
       refresh()
       render(page)
-    }catch{
+    }catch(error){
       if(token!==session)return
       root.querySelector('.gs-state').textContent='Unavailable'
-      notice('Unable to load settings. Check storage access and retry.','error')
+      // Show the same safe corrective action as the host without echoing raw exceptions.
+      notice(error?.reported?error.message:'Unable to load settings. Check storage access and retry.','error')
       action(buttons,'Retry','refresh',()=>mount(root,page))
-      log('ERROR','Global settings could not be loaded. No defaults were written.')
+      log(error?.reported?'CONTEXT':'ERROR','Global settings could not be loaded. No defaults were written.')
     }finally{log('PERF','Loaded the settings editor',performance.now()-start)}
   }
   if(lan||!nativeProfiles)window.addEventListener('beforeunload',event=>{

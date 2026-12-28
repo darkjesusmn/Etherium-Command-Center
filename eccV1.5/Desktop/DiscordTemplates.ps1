@@ -88,10 +88,11 @@ function Complete-DesktopDiscordResponse($context,$snapshot){
         }
     }catch{
         # A rendering failure must never change a server operation's outcome.
+        $eccFailed=$_
         $snapshot.discordWarning='ECC could not format the Discord response. Check server status before retrying.'
     }
 
-    }catch{$eccFailed=$true;throw}
+    }catch{$eccFailed=$_;throw}
     finally{
         if($script:eccWork){Complete-EccSpan 'Complete-DesktopDiscordResponse' $eccSpan $eccFailed}
     }

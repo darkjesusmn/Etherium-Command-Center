@@ -91,7 +91,7 @@ window.eccDiscord=(()=>{
       const error=e.message||'Discord could not confirm this request.'
       report(error,true)
       if(out)out.textContent=error
-      diagnostics('ERROR',op+' could not be confirmed. Review bot status and permissions.')
+      diagnostics('CONTEXT',op==='Get'?'The Discord settings could not be refreshed. The displayed values may be outdated.':'ECC could not confirm the Discord result. Check the current state before repeating the action.');diagnostics('ERROR',op+' could not be confirmed. Review bot status and permissions.')
       return false
     }finally{
       busy=false;activity()
@@ -131,6 +131,23 @@ window.eccDiscord=(()=>{
       throw error
     }finally{diagnostics('PERF','Updated Discord view',performance.now()-started)}
   }
+  // The host reads current profile revisions when sending a save. Reject a click on
+  // the old panel between a profile/settings refresh and the next animation frame.
+  function panelRevision(){
+    return JSON.stringify([snap.settingsRevision||base(),snap.hasToken,snap.hasWebhook,snap.webhookId,snap.webhookNotices,snap.connected,profiles.map(p=>[p.prefix,p.profile,p.setup?.revision])])
+  }
+  function reviewedPanel(signature){
+    const started=performance.now()
+    if(signature===panelRevision())return true
+    diagnostics('DEBUG','Discord save rejected during the last review check before dispatch.')
+    const message='Discord settings, the connection or a server profile changed. Review the refreshed panel before saving. No changes were sent.'
+    diagnostics('CONTEXT','ECC kept the current Discord permissions because the reviewed settings changed.')
+    diagnostics('ERROR',message)
+    report(message,true)
+    render()
+    diagnostics('PERF','Rejected stale settings and refreshed the Discord panel',performance.now()-started)
+    return false
+  }
   function paintPanel(){
     if(lanAdapter){
       if(!tab){
@@ -148,7 +165,7 @@ window.eccDiscord=(()=>{
       activity()
       return
     }
-    const signature=JSON.stringify([snap.settingsRevision||base(),snap.hasToken,snap.hasWebhook,snap.webhookId,snap.webhookNotices,snap.connected,profiles.map(p=>[p.prefix,p.profile,p.setup?.revision])])
+    const signature=panelRevision()
     if(applied!==signature){
       applied=signature
       config=commands=replyList=null
@@ -368,6 +385,7 @@ window.eccDiscord=(()=>{
     show(guideStep);d.showModal()
   }
   function buildSettings(){
+    const signature=applied
     const panel=settingsPanel('edc-settings','Bot Settings','settings')
     const intro=node(panel,'div','edc-line edc-setup-links')
     btn(intro,'Setup guide',setupGuide,'primary edc-guide-open','Discord')
@@ -479,6 +497,7 @@ window.eccDiscord=(()=>{
     tip(panel,'Saving approves the current versions of all selected command profiles.')
     const actions=node(panel,'div','edc-line')
     const save=saveButton(actions,'Save settings',async()=>{
+      if(!reviewedPanel(signature))return
       const channels=rows.map(get=>get()),channelId=channels[0].id,commandPrefix=prefix.value.trim()
       const aiModel=model.value.trim(),aiInstructions=instructions.value.trim()
       const ids=new Set(channels.map(c=>c.id))
@@ -500,6 +519,7 @@ window.eccDiscord=(()=>{
     return {panel,token,webhook}
   }
   function buildCommands(){
+    const signature=applied,revision=snap.settingsRevision
     const s=base(),panel=settingsPanel('edc-commands','Server command permissions','commands')
     const enabled=field(panel,'Allow remote server commands','commandsEnabled','checkbox',s.commandsEnabled)
     const users=field(panel,'Permitted Discord user IDs only · roles do not grant access','allowedUsers','textarea',s.allowedUsers.join('\n'))
@@ -523,13 +543,14 @@ window.eccDiscord=(()=>{
     tip(panel,'Save permissions to apply changes immediately and approve the selected profile versions. The bot stays connected. Channel profile filters still apply.')
     const selected=controls=>controls.filter(c=>c.checked).map(c=>c.value)
     const save=saveButton(node(panel,'div','edc-line'),'Save permissions',()=>{
+      if(!reviewedPanel(signature))return
       const allowedUsers=[...new Set(users.value.split(/[\s,]+/).filter(Boolean))]
       const prefixes=selected(servers),allowedCommands=selected(allowed)
       if(allowedUsers.some(id=>!/^\d{15,20}$/.test(id)))return report('User IDs must each be 15–20 digits.',true)
       if(enabled.checked&&(!allowedUsers.length||prefixes.length&&!allowedCommands.length))return report('Choose users and at least one action for selected servers. Leave servers empty for help only.',true)
       const ids=selected(channels)
       if(enabled.checked&&!ids.length)return report('Choose at least one channel for remote commands.',true)
-      request('Save',{commandPermissions:true,settings:{...s,commandsEnabled:enabled.checked,allowedUsers,prefixes,allowedCommands,
+      request('Save',{commandPermissions:true,expectedRevision:revision,settings:{...s,commandsEnabled:enabled.checked,allowedUsers,prefixes,allowedCommands,
         channels:destinations.map(r=>({...r,commands:ids.includes(r.id)}))}})
     })
     save.dataset.write='permissions'
@@ -796,7 +817,7 @@ window.eccDiscord=(()=>{
       const vars=node(form,'div','edc-vars')
       const values={user:'Player',channel:old.channelId,prefix:old.commandPrefix,server:'Server ID',bot:'ECC'}
       let target=response
-      form.onfocusin=e=>{if(['response','embedTitle','embedDescription','embedFooter','fieldName','fieldValue'].includes(e.target.name))target=e.target}
+      form.addEventListener('focusin',function onfocusin(e){if(['response','embedTitle','embedDescription','embedFooter','fieldName','fieldValue'].includes(e.target.name))target=e.target})
       for(const name in values)btn(vars,'{'+name+'}',()=>{
         if(!target.isConnected||target.disabled||target.closest('[hidden]'))target=response
         const token='{'+name+'}'

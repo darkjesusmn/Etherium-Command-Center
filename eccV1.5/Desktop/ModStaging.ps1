@@ -282,16 +282,17 @@ function Invoke-EccModStage {
         if($Cancelled -and (& $Cancelled)){throw [OperationCanceledException]::new('Mod staging cancelled.')}
         $failed=$false
         return [pscustomobject]@{StageRoot=$stage;Sha256=$sourceHash;Bytes=$bytes;ExpandedBytes=$total;Files=$manifest.ToArray()}
-    }catch [OperationCanceledException]{throw}
+    }catch [OperationCanceledException]{$failed=$_;throw}
     catch [IO.InvalidDataException]{
+        $failed=$_
         $cause=$_.Exception.GetBaseException()
         if($cause.TargetSite.DeclaringType.Namespace -like 'System.IO.Compression*'){
             Refuse 'Incomplete or corrupt mod ZIP. Download the complete file again.'
         }
         throw $cause
     }
-    catch [UnauthorizedAccessException]{Refuse 'Permission denied while staging the mod. Check read and write access.'}
-    catch{Refuse 'Could not stage the mod. Check the local package, permissions and free space.'}
+    catch [UnauthorizedAccessException]{$failed=$_;Refuse 'Permission denied while staging the mod. Check read and write access.'}
+    catch{$failed=$_;Refuse 'Could not stage the mod. Check the local package, permissions and free space.'}
     finally{
         try{
             if($archive){$archive.Dispose()}

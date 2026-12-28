@@ -54,9 +54,8 @@ window.chrome?.webview?.addEventListener('message',({data})=>{
       sendDiagnostic(level,area,description,durationMs)
     }catch{ /* Diagnostics must not trigger another error event. */ }
   }
-  window.addEventListener('error',event=>window.eccDiagnostic('ERROR','Desktop',
-    event.target===window?'Unhandled UI error':'UI resource failed to load'),true)
-  window.addEventListener('unhandledrejection',()=>window.eccDiagnostic('ERROR','Desktop','Unhandled UI promise rejection'))
+  // diagnostics.js owns capture, fallback visibility and rejection reporting.
+  // A second listener here used to report the same script failure twice.
   if(window.PerformanceObserver?.supportedEntryTypes?.includes('longtask')){
     new PerformanceObserver(list=>{
       let longest=0
@@ -298,7 +297,7 @@ function desktopScene(id){
         if(image.isConnected)image.replaceWith(canvas)
         window.eccDiagnostic?.('CONTEXT','Desktop','Prepared the shared game background for future visits.')
       }catch{
-        window.eccDiagnostic?.('ERROR','Desktop','Could not cache the wallpaper. Keeping the vector image.')
+        window.eccDiagnostic?.('CONTEXT','Desktop','The desktop will keep the original vector background because its cached copy is unavailable.');window.eccDiagnostic?.('ERROR','Desktop','Could not cache the wallpaper. Keeping the vector image. Reopen the profile and verify the background.')
       }finally{
         window.eccDiagnostic?.('PERF','Desktop','Rendered the shared background.',performance.now()-begin)
       }
@@ -343,15 +342,36 @@ function addProfileNav(p){
   p.nav.lastChild.replaceWith(caption)
   p.nav.className='game'
   p.nav.dataset.tip=p.name+' · '+p.profile
+  p.nav.setAttribute('aria-label',p.prefix&&!p.name.endsWith('['+p.prefix+']')?p.name+' ['+p.prefix+']':p.name)
   updateProfileIndicator(p,Date.now())
 }
 function updateProfileIndicator(p,now){
   if(!p.nav)return
   const state=p.shutdown?shutdownStage(p).failed?'Attention':'Pending':p.pending?'Pending':nativeProfiles&&!headerStatusFresh(p,serverStatusError,now)?'Unknown':
     p.online?'Running':p.recoveryDue?'Pending':p.serverError?'Attention':'Offline'
-  if(p.nav.dataset.state===state)return
+  const count=nativeProfiles&&headerStatusFresh(p,serverStatusError,now)?confirmedPlayerCount(p,now):null
+  const value=count==null?'—':String(count)
+  const roster=p.tools?.roster
+  if(roster?.players&&(performance.now()>=roster.until||count!=null&&p.playersObserved>=roster.received&&count!==roster.players.length)){
+    delete p.tools.roster
+    if(p.tools.playerPanel)p.tools.playerPanel.rosterChanged=true
+  }
+  // Profile switches temporarily detach the window. Refresh its names on
+  // return even if the process is unchanged and the count is already current.
+  const panel=p.tools?.playerPanel
+  if(panel?.rosterChanged&&panel.body.isConnected&&!panel.busy){
+    panel.rosterChanged=false
+    panel.paint()
+  }
+  const heading=p.tools?.playerHeading
+  if(heading?.isConnected&&heading.dataset.currentPlayers!==value){
+    heading.dataset.currentPlayers=value
+    heading.textContent='Online players · '+value
+  }
+  if(p.nav.dataset.state===state&&p.nav.dataset.currentPlayers===value)return
+  p.nav.dataset.currentPlayers=value
   p.nav.dataset.state=state
-  p.nav.setAttribute('aria-description',state)
+  p.nav.setAttribute('aria-description',state+(count==null?'':' · '+count+' online'))
 }
 profiles.forEach(addProfileNav)
 let control=$('#control')
@@ -371,7 +391,16 @@ function buildShortcuts(){
   shortcuts={}
   const fragment=document.createDocumentFragment()
   for(const [name,glyph] of Object.entries(tools)){
-    const shortcut=button(fragment,name,glyph,()=>openTool(name))
+    const shortcut=button(fragment,name,glyph,event=>{
+      const keyboard=event?.detail===0&&document.activeElement===shortcut
+      openTool(name)
+      // Keep an editor's own initial focus if it already took the keyboard.
+      if(keyboard&&document.activeElement===shortcut){
+        for(const panel of desk.querySelectorAll('.window:not([hidden])')){
+          if(panel.dataset.name===name)panel.querySelector('.winhead button')?.focus({preventScroll:true})
+        }
+      }
+    })
     const square=document.createElement('span')
     square.append(shortcut.firstChild)
     shortcut.prepend(square)
@@ -421,12 +450,14 @@ const outboundSeries=nativeProfiles?[]:series[3].map((v,j)=>v*(.38+.25*Math.sin(
 // existing animation until telemetry or the selected drive changes.
 let headerPlotsReady=false
 function paintPlots(serverOnly=false){
-  const root=serverOnly===true&&headerPlotsReady?desk:document
-  if(root===document)headerPlotsReady=true
-  root.querySelectorAll('.plot').forEach(svg=>{
+  if(document.hidden)return
+  const header=(!headerPlotsReady||serverOnly!==true)&&!document.body.classList.contains('pf-active')
+  const paint=svg=>{
     const index=Number(svg.dataset.series),samples=series[index]
     window.eccGraphs.paint(svg,samples,!nativeProfiles||[0,1,2,4,6].includes(index)?100:null,index===3?outboundSeries:undefined)
-  })
+  }
+  if(header){$('#metrics').querySelectorAll('.plot').forEach(paint);headerPlotsReady=true}
+  if(!desk.hidden&&!control.hidden)control.querySelectorAll('.plot').forEach(paint)
 }
 buildHeader()
 const fields=[['people','Players'],['clock','Uptime'],['terminal','PID'],['cpu','CPU'],['ram','RAM'],['refresh','Auto-restart'],['save','Next save'],['clock','Restart countdown']]
@@ -465,8 +496,27 @@ function cacheLandscape(){
 }
 if(originalArt.complete)cacheLandscape()
 else originalArt.addEventListener('load',cacheLandscape,{once:true})
-function measureNavigation(began,view){
-  if(!window.eccDiagnostic||document.hidden)return
+function measureNavigation(began,view,showTiles=false){
+  if(document.hidden)return
+  // Commit the destination, server actions and chat target immediately. Let
+  // WebView2 size the new desktop before laying out tiles and readings.
+  // An observer fires after layout even for clicks delivered before a frame.
+  const tiles=showTiles&&!document.activeElement?.matches('nav button:focus-visible')?$('#shortcuts'):null
+  const readings=tiles&&!control.hidden?control.querySelector('#readings'):null
+  if(tiles){
+    if(readings)readings.style.contentVisibility='hidden'
+    tiles.style.contentVisibility='hidden'
+    new ResizeObserver((_,observer)=>{
+      observer.disconnect()
+      requestAnimationFrame(()=>{
+        // Restore only the captured nodes without moving keyboard focus.
+        if(readings)readings.style.removeProperty('content-visibility')
+        tiles.style.removeProperty('content-visibility')
+        window.eccDiagnostic?.('PERF','Desktop','Released secondary layout for the '+view+' after sizing the workspace.',performance.now()-began)
+      })
+    }).observe(document.documentElement)
+  }
+  if(!window.eccDiagnostic)return
   const prepared=performance.now()
   window.eccDiagnostic('PERF','Desktop','Prepared the '+view+' before painting.',prepared-began)
   requestAnimationFrame(()=>{
@@ -478,6 +528,9 @@ function measureNavigation(began,view){
 }
 function switchDesktop(next){
   const began=performance.now()
+  // A direct profile switch or a restored tool can hand focus to a shortcut
+  // in this same task. Keep its buttons available without waiting for paint.
+  const fromDashboard=!dashboard.hidden
   leaveSection()
   dashboard.hidden=true
   desk.hidden=false
@@ -538,7 +591,7 @@ function switchDesktop(next){
   filterLogs()
   display(true)
   window.eccDiagnostic?.('CONTEXT','Desktop',channel===sim.name?'Opened the server desktop and selected its live output.':'Opened the desktop with Program logs while the server feed is unavailable.')
-  measureNavigation(began,'server desktop')
+  measureNavigation(began,'server desktop',fromDashboard&&!reuse&&sim.windows.length===1&&!control.hidden)
 }
 const pad=n=>String(n).padStart(2,'0')
 function duration(seconds){
@@ -585,6 +638,36 @@ async function refreshJoinInfo(p,panel){
       const row=document.createElement('p'),data=document.createElement('b')
       data.textContent=value
       row.append(label,data);output.append(row)
+      if((label==='LAN'||label==='Public')&&!value.endsWith(':?')){
+        const copy=document.createElement('button')
+        copy.type='button';copy.textContent='Copy address'
+        copy.addEventListener('click',async()=>{
+          const began=performance.now()
+          window.eccDiagnostic?.('DEBUG','Profiles','Copying the selected player endpoint.')
+          try{
+            await navigator.clipboard.writeText(value)
+            copy.textContent='Copied'
+            window.eccDiagnostic?.('CONTEXT','Profiles','Copied address only. Password excluded.')
+          }catch{
+            copy.textContent='Select address manually'
+            window.eccDiagnostic?.('ERROR','Profiles','Clipboard unavailable. Select the player address and copy it manually.')
+          }finally{window.eccDiagnostic?.('PERF','Profiles','Copy player address',performance.now()-began)}
+        })
+        row.append(copy)
+      }
+    }
+    if(info.apiOnly){
+      line('Access',info.localOnly?'Host PC only':'SPT API only')
+      output.append('Check http.json and Fika multiplayer settings. The API port is not a player invitation.')
+      return
+    }
+    if(info.localOnly){
+      line('Access','Host PC only')
+      line('Game port',info.port||'Unknown')
+      const hint=document.createElement('small')
+      hint.textContent='SPT is configured for local connections. Review the bind address in http.json only if you want LAN play.'
+      output.append(hint)
+      return
     }
     if(info.publicHost&&info.publicPort)line('Public',info.publicHost+':'+info.publicPort)
     for(const ip of info.addresses)line('LAN',ip+':'+(info.port||'?'))
@@ -593,6 +676,11 @@ async function refreshJoinInfo(p,panel){
     const source=document.createElement('small')
     source.textContent=info.source+(info.addresses.length?'':' · No matching LAN address')
     output.append(source)
+    const help=document.createElement('details'),title=document.createElement('summary')
+    title.textContent='Invite a friend'
+    const steps={mc:'Java Edition → Multiplayer → Direct Connection. For Bedrock use Servers → Add Server and enter the port separately.',vh:'Join Game → Add server. Enter the world password when prompted.',pz:'Join → Favorites → Add server. Enter address and port separately.',pw:'Join Multiplayer Game → enter address and port → Connect.',hy:'Servers → Direct Connect. Sign in before joining.',sf:'Server Manager → Add Server. Enter address and game port.',dz:'Join a Game → Connect to IP. Enter address and port separately.',terraria:'Multiplayer → Join via IP. Choose a character, then enter the address and port.',rust:'Open the F1 console and type client.connect followed by the address and port.',ark:'Use Join Game and search for the server in the matching ARK edition.'}
+    help.append(title,steps[p.id]||'Use the game’s dedicated server connection menu.',document.createElement('br'),'On the same network use the LAN address for your adapter. Outside players need a reachable public endpoint. Match game versions and required mods. If refused, check readiness, game port, firewall and access list. Never share admin credentials.')
+    output.append(help)
   }catch(error){
     const reason=/^Join lookup (failed|timed out)\./.test(error.message)?error.message:'Join lookup failed. Check the profile and folder permissions.'
     output.textContent='['+p.prefix+'] '+reason
@@ -626,7 +714,9 @@ function display(serverOnly=false){
   }
   // A hidden control will refresh from the current snapshot on desktop entry.
   if(!desk.hidden)displayControl(stage,now)
-  updateDisplayText($('.metric:nth-child(6) span'),totalPlayers())
+  const playerTotal=totalPlayers(),labels=document.querySelectorAll('.metric:nth-child(6) span')
+  updateDisplayText(labels[0],playerTotal)
+  if(nativeProfiles)updateDisplayText(labels[1],playerTotal==='—'?'Incomplete':'Confirmed')
   if(!dashboard.hidden)updateOverview(Date.now())
   paintPlots(serverOnly)
 }
@@ -690,8 +780,15 @@ const composer=$('#composer'),message=$('#message')
 const discordPicker=$('#discordChannel'),discordHistory=$('#discordHistory'),discordEmbed=$('#discordEmbed')
 const sendMode=$('#sendMode'),delivery=$('#delivery')
 const draftKey=t=>t.id+':'+(t.mode||'chat')
+const draftSessions=new Map()
+const deliverySession=p=>JSON.stringify([p.prefix,p.setup?.revision,p.pid,p.started])
+function canDeliver(target){
+  const p=target.p
+  return destinations.get(p.name)===target&&profiles.includes(p)&&p.online&&!serverLocked(p)&&
+    (!window.eccLan||p.lan?.tools?.includes(target.mode==='command'?'commands':'chat'))
+}
 function sendBlocked(t){
-  return nativeProfiles&&(t.sending||(t.p?serverLocked(t.p):!t.online?.()))
+  return nativeProfiles&&(t.sending||(t.p?!canDeliver(t):!t.online?.()))
 }
 function reportDelivery(text,error=false){
   delivery.textContent=delivery.dataset.tip=text
@@ -764,6 +861,7 @@ message.oninput=()=>{
   const target=destinations.get(channel)
   if(target){
     drafts.set(draftKey(target),message.value)
+    if(nativeProfiles&&target.p)draftSessions.set(draftKey(target),deliverySession(target.p))
     target.error=target.sent=''
   }
   updateChat()
@@ -780,27 +878,49 @@ message.onkeydown=e=>{
   if(!e.repeat&&!e.shiftKey&&!$('#send').disabled)composer.requestSubmit()
 }
 async function sendToServer(target,text){
+  if(target.sending||!canDeliver(target))return
   const {p}=target,mode=target.mode||'chat',key=draftKey(target)
   const label=mode==='command'?'Command':'Chat'
+  const session=deliverySession(p),draft=drafts.get(key),started=performance.now()
+  const sameTarget=()=>session===deliverySession(p)&&draftKey(target)===key&&canDeliver(target)
+  const trace=(level,detail,ms=0)=>window.eccDiagnostic?.(level,'LiveLogs',label+' '+detail,ms)
+  const stale='Delivery uncertain. Server changed. Check output before retrying.'
   target.sending=true
   target.error=target.sent=''
   updateChat()
+  trace('DEBUG','delivery requested')
   try{
+    if(mode==='command'||draftSessions.has(key)&&draftSessions.get(key)!==session){
+      const decision=await window.eccPatch.ask({title:'Send '+mode+' to '+target.label()+' ['+p.prefix+']?',tone:'warning',
+        message:text,choices:[{value:'cancel',label:'Keep draft'},{value:'send',label:'Send'}]})
+      if(decision!=='send'){trace('CONTEXT','review canceled');return}
+      if(!sameTarget()||destinations.get(channel)!==target||drafts.get(key)!==draft||message.value.trim()!==text)
+        throw Error('Server or draft changed. Review again.')
+    }
+    trace('CONTEXT','submitted to server adapter')
     const reply=await window.serverRequest('send',p,{mode,text})
-    if(Array.isArray(reply.servers))acceptServers(reply.servers)
+    // A delayed send must never roll back newer process observations.
+    if(!sameTarget())throw Error(stale)
+    const row=reply?.servers?.find(s=>s.prefix===p.prefix)
+    if(row&&(!row.online||row.pid!==p.pid||row.started!==p.started))throw Error(stale)
+    if(reply?.result?.outcome!=='adapter_returned'||!window.eccLan&&!reply.result.route)
+      throw Error('Delivery uncertain. Check server output before retrying.')
     // A successful write acknowledges transport only. Never echo raw command text.
     target.sent='Sent'+(reply.result?.route?' · '+reply.result.route:'')
-    drafts.delete(key)
-    if(destinations.get(channel)===target)message.value=''
+    if(drafts.get(key)===draft){
+      drafts.delete(key)
+      draftSessions.delete(key)
+      if(destinations.get(channel)===target&&message.value.trim()===text)message.value=''
+    }
     record(label+' · '+target.sent,'INFO',p.name)
     if(reply.result?.reply)record(reply.result.reply,'REPLY',p.name)
   }catch(err){
-    if(Array.isArray(err.servers))acceptServers(err.servers)
-    target.error='Send failed · '+err.message
-    window.eccDiagnostic?.('ERROR','LiveLogs',mode==='command'?'Command delivery failed':'Chat delivery failed',0)
+    target.error='Send failed · '+(err.message||'Check server output before retrying.')
+    trace('ERROR','delivery failed')
     record(target.error,'ERROR',p.name)
   }finally{
     target.sending=false
+    trace('PERF','delivery and review',Math.round(performance.now()-started))
     if(destinations.get(channel)===target){
       updateChat()
       if(document.activeElement===document.body||document.activeElement===$('#send'))message.focus()
@@ -814,7 +934,9 @@ composer.onsubmit=e=>{
   const text=message.value.trim()
   if(!target||!text||target.online?.()===false||document.body.classList.contains('collapsed'))return
   if(nativeProfiles){
+    const mode=target.mode
     updateChat()
+    if(target.mode!==mode||message.value.trim()!==text)return
     if(!$('#send').disabled)return target.p?sendToServer(target,text):sendDiscordChat(target,text)
     return
   }
@@ -1030,7 +1152,10 @@ function newLogLines(){
   lines.className='log-lines'
   return lines
 }
-let logLines=newLogLines()
+let logLines=newLogLines(),feedHeight=0
+// Read the settled viewport outside the click handler, never force layout here.
+new ResizeObserver(([entry])=>{feedHeight=entry.contentRect.height}).observe(feed)
+feed.setAttribute('aria-label',channel+' live logs')
 feed.append(logLines)
 let reviewingLogs=false,unreadLogs=0
 const latestLog=$('#latestLog')
@@ -1056,20 +1181,20 @@ function logArrival(count){
 function appendVisible(rows,container=logLines){
   let group=container.lastElementChild
   let index=0
-  if(group&&group.childElementCount<24){
-    index=Math.min(rows.length,24-group.childElementCount)
+  if(group&&group.childElementCount<12){
+    index=Math.min(rows.length,12-group.childElementCount)
     if(index)group.append(...rows.slice(0,index))
   }
   // Fill each new block offscreen before attaching it to the live feed.
-  for(;index<rows.length;index+=24){
+  for(;index<rows.length;index+=12){
     group=document.createElement('div')
     group.className='log-block'
-    group.append(...rows.slice(index,index+24))
+    group.append(...rows.slice(index,index+12))
     container.append(group)
   }
   if(container===logLines&&feed.firstElementChild===container)logArrival(rows.length)
 }
-function appendEntry(message,level,source,time,pending,prefix){
+function appendEntry(message,level,source,time,pending,prefix,lanId){
   // Reuse only an expired, detached row. Keep the same selectable text and
   // severity layout without allocating five elements for every burst line.
   let row
@@ -1101,13 +1226,39 @@ function appendEntry(message,level,source,time,pending,prefix){
   updateDisplayText(cells[1].firstChild,level)
   updateDisplayText(cells[2].firstChild,source)
   updateDisplayText(cells[3].firstChild,message)
-  logs.push({source,prefix,row,level,message,time,serial:++logSerial,text:[time,level,source,message].join(' ')})
+  // Only Program errors with a host request identity can open matching evidence.
+  // Rows are recycled under load, so clear old actions on every reuse.
+  const text=cells[3]
+  const request=source==='Program'&&level==='ERROR'&&window.eccOpenRequestJournal&&
+    (!window.eccLan||window.eccLan.readJournal)&&
+    /^(.{1,128}? · request \d{1,10}) · /.exec(message)?.[1]
+  if(request){
+    text.dataset.journalRequest=request
+    text.setAttribute('role','button')
+    text.setAttribute('aria-label','Open Journal for '+request+'. '+message)
+    text.tabIndex=0
+  }else if(text.hasAttribute('data-journal-request')){
+    for(const attr of ['data-journal-request','role','aria-label','tabindex'])text.removeAttribute(attr)
+  }
+  logs.push({source,prefix,row,level,message,time,lanId,serial:++logSerial,text:[time,level,source,message].join(' ')})
   if(source==='Discord')discordLogCount++
   if(channel===source||channel==='All'){
     if(pending)pending.push(row)
     else appendVisible([row])
   }else if(parkedLogs.has(source))appendVisible([row],parkedLogs.get(source))
 }
+// A single pair of handlers avoids creating closures for high-volume log lines.
+function openRequestEvidence(event){
+  const request=event.target?.dataset?.journalRequest
+  if(!request)return
+  if(event.type==='keydown'){
+    if(event.repeat||!['Enter',' '].includes(event.key))return
+    event.preventDefault()
+  }else if(!window.getSelection()?.isCollapsed)return
+  window.eccOpenRequestJournal?.(request)
+}
+feed.addEventListener('click',openRequestEvidence)
+feed.addEventListener('keydown',openRequestEvidence)
 // Queue plain text, rendering at most one bounded batch per frame. Keep the
 // log arrival time even when painting a backlog after restoring the window.
 let queuedRows=[],renderQueued=false,burstSize=0,paintTime=0,worstFrame=0,queuedAt=0,dropped=0
@@ -1157,12 +1308,12 @@ function renderLogFrame(){
   const start=performance.now()
   worstFrame=Math.max(worstFrame,start-queuedAt)
   const visible=[]
-  // Two full blocks per frame, bounded by the time check below.
+  // Up to four blocks per frame, bounded by the time check below.
   const limit=Math.min(queuedRows.length,logFrameLimit)
   let count=0
   while(count<limit){
-    const {text,level,source,time,prefix}=queuedRows[count++]
-    appendEntry(text,level,source,time,visible,prefix)
+    const {text,level,source,time,prefix,lanId}=queuedRows[count++]
+    appendEntry(text,level,source,time,visible,prefix,lanId)
     if(performance.now()-start>=3)break
   }
   queuedRows.splice(0,count)
@@ -1202,12 +1353,32 @@ function showLogs(key){
   // Keep the existing grouped nodes across desktop switches. All shares the
   // very same rows in chronological order, so it invalidates source groups.
   if(previous!==key){
+    feed.setAttribute('aria-label',key+' live logs')
     if(previous!=='All'&&key!=='All'&&logLines.childElementCount)parkedLogs.set(previous,logLines)
     if(key==='All')parkedLogs.clear()
     const restored=parkedLogs.get(key)
     logLines=restored||newLogLines()
     if(restored)parkedLogs.delete(key)
     else appendVisible(logs.filter(l=>key==='All'||l.source===key).map(l=>l.row))
+    // Always paint the newest group immediately, even during a desktop switch.
+    // Size the first batch for the drawer and restore the rest in order.
+    // The marker belongs to this history only. A rapid switch, eviction or
+    // Clear can move or remove its rows without a stale callback reviving them.
+    // Until the first measurement, use the maximum expanded drawer height.
+    const lineHeight=document.body.classList.contains('compact')?15:19
+    const keep=Math.max(1,Math.ceil((feedHeight||innerHeight/2)/(12*lineHeight)))
+    if(logLines.childElementCount>keep&&logLines.firstChild.nodeType===1){
+      const older=document.createDocumentFragment(),marker=document.createComment('Earlier log groups')
+      older.append(...Array.from(logLines.children).slice(0,-keep))
+      logLines.prepend(marker)
+      requestAnimationFrame(()=>{
+        // Split long histories over two frames, nearest rows first. The marker
+        // stays before both batches so clearing the feed cancels either one.
+        if(older.childElementCount<=12)return marker.replaceWith(older)
+        marker.after(...Array.from(older.children).slice(-12))
+        requestAnimationFrame(()=>marker.replaceWith(older))
+      })
+    }
     feed.replaceChildren(logLines)
   }
   if(key==='Discord')renderDiscordHistory()
@@ -1316,8 +1487,9 @@ function attachLanControls(host){
   // Aggregate at ingestion, independent of log visibility or rendering backlog.
   // Never retain text, diagnostic timestamps, player identities or commands here.
   const buckets=new Map()
+  let eventSerial=0
   function publish(source,text,level){
-    const entry={time:new Date().toLocaleTimeString(),source,text,level}
+    const entry={id:'game-'+(++eventSerial),stamp:Date.now(),time:new Date().toLocaleTimeString(),source,text,level}
     events.push(entry)
     if(events.length>120)events.shift()
     return entry
@@ -1415,7 +1587,7 @@ function attachLanControls(host){
           memory?.time===sample.time&&Number.isFinite(memory.value)?memory.value:null])
       }
     }
-    return {prefix:p.prefix,name:p.profile,game:p.name,gameId:p.id,revision:version(p),
+    return {prefix:p.prefix,name:p.profile,game:p.name,gameId:p.id,revision:version(p),outcome:p.lanOutcome,
       configRevision:/^[a-f0-9]{64}$/i.test(p.setup?.revision)?p.setup.revision:undefined,
       history,online:ok&&p.online,players:ok&&p.online?confirmedPlayerCount(p,Date.now()):null,
       // Preserve the freshness window with the count. Without these fields the
@@ -1444,9 +1616,15 @@ function attachLanControls(host){
     versions.delete(p)
     event(p,action+' requested from LAN browser.','QUEUE',action+' requested by '+data.peer)
     runServers(action,[{p,pid:p.pid,started:p.started,revision:p.setup.revision,lanTicket:data.id}]).then(counts=>{
+      const state=counts.completed?'completed':counts.cancelled?'cancelled':counts.skipped?'skipped':'unconfirmed'
+      p.lanOutcome={device:data.device,action:data.action,revision:data.revision,state}
       if(counts.completed)event(p,action+' completed.')
-      else event(p,action+' did not complete. Review Operations on the server PC.','WARN')
-    }).catch(()=>event(p,action+' failed. Review Operations on the server PC.','ERROR'))
+      else if(counts.cancelled||counts.skipped)event(p,action+' '+state+' before dispatch. No command was sent.','WARN')
+      else event(p,action+' unconfirmed. Check server status before retrying.','WARN')
+    }).catch(()=>{
+      p.lanOutcome={device:data.device,action:data.action,revision:data.revision,state:'unconfirmed'}
+      event(p,action+' unconfirmed. Review Operations on the server PC before retrying.','ERROR')
+    })
     return {ok:true,message:action+' queued. Check the server status for completion.'}
   }
   async function gameTask(op,prefix,args={}){
@@ -1564,7 +1742,7 @@ function attachLanControls(host){
     reject()
   }
 
-  async function socialTask(op,prefix,args={}){
+  async function socialTask(op,prefix,args={},device,stillAuthorized){
     if(['discord-connect','discord-disconnect'].includes(op)){
       if(args.confirmed!==true)throw Error()
       const connect=op==='discord-connect'
@@ -1590,7 +1768,8 @@ function attachLanControls(host){
         if(state.hasWebhook)targets.push({id:'webhook',name:'Webhook'})
         if(send){
           if(!targets.some(t=>t.id===args.id)||(args.id!=='webhook'&&!state.connected))fail()
-          await window.discordRequest('Send',{channelId:args.id,text:args.text.trim()})
+          if(stillAuthorized&&!stillAuthorized())fail()
+          await window.discordRequest('Send',{channelId:args.id,text:args.text.trim(),expectedRevision:state.settingsRevision})
           return {sent:true}
         }
         const messages=(state.messages||[]).filter(m=>targets.some(t=>t.id===m.channelId)).slice(-30).map(m=>({
@@ -1607,7 +1786,7 @@ function attachLanControls(host){
       const reply=await window.agentRequest('Chat',{provider:args.id,prompt:args.text.trim()})
       if(!reply?.text||typeof reply.text!=='string')fail()
       return {text:clean(reply.text,24000)}
-    }catch{fail()}
+    }catch(error){throw Object.assign(Error('Chat request could not be confirmed.'),{reported:error?.reported===true})}
   }
 
   async function manageTask(op,prefix,args){
@@ -1666,7 +1845,7 @@ function attachLanControls(host){
 
   // Resolve selections on the host. The browser never supplies filenames, native
   // request bodies, config hashes, credentials or arbitrary download locations.
-  const modViews=new WeakMap(),modBusy=new WeakSet()
+  const modViews=new WeakMap(),modBusy=new WeakSet(),modIdentifying=new WeakSet()
   function modTarget(prefix){
     if(typeof prefix!=='string'||!/^[A-Z0-9_-]{1,32}$/i.test(prefix))return
     const [p,duplicate]=profiles.filter(item=>item.prefix?.toUpperCase()===prefix.toUpperCase())
@@ -1687,29 +1866,57 @@ function attachLanControls(host){
     for(const [id,entry] of views)if(entry.until<=Date.now()||entry.rev!==rev||entry.prefix!==prefix||entry.game!==game)views.delete(id)
     const view=views.get(args.version)
     const valid=()=>modTarget(prefix)===p&&p.id===game&&version(p)===rev
-    const write=!['list','search','details'].includes(op)
+    const write=!['list','search','details','identify'].includes(op)
     const history=op==='details'&&['mc','hy','spt'].includes(game)&&
       (args.section==='Downloads'||game!=='spt'&&args.section==='Updates')
-    if(op!=='list'&&(!view||view.device!==device||game==='mc'&&op!=='search'&&!history))reject()
-    if(write&&(args.confirmed!==true||!modStopped(p)||!view.editable))reject()
+    const packTask=game==='mc'&&view?.pack&&['details','install'].includes(op)&&args.section==='ServerPack'
+    if(op==='identify'&&!['mc','hy'].includes(game))reject()
+    if((op!=='list'||args.version!=null)&&(!view||view.device!==device))reject()
+    if(game==='mc'&&!['list','search','identify'].includes(op)&&!history&&!packTask)reject()
+    if(write&&(args.confirmed!==true||!modStopped(p)||!(packTask?view.stageAllowed:view.editable)))reject()
     const page=args.page??1
     if(!Number.isSafeInteger(page)||page<1||page>10000)reject()
-    const clean=x=>typeof x==='string'&&x.length<=200&&!/[\p{Cc}\p{Cf}\u2028\u2029\\/:]|password|secret|token|api.?key|bearer |[a-f0-9]{48}/iu.test(x)?x:''
+    const safeText=(x,limit)=>typeof x==='string'&&x.length<=limit&&!/[\p{Cc}\p{Cf}\u2028\u2029\\/:]|password|secret|token|api.?key|bearer |[a-f0-9]{48}/iu.test(x)?x:''
+    const clean=x=>safeText(x,200)
+    const description=x=>safeText(x,1200)
     const number=x=>/^[1-9]\d{0,12}$/.test(String(x))?String(x):''
     const workshop=x=>typeof x==='string'&&/^[1-9]\d{0,19}$/.test(x)?x:''
     const project=x=>number(x)&&Number(x)<=2147483647?Number(x):null
     const operation={pz:'PzMod',hy:'Hytale',spt:'SptMod',mc:'Mod'}[game]
     async function request(action,params={}){
       if(!valid()||write&&!modStopped(p))reject()
-      const payload=action==='Inspect'?{operation:'Inspect'}:{operation:action==='History'?'Mod':operation,op:action,...params}
+      const payload=action==='Inspect'?{operation:'Inspect'}:{operation:action==='History'||action==='Identify'||(game==='hy'&&action==='Search'&&params.automatic)?'Mod':operation,op:action,...params}
       const {result}=await window.toolRequest('game',p,payload)
       if(!valid()||!result||result.profileRevision&&result.profileRevision!==p.setup.revision)reject()
       return result
     }
-    modBusy.add(p)
+    const busy=op==='identify'?modIdentifying:modBusy
+    if(busy.has(p)||write&&modIdentifying.has(p))reject()
+    busy.add(p)
     try{
+      if(op==='identify'){
+        const result=await request('Identify',{gameVersion:view.gameVersion,loader:view.loader,automatic:true})
+        if(result.needsKey)return {items:[],needsKey:true,message:clean(result.message)}
+        if(!Array.isArray(result.items))reject()
+        const items=[]
+        for(const m of result.items){
+          const key=view.keys.get((m.disabled?'off:':'on:')+m.name)
+          if(!key)continue
+          const status=['Current','Update available','Unmatched','Unchecked'].includes(m.status)?m.status:'Unknown'
+          items.push({key,projectId:project(m.projectId),fileId:project(m.fileId),latestId:project(m.latestId),
+            current:clean(m.current),latest:clean(m.latest),status,update:status==='Update available'&&m.update===true,
+            displayName:clean(m.displayName),author:clean(m.author),description:description(m.description),release:clean(m.release)})
+        }
+        return {items,message:clean(result.message)}
+      }
       if(op==='list'){
-        const r=await request(game==='spt'?'List':game==='hy'?'Files':'Inspect')
+        const start=(page-1)*60
+        const listing=s=>({game,version:s.id,editable:s.editable,items:s.items.slice(start,start+60),
+          downloads:s.downloads.slice(start,start+60),page,total:s.items.length,pack:s.pack,stageAllowed:s.stageAllowed,
+          more:Math.max(s.items.length,s.downloads.length)>start+60})
+        if(view)return listing(view)
+        const delegated=device==='desktop-agent'&&(game==='hy'||game==='spt')
+        const r=await request(game==='spt'?'List':game==='hy'?'Files':'Inspect',delegated?{reviewPage:page}:{})
         const rows=game==='mc'?r.minecraft?.mods:game==='pz'?r.pz?.mods:game==='spt'?r.inventory?.installed:r.files.filter(m=>m.kind==='mod')
         if(!Array.isArray(rows))reject()
         const editable=game!=='mc'&&modStopped(p)&&(game!=='pz'||!!r.pz.configHash)
@@ -1718,14 +1925,22 @@ function attachLanControls(host){
           state.hash=r.pz.configHash
           state.subscribed=new Set(rows.filter(m=>m.subscribed).map(m=>m.workshopId))
         }
-        const items=[],downloads=[],start=(page-1)*60
-        for(const m of rows.slice(start,start+60)){
+        const items=[],downloads=[]
+        if(game==='mc'||game==='hy'){
+          state.keys=new Map()
+          state.gameVersion=clean(r.minecraft?.version)
+          state.loader=clean(r.minecraft?.loader)
+        }
+        for(const m of rows){
           const enabled=m.enabled===true,name=clean(game==='spt'?m.folder:m.name)
-          const row={name:name||'Unnamed mod',enabled,canToggle:false}
+          const row={name:name||'Unnamed mod',enabled,canToggle:false,key:crypto.randomUUID(),
+            release:clean(m.version),author:clean(m.author),description:description(m.description),displayName:clean(m.displayName)}
+          if(Number.isSafeInteger(m.size)&&m.size>=0)row.bytes=m.size
+          state.keys?.set((enabled?'on:':'off:')+m.name,row.key)
           if(game==='mc'){
-            if(Number.isSafeInteger(m.size)&&m.size>=0)row.bytes=m.size
+            row.projectId=project(m.projectId)
+            row.fileId=project(m.providerFileId)
           }else{
-            row.key=crypto.randomUUID()
             const target={enabled}
             if(game==='pz'){
               row.modId=clean(m.id)
@@ -1735,7 +1950,6 @@ function attachLanControls(host){
               if(!m.ambiguous&&row.modId&&(enabled||m.installed)&&(!m.workshopId||row.workshopId))
                 target.toggle={configHash:state.hash,modId:row.modId,workshopId:row.workshopId}
             }else if(game==='spt'){
-              row.release=clean(m.version)
               if(!m.partial&&!m.protected&&number(m.projectId)&&(m.receiptVerified===true||m.source?.startsWith('https://sp-mod.com/mod/'+m.projectId+'/'))){
                 row.forgeId=number(m.projectId)
                 row.receiptVerified=m.receiptVerified===true
@@ -1751,10 +1965,14 @@ function attachLanControls(host){
             }else if(name&&m.fileId){
               target.toggle={fileId:m.fileId}
               row.projectId=project(m.projectId)
-              row.release=clean(m.version)
               row.current=m.current===true
               row.failed=m.link==='Check failed'
               if(row.projectId&&!row.current&&!row.failed)target.update={fileId:m.fileId,projectId:row.projectId}
+            }
+            // Keep reviewed bytes private to the local worker. No digest goes to a model or a LAN listing.
+            if(delegated&&target.toggle){
+              if(/^[A-F0-9]{64}$/.test(m.reviewHash))target.toggle.reviewHash=m.reviewHash
+              else delete target.toggle
             }
             row.canToggle=editable&&!!target.toggle&&typeof m.enabled==='boolean'
             if(!row.canToggle)delete target.toggle
@@ -1762,7 +1980,7 @@ function attachLanControls(host){
           }
           items.push(row)
         }
-        if(game==='spt')for(const d of (r.downloads||[]).slice(start,start+60)){
+        if(game==='spt')for(const d of (r.downloads||[])){
           const modId=number(d.modId),versionId=number(d.versionId)
           if(!modId||!versionId)continue
           const name=clean(d.name)||'Forge '+modId
@@ -1779,8 +1997,55 @@ function attachLanControls(host){
           minecraft:clean(r.minecraft.version),loader:clean(r.minecraft.loader),loaderVersion:clean(r.minecraft.loaderVersion),
           conflict:r.minecraft.packConflict===true,projectId:project(r.minecraft.packProjectId),fileId:project(r.minecraft.packFileId)
         }:undefined
-        return {game,version:state.id,editable,items,downloads,page,total:rows.length,pack,
-          more:Math.max(rows.length,game==='spt'?r.downloads?.length||0:0)>start+60}
+        state.pack=pack
+        state.stageAllowed=!!pack&&!pack.conflict&&modStopped(p)
+        state.items=items
+        state.downloads=downloads
+        return listing(state)
+      }
+      if(packTask){
+        if(op==='install'){
+          const plan=view.packPlan
+          if(!plan||args.key!==plan.key)reject()
+          views.delete(view.id)
+          const result=await request('Apply',{...plan.params,job:crypto.randomUUID()})
+          if(result.cancelled||!result.transactionId)reject()
+          return {updated:true,project:plan.project}
+        }
+        delete view.packPlan
+        if(args.listing){
+          const id=view.packProjects?.get(args.listing)
+          if(!id)reject()
+          view.packFiles=new Map()
+          const data=await request('Versions',{projectId:String(id),packs:true})
+          if(!Array.isArray(data.versions))reject()
+          const items=data.versions.slice(0,60).map(v=>{
+            const key=crypto.randomUUID(),file=project(v.id)
+            const available=!!file&&v.available===true&&v.comparison!=='Recorded release'&&
+              view.stageAllowed&&(!view.pack.projectId||view.pack.projectId===id)
+            if(available)view.packFiles.set(key,{projectId:String(id),fileId:String(file)})
+            return {key,id:String(file),name:clean(v.name)||'File '+file,version:clean(v.packVersion),
+              status:clean(v.comparison)||'Verify version',available}
+          })
+          return {items,comparison:clean(data.comparison),project:id}
+        }
+        const target=view.packFiles?.get(args.key)
+        if(!target||!modStopped(p))reject()
+        const params={targets:[target],packs:true,updatePack:true,gameVersion:'',loader:'',optional:[]}
+        const {plan}=await request('Plan',{...params,job:crypto.randomUUID()})
+        if(!plan?.ok||!plan.token||!plan.changes?.length||plan.issues?.length)
+          return {blocked:true,reason:clean(plan?.issues?.[0])||'Cannot update this server. Check the archive and local mod history.'}
+        if(!Number.isSafeInteger(plan.oldJarCount)||plan.oldJarCount<0)reject()
+        const key=crypto.randomUUID()
+        // Only release a one-use approval after the browser can show every removal.
+        const zip=project(plan.changes[0].fileId)
+        if(!zip||String(plan.changes[0].projectId)!==target.projectId||!clean(plan.packGameVersion)||!clean(plan.packLoader)||
+          !Array.isArray(plan.removedJars)||plan.removedJars.length>1024||plan.removedJars.some(name=>!clean(name)||!/[.]jar(?:[.]disabled)?$/i.test(name)))
+          return {blocked:true,reason:'The complete removal list or compatible archive could not be verified for this browser. Review the pack on the server PC.'}
+        if(plan.requiresProjectConfirmation)params.confirmedProjectId=target.projectId
+        view.packPlan={key,params:{...params,token:plan.token},project:target.projectId}
+        return {key,project:target.projectId,oldJarCount:plan.oldJarCount,removedJars:plan.removedJars,zip,
+          packGameVersion:plan.packGameVersion,packLoader:plan.packLoader,requiresProjectConfirmation:!!plan.requiresProjectConfirmation}
       }
       if(history){
         const {history:records}=await request('History')
@@ -1812,10 +2077,16 @@ function attachLanControls(host){
       }
       if(op==='search'){
         const query=clean(args.query).trim()
-        if(!query||query.length>100||game==='hy'&&page!==1)reject()
-        if(game==='mc'){
+        const browse=args.query===''
+        if(!query&&!browse||query.length>100||game==='hy'&&!browse&&page!==1)reject()
+        if(game==='mc'||game==='hy'&&browse){
           if(page>200)reject()
-          const result=await request('Search',{query,page,packs:false})
+          const packs=args.packs===true&&!!view.pack
+          view.packProjects=new Map()
+          delete view.packFiles
+          delete view.packPlan
+          if(game==='hy')view.market=new Map()
+          const result=await request('Search',{query,page,packs,...(browse?{automatic:true}:{})})
           if(result.needsKey)return {items:[],page,more:false,needsKey:true}
           if(!Array.isArray(result.items))reject()
           const tags=values=>Array.isArray(values)?values.slice(0,8).map(clean).filter(Boolean).join(', '):''
@@ -1823,8 +2094,11 @@ function attachLanControls(host){
           for(const m of result.items.slice(0,25)){
             const id=project(m.id)
             if(!id)continue
-            items.push({id:String(id),name:clean(m.name)||'Project '+id,author:clean(m.author),
-              category:clean(m.category),description:clean(m.summary),loader:tags(m.loaders),version:tags(m.gameVersions),
+            const key=crypto.randomUUID()
+            if(packs)view.packProjects.set(key,id)
+            if(game==='hy')view.market.set(key,{id,name:clean(m.name)})
+            items.push({key,id:String(id),name:clean(m.name)||'Project '+id,author:clean(m.author),
+              category:clean(m.category),description:description(m.summary),loader:tags(m.loaders),version:tags(m.gameVersions),
               side:['Server','Client','Both'].includes(m.side)?m.side:'Unknown',
               downloads:Number.isSafeInteger(m.downloads)&&m.downloads>=0?m.downloads:undefined})
           }
@@ -1840,7 +2114,10 @@ function attachLanControls(host){
           if(!id)continue
           const key=crypto.randomUUID(),name=clean(m.name)||'Listing '+id
           view.market.set(key,{id,name})
-          items.push({key,id,name})
+          const description=typeof m.description==='string'?m.description:m.summary
+          items.push({key,id,name,description:safeText(description?.slice?.(0,1200),1200),
+            category:clean(m.category)||clean(Array.isArray(m.tags)?m.tags.slice(0,4).join(', '):''),
+            author:clean(m.author),downloads:Number.isSafeInteger(m.downloads)&&m.downloads>=0?m.downloads:undefined})
         }
         return {items,page,more:!!market.more}
       }
@@ -1853,8 +2130,12 @@ function attachLanControls(host){
           const versionId=number(v.id)
           if(!versionId)continue
           const key=crypto.randomUUID()
-          view.detail.versions.set(key,{modId:listing.id,versionId})
-          releases.push({key,versionId,release:clean(v.version)||versionId,spt:clean(v.spt)})
+          // Restricted files are visible for comparison but cannot become download targets.
+          const restricted=!!v.restricted
+          if(!restricted)view.detail.versions.set(key,{modId:listing.id,versionId})
+          const required=Array.isArray(v.required)?v.required.slice(0,32).map(dep=>clean(dep?.name)||number(dep?.id)).filter(Boolean):undefined
+          releases.push({key,versionId,release:clean(v.version)||versionId,spt:clean(v.spt),restricted,
+            reason:clean(v.reason),description:description(v.description),fika:clean(v.fika),required})
         }
         return {name:listing.name,modId:listing.id,releases}
       }
@@ -1891,7 +2172,7 @@ function attachLanControls(host){
         await request('UpdateMod',target.update)
       }else reject()
       return {ok:true}
-    }finally{modBusy.delete(p)}
+    }finally{busy.delete(p)}
   }
 
   async function launchTask(op,prefix,args){
@@ -2191,10 +2472,19 @@ function attachLanControls(host){
   }
   // Only the local UI consumes the owner's one-time receipt. All actual
   // mutations still use the same validation and persistence as manual edits.
-  window.applyAgentReceipt=async receipt=>{
-    const {prefix,kind,revision,destination}=receipt
+  const spentApprovals=new Map()
+  window.applyAgentReceipt=async(receipt,active)=>{
+    const {prefix,kind,revision,destination,id,expires,pid,started}=receipt
     const p=profiles.find(item=>item.prefix===prefix)
-    if(receipt.status!=='authorized'||!p||serverLocked(p)||p.setup?.revision!==revision)throw Error()
+    // Consume before any asynchronous refresh. Disable, expiry, or a replacement
+    // launch during that refresh must stop the final write, even after approval.
+    const current=()=>active()&&Date.now()<expires&&profiles.includes(p)&&!serverLocked(p)&&p.setup?.revision===revision&&
+      (pid===0?started===0&&modStopped(p):p.online&&p.pid===pid&&p.started===started)
+    const now=Date.now()
+    for(const [key,until] of spentApprovals)if(until<=now)spentApprovals.delete(key)
+    if(receipt.status!=='authorized'||!p||!Number.isSafeInteger(expires)||!Number.isSafeInteger(pid)||!Number.isSafeInteger(started)||
+       !/^[a-f0-9]{32}$/.test(id)||spentApprovals.has(id)||typeof active!=='function'||!current())throw Error()
+    spentApprovals.set(id,expires)
     if(fileReviews.has(destination)){
       const file=fileReviews.get(destination)
       fileReviews.clear()
@@ -2202,14 +2492,14 @@ function attachLanControls(host){
       if(agentModActions.has(p.id)){
         const view=await modsTask('list',prefix,{page:file.page},'desktop-agent')
         const fresh=agentModChoice(p,view,file.index)
-        if(!fresh||fresh.kind!==kind||fresh.signature!==file.signature||!modStopped(p)||p.setup.revision!==revision)throw Error()
+        if(!fresh||fresh.kind!==kind||fresh.signature!==file.signature||!current())throw Error()
         const result=await modsTask(kind.startsWith('Enable')?'enable':'disable',prefix,{key:view.items[file.index].key,version:view.version,confirmed:true},'desktop-agent')
         if(!result.ok)throw Error()
       }else{
         const fileId=file.fileId
         const {document:d}=await window.configRequest('read',p,{fileId})
         const enabled=kind.startsWith('Enable'),key=file.key
-        if(!modStopped(p)||p.setup.revision!==revision||d.revision!==file.hash||reviewedBoolean(d.text,key)!==(!enabled))throw Error()
+        if(!current()||d.revision!==file.hash||reviewedBoolean(d.text,key)!==(!enabled))throw Error()
         const text=d.text.replace(new RegExp('^'+key+'=(true|false)','m'),key+'='+enabled)
         const {document:saved}=await window.configRequest('save',p,{fileId,revision:d.revision,text,changes:[]})
         if(!saved.backup||reviewedBoolean(saved.text,key)!==enabled)throw Error()
@@ -2226,7 +2516,7 @@ function attachLanControls(host){
       const result=await manageTask('save','',{prefix,profileRevision:revision,kind:'Restart',due,repeat:'Once',minutes:0})
       if(!result.schedules.some(s=>s.prefix===prefix&&s.enabled&&s.kind==='Restart'&&s.due===due))throw Error()
     }else if(kind==='DiscordNotice'){
-      await socialTask('discord-send','',{id:destination,text:'ECC is reviewing maintenance for '+prefix+'. No shutdown has been scheduled by this notice.'})
+      await socialTask('discord-send','',{id:destination,text:'ECC is reviewing maintenance for '+prefix+'. No shutdown has been scheduled by this notice.'},null,current)
     }else throw Error()
   }
   // Owner-only numeric history. Resolve configuration hashes locally.
@@ -2255,8 +2545,9 @@ function attachLanControls(host){
       if(!run||!args||Array.isArray(args)||typeof args!=='object')throw Error()
       const view=await run(op,data.prefix,args,device)
       result={ok:true,view:view??{}}
-    }catch{
-      window.eccDiagnostic?.('ERROR','Browser tools','Desktop could not confirm the browser operation. Review the affected view.')
+    }catch(error){
+      result.reported=error?.reported===true
+      window.eccDiagnostic?.('DEBUG','Browser tools','Desktop could not confirm the browser operation. Review the affected view.')
     }finally{
       host.postMessage({type:'lan.result',id:data.id,result})
       window.eccDiagnostic?.('PERF','Browser tools','Desktop tool request',performance.now()-start)
@@ -2295,7 +2586,7 @@ function lanAllowed(p,action){
 }
 if(window.eccLan){
   const lan=window.eccLan
-  let previousLogs=[],scope
+  let previousLogs=new Map(),scope
   lan.statusFailed=err=>{statusFailed(err||{});display()}
   lan.applySnapshot=data=>{
     if(!Array.isArray(data?.servers))throw Error('No LAN server status received.')
@@ -2316,7 +2607,7 @@ if(window.eccLan){
         p=window.registerPreviewProfile({id,prefix:s.prefix,profile:s.name,capacity:s.capacity,revision:s.revision},true)
         byPrefix.set(s.prefix,p)
       }
-      const changed=p.online!==!!s.online||p.setup.revision!==s.revision
+      const changed=p.online!==!!s.online||p.setup.revision!==s.revision||p.hostStarted!==s.started
       p.lan=s
       p.setup.revision=s.revision
       p.profile=p.setup.profile=s.name
@@ -2334,6 +2625,8 @@ if(window.eccLan){
         p.started=Number.isFinite(s.started)?s.started+delta:parts?now-(+parts[1]*3600+ +parts[2]*60+ +parts[3])*1000:0
       }
       p.hostStarted=s.started
+      // Keep tool identity stable but compare roster timestamps in the same clock as this snapshot.
+      p.rosterStart=Number.isFinite(s.started)?s.started+delta:p.started
       p.cpu=s.cpu??null
       p.ram=s.ram??null
       p.players=s.players??null
@@ -2343,13 +2636,30 @@ if(window.eccLan){
       if(p===sim)series.splice(6,2,...p.history)
       if(changed){updateGameTools(p);if(p===sim)notifyState(p);else p.stateChanged=true}
     }
-    const lines=data.logs||[],keys=lines.map(l=>JSON.stringify([l.source,l.time,l.level,l.text]))
-    let overlap=Math.min(keys.length,previousLogs.length)
-    while(overlap&&!keys.slice(0,overlap).every((k,i)=>previousLogs[previousLogs.length-overlap+i]===k))overlap--
-    previousLogs=keys
-    for(const l of lines.slice(overlap)){
+    const received=new Map(),freshLines=[]
+    for(const l of data.logs||[]){
+      const key=l.id||JSON.stringify([l.source,l.time,l.level,l.text])
+      const old=previousLogs.get(key)
+      if(!old&&!received.has(key))freshLines.push(l)
+      else if(old&&l.id&&(l.text!==old.text||l.level!==old.level)){
+        // The host updates one summary during each ten-second bucket.
+        const queued=queuedRows.find(item=>item.lanId===key)
+        if(queued){queued.text=l.text;queued.level=l.level}
+        const entry=logs.find(item=>item.lanId===key)
+        if(entry){
+          entry.message=l.text;entry.level=l.level
+          entry.text=[entry.time,l.level,entry.source,l.text].join(' ')
+          entry.row.className='entry '+l.level.toLowerCase()
+          updateDisplayText(entry.row.children[1].firstChild,l.level)
+          updateDisplayText(entry.row.children[3].firstChild,l.text)
+        }
+      }
+      received.set(key,l)
+    }
+    previousLogs=received
+    for(const l of freshLines.sort((a,b)=>(a.stamp||0)-(b.stamp||0))){
       const source=byPrefix.get(l.source)?.name||l.source
-      if(source&&typeof l.text==='string')queuedRows.push({source,text:l.text,time:l.time||'',level:l.level||'INFO'})
+      if(source&&typeof l.text==='string')queuedRows.push({source,text:l.text,time:l.time||'',level:l.level||'INFO',lanId:l.id})
     }
     if(queuedRows.length)schedulePendingLogs()
     syncServerTabs()
@@ -2501,6 +2811,9 @@ async function runServers(action,selected,skipped=[],bulk=false){
     window.eccOperations.lifecycleJob(p.prefix,action).finish('Skipped',reason)
   }
   serverBatch++
+  const began=performance.now(),interval=bulk?(action==='Start'?1500:250):0
+  let nextDispatch=0,waiting=selected.length
+  window.eccDiagnostic?.('DEBUG','Server Control',action+' accepted for review · '+waiting+' selected, '+interval+' ms minimum spacing.')
   try{
     for(const item of selected){
       item.job=window.eccOperations.lifecycleJob(item.p.prefix,action)
@@ -2515,6 +2828,11 @@ async function runServers(action,selected,skipped=[],bulk=false){
       const changed=()=>serverStatusError||p.unknown||!p.checked||!profiles.includes(p)||pid!==p.pid||started!==p.started||
         revision!==p.setup.revision||p.editor?.saving||(action==='Start')===p.online
       try{
+        // Classic batches pace dispatch, not completion. Long stops have already
+        // consumed the interval. Never hold the browser thread while waiting.
+        const delay=Math.ceil(nextDispatch-performance.now())
+        if(!job.cancelled&&delay>0)await new Promise(resolve=>setTimeout(resolve,delay))
+        waiting--
         if(job.cancelled)continue
         if(changed())throw Error('Profile or process changed. Review before retrying.')
         if(action==='Start'&&!window.eccLan){
@@ -2527,32 +2845,64 @@ async function runServers(action,selected,skipped=[],bulk=false){
           if(!check.result?.eligible||changed())throw Error('Launch checks changed. Review before retrying.')
         }
         p.pending={Start:'Starting…',Stop:'Stopping…',Restart:'Restarting…'}[action]
-        logServer(p,p.pending,'QUEUE')
+        logServer(p,p.pending+(bulk?' · '+waiting+' waiting':''),'QUEUE')
         display()
         if(!job.stage('Running'))continue
+        if(window.eccLan&&!lanAllowed(p,action))throw Error('Server access or readiness changed. Refresh before retrying.')
         dispatched=true
+        nextDispatch=performance.now()+interval
+        window.eccDiagnostic?.('CONTEXT','Server Control',action+' for '+p.prefix+' passed the profile and process checks. Sending one request.')
         if(window.eccLan){
-          if(!lanAllowed(p,action))throw Error('Server access or readiness changed. Refresh before retrying.')
           await window.eccLan.action(p.prefix,action.toLowerCase(),revision)
-          counts.completed++
-          logServer(p,action+' confirmed by the ECC host.')
+          counts.queued=(counts.queued||0)+1
+          logServer(p,action+' queued by ECC. Waiting for the server result.','QUEUE')
           continue
         }
         const reply=await window.serverRequest(action,p,{lanTicket:item.lanTicket})
-        acceptServers(reply.servers)
-        if(p.unknown||(action==='Stop'?p.online:!p.online))throw Error('The requested process state was not reached.')
+        // The worker may already have changed the process. A broken refresh
+        // must never tell the operator to send that same command again.
+        try{acceptServers(reply.servers)}
+        catch{
+          let confirmed=false
+          if(Array.isArray(reply?.servers))for(const row of reply.servers){
+            if(row?.prefix===p.prefix&&!row.unknown&&!row.launcherPending&&row.online===(action!=='Stop'))confirmed=true
+          }
+          if(confirmed)counts.completed++
+          else counts.unconfirmed=(counts.unconfirmed||0)+1
+          counts.refreshFailed=(counts.refreshFailed||0)+1
+          p.unknown=true
+          p.serverError=action+(confirmed?' confirmed by the worker':' returned without a confirmed process state')+
+            ' · ECC could not apply the status update. Check Server Control and Operations history before sending another command.'
+          logServer(p,p.serverError,'ERROR')
+          window.eccDiagnostic?.('ERROR','Server Control',p.prefix+' · '+p.serverError)
+          continue
+        }
+        // Snapshot lists owned jobs, so a stopped server can be absent. An
+        // uncertain or disconnected worker cannot confirm either outcome.
+        if(p.unknown||serverStatusError){
+          counts.unconfirmed=(counts.unconfirmed||0)+1
+          p.serverError=action+' returned without a verified process state. Wait for Server Control to confirm ownership before retrying.'
+          logServer(p,p.serverError,'WARN')
+          window.eccDiagnostic?.('CONTEXT','Server Control',p.prefix+' · '+p.serverError)
+          continue
+        }
+        if(action==='Stop'?p.online:!p.online)throw Error('The requested process state was not reached.')
         counts.completed++
         logServer(p,p.launcherPending?p.shutdown.message:action==='Stop'?'Process stopped.':'Process started · PID '+p.pid+
           (p.login?.joinable?' · Joinable confirmed.':' · Joinability unverified.'))
       }catch(err){
-        if(Array.isArray(err.servers))acceptServers(err.servers)
+        if(Array.isArray(err?.servers))try{acceptServers(err.servers)}catch{
+          p.unknown=true
+          window.eccDiagnostic?.('ERROR','Server Control',p.prefix+' · The failure response could not refresh process status. Wait for the next status check before retrying.')
+        }
         if(job.cancelled)continue
         if(!dispatched){
           counts.skipped++
           job.finish('Skipped','Launch or process checks failed. See Program logs.')
         }else counts.failed++
-        p.serverError=action+(dispatched?' failed · ':' skipped · ')+err.message
+        p.serverError=action+(dispatched?' failed · ':' skipped · ')+(err?.message||'Server Control returned no details. Check the worker entry in Journal and confirm process status before retrying.')
         logServer(p,p.serverError,dispatched?'ERROR':'WARN')
+        window.eccDiagnostic?.(dispatched?'ERROR':'CONTEXT','Server Control',p.prefix+' · '+action+(dispatched?' request failed. Check process status and Journal before retrying.':' was skipped before dispatch. Review profile and launch checks.'))
       }finally{
         if(job.cancelled){
           counts.cancelled++
@@ -2563,8 +2913,9 @@ async function runServers(action,selected,skipped=[],bulk=false){
       }
     }
     if(bulk){
-      const summary=action+' · '+counts.completed+' process changes confirmed · '+counts.skipped+' skipped · '+counts.failed+' failed · '+counts.cancelled+' cancelled'
-      record(summary,counts.failed?'ERROR':counts.skipped?'WARN':'INFO','Program')
+      const summary=action+' · '+(window.eccLan?(counts.queued||0)+' queued':counts.completed+' process changes confirmed')+' · '+counts.skipped+' skipped · '+counts.failed+' failed · '+counts.cancelled+' cancelled'+
+        (counts.unconfirmed?' · '+counts.unconfirmed+' unconfirmed':'')+(counts.refreshFailed?' · '+counts.refreshFailed+' status refresh errors':'')
+      record(summary,counts.failed||counts.refreshFailed?'ERROR':counts.skipped||counts.unconfirmed?'WARN':'INFO','Program')
       if(!dialog.open){
         $('dialog h2').textContent=action+' results'
         $('dialog p').textContent=summary+'. See Operations → History and Program logs for details.'
@@ -2575,6 +2926,7 @@ async function runServers(action,selected,skipped=[],bulk=false){
     }
   }finally{
     serverBatch--
+    window.eccDiagnostic?.('PERF','Server Control',action+' queue and worker time including checks, dispatch spacing and refresh.',performance.now()-began)
     for(const {p,job,finished} of selected){
       if(job&&!finished){job.finish('Interrupted','Check server status before retrying.');p.pending=''}
       updateGameTools(p)
@@ -2903,6 +3255,7 @@ function closeTool(w){
 }
 function finishToolClose(w){
   if(nativeProfiles&&sim.tools?.[w.dataset.name]?.working==='Notes')return
+  const returnFocus=w.contains(document.activeElement)
   updateToolShortcut(w,'closed')
   if(w===control){
     w.hidden=true
@@ -2918,6 +3271,7 @@ function finishToolClose(w){
     }
     w.remove()
   }
+  if(returnFocus)shortcuts[w.dataset.name]?.focus({preventScroll:true})
 }
 function openTool(name){
   const existing=[...desk.querySelectorAll('.window')].find(w=>w.dataset.name===name)

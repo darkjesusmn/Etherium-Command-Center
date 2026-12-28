@@ -12,6 +12,21 @@ internal sealed class PerformanceFeed
     internal object RecordingStatus=>recorder.Status();
     internal bool RecordingIdle=>recorder.Idle;
     private readonly object sampleGate=new();
+    internal async Task<bool> StopRecordingForUpdateAsync(CancellationToken token)
+    {
+        int failures=recorder.FailedStops;
+        // Serialize admission with the sampler. Leave the saved startup preference intact.
+        lock(sampleGate){
+            DesktopPreferences.Recording=false;
+            recorder.Retry();
+        }
+        using var deadline=CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(15));
+        try{
+            while(!recorder.Idle)await Task.Delay(50,deadline.Token);
+            return recorder.FailedStops==failures;
+        }catch(OperationCanceledException){return false;}
+    }
     internal void RetryRecording()=>recorder.Retry();
     private object? ai;
     private int pending;
@@ -19,15 +34,21 @@ internal sealed class PerformanceFeed
     private readonly Task hostLoop, aiLoop;
     private readonly string? sensorWorker;
     private Task setup=Task.CompletedTask;
+    private static int setupRequest;
     private volatile string sensorStatus="Ready for diagnostics";
     internal void SetupSensors()
     {
         // Both launch and close are serialized by the desktop dispatcher.
         if(sensorWorker==null || !setup.IsCompleted || stop.IsCancellationRequested)return;
+        var area=$"Performance · Sensor setup · request {Interlocked.Increment(ref setupRequest)}";
+        var queued=Stopwatch.GetTimestamp();
         sensorStatus="Checking bundled installer";
         setup=Task.Run(async ()=>{
             var clock=Stopwatch.StartNew();
-            DesktopTrace.Log("CONTEXT","Performance","CPU sensor setup requested");
+            var wait=Stopwatch.GetElapsedTime(queued).TotalMilliseconds;
+            DesktopTrace.Known("DEBUG",area,"Attempt 1. Starting PerformanceSensors.ps1 for CPU sensor setup.");
+            DesktopTrace.Known("CONTEXT",area,"CPU sensor setup requested. ECC will check the bundled installer before asking for permission.");
+            bool started=false;
             try{
                 var info=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe")){
                     UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,
@@ -35,21 +56,41 @@ internal sealed class PerformanceFeed
                 };
                 foreach(var arg in new[]{"-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",sensorWorker})info.ArgumentList.Add(arg);
                 using var process=Process.Start(info)??throw new InvalidOperationException();
+                started=true;
                 var drain=process.StandardError.BaseStream.CopyToAsync(Stream.Null);
                 string? outcome=null;
                 while(await process.StandardOutput.ReadLineAsync() is string line){
                     if(line.StartsWith("STEP ")){
-                        sensorStatus=line[5..];
-                        DesktopTrace.Log("DEBUG","Performance",sensorStatus);
+                        sensorStatus=line[5..] switch {
+                            "Checking CPU sensor installer integrity"=>"Checking CPU sensor installer integrity",
+                            "Checking CPU sensor installer signature"=>"Checking CPU sensor installer signature",
+                            "Requesting permission to install CPU sensor driver"=>"Requesting permission to install CPU sensor driver",
+                            "Installing CPU sensor driver; waiting for the installer to exit"=>"Installing CPU sensor driver. Waiting for the installer to exit.",
+                            _=>"Waiting for CPU sensor setup."
+                        };
+                        DesktopTrace.Known("DEBUG",area,sensorStatus);
                     }else if(line.StartsWith("DONE ")||line.StartsWith("ERROR "))outcome=line;
                 }
                 await process.WaitForExitAsync();
                 await drain;
-                var success=process.ExitCode==0 && outcome?.StartsWith("DONE ")==true;
-                sensorStatus=success?outcome![5..]:outcome?.StartsWith("ERROR ")==true?outcome[6..]:"Sensor installer outcome unavailable";
-                DesktopTrace.Log(success?"CONTEXT":"ERROR","Performance",sensorStatus);
-            }catch(Exception ex){sensorStatus="Sensor setup worker unavailable";Failure("Sensor setup",ex);}
-            finally{DesktopTrace.Log("PERF","Performance","Sensor setup worker finished",clock.Elapsed.TotalMilliseconds);}
+                // Require a known terminal reply and exit status. Never replay an
+                // installation after an unconfirmed outcome or copy its output.
+                sensorStatus=(process.ExitCode,outcome) switch {
+                    (0,"DONE CPU sensor installer finished. ECC will retry its temperature provider automatically. Exit 0.")=>"CPU sensor installer finished. ECC will retry its temperature provider automatically.",
+                    (0,"DONE CPU sensor installer finished; Windows restart is required. Exit 3010.")=>"CPU sensor installer finished. Windows restart is required.",
+                    (1,"ERROR Elevation declined.")=>"CPU sensor setup cancelled. Windows permission was declined. Open Performance and start setup again only if you want to approve it.",
+                    (1,"ERROR The bundled installer failed its integrity check.")=>"PawnIO_setup.exe failed its integrity check. Setup stopped before launch. Restore the matching ECC package and reopen Performance to check setup.",
+                    (1,"ERROR The sensor driver installer signature could not be verified.")=>"Windows could not verify the signature of PawnIO_setup.exe. Setup stopped before launch. Verify the matching ECC package before reopening Performance.",
+                    _=>"PerformanceSensors.ps1 did not confirm installation. Open Performance and check CPU sensor status before retrying."
+                };
+                if(sensorStatus.StartsWith("CPU sensor installer finished."))DesktopTrace.Known("CONTEXT",area,sensorStatus);
+                else DesktopTrace.MonitorError(area,sensorStatus);
+            }catch(Exception){
+                sensorStatus=started?"PerformanceSensors.ps1 lost contact. Check CPU sensor status in Performance before repeating setup.":
+                    "Could not start PerformanceSensors.ps1. Check Windows PowerShell and script permissions, then reopen Performance.";
+                DesktopTrace.MonitorError(area,sensorStatus);
+            }
+            finally{DesktopTrace.Known("PERF",area,$"CPU sensor setup queued {wait:F1} ms, worker {clock.Elapsed.TotalMilliseconds:F1} ms, no retries. Total",Stopwatch.GetElapsedTime(queued).TotalMilliseconds);}
         });
     }
     internal PerformanceFeed(string root, CoreWebView2 core, Uri home,string? captureRoot=null)
@@ -84,6 +125,7 @@ internal sealed class PerformanceFeed
         try{
             using var monitor=new AiMetrics(root);
             int count=0;
+            string? incident=null;
             while(!token.IsCancellationRequested){
                 if(!DesktopPreferences.MonitorAi){
                     Volatile.Write(ref ai,null);
@@ -93,10 +135,11 @@ internal sealed class PerformanceFeed
                 var timer=Stopwatch.StartNew();
                 try{
                     Volatile.Write(ref ai,await monitor.SampleAsync(token).ConfigureAwait(false));
+                    if(incident!=null){DesktopTrace.SampleRecovered(true,incident);incident=null;}
                     if(count++%10==0)DesktopTrace.Log("PERF","Performance","Local AI status check completed",timer.Elapsed.TotalMilliseconds);
                 }catch(Exception ex) when(!token.IsCancellationRequested){
                     Volatile.Write(ref ai,null);
-                    if(count++%10==0)Failure("Local AI check",ex);
+                    incident=DesktopTrace.SampleFailure(true,ex,timer.Elapsed.TotalMilliseconds,incident);
                 }
                 await Task.Delay(3000,token).ConfigureAwait(false);
             }
@@ -106,9 +149,11 @@ internal sealed class PerformanceFeed
     void Collect(string root, Action<string> publish,CancellationToken token)
     {
         var eccDrive=Path.GetPathRoot(root)?.TrimEnd('\\').ToUpperInvariant();
-        int count=0,errors=0;
+        int count=0;
+        string? incident=null;
         double max=0;
         while(!token.IsCancellationRequested){
+            var sampleStart=Stopwatch.GetTimestamp();
             try{
                 using var sampler=new PerformanceSampler(root);
                 while(!token.IsCancellationRequested){
@@ -122,17 +167,19 @@ internal sealed class PerformanceFeed
                     publish(JsonSerializer.Serialize(new {type="performance.sample",time=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                         host,eccDrive,sensorStatus,sensorBusy=!setup.IsCompleted,sensorEnabled=sensorWorker!=null,
                         recording=recorder.Status(false),ai=DesktopPreferences.MonitorAi?Volatile.Read(ref ai):null}));
-                    errors=0;
                     max=Math.Max(max,timer.Elapsed.TotalMilliseconds);
                     if(DesktopPreferences.Verbose)DesktopTrace.Log("DEBUG","Performance","Sample collected on the dedicated hardware worker",timer.Elapsed.TotalMilliseconds);
                     if(++count==1 || count%60==0){
                         DesktopTrace.Log("PERF","Performance",$"Delivered {count} host samples since startup. Slowest collection this interval",max);
                         max=0;
                     }
+                    if(incident!=null){DesktopTrace.SampleRecovered(false,incident);incident=null;}
                     if(token.WaitHandle.WaitOne((int)Math.Max(50,500-timer.ElapsedMilliseconds)))break;
+                    sampleStart=Stopwatch.GetTimestamp();
                 }
             }catch(Exception ex){
-                if(errors++%10==0)Failure("Host collector",ex);
+                if(token.IsCancellationRequested)break;
+                incident=DesktopTrace.SampleFailure(false,ex,Stopwatch.GetElapsedTime(sampleStart).TotalMilliseconds,incident);
                 if(token.WaitHandle.WaitOne(3000))break;
             }
         }

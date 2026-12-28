@@ -22,19 +22,34 @@ function buildOverviewSide(element,profiles,openProfile){
   let lastIssues, lastSchedule, visible=[], timelineTop=0
   timeline.addEventListener('scroll',()=>{timelineTop=timeline.scrollTop},{passive:true})
   function showIssues(){
+    const started=performance.now()
     const missing=profiles.filter(p=>nativeProfiles?!!p.serverError:p.id==='hy'&&!p.downloaded&&!p.online)
-    const key=JSON.stringify([serverStatusError,missing.map(p=>[p.prefix,p.profile,p.serverError])])
+    const profileWarning=document.getElementById('profileStatus')?.classList.contains('profile-warning')
+    const key=JSON.stringify([serverStatusError,profileWarning,missing.map(p=>[p.prefix,p.profile,p.serverError])])
     if(lastIssues===key)return
+    // Only report availability transitions. Profile names and raw errors stay out.
+    const unavailable=!!serverStatusError
+    if(showIssues.unavailable!==unavailable && typeof globalThis.eccDiagnostic==='function'){
+      showIssues.unavailable=unavailable
+      const elapsed=performance.now()-started
+      try{
+        eccDiagnostic('DEBUG','Dashboard','Checked server status for dashboard warnings.')
+        eccDiagnostic('CONTEXT','Dashboard',unavailable?'Status is unavailable. The dashboard cannot confirm which servers are online.':'The status check returned without a server status error.')
+        if(unavailable)eccDiagnostic('ERROR','Dashboard','Status lookup failed. Check Server Control and the latest worker entry in Journal before starting a server.')
+        eccDiagnostic('PERF','Dashboard','Time to compare dashboard warnings.',elapsed)
+      }catch{}
+    }
     lastIssues=key
     issues.replaceChildren()
-    issues.parentElement.classList.toggle('ovClear',!missing.length&&!serverStatusError)
-    if(!missing.length&&!serverStatusError){
+    issues.parentElement.classList.toggle('ovClear',!missing.length&&!serverStatusError&&!profileWarning)
+    if(!missing.length&&!serverStatusError&&!profileWarning){
       heading.innerHTML=ico('check')+'All clear'
       issues.textContent='No active warnings.'
       return
     }
     heading.innerHTML=warningHeading
     if(serverStatusError)issues.textContent='Server status unavailable. '+serverStatusError
+    if(profileWarning)issues.append(' Profile files need attention. Choose Review files in Server overview.')
     for(const p of missing){
       const button=document.createElement('button')
       button.type='button'

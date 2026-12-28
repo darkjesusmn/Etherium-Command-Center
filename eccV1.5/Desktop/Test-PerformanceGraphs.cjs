@@ -3,7 +3,7 @@
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),{spawn}=require('node:child_process')
 const wait=ms=>new Promise(r=>setTimeout(r,ms))
 const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'ecc-graph-test-'))
-const child=spawn('C:/Program Files/Google/Chrome/Application/chrome.exe',['--headless=new','--disable-background-networking','--no-first-run','--disable-sync','--no-default-browser-check','--remote-debugging-port=0','--user-data-dir='+tmp,'about:blank'],{windowsHide:true,stdio:'ignore'})
+const child=spawn(process.env.ECC_TEST_CHROME||process.env.CHROME||path.join(process.env.ProgramFiles,'Google','Chrome','Application','chrome.exe'),['--headless=new','--disable-background-networking','--no-first-run','--disable-sync','--no-default-browser-check','--remote-debugging-port=0','--user-data-dir='+tmp,'about:blank'],{windowsHide:true,stdio:'ignore'})
 async function run(){
   const info=path.join(tmp,'DevToolsActivePort')
   for(let i=0;i<100&&!fs.existsSync(info);i++)await wait(100)
@@ -58,7 +58,7 @@ async function board(call,js){
   // Wait for the final pair of canvases before measuring or capturing a
   // cold renderer. The independent timing matrix still counts startup stalls.
   for(let i=0;i<100;i++){
-    if(await js("perfPage.textContent.includes('2250 MHz')&&perfPage.querySelectorAll('canvas[role=img][aria-label]').length===6"))break
+    if(await js("perfPage.textContent.includes('2250 MHz')&&perfPage.querySelectorAll('canvas[role=img][aria-label]').length===5"))break
     await wait(40)
   }
   await js('checkBoard()')
@@ -116,7 +116,7 @@ function smallBoard(){
       el.scrollWidth>el.clientWidth+1||el!==content&&el.scrollHeight>el.clientHeight+1)
     if(overflow.length)throw Error('Overflow '+innerWidth+' '+overflow.map(el=>[el.className,el.scrollWidth-el.clientWidth,el.scrollHeight-el.clientHeight]))
     const minPlot=Math.min(...cards.map(c=>c.querySelector('.pf-chart').clientHeight))
-    if(cards.length!==6||minPlot<50||innerWidth>=640&&innerHeight>=600&&verticalScroll)throw Error('Host board fit '+[innerWidth,innerHeight,minPlot,verticalScroll])
+    if(cards.length!==5||minPlot<50||innerWidth>=640&&innerHeight>=600&&verticalScroll)throw Error('Host board fit '+[innerWidth,innerHeight,minPlot,verticalScroll])
     return {columns:getComputedStyle(grid).gridTemplateColumns.split(' ').length,minPlot,verticalScroll}
   }
 }
@@ -157,7 +157,7 @@ function boardFixture(){
   window.nextPoint=i=>({
     time:start+i*500,players:24,disk:disks[0],
     host:{cpuName:'AMD Ryzen 9 7950X 16-Core Processor',cpu:35+11*Math.sin(i*.05)+3*Math.sin(i*.83),cpuTemp:63,
-      ram:43+1.5*Math.cos(i*.023),ramTotal:64,ramSpeedMts:6000,
+      ram:43+1.5*Math.cos(i*.023),ramTotal:64,ramSpeedMts:6000,ramType:'DDR5',ramTimings:'30-36-36-76',
       gpuName:'NVIDIA GeForce RTX 4080 SUPER',gpu:19+9*Math.cos(i*.1)+3*Math.sin(i*.71),gpuTemp:50,gpuClockMhz:2250,
       vram:5+Math.sin(i*.07),vramTotal:16,vramClockMhz:1400,networkIn:10+5*Math.sin(i*.1)+3*Math.cos(i*.58),
       networkOut:3+2*Math.cos(i*.12),disks:[{...disks[0],read:15+6*Math.cos(i*.05)+5*Math.sin(i*.48),write:5+4*Math.cos(i*.17)},disks[1]]}
@@ -173,7 +173,7 @@ function boardFixture(){
     if(overflow.length)throw Error('Board overflow at '+innerWidth+' × '+innerHeight+' '+overflow.map(el=>[el.className,el.scrollHeight-el.clientHeight,el.scrollWidth-el.clientWidth])+' sizes '+check.slice(0,3).map(el=>[el.clientWidth,el.clientHeight]))
     const cards=perfPage.querySelectorAll('.pf-card')
     if(!perfPage.textContent.includes('2250 MHz')||!perfPage.textContent.includes('6000 MT/s'))throw Error('Missing active hardware fixture')
-    if(cards.length!==6||[...cards].some(c=>c.querySelector('.pf-chart').clientHeight<50))throw Error('Missing or undersized charts')
+    if(cards.length!==5||[...cards].some(c=>c.querySelector('.pf-chart').clientHeight<50))throw Error('Missing or undersized charts')
     const visible=[...document.querySelectorAll('header .metric')].filter(el=>el.clientWidth>0)
     if(visible.length!==2||!visible[0].textContent.includes('Players')||visible.some(el=>el.getBoundingClientRect().bottom>perfPage.getBoundingClientRect().top))throw Error('Expected compact header')
     return perfPage.clientHeight
@@ -192,7 +192,7 @@ async function boardInteractions(){
   click('30m')
   await settle()
   const midpoint='−'+Math.round(eccGraphs.ageAt(.5,1800000,1800000,true)/6000)/10+'m'
-  for(const label of ['SATA HDD','6000 MT/s','2250 MHz','1400 MHz','Players 24','63 °C','50 °C',midpoint]){
+  for(const label of ['SATA HDD','DDR5','6000 MT/s','30-36-36-76','2250 MHz','1400 MHz','Players 24','63 °C','50 °C',midpoint]){
     if(!perfPage.textContent.includes(label))throw Error('Missing '+label+' in '+perfPage.textContent)
   }
   let draws=0
@@ -201,7 +201,7 @@ async function boardInteractions(){
     if(this.canvas.matches('#fleetPerformance canvas[role=img]'))draws++
     return clear.apply(this,args)
   }
-  for(const [tab,count] of [['Servers',5],['AI Metrics',3],['Host',6]]){
+  for(const [tab,count] of [['Servers',5],['AI Metrics',3],['Host',5]]){
     click(tab)
     await settle()
     draws=0
@@ -253,7 +253,7 @@ async function exercise(){
   function sample(i){
     // A pointer can be rounded to the nearest CSS pixel in a compressed band.
     const gpu=Math.abs(i+60)<=2?95:Math.abs(i+240)<=8?80:Math.abs(i+1920)<40?88:24
-    eccPerformance.sample({time:original+500*i,host:{cpu:i%2?75:25,ram:3,ramTotal:8,gpu,vram:2,networkIn:1,networkOut:1},
+    eccPerformance.sample({time:original+500*i,host:{cpu:i%2?75:25,cpuTemp:62,ram:3,ramTotal:8,gpu,gpuTemp:47,vram:2,vramTotal:8,networkIn:1,networkOut:1},
       disk:{drive:'D',read:10,write:5},servers:[{prefix:'TEST',name:'Demo',online:true,started:1,cpu:15,ram:2,players:1,read:2,write:1}],
       ai:{requestMs:900,promptTokens:400,outputTokens:140}})
   }
@@ -293,7 +293,9 @@ async function exercise(){
   sample(0)
   eccPerformance.mount(root);await settle()
   const charts=()=>[...root.querySelectorAll('canvas[role=img]')]
-  assert(charts().length===6,'Expected six initial host charts')
+  assert(charts().length===5,'Expected five initial host charts')
+  assert(charts()[0].getAttribute('aria-label').includes('62 °C'),'Missing CPU temperature')
+  assert(root.querySelector('.pf-gpu .pf-vram').textContent==='VRAM 2 / 8 GiB','Missing GPU memory')
   for(const canvas of charts()){
     for(const f of [.01,.5,.99])assert(inkAt(canvas,f),'First reading must span chart '+canvas.getAttribute('aria-label')+' at '+f)
   }
@@ -315,7 +317,7 @@ async function exercise(){
     return list[0]
   }
   assert(active()==='10m','Default history')
-  const first=check(6)
+  const first=check(5)
   function verifyScale(minutes,preview=false){
     const gpu=charts()[2],track=gpu.parentElement
     const {left,top,width}=track.getBoundingClientRect()
@@ -328,6 +330,7 @@ async function exercise(){
       assert(pixels.some((v,i)=>i%4===3&&v>150),'Misplaced GPU spike at '+age+'ms in '+minutes+'m')
       track.dispatchEvent(new PointerEvent('pointermove',{clientX:left+fraction*width,clientY:top+20}))
       const tip=track.parentElement.querySelector('output')
+      assert(tip.textContent.includes('47 °C')&&tip.textContent.includes('VRAM 2 / 8 GiB'),'Missing combined GPU history')
       assert(!tip.hidden&&tip.textContent.includes(reading+'%')&&/\d\d:\d\d:\d\d\.\d{3}/.test(tip.textContent),'Wrong hover reading '+tip.textContent+' for '+age+'ms in '+minutes+'m')
       track.dispatchEvent(new PointerEvent('pointerleave'))
     }
@@ -391,8 +394,8 @@ async function exercise(){
   click('Pause');await settle()
   assert(first.getAnimations().length===0,'Pause')
   click('Resume');await settle()
-  check(6)
-  root.querySelectorAll('.pf-card')[4].click();await settle()
+  check(5)
+  root.querySelector('.pf-network').click();await settle()
   assert(!root.querySelector('.pf-curves').getAnimations({subtree:true}).some(a=>a.effect.target.matches('canvas')),'Background chart animation behind detail')
   assert(root.querySelectorAll('.pf-stats').length===2&&root.querySelector('.pf-stats').textContent.includes('Samples 3'),'30m detail statistics')
   click('Close');click('Servers');await settle()
@@ -411,12 +414,12 @@ async function exercise(){
   verifyScale(30)
   click('1m');await settle()
   assert(active()==='1m','Short range')
-  check(6)
+  check(5)
   root.hidden=true
   sample(1);await settle()
   root.hidden=false
   eccPerformance.mount(root);await settle()
-  assert(first!==check(6)&&root.querySelector('.pf-key').textContent==='75%','Resume hidden panel')
+  assert(first!==check(5)&&root.querySelector('.pf-key>span').textContent==='75%','Resume hidden panel')
   const preview=Array.from({length:54},()=>50)
   eccGraphs.paint(svg,preview,100)
   assert(svg.lastElementChild.getAttribute('d').startsWith('M0 '),'Preview normalization')

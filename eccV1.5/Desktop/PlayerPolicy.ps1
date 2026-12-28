@@ -5,6 +5,7 @@ function Assert-EmptyRoster($entry,$expected){
     $roster=$entry.DesktopRoster
     if(!$entry.DesktopReadyConfirmed -or !$roster -or $roster.Count -isnot [int] -or $roster.Count -ne 0 -or
        $roster.Observed -lt $entry.StartTime -or $roster.Observed -gt $now -or $roster.Observed -lt $now.AddSeconds(-15) -or
+       ($entry.DesktopActivityAt -and $entry.DesktopActivityAt -gt $roster.Observed) -or
        $roster.Until -le $now -or $entry.ValheimSample.Until -gt $now -or
        ([datetimeoffset]$roster.Observed).ToUnixTimeMilliseconds() -ne $expected){
         Refuse 'The last-player shutdown needs a fresh confirmed empty roster for this launch. No stop was sent.'
@@ -30,6 +31,13 @@ function Set-DesktopIdleResult($idle,$status,$reason,$due=$null){
     $idle.status=$status
     $idle.due=$due
     return @{stop=$status -eq 'Due';reason=$reason;state=$status;changed=$changed}
+}
+
+function Test-DesktopRosterContinuity($key,$entry,$now){
+    if(!$script:desktopRosters){return $false}
+    $probe=$script:desktopRosters[$key]
+    return $probe.priorUntil -gt $now -and $probe.until -gt $now -and !$probe.invalid -and
+        [object]::ReferenceEquals($probe.launch,$entry)
 }
 
 function Invoke-DesktopPlayerPolicy($key,[datetime]$now=[datetime]::UtcNow){
@@ -73,16 +81,20 @@ function Invoke-DesktopPlayerPolicy($key,[datetime]$now=[datetime]::UtcNow){
     # A manual refresh may have observed players since the last timer tick.
     # A gap in trustworthy observations breaks an after-leave countdown.
     $prior=$entry.DesktopRoster
-    if($prior -and $prior.Observed -and $prior.Count -gt 0){
+    if($prior -and $prior.Observed -is [datetime] -and $prior.Observed -ge $entry.StartTime -and
+       $prior.Observed -le $now -and $prior.Count -is [int] -and $prior.Count -gt 0){
         $idle.seen=$true
         $idle.emptySince=$null
     }
-    if(!$prior -or $prior.Until -le $now){$idle.emptySince=$null}
+    if((!$prior -or $prior.Until -le $now) -and !(Test-DesktopRosterContinuity $key $entry $now)){$idle.emptySince=$null}
     if($now -ge $idle.next){
         $idle.next=$now.AddSeconds(15)
         try{
             $request=@{pid=[int]$entry.Pid;started=([datetimeoffset]$entry.StartTime).ToUnixTimeMilliseconds()}
             $result=Get-DesktopPlayers $key $request
+            # A synchronous query may have started after the tick timestamp.
+            $finished=[datetime]::UtcNow
+            if($finished -gt $now){$now=$finished}
             if($result.pending){
                 # Consume a pending STDIN reply next tick, without resending.
                 if(!$idle.pending){$idle.pending=$now}
@@ -90,8 +102,8 @@ function Invoke-DesktopPlayerPolicy($key,[datetime]$now=[datetime]::UtcNow){
                 else{
                     $idle.pending=$null
                     $entry.DesktopRoster=$null
+                    $script:desktopRosters.Remove($key)
                     if($idle.game -eq 'Hytale'){
-                        $script:desktopRosters.Remove($key)
                         $idle.emptySince=$null
                         return Set-DesktopIdleResult $idle Unavailable "Idle shutdown paused. $($entry.DesktopWhoNote)"
                     }
@@ -109,11 +121,25 @@ function Invoke-DesktopPlayerPolicy($key,[datetime]$now=[datetime]::UtcNow){
                 if($_.Exception.Message -match '^Hytale who (?:expired|paused|interrupted)\. '){$reason=$_.Exception.Message}
                 return Set-DesktopIdleResult $idle Unavailable $reason
             }
+            if($idle.game -eq 'Palworld'){
+                $reason='Palworld roster refresh failed. Check the running process and REST settings.'
+                if($_.Exception -is [IO.InvalidDataException]){$reason=$_.Exception.Message}
+                return Set-DesktopIdleResult $idle Unavailable "$reason Idle actions paused until a complete roster is available."
+            }
             return Set-DesktopIdleResult $idle Unavailable 'Player refresh failed. Idle actions paused until a complete roster is available.'
         }
     }
     $roster=$entry.DesktopRoster
-    if(!$roster -or $null -eq $roster.Count -or $roster.Count -lt 0 -or !$roster.Observed -or $roster.Until -le $now){
+    if(!$roster -and (Test-DesktopRosterContinuity $key $entry $now)){
+        # A normal two-tick poll should not log two status changes each cycle.
+        return @{stop=$false;changed=$false;state='Confirming';reason='Waiting for a complete player refresh. Idle shutdown paused.'}
+    }
+    # Replies are dated at dispatch. A late reply to a pre-visit query
+    # cannot restart the clock, even if it arrives after the departure.
+    if(!$roster -or $roster.Count -isnot [int] -or $roster.Count -lt 0 -or
+       $roster.Observed -isnot [datetime] -or $roster.Observed -lt $entry.StartTime -or $roster.Observed -gt $now -or
+       ($entry.DesktopActivityAt -and $roster.Observed -lt $entry.DesktopActivityAt) -or
+       $roster.Until -le $now){
         $idle.emptySince=$null
         if($idle.game -eq 'Hytale'){
             return Set-DesktopIdleResult $idle Unknown 'Idle shutdown paused until Hytale who confirms all world counts. Check STDIN and Live Logs.'
@@ -134,13 +160,23 @@ function Invoke-DesktopPlayerPolicy($key,[datetime]$now=[datetime]::UtcNow){
         if(!$idle.first){return Set-DesktopIdleResult $idle Empty 'Waiting for the first player. Startup timeout disabled.'}
         $since=([datetime]$entry.StartTime).ToUniversalTime()
         if($idle.game -in '7DaysToDie','Hytale'){$since=$idle.emptySince}
-        $due=$since.AddMinutes($idle.first)
+        if(!$entry.DesktopVisit -or !$idle.startupDue){$idle.startupDue=$since.AddMinutes($idle.first)}
+        $due=$idle.startupDue
         $reason='No player was observed during the startup timeout.'
+        if($entry.DesktopVisit){
+            # Log activity can only delay or cancel a startup stop. It never
+            # enables a disabled timer or counts as a confirmed player poll.
+            if(!$idle.empty){return Set-DesktopIdleResult $idle Empty 'Player activity observed. After-leave timeout disabled.'}
+            $afterLeave=$idle.emptySince.AddMinutes($idle.empty)
+            if($afterLeave -gt $due){$due=$afterLeave}
+            $reason='The server remained empty after the last observed visit.'
+        }
     }
     if($now -lt $due){return Set-DesktopIdleResult $idle Countdown 'Empty server confirmed. Idle shutdown countdown active.' $due}
     # Never use a cached zero from before the deadline. Require a second
     # distinct empty observation even if the first comes after the timeout.
-    if($roster.Observed -lt $due -or $roster.Observed -le $idle.emptySince -or $idle.pending){
+    if($roster.Observed -lt $due -or $roster.Observed -le $idle.emptySince -or
+       $roster.Observed -lt $now.AddSeconds(-15) -or $idle.pending){
         if(!$idle.pending){$idle.next=$now}
         return Set-DesktopIdleResult $idle Confirming 'Idle deadline reached. Waiting for another confirmed empty roster.' $due
     }
@@ -148,7 +184,7 @@ function Invoke-DesktopPlayerPolicy($key,[datetime]$now=[datetime]::UtcNow){
     $idle.emptySince=$null
     return Set-DesktopIdleResult $idle Due $reason $due
 
-    }catch{$eccFailed=$true;throw}
+    }catch{$eccFailed=$_;throw}
     finally{
         if($script:eccWork){Complete-EccSpan 'Invoke-DesktopPlayerPolicy' $eccSpan $eccFailed}
     }

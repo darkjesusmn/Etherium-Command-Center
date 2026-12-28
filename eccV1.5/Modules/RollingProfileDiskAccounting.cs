@@ -44,7 +44,8 @@ namespace Ecc {
             return new ProfileDiskIntervalCandidate(false,reason,boundary,end,ledger.Snapshot());
         }
         private ProfileDiskIntervalCandidate ConsumeGap(long end,DiskProfileOwnership[] current,Dictionary<int,long> targets,DiskAccountingObservation observation){
-            const string reason="Owned or unknown completion leaves this rolling window unavailable.";
+            string reason="Disk attribution unavailable for this interval. Unresolved owned completions=" +
+                observation.OwnedUnresolvedCompletions + ", unknown issuers=" + observation.UnknownCompletions + ".";
             ledger.UpdateOwnership(current,Seconds(end));ledger.MarkUnavailable(reason);
             var result=new ProfileDiskIntervalCandidate(false,reason,boundary,end,ledger.Snapshot(),true,observation);
             ledger.RecoverAttributionGap(Seconds(end));boundary=end;ownership=(DiskProfileOwnership[])current.Clone();

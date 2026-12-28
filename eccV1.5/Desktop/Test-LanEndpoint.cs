@@ -26,6 +26,11 @@ foreach(string[] ids in new string[][]{[],["other"],["abc","other"]}){
 }
 Check(binds==0&&lookups==0,"unexpected probe");
 LanConsole.Ids=["abc"];
+var next=ep with {Port=59443,Aliases=["next.home.arpa"]};
+Check(LanEndpoint.ForDisplay(next,ep).Urls.SequenceEqual(ep.Urls),"pending settings leaked into active addresses");
+Check(LanEndpoint.ForDisplay(next,null).Urls.SequenceEqual(next.Urls),"saved settings missing after stop");
+Check((await ep.CheckAsync(default,true,Bind,(_,_)=>throw new SocketException((int)SocketError.HostNotFound))).Contains(ep.Urls[0]),"missing numeric fallback");
+Check((await ep.CheckAsync(default,true,Bind,(_,_)=>throw new SocketException((int)SocketError.TimedOut))).Contains("timed out"),"DNS timeout classified as missing name");
 Check((await ep.CheckAsync(default,false,Bind,Resolve)).Contains("available."),"adapter restored");
 Check((await ep.CheckAsync(default,true,Bind,Resolve)).Contains("using this port")&&binds==1,"self conflict");
 Check((await ep.CheckAsync(default,false,(_,_)=>throw new SocketException(),Resolve)).Contains("busy")&&lookups==2,"port conflict");

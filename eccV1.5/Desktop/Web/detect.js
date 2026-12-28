@@ -40,13 +40,22 @@ function detectServer(files){
       folder=root
     }
     const path=parts.join('/'), name=parts.at(-1).toLowerCase()
+    // Archived data is never evidence of a running installation.
+    if(parts.slice(0,-1).some(p=>/^(?:backups?|archives?|archived|old|\.bak)(?:[ _.-].*)?$/i.test(p)))continue
     const old=names.get(name)
+    const active=/^Pal\/Saved\/Config\/WindowsServer\/PalWorldSettings\.ini$/i.test(path)
+    if(old?.active)continue
+    if(!active&&old?.depth===parts.length&&old.path!==path){old.ambiguous=true;continue}
     // Prefer the active root file to copies in archives or backups.
-    if(!old||parts.length<old.depth)names.set(name,{path,depth:parts.length})
+    if(active||!old||parts.length<old.depth)names.set(name,{path,depth:parts.length,active})
   }
   const pick=(...choices)=>{
-    for(const name of choices)if(names.has(name))return names.get(name).path
-    return ''
+    let best
+    for(const name of choices){
+      const candidate=names.get(name)
+      if(candidate&&(!best||candidate.depth<best.depth))best=candidate
+    }
+    return best?.path||''
   }
   const find=pattern=>{
     let best
@@ -55,7 +64,8 @@ function detectServer(files){
     }
     return best?.path||''
   }
-  const mcJar=find(/^(?:minecraft[_-]server|paper|spigot|purpur|fabric-server-launch|forge-server)(?:[._-][\w.+-]+)?\.jar$/)
+  const jarPattern=(/^(?:minecraft[_-]server|paper|spigot|purpur|fabric-server-launch|forge-server)(?:[._-][\w.+-]+)?\.jar$/)
+  const mcJar=find(jarPattern)
   const matches=[
     ['mc',mcJar||pick('server.jar','bedrock_server.exe','server.properties')],
     ['pz',pick('startserver64.bat','startserver32.bat','servertest.ini')||find(/_sandboxvars\.lua$/)],
@@ -69,8 +79,14 @@ function detectServer(files){
     ['rust',pick('rustdedicated.exe','start_rust.bat')],
     ['ark',pick('shootergameserver.exe','arkascendedserver.exe','start_ark.bat')]
   ].filter(([,match])=>match)
-  const result=(id,launcher,config)=>({id,folder,launcher,config})
-  if(matches.length>1)return result('custom','','')
+  const result=(id,launcher,config)=>{
+    for(const file of [launcher,config]){
+      if(file&&names.get(file.split('/').pop().toLowerCase())?.ambiguous)
+        return {id,folder,launcher:'',config:'',problem:'Several matching installations were found. Select the exact server folder.'}
+    }
+    return {id,folder,launcher,config}
+  }
+  if(matches.length>1)return {...result('custom','',''),problem:'Several games were found. Select the folder for one dedicated server.'}
   if(!matches.length)for(const [id,[,clients]] of Object.entries(otherServerFiles)){
     const client=pick(...clients)
     if(client)return {...result(id,'',''),problem:clientLaunchProblem(client)}
@@ -82,8 +98,17 @@ function detectServer(files){
       pw:['palserver.exe','palserver-win64-shipping.exe'],sf:['factoryserver.exe','factoryserver-win64-shipping.exe'],pz:['startserver64.bat','startserver32.bat']}
     if(!pick(...server[id]))return {...result(id,'',''),problem:clientLaunchProblem(client)}
   }
+  // Never splice Minecraft files from sibling installations into a single suggestion.
+  if(matches[0]?.[0]==='mc'){
+    const roots=new Set()
+    for(const [name,file] of names){
+      if(jarPattern.test(name)||['server.jar','server.properties','bedrock_server.exe'].includes(name))
+        roots.add(file.path.slice(0,file.path.lastIndexOf('/')+1))
+    }
+    if(roots.size>1)return {...result('mc','',''),problem:'Minecraft files are split across folders. Select just one server installation.'}
+  }
   switch(matches[0]?.[0]){
-    case 'mc':return result('mc',pick('start.bat','run.bat','bedrock_server.exe','server.jar')||mcJar,pick('server.properties'))
+    case 'mc':return result('mc',pick('start.bat','run.bat','bedrock_server.exe','server.jar',mcJar.split('/').pop().toLowerCase()),pick('server.properties'))
     case 'pz':{
       const sandbox=find(/_sandboxvars\.lua$/)
       const ini=sandbox.split('/').pop().replace(/_sandboxvars\.lua$/i,'.ini').toLowerCase()
@@ -105,7 +130,7 @@ globalThis.eccOtherGuides={
   mc:{title:'Minecraft · Java Edition server',steps:[
     'Start with an empty server folder outside your game launcher. For an existing world, back it up and use its current folder without replacing files.',
     'Choose a version that matches your players. Install the Java version required by that release and check java -version. For vanilla, download the server JAR from Minecraft. For a modpack, extract its server pack and follow its loader instructions.',
-    'For vanilla, name the file server.jar. Open Terminal in this folder and run java -jar server.jar nogui. For a pack, use the supplied server startup script instead. Allow the first run to create its files.',
+    'For Java vanilla, name the file server.jar. Open Terminal in this folder and run java -jar server.jar nogui. For a pack, use the supplied server startup script instead. Allow the first run to create its files.',
     'Read the Minecraft EULA. Only if you agree, change eula=false to eula=true in eula.txt. Start again, wait for Done, then type stop and wait for exit.',
     'Review server.properties while stopped. Set server-port, max-players and level-name. Keep online authentication enabled. Back up the world before switching versions.',
     'In ECC select the dedicated folder and the same JAR or server script. Check Java, memory, game port and working directory. Start once from ECC, watch for Done, then join with a matching Java client and check the player count.'
@@ -115,16 +140,16 @@ globalThis.eccOtherGuides={
     'Use Hytale Manager to obtain the official downloader, or use the downloader linked in the server manual. Approve the downloader request in your browser. Install the matching server files and Assets.zip together.',
     'Point ECC at the extracted server installation. Verify Server/HytaleServer.jar and the actual location of Assets.zip. Keep the startup script and relative paths together.',
     'Start once and follow the server authorization prompt if requested. If necessary send /auth login device and approve the new request. Downloader authorization and server authorization are separate. Never share the codes.',
-    'After authentication, stop gracefully. Back up universe/ and edit the server config.json while stopped. Check the bind address and game port (default UDP 5520).',
+    'After authentication, stop gracefully. Back up universe/ and edit the server config.json while stopped. Check --bind for the address and game port (default UDP 5520).',
     'Start from ECC and check the server log for readiness. Join from a matching client on your LAN. If the versions differ, stop and update in Hytale Manager before retrying.'
   ],links:[['Hytale server manual','https://support.hytale.com/hc/en-us/articles/45326769420827-Hytale-Server-Manual']]},
   spt:{title:'SPT / Tushanka · server and optional Fika',steps:[
     'Update a licensed Escape from Tarkov installation. Use the SPT Installer to create a separate SPT copy in a new folder. Keep the original game untouched.',
     'Run SPT.Server.exe from the SPT installation. Wait for readiness. Open SPT.Launcher separately to test a local profile, then exit the game and close the test server cleanly.',
-    'If using Fika, install the matching Fika server and client components in the SPT copy using the Fika installer. Start the server again and verify that the Fika server mod loaded without version errors.',
+    'If using Fika, install the matching Fika server and client components by running the Fika installer from the SPT installation root. Start the server again and verify that the Fika server mod loaded without version errors.',
     'Check the server address in the SPT launcher and test a local connection. Back up profiles before editing network settings or mods. Close the test processes.',
     'Point ECC at SPT.Server.exe in the SPT copy. Do not select EscapeFromTarkov.exe or SPT.Launcher.exe. Check the server log and verify the profile separately.',
-    'Optional headless hosting requires a separate compatible client and headless profile. Configure FikaHeadlessManager.exe in Fika Headless only after the normal SPT server works.'
+    'Optional headless hosting requires a separate compatible client and headless profile. Run FikaHeadlessManager.exe from the headless installation. Playing and hosting headless on one PC has limited support. Configure Fika Headless only after the normal SPT server works.'
   ],links:[['SPT Installer','https://forge.sp-tarkov.com/installer'],['Fika installation','https://github.com/project-fika/gitbook-wiki/blob/main/installing-fika/installation.md'],['Headless setup','https://github.com/project-fika/gitbook-wiki/blob/main/advanced-features/headless-client/local-headless-client.md']]},
   terraria:{title:'Terraria · dedicated server',steps:[
     'Locate TerrariaServer.exe in the matching PC distribution or extract the official dedicated server package into a clean folder. Terraria.exe is the game client.',
@@ -135,7 +160,7 @@ globalThis.eccOtherGuides={
   rust:{title:'Rust · dedicated server',steps:[
     'Install SteamCMD and choose an empty server folder. In SteamCMD use force_install_dir followed by your quoted folder path, then login anonymous, app_update 258550 validate and quit as separate commands.',
     'Find RustDedicated.exe. Choose a permanent server.identity name for this world. Start in the server directory with -batchmode +server.identity myserver +server.port 28015.',
-    'Wait for the world to finish generating. Save and shut down cleanly. Review server/myserver/cfg/server.cfg for hostname and player limits. Keep any RCON password private.',
+    'Wait for the world to finish generating. Save and shut down cleanly. Create or edit server/myserver/cfg/server.cfg for hostname and player limits. Use distinct UDP ports for the game and query. Keep any RCON password private.',
     'Set ECC to RustDedicated.exe, the same working folder, identity and port. Verify the expected world in the log, join locally and check the roster.'
   ],links:[['Facepunch server guide','https://wiki.facepunch.com/rust/Creating-a-server']]},
   ark:{title:'ARK · dedicated server',steps:[

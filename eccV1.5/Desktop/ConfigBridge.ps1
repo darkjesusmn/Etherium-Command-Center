@@ -85,7 +85,7 @@ function ConfigFilesFor($profile){
     }
     if(!$seen.Count){Reject 'No accessible local config folder. Check the profile path or start the game to generate its files.'}
 
-    }catch{$eccFailed=$true;throw}
+    }catch{$eccFailed=$_;throw}
     finally{
         if($script:eccWork){Complete-EccSpan 'ConfigFilesFor' $eccSpan $eccFailed}
     }
@@ -387,7 +387,7 @@ function OpenConfig($entry){
     $entry.eol=NewLineLabel $source.Text $source.NewLine
     $entry
 
-    }catch{$eccFailed=$true;throw}
+    }catch{$eccFailed=$_;throw}
     finally{
         if($script:eccWork){Complete-EccSpan 'OpenConfig' $eccSpan $eccFailed}
     }
@@ -410,7 +410,10 @@ try{
     }
 }catch{
     $message=if($_.Exception -is [IO.InvalidDataException]){$_.Exception.Message}else{"Config $Action failed. Check the local folder and file permissions."}
-    $reply=@{ok=$false;error=$message}
+    # Keep Windows access denial distinct from document validation. Exception
+    # text can contain the private path, so send only the fixed category.
+    $access=if($_.Exception.GetBaseException() -is [UnauthorizedAccessException]){'denied'}
+    $reply=@{ok=$false;error=$message;access=$access}
 }
 $reply.work=$script:eccWork
 $reply.workerMs=$eccWorkerClock.Elapsed.TotalMilliseconds

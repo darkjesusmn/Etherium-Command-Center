@@ -63,6 +63,90 @@ public static class JournalMatrix {
            view.Contains("CANARY")||done.TryGetProperty("Request",out _))throw new Exception("Login redaction, clearance or completion");
         return Rows().Length;
     }
+    // Replay the real desktop worker replies through the host's single alert path.
+    // Never use machine settings or write a successful Save during this test.
+    public static object PhaseA(string root,bool rec,string input){
+        DesktopPreferences.Verbose=DesktopTrace.DebugEnabled=true;
+        DesktopPreferences.Recording=rec;
+        using var trace=new DesktopTrace(root,true);
+        var replies=JsonSerializer.Deserialize<JsonElement[]>(input)!;
+        var remedies=new[]{"2 MiB","stale draft","JSON object","PollIntervalSeconds"};
+        var details=new List<string>();
+        if(replies.Length!=remedies.Length)throw new Exception("Missing refusal fixtures");
+        for(int i=0;i<replies.Length;i++){
+            var area="Global Settings · "+(i==1?"Save":"Get")+" · request "+(11+i);
+            var diagnosis=DesktopTrace.Worker(replies[i],area,"SettingsBridge.ps1");
+            if(diagnosis==null||!diagnosis.Contains(remedies[i]))throw new Exception($"Fixture {i}: {diagnosis}");
+            details.Add(diagnosis);
+            var streams=new List<object[]>{DesktopTrace.Recent(0),DesktopTrace.Journal()};
+            if(rec)streams.Add(DesktopTrace.TakeRecordingEvents());
+            foreach(var stream in streams){
+                var rows=JsonSerializer.SerializeToElement(stream).EnumerateArray()
+                    .Where(r=>r.GetProperty("area").GetString()==area).ToArray();
+                if(rows.Count(r=>r.GetProperty("level").GetString()=="ERROR"&&r.GetProperty("detail").GetString()==diagnosis)!=1||
+                   rows.Count(r=>r.GetProperty("level").GetString()=="ERROR")!=1)
+                    throw new Exception("Expected one actionable alert for "+area);
+                if(rec && new[]{"DEBUG","PERF","CONTEXT"}.Any(level=>!rows.Any(r=>r.GetProperty("level").GetString()==level)))
+                    throw new Exception("Incomplete recording for "+area);
+            }
+        }
+        DesktopTrace.Log("ERROR","Interface failure","Browser load wizard.js");
+        DesktopTrace.Log("ERROR","Interface failure","Browser load CANARY.js");
+        DesktopTrace.BrowserFailure(233,42,"stop","deliveryUnknown","execute","remote.js",5100);
+        DesktopTrace.BrowserFailure(233,43,"CANARY","CANARY","execute","CANARY",5100);
+        var stop=JsonSerializer.Serialize(DesktopTrace.Recent(0));
+        if(!stop.Contains("web-233")||!stop.Contains("did not resend"))throw new Exception("Missing browser delivery boundary");
+        var exception=new TimeoutException("CANARY");
+        var first=DesktopTrace.SampleFailure(false,exception,500,null);
+        for(int n=0;n<3;n++)DesktopTrace.SampleFailure(false,exception,500,first);
+        JsonElement Poll()=>JsonSerializer.SerializeToElement(DesktopTrace.Incidents()).EnumerateArray()
+            .Single(r=>r.GetProperty("area").GetString()=="Performance · Host sampling");
+        int Alerts()=>JsonSerializer.SerializeToElement(DesktopTrace.Recent(0)).EnumerateArray()
+            .Count(r=>r.GetProperty("level").GetString()=="ERROR"&&r.GetProperty("area").GetString()=="Performance · Host sampling");
+        if(Alerts()!=1||Poll().GetProperty("count").GetInt32()!=4)throw new Exception("Repeated polling error");
+        DesktopTrace.SampleRecovered(false,first);
+        if(!Poll().GetProperty("resolved").GetBoolean())throw new Exception("Poll did not recover");
+        DesktopTrace.SampleFailure(false,exception,500,null);
+        if(Alerts()!=2||Poll().GetProperty("resolved").GetBoolean())throw new Exception("Poll did not reopen");
+        DesktopTrace.Failure("Server Control · Stop for [HY] · request 15","server.timeout",100);
+        var early=DesktopTrace.TransportFailure("Server Control · Start for [HY] · request 25","server.bootstrap",10,37);
+        var parse=DesktopTrace.TransportFailure("Global Settings · Get · request 26","settings.response",15,null,
+            new JsonException("CANARY","CANARY",2,19));
+        if(!early.Contains("No game command was sent")||!early.Contains("exit code 37")||
+           !parse.Contains("line 3, byte offset 19"))throw new Exception("Missing transport evidence");
+        var updateCases=new (Exception error,string expected)[]{
+            (new InvalidOperationException("A recovery transaction is pending."),"update.pending"),
+            (new InvalidOperationException("A fixed drive is required."),"update.drive"),
+            (new IOException("Insufficient backup space."),"update.capacity"),
+            (new UnauthorizedAccessException("CANARY"),"update.denied"),
+            (new InvalidDataException("CANARY"),"update.verify"),
+            (new FileNotFoundException("CANARY"),"update.missing")
+        };
+        int request=16;
+        foreach(var test in updateCases){
+            var code=DesktopTrace.UpdateRefusal(test.error,false);
+            if(code!=test.expected)throw new Exception("Incorrect update diagnostic");
+            DesktopTrace.Failure("ECC Updates · InstallUpdate · request "+request++,code,5);
+        }
+        var downloader=DesktopTrace.Worker(JsonSerializer.SerializeToElement(new {
+            ok=false,toolReason="tool.login",toolExit=17,error="CANARY",workerMs=5
+        }),"Game tools · Hytale for [HY] · request 22","GameToolsBridge.ps1");
+        var key=DesktopTrace.Worker(JsonSerializer.SerializeToElement(new {
+            ok=false,toolReason="tool.curseKey",error="CANARY",workerMs=5
+        }),"Game tools · Mod Search for [MCSV] · request 23","GameToolsBridge.ps1");
+        var profile=DesktopTrace.Worker(JsonSerializer.SerializeToElement(new {
+            ok=true,profileReason="profile_java_missing",workerMs=5
+        }),"Profiles · Verify for [HY] · request 24","ProfileBridge.ps1");
+        if(downloader?.Contains("exit code 17")!=true||key?.Contains("Settings > CurseForge")!=true||
+           profile?.Contains("Java executable")!=true)throw new Exception("Worker diagnosis missing");
+        DesktopTrace.Spans(JsonSerializer.SerializeToElement(new {work=new {CANARY=new {ms=5}}}),"Test",false);
+        var text=JsonSerializer.Serialize(new {program=DesktopTrace.Recent(0),journal=DesktopTrace.Journal(),
+            recEvents=DesktopTrace.TakeRecordingEvents(),incidents=DesktopTrace.Incidents()});
+        if(!text.Contains("wizard.js")||!text.Contains("Delivery is unknown")||text.Contains("CANARY")||
+            JsonSerializer.SerializeToElement(DesktopTrace.Health()).GetProperty("rejectedSpans").GetInt64()<1)
+            throw new Exception("Incorrect interface, transport or span reporting");
+        return new {rec,details,updateCases=updateCases.Length,downloader,key,profile};
+    }
     public static int Incidents(string root){
         DesktopPreferences.Recording=false;
         using var trace=new DesktopTrace(root,true);
@@ -195,6 +279,15 @@ public static class JournalMatrix {
         if(joined.GetArrayLength()!=1||joined[0].GetProperty("area").GetString()!=request||
             !joined[0].GetProperty("detail").GetString()!.StartsWith(failure)||
             DesktopTrace.JoinFailure(failure+" CANARY").Contains("CANARY"))throw new Exception("Join correlation or redaction");
+        foreach(var sampler in new[]{"RollingProfileDiskAccounting","ContinuousProfileDiskCapture"})
+            DesktopTrace.Log("ERROR","ServerBridge.ps1",sampler+".cs · Sampler."+sampler+" raised 1 error(s).");
+        DesktopTrace.Log("ERROR","Performance","Disk capture Unavailable / Process attribution incomplete");
+        DesktopTrace.Log("ERROR","Profiles · Verify for [HY] · request 1542","LocalGuards.ps1 · LocalPath raised 1 error(s). CANARY");
+        DesktopTrace.Log("ERROR","AI Agents  Get · request 742","Request failed (InvalidDataException). Wait for the current request to finish.");
+        var priority=DesktopTrace.Recent(9);
+        var shown=JsonSerializer.Serialize(priority);
+        if(priority.Length!=3||shown.Contains("CANARY")||!shown.Contains("process tree")||
+            !shown.Contains("local validation")||!shown.Contains("Another AI request"))throw new Exception("Priority diagnostic grouping failed: "+shown);
         return notices.Length;
     }
     public static string Storage(string root){
@@ -275,7 +368,8 @@ public static class JournalMatrix {
         for(int i=0;i<32768;i++)DesktopTrace.Log("CONTEXT","Matrix","row");
         for(int i=0;i<16384;i++)DesktopTrace.Log("ERROR","Matrix","row");
         var full=Health();
-        var expected=debug?8:6;
+        // Include terminal context and the single rejected-timing notice.
+        var expected=debug?10:8;
         if((full.GetProperty("skipped").GetInt64()>0)!=rec)throw new Exception("Recording overflow accounting");
         if(full.GetProperty("pending").GetInt32()!=49152 || full.GetProperty("dropped").GetInt32()!=expected ||
            full.GetProperty("droppedErrors").GetInt32()!=2)throw new Exception(full.ToString());
@@ -293,7 +387,7 @@ public static class JournalMatrix {
         if(rows.Any(r=>r.Contains("CANARY"))||notices.Contains("CANARY")||samples.Any(r=>r.Contains("CANARY"))||
            (samples.Length>0)!=rec||rec&&!samples[0].Contains("\"cpu\":33")||
            area!="Settings for [TEST] · request 42"||levels.GetValueOrDefault("DEBUG")!=(debug?2:0)||
-           levels["ERROR"]!=2||levels["CONTEXT"]!=1||levels["PERF"]!=2||
+           levels["ERROR"]!=2||levels["CONTEXT"]!=2||levels["PERF"]!=2||
            rows.Count(r=>r.EndsWith("Matrix | row"))!=49152-expected||
            !rows.Any(r=>r.Contains($"Skipped {expected} records including 2 errors."))||
            !rows.Any(r=>r.Contains("Desktop journal recovered.")))throw new Exception(status.ToString()+JsonSerializer.Serialize(levels));
@@ -302,8 +396,29 @@ public static class JournalMatrix {
 }
 '@ + [Environment]::NewLine + ($source -join [Environment]::NewLine))
 $root=Join-Path (Resolve-Path Desktop/Host/obj) ("journal-"+[guid]::NewGuid().ToString('N'))
+$config=New-Item -ItemType Directory -Path (Join-Path $root 'fixture/Config') -Force
+$path=Join-Path $config.FullName 'Settings.json'
+$fresh='{"op":"Get"}' | powershell.exe -NoProfile -ExecutionPolicy Bypass -File Desktop/SettingsBridge.ps1 -Root $config.Parent.FullName | ConvertFrom-Json
+if(!$fresh.ok -or $fresh.result.revision -cne 'new' -or (Test-Path -LiteralPath $path)){throw 'First-run read must provide defaults without writing settings.'}
+$wrong=New-Item -ItemType Directory -Path (Join-Path $root 'wrong/Config/Settings.json') -Force
+$invalid='{"op":"Get"}' | powershell.exe -NoProfile -ExecutionPolicy Bypass -File Desktop/SettingsBridge.ps1 -Root $wrong.Parent.Parent.FullName | ConvertFrom-Json
+if($invalid.ok -or $invalid.reason -ne 'settings.path'){throw 'A folder named Settings.json must not be treated as first run.'}
+$replies=foreach($content in ('x'*2097153),'{}','{CANARY','{"PollIntervalSeconds":-1}'){
+    [IO.File]::WriteAllText($path,$content)
+    $request=if($content -eq '{}'){'{"op":"Save","revision":"CANARY","values":{}}'}else{'{"op":"Get"}'}
+    $reply=$request | powershell.exe -NoProfile -ExecutionPolicy Bypass -File Desktop/SettingsBridge.ps1 -Root $config.Parent.FullName | ConvertFrom-Json
+    if($LASTEXITCODE -ne 0 -or !$reply.reason -or $reply.ok -or [IO.File]::ReadAllText($path) -cne $content){throw 'Expected a coded refusal with the original file intact.'}
+    $reply
+}
+$phaseA=foreach($rec in $false,$true){
+    $dir=Join-Path $root "phaseA-$rec"
+    $result=[Ecc.Desktop.JournalMatrix]::PhaseA($dir,$rec,($replies | ConvertTo-Json -Depth 10 -Compress))
+    $filesWritten=Get-ChildItem -LiteralPath $dir -Recurse -File
+    if(!$filesWritten -or ($filesWritten | Select-String -SimpleMatch 'CANARY')){throw 'Missing journal or unsafe persisted data.'}
+    $result
+}
 $login=foreach($rec in $false,$true){ [Ecc.Desktop.JournalMatrix]::Login("$root/login-$rec",$rec) }
 $results=foreach($debug in $false,$true){foreach($rec in $false,$true){
     [Ecc.Desktop.JournalMatrix]::Check("$root/$debug-$rec",$debug,$rec) | ConvertFrom-Json
 }}
-[ordered]@{source=foreach($file in $files){@{file=$file;hash=(Get-FileHash $file).Hash}};fixture=(Split-Path $root -Leaf);results=$results;login=$login;correlated=[Ecc.Desktop.JournalMatrix]::Correlation("$root/correlation");programAlerts=[Ecc.Desktop.JournalMatrix]::ProgramAlerts("$root/alerts");incidents=[Ecc.Desktop.JournalMatrix]::Incidents("$root/incidents");storage=([Ecc.Desktop.JournalMatrix]::Storage("$root/storage") | ConvertFrom-Json)} | ConvertTo-Json -Depth 6
+[ordered]@{phaseA=$phaseA;source=foreach($file in $files){@{file=$file;hash=(Get-FileHash $file).Hash}};fixture=(Split-Path $root -Leaf);results=$results;login=$login;correlated=[Ecc.Desktop.JournalMatrix]::Correlation("$root/correlation");programAlerts=[Ecc.Desktop.JournalMatrix]::ProgramAlerts("$root/alerts");incidents=[Ecc.Desktop.JournalMatrix]::Incidents("$root/incidents");storage=([Ecc.Desktop.JournalMatrix]::Storage("$root/storage") | ConvertFrom-Json)} | ConvertTo-Json -Depth 6

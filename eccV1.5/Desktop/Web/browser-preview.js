@@ -17,7 +17,7 @@
       diagnostic('DEBUG',area,'Processing a simulated browser request.')
       try{return await execute(op,payload)}
       catch(error){
-        diagnostic('ERROR',area,'The simulated request failed. Check this browser session.')
+        diagnostic('CONTEXT',area,'The browser simulation could not confirm the requested action. No real service was contacted.');diagnostic('ERROR',area,'The simulated request failed. Check this browser session and reopen the preview to review its sample data.')
         throw error
       }finally{diagnostic('PERF',area,'Browser simulation completed.',performance.now()-started)}
     }
@@ -29,6 +29,7 @@
   // Mirror the sample conversation already present in Live Logs.
   const main='100000000000000001',alerts='100000000000000002'
   const discord={
+    settingsRevision:id(),
     connected:true,hasToken:true,botName:'Patch · Preview',status:'Offline simulation · Use dummy credentials only.',
     settings:{
       channelId:main,commandPrefix:'!',commandsEnabled:false,allowedUsers:[],
@@ -58,6 +59,8 @@
   }
   window.eccPreviewSent=text=>send({channelId:window.eccDiscord.channelId(),text},true)
   window.discordRequest=measured('Discord',async(op,payload={})=>{
+    if(['Save','Send'].includes(op)&&payload.expectedRevision!==undefined&&payload.expectedRevision!==discord.settingsRevision)
+      throw Error('Discord settings changed. Review the current channel and permissions before retrying.')
     switch(op){
       case 'Get': break
       case 'Save':
@@ -72,7 +75,7 @@
           const {commandsEnabled,allowedUsers,prefixes,allowedCommands}=next
           const channels=s.channels.map((r,i)=>({...r,commands:next.channels[i].commands}))
           const updated={...s,commandsEnabled,allowedUsers,prefixes,allowedCommands,channels}
-          if(JSON.stringify(updated)!==JSON.stringify(next)||Object.keys(payload).some(k=>!['settings','commandPermissions'].includes(k)))throw Error('Only command permissions can change here.')
+          if(JSON.stringify(updated)!==JSON.stringify(next)||Object.keys(payload).some(k=>!['settings','commandPermissions','expectedRevision'].includes(k)))throw Error('Only command permissions can change here.')
           discord.settings=updated
           break
         }
@@ -89,6 +92,7 @@
       case 'Send': send(payload);return discord
       default: throw Error('Unknown Discord action.')
     }
+    if(op==='Save')discord.settingsRevision=id()
     discord.status=discord.connected?'Offline simulation · Use dummy credentials only.':'Preview bot disconnected · Settings stay in this browser session.'
     acceptDiscord(discord,[])
     changed('Discord','a bot request')

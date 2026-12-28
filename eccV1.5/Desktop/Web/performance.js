@@ -263,9 +263,10 @@ window.eccPerformance=(()=>{
   }
   const host=[
     ['CPU','cpu',cyan,'cpu','%',100,r=>sensorName(r.cpuName)||'CPU model unavailable'],
-    ['RAM','ram',violet,'ram',' GiB','ramTotal',r=>[hardware(r.ramSpeedMts,' MT/s','Data rate'),hardware(r.ramTotal,' GiB usable','Capacity')].join(' · ')],
-    ['GPU','gpu',blue,'gpu','%',100,r=>[hardware(r.gpuClockMhz,' MHz core','Core clock'),sensorName(r.gpuName)||'GPU model unavailable'].join(' · ')],
-    ['VRAM','gpu',pink,'vram',' GiB','vramTotal',r=>[hardware(r.vramClockMhz,' MHz clock','Clock'),hardware(r.vramTotal,' GiB dedicated','Capacity')].join(' · ')],
+    ['RAM','ram',violet,'ram',' GiB','ramTotal',r=>[sensorName(r.ramType)||'Type unavailable',
+      r.ramSpeedSource==='Mixed'?'Mixed speeds':hardware(r.ramSpeedMts,' MT/s','Data rate')+(r.ramSpeedSource==='Rated'?' rated':''),
+      r.ramTimings?'CL '+r.ramTimings:'Timings unavailable',hardware(r.ramTotal,' GiB usable','Capacity')].join(' · ')],
+    ['GPU','gpu',blue,'gpu','%',100,r=>[sensorName(r.gpuName)||'GPU model unavailable',hardware(r.gpuClockMhz,' MHz core','Core clock'),'VRAM '+hardware(r.vramClockMhz,' MHz','Clock')].join(' · ')],
     ['Network','net',cyan,'networkIn',' MiB/s',null,null,['networkOut',violet,'↓ In','↑ Out']],
     ['Disk','disk',cyan,'read',' MiB/s',null,diskLabel,['write',violet,'R','W']]
   ]
@@ -329,7 +330,7 @@ window.eccPerformance=(()=>{
       button(bar,'Close',closeDetail)
       const curve=chart(dialog,def,true)
       const [, ,ink,key,unit,,,pair]=def
-      function stats(field,color,label){
+      function stats(field,color,label,unit=def[4]){
         const line=make(dialog,'div','pf-stats')
         line.style.color=color
         return rows=>{
@@ -344,6 +345,8 @@ window.eccPerformance=(()=>{
       }
       const summaries=[stats(key,ink,pair?pair[2]:def[0])]
       if(pair)summaries.push(stats(pair[0],pair[1],pair[3]))
+      if(def===host[0]||def===host[2])summaries.push(stats(key+'Temp',gold,'Temperature',' °C'))
+      if(def===host[2])summaries.push(stats('vram',pink,'VRAM',' GiB'))
       detail={dialog,curve,summaries}
       dialog.oncancel=e=>{e.preventDefault();closeDetail()}
       dialog.showModal()
@@ -387,8 +390,15 @@ window.eccPerformance=(()=>{
     card.style.setProperty('--ink',color)
     const h=make(card,'h3','',title)
     h.insertAdjacentHTML('afterbegin',ico(icon))
-    const temperature=(def===host[0]||def===host[2])&&make(h,'span','pf-temp')
+    const gpu=def===host[2],thermal=gpu||def===host[0]
+    if(gpu)card.classList.add('pf-gpu')
     const legend=make(h,'span','pf-key'),value=make(legend,'span')
+    const temperature=thermal&&make(legend,'span','pf-temp')
+    if(thermal)temperature.style.color=gold
+    const memory=gpu&&make(legend,'span','pf-vram')
+    if(gpu)memory.style.color=pink
+    const hasReading=r=>valid(r[key])||second&&valid(r[second[0]])||thermal&&valid(r[key+'Temp'])||gpu&&valid(r.vram)&&valid(r.vramTotal)&&r.vramTotal>0
+    const vramLabel=r=>'VRAM '+fmt(r.vram)+' / '+fmt(r.vramTotal,' GiB')
     const other=second&&make(legend,'span')
     if(other)other.style.color=second[1]
     const box=make(card,'div','pf-chart'),track=make(box,'div','pf-track')
@@ -479,37 +489,42 @@ window.eccPerformance=(()=>{
       }
       const a=points[lo-1],b=points[lo]
       let best=!b||a&&t-a.time<b.time-t?a:b
-      if(best&&(Math.abs(best.time-t)>Math.min(gap,Math.max(500,span*.025))||!valid(best[key])&&!(second&&valid(best[second[0]]))))best=null
+      if(best&&(Math.abs(best.time-t)>Math.min(gap,Math.max(500,span*.025))||!hasReading(best)))best=null
       tip.hidden=!best
       if(best)text(tip,time.format(best.time)+'.'+String(Math.floor(best.time%1000)).padStart(3,'0')+(network?
         '\n'+second[2]+' '+label(best)+' · '+second[3]+' '+label(best,second[0]):
-        ' · '+label(best)+(second?' / '+label(best,second[0]):'')))
+        ' · '+label(best)+(second?' / '+label(best,second[0]):'')+
+        (thermal?' · '+fmt(best[key+'Temp'],' °C'):'')+(gpu?'\n'+vramLabel(best):'')))
     }
     track.onpointermove=e=>{hover=e.offsetX;inspect()}
     track.onpointerleave=()=>{hover=null;tip.hidden=true}
     // Reuse numeric columns across frames. Read each dynamic field once while
     // computing statistics, keeping the original rows for hover inspection.
-    let primaryValues=new Float64Array(0),secondaryValues
+    let primaryValues=new Float64Array(0),secondaryValues,temps,memoryPct
     function draw(rows,begin,now,dimensions){
       preview=expanded!=='profile'&&proposedCurve
       points=rows;horizon=now-begin
       end=rows.at(-1)?.time??now
-      const start=rows.find(r=>valid(r[key])||second&&valid(r[second[0]]))?.time??end
+      const start=rows.find(hasReading)?.time??end
       span=end-start
       const last=rows.at(-1)||{}
       if(temperature){
         const temp=last[key+'Temp']
         text(temperature,valid(temp)?fmt(temp,' °C'):'— °C')
       }
+      if(memory)text(memory,vramLabel(last))
       const current=label(last)
       text(value,second?second[2]+' '+current:current)
       if(other)text(other,second[3]+' '+label(last,second[0]))
-      canvas.setAttribute('aria-label',title+' '+value.textContent+(other?', '+other.textContent:''))
+      canvas.setAttribute('aria-label',title+' '+value.textContent+(other?', '+other.textContent:'')+
+        (thermal?', temperature '+temperature.textContent:'')+(gpu?', '+memory.textContent+' plotted as percentage of capacity':''))
       let peak=0,count=0
       if(primaryValues.length<rows.length){
         const capacity=Math.max(rows.length,primaryValues.length*2)
         primaryValues=new Float64Array(capacity)
         if(second)secondaryValues=new Float64Array(capacity)
+        if(thermal)temps=new Float64Array(capacity)
+        if(gpu)memoryPct=new Float64Array(capacity)
       }
       function stats(field,values){
         let low=Infinity,high=-Infinity,sum=0,n=0
@@ -523,6 +538,16 @@ window.eccPerformance=(()=>{
         return n?'Min '+fmt(low,unit)+' · Avg '+fmt(sum/n,unit)+' · Max '+fmt(high,unit):'No samples'
       }
       const primary=stats(key,primaryValues),secondary=second&&stats(second[0],secondaryValues)
+      if(thermal)for(let i=0;i<rows.length;i++){
+        const row=rows[i],t=row[key+'Temp']
+        temps[i]=valid(t)?t:NaN
+        if(valid(t)){peak=Math.max(peak,t);count++}
+        if(gpu){
+          const pct=valid(row.vram)&&valid(row.vramTotal)&&row.vramTotal>0?100*row.vram/row.vramTotal:NaN
+          memoryPct[i]=pct
+          if(valid(pct)){peak=Math.max(peak,pct);count++}
+        }
+      }
       if(summary)text(summary,second?second[2]+' '+primary+'\n'+second[3]+' '+secondary:primary)
       const limit=Math.max(1,peak,typeof scale==='number'?scale:last[scale]||0)
       note.hidden=!extra
@@ -617,8 +642,10 @@ window.eccPerformance=(()=>{
       }else{
         series(primaryValues,color)
         if(second)series(secondaryValues,second[1])
+        if(rows.length&&thermal)series(temps,gold)
+        if(rows.length&&gpu)series(memoryPct,pink)
       }
-      animateBands(reduced.matches||paused&&expanded!=='profile'||!span||!valid(last[key])&&!(second&&valid(last[second[0]]))?0:500)
+      animateBands(reduced.matches||paused&&expanded!=='profile'||!span||!hasReading(last)?0:500)
       inspect()
     }
     return {draw,box,stop,size:[0,0]}
@@ -839,14 +866,14 @@ window.eccPerformance=(()=>{
       clearTimeout(resizeTimer)
       resizePending=false
       const batch=curves
-      const order=tab==='Host'&&rows.length>1?[0,4,1,5,2,3]:null
+      const order=tab==='Host'&&rows.length>1?[0,3,1,4,2]:null
       let index=0,cost=performance.now()-before
       function paint(){
         pendingPaint=0
         if(batch!==curves||!activeBoard||root.hidden||document.hidden||detail)return
         const start=performance.now()
         try{
-          const until=order?index+2:batch.length
+          const until=order?Math.min(index+2,batch.length):batch.length
           for(;index<until;index++){
             const c=batch[order?order[index]:index]
             c.draw(rows,begin,end,c.size)
@@ -1046,14 +1073,14 @@ window.eccPerformance=(()=>{
   // Keep the browser feed independent of server identities, AI state,
   // temperature driver diagnostics and other desktop-only fields.
   function sharedSample({time,players,host,disk,ai}){
-    const {cpu,cpuTemp,cpuName,ram,ramTotal,ramSpeedMts,gpu,gpuTemp,gpuName,gpuClockMhz,
+    const {cpu,cpuTemp,cpuName,ram,ramTotal,ramSpeedMts,ramType,ramSpeedSource,ramTimings,gpu,gpuTemp,gpuName,gpuClockMhz,
       vram,vramTotal,vramClockMhz,networkIn,networkOut,disks}=host||{}
     const summary=ai?{configured:ai.configured,ollama:ai.ollama,patch:ai.patch,hermes:ai.hermes,
       runnerCount:ai.runnerCount,runnerGiB:ai.runnerGiB,requestMs:ai.requestMs,firstTextMs:ai.firstTextMs,
       promptTokens:ai.promptTokens,outputTokens:ai.outputTokens,cacheReadTokens:ai.cacheReadTokens,
       cacheWriteTokens:ai.cacheWriteTokens,apiCalls:ai.apiCalls}:undefined
     return {time,ai:summary,players:valid(players)?players:null,disk:sharedDisk(disk),host:{
-      cpu,cpuTemp,cpuName,ram,ramTotal,ramSpeedMts,gpu,gpuTemp,gpuName,gpuClockMhz,
+      cpu,cpuTemp,cpuName,ram,ramTotal,ramSpeedMts,ramType,ramSpeedSource,ramTimings,gpu,gpuTemp,gpuName,gpuClockMhz,
       vram,vramTotal,vramClockMhz,networkIn,networkOut,disks:(disks||[]).map(sharedDisk)}}
   }
   return {
@@ -1110,7 +1137,15 @@ window.eccPerformance=(()=>{
     sample(point){
       if(!valid(point?.time)){log('ERROR','Missing performance sample time');return}
       const active=point.servers?.find(p=>p.online&&p.health)
-      const capture=active?.health?.split(' / ')[0]
+      const health=active?.health||''
+      const phase=health.split(' / ')[0]
+      // Keep a stable, redacted cause. Changing interval counters must not trigger new alerts.
+      const cause=!/unavailable/i.test(phase)?'':
+        /reported trace loss/i.test(health)?'Trace events lost':
+        /attribution|unresolved owned/i.test(health)?'Process attribution incomplete':
+        /correlation/i.test(health)?'Trace correlation failed':
+        /baseline/i.test(health)?'Process baseline changed':''
+      const capture=cause?phase+' / '+cause:phase
       if(capture!==lastCapture){
         log(/unavailable|cleanuppending/i.test(capture)?'ERROR':'CONTEXT',capture||'No current process tree sample')
         lastCapture=capture
@@ -1153,11 +1188,11 @@ window.eccPerformance=(()=>{
     if(!enabled||!from?.isConnected||document.hidden||media.matches||
        document.documentElement.classList.contains('reduce-motion'))return
     const start=performance.now()
-    try{
+    try{log('DEBUG','Checking the optional page transition.')
       const a=from.getBoundingClientRect(),b=button.getBoundingClientRect()
       if(!a.width||!b.width)return
       const timing={duration:210,easing:'cubic-bezier(.2,.75,.25,1)'}
-      log('DEBUG','Started an optional page transition.')
+      // Only animate when both navigation targets have a measured width.
       fade=page.animate([{opacity:.38,transform:'translateX('+(a.top>b.top?-14:14)+'px)'},{opacity:1,transform:'none'}],timing)
       // A separate marker leaves status dots and the button hit area untouched.
       marker=document.createElement('span')
@@ -1174,7 +1209,7 @@ window.eccPerformance=(()=>{
       }
     }catch{
       cancel()
-      log('ERROR','Navigation animation unavailable. The selected page remains open.')
+      log('CONTEXT','ECC canceled the animation. The selected page remains open.');log('ERROR','Navigation animation unavailable. Verify the selected page and disable the navigation preview if this repeats.');log('PERF','Time before the optional transition failed',performance.now()-start)
     }
   }
   function reset(){

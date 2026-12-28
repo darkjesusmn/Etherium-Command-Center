@@ -175,3 +175,33 @@ html:root[data-palette]:not([data-palette=""]){
   & .plot>[fill]:not([fill=none]){fill:var(--series)}
 }
 html:root[data-palette="Neon Black"] :is(body,#globalSettings:not([hidden])){background:#000}
+
+/* Keep keyboard rings clear of small indicators and the editor caret.
+   Classic themes have no palette focus token. */
+html:root{
+  & :is(.eccEditor .edcode textarea,.ee-shell .ee-message .ee-copy input,.ee-shell .ee-message .ee-copy textarea,#message):focus-visible{
+    outline:2px solid var(--palette-focus,#fcda66);outline-offset:-3px
+  }
+  & :is(#automatic,input[type=checkbox],input[type=radio],input[type=range]):focus-visible{
+    outline:2px solid var(--palette-focus,#fcda66);outline-offset:2px!important
+  }
+}
+@media (forced-colors:none){
+  body:is(.light,.lanLight) :focus-visible{outline-color:#7651af!important}
+}
+@media (forced-colors:active){
+  html:root{
+    /* Gradients and shadows disappear in Windows contrast themes. */
+    & :focus-visible{outline:2px solid Highlight!important}
+    & :is(dialog,.window,.meter-menu,[role=tooltip],.pf-chart output,#eccContext,#serverActions,.spawnMenu,.shortcutMenu,#sessionBar,#login){
+      border-color:CanvasText!important;background:Canvas!important
+    }
+    & :is(nav button.current,button[aria-pressed=true],button[aria-current=true],[role=tab][aria-selected=true]){
+      text-decoration:underline;text-underline-offset:.15em
+    }
+    & .gs-value input[role=switch]{appearance:auto}
+    & .gs-value input[role=switch]::before{display:none}
+    /* These marks have no native equivalent. Keep their system ink visible. */
+    & :is(#automatic,#logGrip)::before{forced-color-adjust:none;background:ButtonText!important}
+  }
+}

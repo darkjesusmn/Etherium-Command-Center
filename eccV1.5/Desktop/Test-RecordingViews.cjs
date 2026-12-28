@@ -50,7 +50,7 @@ async function run(){
     const health=(recording,events=[])=>page.evaluate(async payload=>{
       window.diagnosticsRequest=async op=>op==='Health'?payload:{}
       await window.testHealth()
-    },{recording,events})
+    },{recording,events,writer:{skipped:7}})
     const feed=page.locator('#feed')
     await feed.getByText('Scroll fixture 149',{exact:true}).waitFor()
     await feed.evaluate(el=>{el.scrollTop=-100})
@@ -68,6 +68,13 @@ async function run(){
     assert.equal(await active.count(),1)
     for(const value of [...counts,data.active.destination,...data.active.categories])assert.ok((await active.innerText()).includes(value),value)
     assert.equal(await page.locator('.eo-row').count(),0)
+    await health({...data.active,state:'Blocked',outcome:'Delayed',budgetBytes:10,retainedBytes:12,usableBytes:null})
+    for(const value of ['Blocked','Budget remaining 0 bytes','disk space after reserve unknown','skipped events 7'])
+      assert.ok((await active.innerText()).includes(value),value)
+    assert.match(await page.locator('#recStatus').innerText(),/Blocked/)
+    await health({...data.active,budgetBytes:100,retainedBytes:12,usableBytes:0})
+    assert.match(await active.innerText(),/Budget remaining 88 bytes.*disk space after reserve 0 bytes/)
+    assert.equal(await active.count(),1)
     await page.locator('.eo-tabs button').last().click()
     for(const [i,status] of data.snapshots.entries()){
       if(i>0){
@@ -86,6 +93,7 @@ async function run(){
       assert.equal(await active.count(),0)
       const row=page.locator('.eo-row')
       assert.equal(await row.count(),1)
+      assert.doesNotMatch(await row.innerText(),/Budget remaining|skipped events/)
       assert.equal(await row.locator('.eo-state').innerText(),i?'Interrupted':'Stopped')
       for(const value of [...counts,data.active.destination])assert.ok((await row.innerText()).includes(value),value)
       const search=page.locator('.eo-tools input')

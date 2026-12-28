@@ -2,10 +2,18 @@
 # file text, parsed secrets, save receipts or exception messages to the web UI.
 function Resolve-CredentialConfig($p,$game){
     $folder=LocalPath $p.FolderPath
+    # Imported profiles can bypass discovery. Reject inactive directory segments
+    # before choosing a default file, including a separate Zomboid config root.
+    $inactive='(?:^|[\\/])(?:backups?|archives?|archived|old|\.bak)(?:[ _.-][^\\/]*)?(?:[\\/]|$)'
+    if($folder -match $inactive -or ($p.Executable -and [IO.Path]::GetDirectoryName([string]$p.Executable) -match $inactive) -or
+       ($p.EccDesktop.config -and [IO.Path]::GetDirectoryName([string]$p.EccDesktop.config) -match $inactive)){
+        Fail 'Select the active server installation and config outside backup or archive folders.'
+    }
     switch($game){
         Minecraft { $name='server.properties' }
         ProjectZomboid {
             $folder=LocalPath ([Environment]::ExpandEnvironmentVariables([string]$p.ConfigRoot))
+            if($folder -match $inactive){Fail 'Select the active config outside backup or archive folders.'}
             $name='servertest.ini'
             if($p.LaunchArgs -match '(?:^|\s)-servername(?:\s+|=)("[^"]+"|\S+)'){
                 $name=$Matches[1].Trim('"')+'.ini'
@@ -219,7 +227,7 @@ function Invoke-DesktopCredentials($p,$request){
     $result.remote=$port
     return $result
 
-    }catch{$eccFailed=$true;throw}
+    }catch{$eccFailed=$_;throw}
     finally{
         if($script:eccWork){Complete-EccSpan 'Invoke-DesktopCredentials' $eccSpan $eccFailed}
     }

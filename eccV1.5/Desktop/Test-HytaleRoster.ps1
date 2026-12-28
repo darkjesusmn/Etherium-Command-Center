@@ -5,10 +5,10 @@ $ast=[Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot\..\Module
 $parser=$ast.Find({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq '_ParseHytaleWhoText'},$true)
 . ([scriptblock]::Create($parser.Extent.Text))
 function Confirm-Roster($ok,$label){if(!$ok){throw $label}}
-$marker='[2026/12/25 03:43:47   INFO]          [CommandManager] Console executed command: who'
+$marker='[2025/01/02 03:04:05   INFO]          [CommandManager] Console executed command: who'
 $zero='default (0): : (empty)'
-$one=_ParseHytaleWhoText "$marker`ndefault (1): : DarkJesusMN (DarkJesusMN)"
-Confirm-Roster ($one.Available -and $one.Count -eq 1 -and $one.Names[0] -ceq 'DarkJesusMN') 'Populated live Hytale response'
+$one=_ParseHytaleWhoText "$marker`ndefault (1): : FixtureFox (FixtureFox)"
+Confirm-Roster ($one.Available -and $one.Count -eq 1 -and $one.Names[0] -ceq 'FixtureFox') 'Populated synthetic Hytale response'
 foreach($bad in @(
     "$marker`ndefault (1): : Alice (Bob)",
     $zero,"<chat> $marker`n$zero","$marker extra`n$zero","$marker`nBob: $zero",

@@ -9,6 +9,27 @@ internal sealed partial class DesktopWindow
     // a protocol method, script, or host path from a browser.
     private async Task<byte[]?> MirrorAsync(CoreWebView2 core,Func<bool> active,JsonElement? input,CancellationToken ct)
     {
+        // This is an isolated smoke fixture, never a remote-control endpoint.
+        // Report only the kind of check. Keystrokes and image bytes are private.
+        var area=input.HasValue?"WebView fixture · Input":"WebView fixture · Capture";
+        var clock=System.Diagnostics.Stopwatch.StartNew();
+        DesktopTrace.Log("DEBUG",area,"Requesting the embedded WebView dispatcher for the isolated display check.");
+        try{
+            var bytes=await RunMirrorCheckAsync(core,active,input,ct).ConfigureAwait(false);
+            DesktopTrace.Log("CONTEXT",area,input.HasValue?"The WebView dispatcher returned. The fixture still needs to check the input field.":
+                bytes==null?"No image returned. Check whether the test window is minimized or inactive.":"Image returned to the fixture for JPEG validation.");
+            return bytes;
+        }catch(OperationCanceledException) when(ct.IsCancellationRequested){
+            DesktopTrace.Log("CONTEXT",area,"The test ended before the WebView result arrived. No input is replayed.");
+            throw;
+        }catch{
+            DesktopTrace.Log("ERROR",area,input.HasValue?"The embedded page did not confirm the fixture input. Check window focus and the supported input fields before another test.":
+                "The embedded page did not return its preview image. Check WebView startup and window visibility before repeating capture.");
+            throw;
+        }finally{DesktopTrace.Log("PERF",area,"Time waiting for the display dispatcher and WebView",clock.Elapsed.TotalMilliseconds);}
+    }
+    private async Task<byte[]?> RunMirrorCheckAsync(CoreWebView2 core,Func<bool> active,JsonElement? input,CancellationToken ct)
+    {
         var done=new TaskCompletionSource<byte[]?>(TaskCreationOptions.RunContinuationsAsynchronously);
         BeginInvoke(new Action(async ()=>{
             try{

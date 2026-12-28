@@ -10,6 +10,10 @@ function Get-EccModHash([string]$File){
     }finally{$reader.Dispose();$hash.Dispose()}
 }
 
+function Test-EccActiveMinecraftPack([string]$Kind,[string]$PackId){
+    return $Kind -eq 'MinecraftPack' -and $PackId -cmatch '\Aactive-[1-9][0-9]{0,18}\z'
+}
+
 function Get-EccModTarget([string]$EccRoot,[string]$GameRoot,[string]$Kind,[string]$PackId){
     $base=(LocalPath $EccRoot).TrimEnd('\')
     $game=(LocalPath $GameRoot).TrimEnd('\')
@@ -17,6 +21,10 @@ function Get-EccModTarget([string]$EccRoot,[string]$GameRoot,[string]$Kind,[stri
        $game -eq $base -or ($game.StartsWith("$base\",[StringComparison]::OrdinalIgnoreCase) -and
        $game.Substring($base.Length+1) -notmatch '^(Servers|Games)\\[^\\]+')){
         Refuse 'Choose a dedicated local game installation outside ECC application files.'
+    }
+    if(Test-EccActiveMinecraftPack $Kind $PackId){
+        if(("$base\").StartsWith("$game\",[StringComparison]::OrdinalIgnoreCase)){Refuse 'ECC cannot be located inside the destination.'}
+        return $game
     }
     if($Kind -in 'MinecraftPack','HytalePack'){
         if($PackId -notmatch '\A[1-9][0-9]{0,18}\z'){Refuse 'Select a verified server pack project.'}
@@ -43,8 +51,18 @@ function Assert-EccModLease([scriptblock]$CanApply){
     if($allowed -isnot [bool] -or !$allowed){Refuse 'Stop the server and refresh the saved profile before changing mods.'}
 }
 
-function Assert-EccModFile([string]$Kind,[string]$Path,[switch]$ManagedJar){
+function Assert-EccModFile([string]$Kind,[string]$Path,[switch]$ManagedJar,[switch]$ActivePack){
     $relative=Resolve-EccModRelativePath $Path
+    if($ActivePack){
+        if($Kind -ne 'MinecraftPack' -or
+           $relative -notmatch '\A(ECC-Pack\.json|mods\\[^\\]+\.jar|(config|defaultconfigs|kubejs|scripts|resourcepacks|global_packs|patchouli_books)\\.+)\z' -or
+           $relative -match 'password|passwd|credential|token|secret|api[-_]?key|private[-_]?key|authorization|bearer|(^|\\)\.env(\.|\\|\z)' -or
+           $relative -match '\.(exe|dll|bat|cmd|com|msi|msp|scr|pif|ps1|psm1|psd1|vbs|vbe|jse|wsf|wsh|hta|sys|reg|cpl|sh|key|pem|pfx|p12|jks|kdbx)\z' -or
+           ($relative -match '\.jar\z' -and $relative -notmatch '^mods\\') -or
+           ($relative -match '\.js\z' -and $relative -notmatch '^kubejs\\')){
+            Refuse 'Unsupported or sensitive active Minecraft pack path.'
+        }
+    }
     if(($Kind -eq 'Minecraft' -and $relative -notmatch '^[^\\]+\.jar\z' -and
         !($ManagedJar -and $relative -match '^[^\\]+\.jar\.disabled\z')) -or
        ($Kind -eq 'Hytale' -and $relative -notmatch '^[^\\]+\.(jar|zip)\z') -or
@@ -105,15 +123,15 @@ function Remove-EccVerifiedModFile($Target,$ExpectedHash,$Journal,$Row){
     if($null -ne $Journal){$Journal.Add($Row)}
 }
 
-function Undo-EccModFiles($Destination,$Backup,$Entries,$Kind,[switch]$RequireInstalled,[scriptblock]$CanApply,[scriptblock]$BeforeUndo,[switch]$ManagedJar){
+function Undo-EccModFiles($Destination,$Backup,$Entries,$Kind,[switch]$RequireInstalled,[scriptblock]$CanApply,[scriptblock]$BeforeUndo,[switch]$ManagedJar,[switch]$ActivePack){
     # Preflight the entire restore. Never remove a user's subsequent edits.
     $pending=[Collections.Generic.Stack[object]]::new()
     $seen=@{}
     foreach($item in $Entries){
-        $rel=Assert-EccModFile $Kind $item.Path -ManagedJar:$ManagedJar
-        if($seen.ContainsKey($rel) -or (!$item.After -and (!$item.Before -or $Kind -notin 'Minecraft','Hytale')) -or
+        $rel=Assert-EccModFile $Kind $item.Path -ManagedJar:$ManagedJar -ActivePack:$ActivePack
+        if($seen.ContainsKey($rel) -or (!$item.After -and (!$item.Before -or (!$ActivePack -and $Kind -notin 'Minecraft','Hytale'))) -or
            ($item.After -and $item.After -notmatch '\A[a-f0-9]{64}\z') -or
-           ($item.Before -and ((!$ManagedJar -and (Test-EccModConfig $rel)) -or $item.Before -notmatch '\A[a-f0-9]{64}\z'))){Refuse 'Invalid mod recovery record.'}
+           ($item.Before -and ((!$ActivePack -and !$ManagedJar -and (Test-EccModConfig $rel)) -or $item.Before -notmatch '\A[a-f0-9]{64}\z'))){Refuse 'Invalid mod recovery record.'}
         $seen[$rel]=$true
         $target=LocalPath "$Destination\$rel"
         if([IO.Directory]::Exists($target)){Refuse 'A folder conflicts with the mod restore.'}
@@ -132,7 +150,7 @@ function Undo-EccModFiles($Destination,$Backup,$Entries,$Kind,[switch]$RequireIn
         if($item.Before){Set-EccModFile "$Backup\files\$($item.Path)" $target $item.After $item.Before}
         else{Remove-EccVerifiedModFile $target $item.After}
     }
-    if($Kind -in 'SptServer','SptClient','MinecraftPack','HytalePack'){
+    if(!$ActivePack -and $Kind -in 'SptServer','SptClient','MinecraftPack','HytalePack'){
         # Only these previously absent subdirectories belong to the install.
         $created=@{}
         foreach($rel in $seen.Keys){
@@ -240,7 +258,7 @@ function Invoke-EccModTransaction {
                 $selected.Status='Interrupted'
                 Save-EccModIndex $history
             }
-            Undo-EccModFiles $dest $backup $record.Files $Kind -RequireInstalled:($selected.Status -eq 'Installed') -CanApply $CanApply -BeforeUndo $startUndo -ManagedJar:$managedUndo
+            Undo-EccModFiles $dest $backup $record.Files $Kind -RequireInstalled:($selected.Status -eq 'Installed') -CanApply $CanApply -BeforeUndo $startUndo -ManagedJar:$managedUndo -ActivePack:(Test-EccActiveMinecraftPack $Kind $PackId)
             $selected.Status='Restored'
             Save-EccModIndex $history
             Write-EccModEvent $Trace CONTEXT 'Restored verified mod files. Restart the game to load them.'
@@ -248,6 +266,12 @@ function Invoke-EccModTransaction {
             return
         }
         $dest=Get-EccModTarget $EccRoot $GameRoot $Kind $PackId
+        $activePack=Test-EccActiveMinecraftPack $Kind $PackId
+        # A separate pack owns a new folder. An active pack owns only reviewed files.
+        if($activePack){
+            $pack=$false
+            if($Stage.Count -ne 1 -or "active-$($Stage[0].ProjectId)" -cne $PackId){Refuse 'Active pack project mismatch.'}
+        }
         if($pack -and ($Stage.Count -ne 1 -or [IO.Directory]::Exists($dest) -or [IO.File]::Exists($dest))){
             Refuse 'Choose one server pack and a new project folder. Existing files will not be changed.'
         }
@@ -284,7 +308,7 @@ function Invoke-EccModTransaction {
                     if($Kind -notin 'SptServer','SptClient'){Refuse 'Only verified SPT layouts support target remapping.'}
                     Resolve-EccModRelativePath $file.TargetPath
                 }elseif($Kind -eq 'SptServer'){$name -replace '^user\\mods\\',''}else{$name}
-                $rel=Assert-EccModFile $Kind $rel
+                $rel=Assert-EccModFile $Kind $rel -ActivePack:$activePack
                 if($sources.ContainsKey($rel) -or $sources.Count -ge 10000){Refuse 'Duplicate mod target or too many files.'}
                 $sourceFile=LocalPath "$from\$name"
                 $sources[$rel]=$sourceFile
@@ -304,7 +328,7 @@ function Invoke-EccModTransaction {
                 $before=''
                 if([IO.File]::Exists($target)){
                     if($Kind -in 'SptClient','SptServer' -or $pack){Refuse 'Existing mods will not be overwritten.'}
-                    if(Test-EccModConfig $rel){$kept++;continue}
+                    if(!$activePack -and (Test-EccModConfig $rel)){$kept++;continue}
                     $before=Get-EccModHash $target
                     if($before -ne $Expected[$rel]){Refuse 'Existing mod is unmanaged or changed. No overwrite allowed.'}
                     $originals+=[IO.FileInfo]::new($target).Length+4096
@@ -315,9 +339,14 @@ function Invoke-EccModTransaction {
             }
         }
         if(!$rows.Count){Refuse 'No mod changes to install.'}
+        if($activePack){
+            foreach($path in $Expected.Keys){
+                if(!$sources.ContainsKey($path)){Refuse 'Expected pack file missing from the reviewed stage.'}
+            }
+        }
         foreach($old in $RemoveExpected.Keys){
-            $rel=Assert-EccModFile $Kind $old
-            if($Kind -notin 'Minecraft','Hytale' -or $sources.ContainsKey($rel) -or $rows.Count -ge 10000 -or
+            $rel=Assert-EccModFile $Kind $old -ActivePack:$activePack
+            if((!$activePack -and $Kind -notin 'Minecraft','Hytale') -or $sources.ContainsKey($rel) -or $rows.Count -ge 10000 -or
                $RemoveExpected[$old] -notmatch '\A[a-f0-9]{64}\z'){Refuse 'Invalid managed mod replacement.'}
             $target=LocalPath "$dest\$rel"
             if(![IO.File]::Exists($target) -or (Get-EccModHash $target) -ne $RemoveExpected[$old]){Refuse 'The managed mod changed before replacement.'}
@@ -439,6 +468,8 @@ function Invoke-EccModTransaction {
             }
             $applied.AddRange($rows)
         }
+        # A short batch can lose its lease after the last periodic check.
+        Assert-EccModLease $CanApply
         $entry.Status='Installed'
         Save-EccModIndex $history
         $prepared=$false
@@ -447,10 +478,11 @@ function Invoke-EccModTransaction {
         else{Write-EccModEvent $Trace CONTEXT "Installed $count verified files. Preserved $kept settings files. Restart required."}
         [pscustomobject]@{Id=$id;ReceiptHash=$digest;Files=$count;ConfigsPreserved=$kept;RestartRequired=$true;Folder=$folder;PackId=$PackId}
     }catch{
+        $failed=$_
         $failure=$_.Exception
         Write-EccModEvent $Trace ERROR 'Mod change stopped. Checking for changes to undo.'
         if($applied.Count){
-            try{Undo-EccModFiles $dest $backup $applied $Kind -ManagedJar:$manage}
+            try{Undo-EccModFiles $dest $backup $applied $Kind -ManagedJar:$manage -ActivePack:$activePack}
             catch{Refuse 'Mod rollback needs manual review. Keep the backup and check for external edits.'}
             Write-EccModEvent $Trace CONTEXT 'Reverted files written by the interrupted operation.'
         }

@@ -347,6 +347,7 @@ Tools/Test-EccUpdateTransaction.ps1
 Desktop/Host/UpdateHandoff.cs
 Desktop/Host/UpdateSafety.cs
 Tools/EccUpdateWorker.ps1
+Tools/EccUpdateWindow.ps1
 Tools/Recover-EccUpdate.ps1
 Tools/Test-EccUpdateWorker.ps1
 Desktop/Test-UpdateControls.cjs
