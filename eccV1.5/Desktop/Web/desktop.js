@@ -24,10 +24,10 @@ window.chrome?.webview?.addEventListener('message',({data})=>{
   // Use only fixed event descriptions and counters. Never forward exception
   // objects, stack traces, profile names, command text or captured output.
   const bursts=new Map()
-  function sendDiagnostic(level,area,description,durationMs){
-    if(window.eccLan)return window.eccLan.diagnostic(level,area,description,durationMs)
+  function sendDiagnostic(level,area,description,durationMs,requestId){
+    if(window.eccLan)return window.eccLan.diagnostic(level,area,description,durationMs,requestId)
     if(!window.eccProfileStore)return console.debug('[ECC]',level,area,description,Math.round(durationMs))
-    window.chrome.webview.postMessage({type:'desktop.diagnostic',level,area,description,durationMs})
+    window.chrome.webview.postMessage({type:'desktop.diagnostic',level,area,description,durationMs,requestId})
   }
   function flushTimings(){
     for(const [area,entry] of bursts){
@@ -39,9 +39,9 @@ window.chrome?.webview?.addEventListener('message',({data})=>{
     bursts.clear()
   }
   window.addEventListener('pagehide',flushTimings)
-  window.eccDiagnostic=(level,area,description,durationMs=0)=>{
+  window.eccDiagnostic=(level,area,description,durationMs=0,requestId)=>{
     try{
-      if(level==='PERF'&&durationMs<100&&['LiveLogs','Frame timing','Performance'].includes(area)){
+      if(!requestId&&level==='PERF'&&durationMs<100&&['LiveLogs','Frame timing','Performance'].includes(area)){
         const entry=bursts.get(area)
         if(entry){
           entry.count++
@@ -51,7 +51,7 @@ window.chrome?.webview?.addEventListener('message',({data})=>{
         }
         bursts.set(area,{count:0,sum:0,peak:0,timer:setTimeout(flushTimings,5000)})
       }
-      sendDiagnostic(level,area,description,durationMs)
+      sendDiagnostic(level,area,description,durationMs,requestId)
     }catch{ /* Diagnostics must not trigger another error event. */ }
   }
   // diagnostics.js owns capture, fallback visibility and rejection reporting.
@@ -435,11 +435,18 @@ function buildShortcuts(){
   window.eccCustomize.mount(false,true)
 }
 $('#collapse').onclick=()=>{
+  if(reviewingLogs&&!document.body.classList.contains('collapsed'))
+    collapsedView={channel,top:feed.scrollTop,height:feed.scrollHeight}
   const collapsed=document.body.classList.toggle('collapsed')
   $('#collapse').setAttribute('aria-expanded',String(!collapsed))
   $('#collapse').dataset.tip=collapsed?'Restore live logs':'Minimize live logs'
   $('#collapse').setAttribute('aria-label',$('#collapse').dataset.tip)
-  if(!collapsed)followLatest()
+  if(!collapsed){
+    if(collapsedView?.channel===channel){
+      feed.scrollTop=collapsedView.top-Math.max(0,feed.scrollHeight-collapsedView.height)
+      collapsedView=null
+    }else followLatest()
+  }
 }
 let seed=73
 function random(){ seed=(seed*16807)%2147483647; return seed/2147483647 }
@@ -614,87 +621,295 @@ function shutdownStage(p){
   const detail=s.message||(failed?'Check the game and launcher before retrying.':'Waiting for the server worker to confirm shutdown.')
   return {label,clock:s.phase==='launcher'?'':clock,detail,failed}
 }
+// A queued stop is not an exit. Keep its identity through LAN refreshes and
+// only consume the outcome scoped by the host to this device and revision.
+function settleLanShutdown(p,row){
+  const ticket=p.stopTicket
+  if(!ticket)return
+  const result=row.outcome
+  const match=result?.action===ticket.action&&result.revision===ticket.revision
+  if(!match&&Date.now()<ticket.until)return
+  delete p.stopTicket
+  const feedback=p.stopFeedback
+  if(!feedback)return
+  const confirmed=match&&result.state==='completed'
+  if(row.status==='Launcher open'){
+    feedback.state='partial'
+    feedback.reason='The game stopped but its launcher is still open. Check the process on the server PC.'
+  }else if(confirmed&&!p.unknown&&row.online===(ticket.action==='restart')){
+    feedback.state='complete'
+    feedback.reason=row.online?'ECC confirmed the replacement process. Check readiness before joining.':'ECC confirmed the server stopped.'
+  }else if(match&&['cancelled','skipped'].includes(result.state)){
+    feedback.state='interrupted'
+    feedback.reason='The host cancelled or skipped this operation before dispatch. No command was sent.'
+  }else{
+    feedback.state='stale'
+    feedback.reason='The latest status does not confirm this request. Review Server Control before trying again.'
+  }
+}
+function shutdownFeedback(p,stage){
+  const prior=p.stopFeedback
+  if(!prior&&!stage)return null
+  if(serverStatusError||p.unknown||window.eccLan&&!headerStatusFresh(p,serverStatusError,Date.now()))return {state:'interrupted',title:prior?.title||'Shutdown',started:prior?.started,
+    reason:'Connection or process status is uncertain. Check Server Control after reconnecting before repeating a command.',journal:prior?.journal}
+  if(!stage)return prior
+  const phase=p.shutdown.phase
+  const state=phase==='launcher'?'partial':phase==='timeout'?'stale':stage.failed?'failed':'pending'
+  const reason=phase==='launcher'?'The game exited. Check the remaining launcher before starting again.':
+    phase==='timeout'?'Exit is unconfirmed. Check the game and launcher before deciding whether to retry.':
+    phase==='failed'?'The worker could not stop this server. Check Server Control and the Journal before retrying.':
+    phase==='saving'?'Saving game data before shutdown. Wait for the worker to confirm the save.':
+    'Waiting for the worker to confirm process exit. A submitted command cannot be recalled.'
+  return {state,title:stage.label,reason,started:prior?.started??performance.now()-1000*Math.max(0,Number(p.shutdown.elapsed)||0),
+    journal:prior?.journal}
+}
 async function refreshJoinInfo(p,panel){
   const box=panel.querySelector('.joinInfo')
   if(!box)return
   const output=box.querySelector('div'),button=box.querySelector('button')
-  // The LAN status contract excludes addresses, ports and join passwords.
+  // A detached tool can receive its previous read after a profile switch.
+  const visit=box.visit={}
+  panel.checkInvitation=null
+  output.replaceChildren()
   if(window.eccLan){
     button?.remove()
     output.textContent='Connection details are available in ECC on the server PC.'
     return
   }
   button.onclick=()=>refreshJoinInfo(p,panel)
-  if(button.disabled)return
   button.disabled=true
   button.textContent='↻'
   button.setAttribute('aria-label','Refresh player connection details')
   output.textContent='Reading game settings…'
+  const prefix=p.prefix,revision=p.setup?.revision
+  const identity=()=>[p.online,p.pid,p.started,p.login?.state,p.login?.joinable,p.readyExpired,p.launcherPending].join('|')
+  const session=identity()
+  const sameProfile=()=>box.visit===visit&&!window.eccLan&&prefix===p.prefix&&revision===p.setup?.revision
+  const current=()=>sameProfile()&&session===identity()
+  function stale(){
+    if(box.visit!==visit)return
+    panel.checkInvitation=null
+    box.visit=null
+    output.textContent=(prefix!==p.prefix||revision!==p.setup?.revision?'Profile changed.':'The address or settings changed.')+' Refresh and review the new details before copying.'
+    button.disabled=false
+    button.textContent='Refresh'
+  }
+  const read=()=>nativeProfiles?window.profileMaintenance(p,'join','inspect'):
+    {addresses:['192.0.2.10'],port:p.setup?.port||previewProfileDefaults(p.id,p.prefix,p.profile,p.capacity).port,
+      source:'Preview example',joinPassword:'Example only',portVerified:true,valheimMode:'steam'}
   try{
-    const info=nativeProfiles?await window.profileMaintenance(p,'join','inspect'):
-      {addresses:['192.0.2.10'],port:p.setup?.port||previewProfileDefaults(p.id,p.prefix,p.profile,p.capacity).port,source:'Preview example',joinPassword:'Example only'}
+    const info=await read()
+    if(!current())return stale()
+    panel.checkInvitation=()=>{if(!current())stale()}
     output.replaceChildren()
+    const el=(tag,text='')=>{
+      const node=document.createElement(tag)
+      node.textContent=text
+      return node
+    }
     function line(label,value){
-      const row=document.createElement('p'),data=document.createElement('b')
-      data.textContent=value
-      row.append(label,data);output.append(row)
-      if((label==='LAN'||label==='Public')&&!value.endsWith(':?')){
-        const copy=document.createElement('button')
-        copy.type='button';copy.textContent='Copy address'
-        copy.addEventListener('click',async()=>{
-          const began=performance.now()
-          window.eccDiagnostic?.('DEBUG','Profiles','Copying the selected player endpoint.')
-          try{
-            await navigator.clipboard.writeText(value)
-            copy.textContent='Copied'
-            window.eccDiagnostic?.('CONTEXT','Profiles','Copied address only. Password excluded.')
-          }catch{
-            copy.textContent='Select address manually'
-            window.eccDiagnostic?.('ERROR','Profiles','Clipboard unavailable. Select the player address and copy it manually.')
-          }finally{window.eccDiagnostic?.('PERF','Profiles','Copy player address',performance.now()-began)}
-        })
-        row.append(copy)
+      const row=el('p')
+      row.append(label,el('b',value))
+      output.append(row)
+      return row
+    }
+    if(info.apiOnly||p.id==='spt'){
+      line('Access',info.localOnly?'Host PC only':'SPT API only')
+      output.append(el('small',info.source||'No player endpoint verified.'))
+      output.append(el('p','SPT solo · Wait for Happy Playing, then open SPT Launcher on this PC and choose your profile.'))
+      output.append(el('p','Fika co-op · Match SPT, Fika and mods. On the peer use SPT Launcher → Settings → Add New Server. Name it and enter the host’s active LAN IP. Check Online players, then test a raid.'))
+      output.append(el('p','Remote headless · Wait for the backend and manager. On the gaming PC choose Use Headless Host → Start. The backend API and headless client are not player invitations.'))
+      return
+    }
+    const view=invitationView(p,info)
+    if(!view){output.append(el('small','Confirm the server edition and active launcher in Profiles before inviting players.'));return}
+    const {title,steps,mode,routes,requirements,port}=view
+    const fingerprint=info=>JSON.stringify(invitationView(p,info))
+    const reviewed=JSON.stringify(view)
+    if(mode)line('Connection',mode)
+    if(info.localOnly)line('Access','Host PC only')
+    const active=()=>!!(p.online&&!p.shutdown&&!p.pending&&!p.unknown&&!p.launcherPending&&!p.readyExpired&&
+      (!nativeProfiles||headerStatusFresh(p,serverStatusError,Date.now()))&&
+      (p.id!=='hy'||p.login?.joinable&&!['Pending','Expired','Cancelled','Failed'].includes(p.login.state)))
+    let copying=false
+    async function copy(node,value,invite=false){
+      if(copying||panel.isConnected===false)return
+      if(!current())return stale()
+      const begun=performance.now(),action=invite?'invitation':'address'
+      copying=true
+      node.disabled=true
+      node.textContent='Checking…'
+      window.eccDiagnostic?.('DEBUG','Profiles','Rechecking player '+action+' before copy.')
+      try{
+        // Re-read before either clipboard action. Never use the old selection
+        // if the active config, interface, requirements or server changed.
+        const fresh=await read()
+        if(!current()||panel.isConnected===false||fingerprint(fresh)!==reviewed||
+            fresh.joinPassword!==info.joinPassword||invite&&(!active()||value!==preview.textContent)){
+          window.eccDiagnostic?.('CONTEXT','Profiles','Player settings changed. Copy cancelled.')
+          return stale()
+        }
+        await navigator.clipboard.writeText(value)
+        node.textContent='Copied'
+        window.eccDiagnostic?.('CONTEXT','Profiles','Copied player '+action+'. Password excluded.')
+      }catch{
+        node.textContent='Retry '+action
+        notice.textContent='Copy unavailable. Refresh and check the settings and clipboard permission before retrying.'
+        window.eccDiagnostic?.('ERROR','Profiles','Could not verify the player settings or write to the clipboard.')
+      }finally{
+        copying=false
+        node.disabled=!current()||invite&&!active()
+        window.eccDiagnostic?.('PERF','Profiles','Copy player '+action,performance.now()-begun)
       }
     }
-    if(info.apiOnly){
-      line('Access',info.localOnly?'Host PC only':'SPT API only')
-      output.append('Check http.json and Fika multiplayer settings. The API port is not a player invitation.')
-      return
+    const notice=el('span')
+    notice.setAttribute('role','status')
+    for(const route of routes){
+      if(!route.address)continue
+      const row=line(route.external?'Public':'LAN',route.address)
+      const btn=el('button','Copy address')
+      btn.type='button'
+      btn.addEventListener('click',()=>copy(btn,route.address))
+      row.append(btn)
     }
+    if(!routes.some(r=>r.address))line('Game port',port||'Unknown')
+    line('Join password',info.joinPassword||'Unknown')
+    output.append(el('small',(info.source||'Check the selected game settings.')+' · Private to this desktop'),notice)
     if(info.localOnly){
-      line('Access','Host PC only')
-      line('Game port',info.port||'Unknown')
-      const hint=document.createElement('small')
-      hint.textContent='SPT is configured for local connections. Review the bind address in http.json only if you want LAN play.'
-      output.append(hint)
+      notice.textContent='Only this PC can connect. Check the game bind address before inviting other players.'
       return
     }
-    if(info.publicHost&&info.publicPort)line('Public',info.publicHost+':'+info.publicPort)
-    for(const ip of info.addresses)line('LAN',ip+':'+(info.port||'?'))
-    if(!info.addresses.length)line('Game port',info.port||'Unknown')
-    line('Join password',info.joinPassword)
-    const source=document.createElement('small')
-    source.textContent=info.source+(info.addresses.length?'':' · No matching LAN address')
-    output.append(source)
-    const help=document.createElement('details'),title=document.createElement('summary')
-    title.textContent='Invite a friend'
-    const steps={mc:'Java Edition → Multiplayer → Direct Connection. For Bedrock use Servers → Add Server and enter the port separately.',vh:'Join Game → Add server. Enter the world password when prompted.',pz:'Join → Favorites → Add server. Enter address and port separately.',pw:'Join Multiplayer Game → enter address and port → Connect.',hy:'Servers → Direct Connect. Sign in before joining.',sf:'Server Manager → Add Server. Enter address and game port.',dz:'Join a Game → Connect to IP. Enter address and port separately.',terraria:'Multiplayer → Join via IP. Choose a character, then enter the address and port.',rust:'Open the F1 console and type client.connect followed by the address and port.',ark:'Use Join Game and search for the server in the matching ARK edition.'}
-    help.append(title,steps[p.id]||'Use the game’s dedicated server connection menu.',document.createElement('br'),'On the same network use the LAN address for your adapter. Outside players need a reachable public endpoint. Match game versions and required mods. If refused, check readiness, game port, firewall and access list. Never share admin credentials.')
+    if(mode==='Mode unknown'){
+      notice.textContent='Check the active Valheim command for -crossplay and refresh. Addresses are hidden until the mode is known.'
+      return
+    }
+    if(info.publicDisabled)output.append(el('p',info.listed===false?'Server listing off. Public address hidden.':'Public access disabled.'))
+    else if(!routes.some(r=>r.external||r.relay))output.append(el('p','No public address confirmed. External access is unverified.'))
+    if(!routes.length){
+      notice.textContent='No verified player endpoint. Check the active configuration, network adapter and game port, then refresh.'
+      output.append(el('p',title),el('p',steps.replace('{address}','<IP>:<game port>')),el('small',requirements))
+      return
+    }
+    const help=el('details'),method=el('select'),choose=el('label','Connection method')
+    const confirm=el('label'),check=el('input'),hint=el('span'),preview=el('pre'),send=el('button','Copy invitation')
+    help.append(el('summary','Invite a friend'))
+    for(const r of routes)method.append(el('option',r.label))
+    choose.append(method)
+    check.type='checkbox'
+    confirm.append(check,' A friend joined from another network at this address during this session.')
+    hint.setAttribute('role','status')
+    send.type='button'
+    send.className='primary'
+    send.onclick=()=>copy(send,preview.textContent,true)
+    const troubleshooting=el('p','Wrong build? Match edition, version and loader. Missing mods? Compare the required client files and versions. If refused, check the game port, allowlist and firewall.')
+    help.append(choose,confirm,hint,preview,send,el('small','Passwords stay out of both copies. Share the player password privately.'),troubleshooting)
     output.append(help)
+    function compose(){
+      const route=routes[method.selectedIndex]||routes[0]
+      const ready=active()
+      confirm.hidden=!route.external
+      check.disabled=!ready
+      if(!ready||!route.external)check.checked=false
+      const scope=route.relay?'Relay · Share the current join code separately.':
+        route.external?check.checked?'External access confirmed by host for this session.':'External test · access unverified.':
+        'Same network only.'
+      hint.textContent=!ready?'Preview only. Start the server, finish login and check its status.':
+        route.relay?scope:route.external?check.checked?'External access confirmed by you for this session.':'External access unverified. Test from another network.':
+        'Same network only. Running does not confirm a player can join.'
+      preview.textContent=[title,scope,route.address,steps.replace('{address}',route.address),requirements].filter(Boolean).join('\n')
+      send.disabled=!ready
+      send.textContent='Copy invitation'
+    }
+    method.onchange=()=>{check.checked=false;compose()}
+    check.onchange=compose
+    compose()
+    let wasActive=active()
+    panel.checkInvitation=()=>{
+      if(!sameProfile())return stale()
+      if(identity()!==session){
+        if(!help.open&&!copying)return refreshJoinInfo(p,panel)
+        return stale()
+      }
+      const now=active()
+      if(now!==wasActive){wasActive=now;compose()}
+    }
   }catch(error){
+    if(!current())return stale()
     const reason=/^Join lookup (failed|timed out)\./.test(error.message)?error.message:'Join lookup failed. Check the profile and folder permissions.'
     output.textContent='['+p.prefix+'] '+reason
     button.textContent='Retry'
     button.setAttribute('aria-label','Retry player connection lookup for '+p.prefix)
   }
-  finally{button.disabled=false}
+  finally{if(box.visit===visit)button.disabled=false}
+}
+
+// Build shareable text solely from player endpoints, fixed instructions and
+// constrained version evidence. Do not interpolate names, commands or config.
+function invitationView(p,info){
+  const edition=info.editionId||p.setup?.editionId
+  if(p.setup?.editionId&&edition!==p.setup.editionId)return null
+  if(p.id==='ark'?!['ase','asa'].includes(edition):edition&&edition!==p.id&&!(p.id==='mc'&&edition==='bed'))return null
+  const id=p.id==='mc'&&edition==='bed'?'bed':p.id==='ark'?edition:p.id
+  const cross=id==='vh'&&info.valheimMode==='crossplay'
+  const mode=id!=='vh'?'':cross?'Crossplay · Relay':info.valheimMode==='steam'?'Steam':'Mode unknown'
+  const guides={
+    mc:['Minecraft · Java Edition','Multiplayer → Direct Connection → enter the address and port together → Join Server.'],
+    bed:['Minecraft · Bedrock Edition','On another device use Play → Servers → Add Server where available. Enter a name, IP and port separately. Save and join.'],
+    hy:['Hytale','Wait for server authentication and world readiness. Sign in and open Servers. Enter the address and UDP port together.'],
+    pw:['Palworld','On PC open Join Multiplayer Game. Enter the address and port below the server list → Connect. On Xbox and PS5 use a Community Server.'],
+    vh:['Valheim · '+mode,'Wait for “Game server connected”. Open Join Game → Add server. '+(cross?
+      'Enter the join code or use the public IP and game port.'+(info.listed===false?'':' You can also use the server list.'):
+      'On the same network use the host’s local address and game port. Otherwise use the public endpoint.')+' Enter the world password when prompted.'],
+    pz:['Project Zomboid','Join → Favorites → Add server. Enter the address and game port separately. Use your own player account and check the world.'],
+    sf:['Satisfactory','Server Manager → Add Server. Enter the address and game port. Verify the server identity, select the factory and join as a player.'],
+    dz:['7 Days to Die','Join a Game → Connect to IP. Enter the address and base game port separately. Check the world and join.'],
+    terraria:['Terraria','Multiplayer → + Add Server or Join via IP, depending on your build. Enter the address and port separately and select your character.'],
+    rust:['Rust','Wait for Server startup complete. Open F1, type connect {address} and press Enter.'],
+    ase:['ARK · Survival Evolved','Join ARK → Unofficial. Refresh and search for the session name from the host. Check the map before joining.'],
+    asa:['ARK · Survival Ascended','Join Game → Unofficial. Enable Show Player Servers if available. Refresh and search for the session name from the host.']
+  }
+  if(!Object.hasOwn(guides,id)||info.apiOnly)return null
+  const [title,steps]=guides[id]
+  const validPort=n=>/^[1-9]\d{0,4}$/.test(String(n))&&Number(n)<=65535
+  const ip=s=>typeof s==='string'&&s.split('.').length===4&&s.split('.').every(x=>/^(0|[1-9]\d{0,2})$/.test(x)&&+x<=255)&&
+    !/^(0|127|169\.254)\./.test(s)&&+s.split('.')[0]<224
+  const port=validPort(info.port)?Number(info.port):null
+  const routes=[]
+  if(!info.localOnly&&mode!=='Mode unknown'){
+    if(cross)routes.push({label:'Relay · join code',relay:true,address:''})
+    if(port&&info.portVerified===true){
+      const addresses=Array.isArray(info.addresses)?info.addresses.filter(ip):[]
+      if(!info.publicDisabled&&info.listed!==false&&ip(info.publicHost)&&validPort(info.publicPort)&&
+          !/^(10|192\.168|172\.(1[6-9]|2\d|3[01])|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\./.test(info.publicHost)){
+        const address=info.publicHost+':'+info.publicPort
+        routes.push({label:'External · '+address,external:true,address})
+      }
+      if(!cross)for(const host of new Set(addresses)){
+        const address=host+':'+port
+        routes.push({label:'LAN · '+address,address})
+      }
+    }
+  }
+  const q=info.requirements||{}
+  const version=typeof q.version==='string'&&/^\d{1,6}(\.\d{1,6}){1,4}$/.test(q.version)?q.version:''
+  const loader=['Forge','NeoForge','Fabric','Quilt','tModLoader','BepInEx','Fika','Oxide','Carbon','uMod','UE4SS','SML'].find(x=>x===q.loader)
+  const mods=Number.isInteger(q.modCount)&&q.modCount>=0&&q.modCount<=100000?q.modCount:null
+  const requirements=[version?'Game version declared by the server pack · '+version+'. Confirm the running build.':'Match the server build with the host.',
+    loader?'Match the loader · '+loader+'.':'',
+    mods===null?'':'Local mod files or configured entries · '+mods+'.',
+    id==='mc'&&Number.isInteger(q.clientRequiredCount)&&q.clientRequiredCount>0&&q.clientRequiredCount<=100000?
+      'The pack marks '+q.clientRequiredCount+' files as required on the client. Use the matching pack release.':'',
+    id==='bed'&&q.clientPacksRequired===true?'This server requires its resource packs. Accept the matching packs when prompted.':'',
+    'Confirm required client mods and versions with the host before joining.'].filter(Boolean).join(' ')
+  return {title,mode,steps,port,routes,requirements,publicDisabled:!!info.publicDisabled,localOnly:!!info.localOnly}
 }
 function display(serverOnly=false){
+  control?.checkInvitation?.()
   window.eccUpdateExitNotice?.()
   const stage=shutdownStage(sim)
   const now=Date.now()
   for(const p of profiles)updateProfileIndicator(p,now)
-  if(!profilesPage.hidden)window.eccProfilesLibrary?.update()
+  window.eccProfilesLibrary?.update()
   if(nativeProfiles){
     for(const p of profiles){
       if(p.players!=null&&(!headerStatusFresh(p,serverStatusError,now)||confirmedPlayerCount(p,now)===null))p.players=null
@@ -709,7 +924,8 @@ function display(serverOnly=false){
   const hint=serverStatusError||progress?.detail||''
   if(operationStatus.dataset.tip!==hint)operationStatus.dataset.tip=hint
   if(document.body.classList.contains('ecc-shutting-down')){
-    const msg=summary?summary+'\n'+hint:'Shutting down ECC · Waiting for confirmation…'
+    const step=window.eccExitMessage?.()||'Shutting down ECC · Waiting for confirmation…'
+    const msg=summary?step+'\n'+summary:step
     if(document.body.dataset.exitProgress!==msg)document.body.dataset.exitProgress=msg
   }
   // A hidden control will refresh from the current snapshot on desktop entry.
@@ -722,16 +938,23 @@ function display(serverOnly=false){
 }
 function displayControl(stage,now){
   const pane=control.querySelector('.stop-progress')
-  if(pane.hidden===!!stage)pane.hidden=!stage
-  if(stage){
+  if(window.eccFeedback){
+    const feedback=shutdownFeedback(sim,stage)
+    if(feedback||!pane.hidden){
+      if(!pane.dataset.feedback){pane.replaceChildren();pane.dataset.feedback='true'}
+      window.eccFeedback(pane,feedback)
+      pane.hidden=!feedback
+    }
+  }else if(stage){
+    pane.hidden=false
     if(pane.dataset.phase!==sim.shutdown.phase)pane.dataset.phase=sim.shutdown.phase
     updateDisplayText(pane.firstChild,stage.label)
     updateDisplayText(pane.children[1],stage.detail)
     updateDisplayText(pane.lastChild,stage.clock)
-  }
+  }else pane.hidden=true
   const serverIcon=shortcuts['Server Control']
   if(serverIcon){
-    const status=stage?.failed?'attention':sim.pending||stage?'busy':sim.serverError||sim.unknown?'attention':''
+    const status=stage?.failed?'attention':sim.pending||sim.stopTicket||stage?'busy':sim.serverError||sim.unknown?'attention':''
     if(serverIcon.dataset.health!==status){
       serverIcon.dataset.health=status
       serverIcon.setAttribute('aria-busy',String(status==='busy'))
@@ -745,13 +968,14 @@ function displayControl(stage,now){
   if($('#profile').textContent!==profileLabel)$('#profile').textContent=profileLabel
   updateDisplayText($('#status'),nativeProfiles?serverState(sim):on?'Healthy':sim.id==='hy'&&!sim.downloaded?'Install via Hytale Manager':'Stopped')
   $('#status').dataset.tip=serverStatusError||sim.serverError||''
-  $('#status').style.color=stage?.failed?'var(--red)':nativeProfiles&&(sim.pending||stage||serverStatusError)?'var(--cyan)':on?'var(--green)':'var(--red)'
+  $('#status').style.color=stage?.failed?'var(--red)':nativeProfiles&&(sim.pending||stage||!headerStatusFresh(sim,serverStatusError,now))?'var(--cyan)':on?'var(--green)':'var(--red)'
   const locked=nativeProfiles&&serverLocked(sim)
   $('#start').disabled=locked||on||!!window.eccLan&&!lanAllowed(sim,'Start')
   $('#restart').disabled=locked||!on||!!window.eccLan&&!lanAllowed(sim,'Restart')
   $('#serverAuth').hidden=!nativeProfiles||sim.id!=='hy'||!!window.eccLan
   $('#serverAuth').disabled=locked||!on
   $('#stop').disabled=locked||(!on&&!sim.recoveryDue)||!!window.eccLan&&!lanAllowed(sim,'Stop')
+  describeServerActions(sim,on,locked)
   const stopLabel=on||!sim.recoveryDue?'Stop':'Cancel retry'
   const stopButton=$('#stop')
   if(!stopButton.dataset.original)stopButton.dataset.original=stopButton.innerHTML
@@ -761,8 +985,33 @@ function displayControl(stage,now){
     else stopButton.textContent=stopLabel
   }
   $('#automatic').setAttribute('aria-checked',sim.auto==null?'mixed':String(sim.auto))
-  const readings=nativeProfiles?[measurement(sim.players,' / '+sim.capacity),sim.started?uptime:'—',sim.pid,measurement(sim.cpu,'%'),measurement(sim.ram,' GiB'),null,sim.nextSave?duration((sim.nextSave-now)/1000):'—',sim.restartWaiting?'Waiting for players':sim.nextRestart?duration((sim.nextRestart-now)/1000):'—']:[sim.players+' / '+sim.capacity,uptime,sim.pid,sim.cpu+'%',sim.ram+' GB',null,duration((sim.save-now)/1000).slice(3),sim.auto?duration((sim.restart-now)/1000):'Off']
+  const players=measurement(sim.players,Number.isSafeInteger(sim.capacity)&&sim.capacity>0?' / '+sim.capacity:' / —')
+  const readings=nativeProfiles?[players,sim.started?uptime:'—',sim.pid,measurement(sim.cpu,'%'),measurement(sim.ram,' GiB'),null,sim.nextSave?duration((sim.nextSave-now)/1000):'—',sim.restartWaiting?'Waiting for players':sim.nextRestart?duration((sim.nextRestart-now)/1000):'—']:[players,uptime,sim.pid,sim.cpu+'%',sim.ram+' GiB',null,duration((sim.save-now)/1000).slice(3),sim.auto?duration((sim.restart-now)/1000):'Off']
   readings.forEach((v,i)=>{if(i!==5)updateDisplayText(values[i],on&&!serverStatusError?v??'—':'—')})
+}
+function describeServerActions(p,on,locked){
+  const busy=locked&&(serverStatusError||p.unknown||!p.checked?'Wait for ECC to confirm the server status.':
+    p.editor?.saving?'Wait for the profile to finish saving.':p.shutdown?shutdownStage(p).detail:
+    p.pending||p.stopTicket?'Wait for the current operation to finish.':'Refresh the connection to the server PC.')
+  const denied='This action is unavailable for this account or server state.'
+  const hint=$('#actionHint')
+  let restricted=false
+  for(const [id,label] of [['start','Start'],['stop','Stop'],['restart','Restart'],['serverAuth','Login']]){
+    const button=$('#'+id)
+    if(button.hidden)continue
+    let tip=label
+    if(button.disabled){
+      if(busy)tip=busy
+      else if(id==='start'&&on)tip='Start is unavailable while the server is running.'
+      else if(id!=='start'&&!on)tip='Start the server before using '+label+'.'
+      else{tip=denied;restricted=true}
+    }else if(id==='stop'&&!on&&p.recoveryDue)tip='Cancel the scheduled retry.'
+    if(button.dataset.tip!==tip)button.dataset.tip=tip
+  }
+  const reason=busy|| (restricted?'Some controls require additional access or a different server state.':
+    on?'Start is unavailable while the server is running.':p.recoveryDue?'A retry is scheduled. You can cancel it.':'Start the server to enable Stop and Restart.')
+  updateDisplayText(hint,reason)
+  if(hint.hidden)hint.hidden=false
 }
 const logs=[]
 let channel=nativeProfiles?'Program':'Minecraft'
@@ -834,7 +1083,7 @@ function updateChat(){
   composer.classList.toggle('command',target.mode==='command')
   if(nativeProfiles&&!target.p){
     message.placeholder=online?'Message the configured Discord channel…':'Connect in Discord → Bot Settings'
-    $('#send').dataset.tip='Send to '+label
+    $('#send').dataset.tip=!online?'Connect Discord before sending.':target.sending?'Sending…':message.value.length>2000?'Use at most 2000 characters.':invalid?'Remove unsupported control characters.':!message.value.trim()?'Enter a message first.':'Send to '+label
     if(message.value.length>2000){$('#send').disabled=true;return reportDelivery('2000 characters max',true)}
     return reportDelivery(target.error||(!online?'Not connected':target.sending?'Sending…':target.sent||'Ready'),!!target.error)
   }
@@ -846,7 +1095,8 @@ function updateChat(){
   else if(!online||serverStatusError)reportDelivery(serverStatusError?'Status unknown':'Offline')
   else if(serverLocked(target.p))reportDelivery('Busy')
   else reportDelivery(target.sent||'Ready')
-  $('#send').dataset.tip='Send to '+label
+  $('#send').dataset.tip=!online?'Wait for the server to come online.':invalid?'Use one line of up to 2048 characters.':
+    target.sending?'Sending…':!message.value.trim()?'Enter a message or command first.':sendBlocked(target)?'Check server status and your permission to send.':'Send to '+label
 }
 sendMode.onchange=()=>{
   const target=destinations.get(channel)
@@ -1030,7 +1280,7 @@ function renderDiscordHistory(){
     discordHistory.textContent=selected?'Show all':'History'
   }
   if(!selected){
-    if(channelLines&&feed.firstElementChild===channelLines)feed.replaceChildren(logLines)
+    if(channelLines&&feed.firstElementChild===channelLines){feed.replaceChildren(logLines);syncLogTools()}
     return
   }
   const items=channelMessages()
@@ -1068,6 +1318,7 @@ function renderDiscordHistory(){
   }
   if(feed.firstElementChild!==channelLines){
     feed.replaceChildren(channelLines)
+    syncLogTools()
     if(anchor)feed.scrollTop+=anchor.row.getBoundingClientRect().top-anchor.y
     if(arrivals)logArrival(arrivals)
     else if(!reviewingLogs)followLatest()
@@ -1157,23 +1408,53 @@ let logLines=newLogLines(),feedHeight=0
 new ResizeObserver(([entry])=>{feedHeight=entry.contentRect.height}).observe(feed)
 feed.setAttribute('aria-label',channel+' live logs')
 feed.append(logLines)
-let reviewingLogs=false,unreadLogs=0
+let reviewingLogs=false,unreadLogs=0,collapsedView
+let copyTicket=0,copyTimer,copyFeedback
+const logCopy=$('#copy'),copyLabel=$('#copyLabel'),logFollow=$('#logFollow')
+function resetCopy(){
+  copyTicket++
+  clearTimeout(copyTimer)
+  if(copyFeedback&&$('#feedback').textContent===copyFeedback)$('#feedback').textContent=''
+  copyFeedback=null
+  updateDisplayText(copyLabel,'Copy')
+}
+function syncLogTools(){
+  const count=filteredDiscord()?channelMessages().length:logLines.childElementCount
+  const empty='No entries for '+channel+' yet. New messages will appear here.'
+  if(!count)logLines.dataset.empty=empty
+  const hint=count?'Copy visible logs from this source. Copying keeps your place.':empty
+  if(logCopy.dataset.tip!==hint)logCopy.dataset.tip=hint
+  if(logCopy.disabled!==!count)logCopy.disabled=!count
+  const mode=reviewingLogs?'Reading earlier':'Following latest'
+  updateDisplayText(logFollow,mode)
+  feed.setAttribute('aria-description',count?mode+'. Scroll up to review earlier lines. Jump to latest resumes following.':empty)
+}
 const latestLog=$('#latestLog')
 function followLatest(){
+  collapsedView=null
   reviewingLogs=false
   unreadLogs=0
   latestLog.hidden=true
+  syncLogTools()
   feed.scrollTop=0
 }
-latestLog.onclick=followLatest
+latestLog.onclick=()=>{
+  const focused=document.activeElement===latestLog
+  followLatest()
+  if(focused)feed.focus({preventScroll:true})
+}
 feed.addEventListener('scroll',()=>{
+  if(collapsedView)return
+  const prior=reviewingLogs
   reviewingLogs=feed.scrollTop < -3
+  if(prior!==reviewingLogs)syncLogTools()
   if(!reviewingLogs)unreadLogs=0
   latestLog.hidden=!reviewingLogs
   if(!unreadLogs)latestLog.textContent='↓ Jump to latest'
 },{passive:true})
 function logArrival(count){
   // The reversed viewport keeps zero pinned without forcing synchronous layout.
+  if(logCopy.disabled)syncLogTools()
   if(!reviewingLogs)return
   unreadLogs+=count
   latestLog.textContent='↓ Jump to latest · '+unreadLogs+' new'
@@ -1209,6 +1490,10 @@ function appendEntry(message,level,source,time,pending,prefix,lanId){
     if(expired.source==='Discord')discordLogCount--
     old.remove()
     if(group?.classList.contains('log-block')&&!group.childElementCount)group.remove()
+    if(expired.source===channel&&source!==channel&&!logLines.childElementCount&&!filteredDiscord()){
+      resetCopy()
+      syncLogTools()
+    }
     if(!parkedLogs.get(expired.source)?.childElementCount)parkedLogs.delete(expired.source)
     row=old
   }else{
@@ -1353,6 +1638,7 @@ function showLogs(key){
   // Keep the existing grouped nodes across desktop switches. All shares the
   // very same rows in chronological order, so it invalidates source groups.
   if(previous!==key){
+    resetCopy()
     feed.setAttribute('aria-label',key+' live logs')
     if(previous!=='All'&&key!=='All'&&logLines.childElementCount)parkedLogs.set(previous,logLines)
     if(key==='All')parkedLogs.clear()
@@ -1387,7 +1673,8 @@ function showLogs(key){
   selected?.classList.add('selected')
   // The reversed feed follows the latest line at its natural origin. Writing
   // scrollTop even when already there forces layout of the entire new desktop.
-  if(reviewingLogs)followLatest()
+  if(previous!==key&&reviewingLogs)followLatest()
+  else syncLogTools()
   if(selected)revealSelection.observe(selected)
 }
 const logTabs=new Map()
@@ -1435,11 +1722,35 @@ record('<Survivor94> On my way with the diamonds!','CHAT','Minecraft',56)
 record('World saved in 2.41 s','INFO','Minecraft',38)
 }
 showLogs(channel)
-$('#copy').onclick=async()=>{
-  try{await navigator.clipboard.writeText(filteredDiscord()?channelLines.innerText:logs.filter(l=>channel==='All'||l.source===channel).map(l=>l.text).join('\n'));$('#feedback').textContent='Logs copied'}
-  catch{const range=document.createRange();range.selectNodeContents(feed);getSelection().removeAllRanges();getSelection().addRange(range);$('#feedback').textContent='Press Ctrl+C to copy'}
+logCopy.onclick=async()=>{
+  const text=filteredDiscord()?channelLines.innerText:logs.filter(l=>channel==='All'||l.source===channel).map(l=>l.text).join('\n')
+  if(!text)return
+  resetCopy()
+  const id=copyTicket,view=feed.firstElementChild
+  let feedback
+  try{
+    await navigator.clipboard.writeText(text)
+    if(id!==copyTicket||feed.firstElementChild!==view)return
+    updateDisplayText(copyLabel,'Copied')
+    feedback='Logs copied'
+  }catch{
+    if(id!==copyTicket||feed.firstElementChild!==view)return
+    const range=document.createRange()
+    range.selectNodeContents(feed)
+    getSelection().removeAllRanges()
+    getSelection().addRange(range)
+    updateDisplayText(copyLabel,'Copy manually')
+    feedback='Use Copy on the selection or press Ctrl+C'
+  }
+  $('#feedback').textContent=copyFeedback=feedback
+  copyTimer=setTimeout(()=>{
+    if(id!==copyTicket)return
+    resetCopy()
+  },3500)
 }
 $('#clear').onclick=()=>{
+  resetCopy()
+  if(reviewingLogs)followLatest()
   if(channel==='Discord'||channel==='All'){
     for(const m of filteredDiscord()?channelMessages():discordState?.messages||[])hiddenDiscordIds.add(m.id)
     while(hiddenDiscordIds.size>1600)hiddenDiscordIds.delete(hiddenDiscordIds.values().next().value)
@@ -1461,24 +1772,35 @@ function totalPlayers(){
   return profiles.reduce((sum,p)=>sum+(p.online?p.players:0),0)
 }
 function serverState(p){
-  if(p.shutdown&&!serverStatusError&&!p.unknown)return shutdownStage(p).label
+  if(p.shutdown)return headerStatusFresh(p,serverStatusError,Date.now())?shutdownStage(p).label:'Unknown'
   if(p.pending)return p.pending
   if(serverStatusError||p.unknown)return 'Unknown'
   if(!p.checked)return 'Checking…'
-  if(window.eccLan&&p.lan?.status&&!['Offline','Online'].includes(p.lan.status))return p.lan.status
+  const now=Date.now()
+  if(!headerStatusFresh(p,serverStatusError,now))return 'Unknown'
+  const remote=window.eccLan&&p.lan?.status
+  if(remote&&!['Offline','Online','Running','Joinable'].includes(remote))return remote
   if(!p.online)return p.recoveryDue?'Retry · '+duration((p.recoveryDue-Date.now())/1000):'Stopped'
-  if(p.id==='hy'&&p.login&&!p.login.joinable){
-    if(p.login.state==='Pending')return 'Awaiting approval'
-    if(['Expired','Cancelled','Failed'].includes(p.login.state))return 'Login required'
-    return 'Starting · Verifying login'
-  }
-  if(p.idleDue)return 'Idle · '+duration(Math.max(0,(p.idleDue-Date.now())/1000))
-  const count=confirmedPlayerCount(p,Date.now())
-  return count===0?'Online · Idle':count>0?'Online · Active':'Running'
+  const count=confirmedPlayerCount(p,now)
+  const label=remote?remote==='Joinable'?'Joinable':'Running':readinessLabel(p)
+  if(count===null)return p.id==='pw'?'Running':label
+  if(!['Running','Joinable'].includes(label))return label
+  if(!count&&p.idleDue)return 'Idle · '+duration(Math.max(0,(p.idleDue-now)/1000))
+  return label+(count?' · Active':' · Idle')
 }
 function serverLocked(p){
   if(window.eccLan&&!headerStatusFresh(p,serverStatusError,Date.now()))return true
-  return !!p.unknown||!!p.pending||!!p.shutdown||!p.checked||!!serverStatusError||!!p.editor?.saving
+  return !!p.unknown||!!p.pending||!!p.shutdown||!!p.stopTicket||!p.checked||!!serverStatusError||!!p.editor?.saving
+}
+function readinessLabel(p){
+  if(p.id==='hy'){
+    if(p.login?.state==='Pending')return 'Awaiting approval'
+    if(['Expired','Cancelled','Failed'].includes(p.login?.state))return 'Login required'
+    if(p.login?.joinable&&!p.readyExpired)return 'Joinable'
+    if(p.login?.state==='Succeeded')return 'Authenticated'
+    if(p.login)return 'Starting · Verifying login'
+  }else if(p.joinable&&!p.readyExpired)return 'Joinable'
+  return 'Running'
 }
 // Only the trusted desktop WebView receives this channel. A remote client
 // gets a narrow snapshot and one-use process/profile references, never IPC.
@@ -1515,7 +1837,15 @@ function attachLanControls(host){
       if(level==='ERROR')entry.errors++
     }
     if(logs.length)lastSerial=Math.max(lastSerial,logs.at(-1).serial)
-    return events
+    // A burst can evict a still-changing ten-second summary before the next
+    // browser poll. Keep that summary available for the rest of its slot.
+    const current=new Set(events)
+    for(const [prefix,b] of buckets){
+      if(b.slot===slot)current.add(b.entry)
+      else buckets.delete(prefix)
+    }
+    for(const entry of activity.values())if(entry.slot===slot)current.add(entry)
+    return [...current]
   }
   // Only publish fixed descriptions and numeric counts. Even ordinary game
   // output can contain credentials, player addresses and private chat.
@@ -1543,15 +1873,13 @@ function attachLanControls(host){
     if(level==='ERROR')b.errors++
     b.entry.level=b.errors?'ERROR':b.warnings?'WARN':'INFO'
     b.entry.text='Server output · Lines '+b.total+' · Warnings '+b.warnings+' · Errors '+b.errors
-    if(typeof line!=='string'||b.details>=20)return
+    if(typeof line!=='string')return
     const sample=line.slice(-512)
     const count=sample.match(/(?:there are |default \()(\d{1,5})(?: of a max of \d+ players online|\):)/i)
     const detail=count?'Players reported online · '+count[1]:consoleEvents.find(([pattern])=>pattern.test(sample))?.[1]
-    if(detail&&detail!==b.last){
-      b.details=(b.details||0)+1
-      b.last=detail
-      publish(prefix,detail,['ERROR','WARN'].includes(level)?level:'INFO')
-    }
+    // Repeated joins, saves and warnings are distinct permitted lines.
+    // Retain the bounded event window and never forward arbitrary output.
+    if(detail)publish(prefix,detail,['ERROR','WARN'].includes(level)?level:'INFO')
   }
   const states=['Server process running.','Game exited. Launcher open.','Server offline.','Joinable confirmed.']
   globalThis.eccLanState=(prefix,state)=>{
@@ -1577,6 +1905,7 @@ function attachLanControls(host){
   }
   function snapshot(p){
     const ok=fresh(p),available=ok&&!serverBatch&&!!p.setup?.revision
+    const label=ok&&p.online?readinessLabel(p):'Offline'
     const history=[]
     if(ok&&p.online){
       const [cpu,ram]=p===sim?series.slice(6):p.history||[[],[]]
@@ -1587,7 +1916,7 @@ function attachLanControls(host){
           memory?.time===sample.time&&Number.isFinite(memory.value)?memory.value:null])
       }
     }
-    return {prefix:p.prefix,name:p.profile,game:p.name,gameId:p.id,revision:version(p),outcome:p.lanOutcome,
+    return {prefix:p.prefix,name:p.profile,game:p.name,gameId:p.id,editionId:p.setup?.editionId,revision:version(p),outcome:p.lanOutcome,
       configRevision:/^[a-f0-9]{64}$/i.test(p.setup?.revision)?p.setup.revision:undefined,
       history,online:ok&&p.online,players:ok&&p.online?confirmedPlayerCount(p,Date.now()):null,
       // Preserve the freshness window with the count. Without these fields the
@@ -1596,7 +1925,8 @@ function attachLanControls(host){
       started:ok&&p.online?p.started:null,playersObserved:ok&&p.online?p.playersObserved:null,
       playersUntil:ok&&p.online?p.playersUntil:null,capacity:p.capacity,
       cpu:ok?p.cpu:null,ram:ok?p.ram:null,uptime:ok&&p.started?duration((Date.now()-p.started)/1000):'—',
-      status:p.pending?'Working':!ok?'Unknown':p.launcherPending?'Launcher open':p.shutdown?'Stopping':p.online?'Online':'Offline',
+      status:p.pending?'Working':!ok?'Unknown':p.launcherPending?'Launcher open':p.shutdown?'Stopping':
+        label==='Running'?'Online':label,
       canStart:available&&!serverExclusion('Start',p),canStop:available&&!serverExclusion('Stop',p),canRestart:available&&!serverExclusion('Restart',p)}
   }
   function dispatch(data){
@@ -1631,7 +1961,7 @@ function attachLanControls(host){
     const p=profiles.find(item=>item.prefix===prefix)
     const reject=()=>{throw Error('Game action unavailable. Refresh the server and check desktop output before retrying.')}
     if(!p?.setup?.revision||!args||typeof args!=='object'||Array.isArray(args))reject()
-    const id=version(p),tools=Object.keys(gameTools(p.id))
+    const id=version(p),tools=Object.keys(gameTools(p.id,p.setup.editionId))
     const tabs=['Commands',...tools.map(name=>commandApps[name]).filter(x=>x&&x!=='Checks')]
     const route=p.setup.protocol==='HTTPS API'?'API':p.setup.protocol
     const protocols=['PID','STDIN',...['RCON','Telnet','API','REST'].filter(v=>v===route)]
@@ -1860,15 +2190,51 @@ function attachLanControls(host){
     const p=modTarget(prefix)
     if(!p||typeof device!=='string'||!device||!args||typeof args!=='object'||Array.isArray(args)||modBusy.has(p))reject()
     const game=p.id
-    if(!['hy','pz','spt','mc'].includes(game)){
+    const edition=p.setup.editionId
+    const readOnly=game==='mc'&&edition==='bed'||game==='ark'&&['ase','asa'].includes(edition)
+    // The browser can request a redacted list through the existing mods grant.
+    // Keep local paths, mutation keys, raw diagnostics and inventory hashes here.
+    if(args.section==='Existing'){
+      if(op!=='list'||!['hy','pz','spt','mc','ark','rust','terraria','vh','pw','sf','dz'].includes(game)||
+         Object.keys(args).some(k=>!['page','section','version'].includes(k)))reject()
+      const page=args.page??1
+      if(!Number.isSafeInteger(page)||page<1||page>1000)reject()
+      const rev=version(p),store=modViews.get(p)||new Map()
+      const valid=()=>modTarget(prefix)===p&&version(p)===rev&&p.setup.editionId===edition&&p.id===game
+      if(stillAuthorized&&!await stillAuthorized()||!valid()||modBusy.has(p))reject()
+      let list=store.get(args.version)
+      if(args.version!=null){
+        if(!list?.localOnly||list.device!==device||list.rev!==rev||list.edition!==edition||list.until<=Date.now())reject()
+      }else{
+        if(page!==1)reject()
+        modBusy.add(p)
+        try{
+          const {result}=await window.toolRequest('game',p,{operation:'LocalMods',op:'List'})
+          if(!valid()||result?.profileRevision!==p.setup.revision||!Array.isArray(result.items)||stillAuthorized&&!await stillAuthorized())reject()
+          const label=x=>typeof x==='string'&&x.length<=160&&!/[\p{Cc}\p{Cf}\\/:]|password|secret|token|api.?key|bearer |[a-f0-9]{48}/iu.test(x)?x:''
+          const items=result.items.map(x=>({name:label(x.name)||'Local entry',group:label(x.group)||'Local files',
+            category:label(x.category),status:['Enabled','Disabled','Removed'].includes(x.status)?x.status:'Unknown',
+            managed:x.managed===true,size:Number.isSafeInteger(x.size)&&x.size>=0?x.size:undefined}))
+          list={localOnly:true,rev,device,edition,items,id:crypto.randomUUID(),until:Date.now()+120000}
+          for(const [id,v] of store)if(v.until<=Date.now()||v.localOnly&&v.device===device)store.delete(id)
+          if(store.size>=32)store.delete(store.keys().next().value)
+          store.set(list.id,list)
+          modViews.set(p,store)
+        }finally{modBusy.delete(p)}
+      }
+      return {game,version:list.id,page,editable:false,items:list.items.slice(60*(page-1),60*page),more:list.items.length>page*60}
+    }
+    if(readOnly&&op!=='list')reject()
+    if(!readOnly&&!['hy','pz','spt','mc'].includes(game)){
       if(op==='list')return {game:'unsupported'}
       reject()
     }
     // Browsing in a second tab must not replace the first tab's reviewed selection.
     const views=modViews.get(p)||new Map(),rev=version(p)
-    for(const [id,entry] of views)if(entry.until<=Date.now()||entry.rev!==rev||entry.prefix!==prefix||entry.game!==game)views.delete(id)
+    for(const [id,entry] of views)if(entry.until<=Date.now()||entry.rev!==rev||!entry.localOnly&&(entry.prefix!==prefix||entry.game!==game||entry.edition!==edition))views.delete(id)
     const view=views.get(args.version)
-    const valid=()=>modTarget(prefix)===p&&p.id===game&&version(p)===rev
+    if(view?.localOnly)reject()
+    const valid=()=>modTarget(prefix)===p&&p.id===game&&p.setup.editionId===edition&&version(p)===rev
     const write=!['list','search','details','identify'].includes(op)
     const history=op==='details'&&['mc','hy','spt'].includes(game)&&
       (args.section==='Downloads'||game!=='spt'&&args.section==='Updates')
@@ -1885,6 +2251,11 @@ function attachLanControls(host){
     const number=x=>/^[1-9]\d{0,12}$/.test(String(x))?String(x):''
     const workshop=x=>typeof x==='string'&&/^[1-9]\d{0,19}$/.test(x)?x:''
     const project=x=>number(x)&&Number(x)<=2147483647?Number(x):null
+    const tags=values=>Array.isArray(values)?values.slice(0,8).map(clean).filter(Boolean).join(', '):''
+    const bytes=x=>Number.isSafeInteger(x)&&x>=0?x:undefined
+    const side=x=>['Client','Server','Both'].includes(x)?x:'Unknown'
+    // The LAN catalog has no use for local paths, image URLs or file digests.
+    const relations=ids=>Array.isArray(ids)&&ids.length<=64&&ids.every(id=>typeof id==='string'&&/^Project [1-9]\d{0,9}$/.test(id))?ids:undefined
     const operation={pz:'PzMod',hy:'Hytale',spt:'SptMod',mc:'Mod'}[game]
     async function request(action,params={}){
       if(stillAuthorized&&!await stillAuthorized())reject()
@@ -1909,22 +2280,43 @@ function attachLanControls(host){
           const status=['Current','Update available','Unmatched','Unchecked'].includes(m.status)?m.status:'Unknown'
           items.push({key,projectId:project(m.projectId),fileId:project(m.fileId),latestId:project(m.latestId),
             current:clean(m.current),latest:clean(m.latest),status,update:status==='Update available'&&m.update===true,
-            displayName:clean(m.displayName),author:clean(m.author),description:description(m.description),release:clean(m.release)})
+            displayName:clean(m.displayName),author:clean(m.author),description:description(m.description),release:clean(m.release),
+            category:clean(m.category),side:side(m.side),compatible:[tags(m.gameVersions),tags(m.loaders)].filter(Boolean).join(' · '),
+            required:relations(m.required),optional:relations(m.optional),conflicts:relations(m.conflicts)})
         }
         return {items,message:clean(result.message)}
       }
       if(op==='list'){
         const start=(page-1)*60
-        const listing=s=>({game,version:s.id,editable:s.editable,items:s.items.slice(start,start+60),
+        const listing=s=>({game,version:s.id,editable:s.editable,items:s.items.slice(start,start+60),editionMods:s.editionMods,
           downloads:s.downloads.slice(start,start+60),page,total:s.items.length,pack:s.pack,stageAllowed:s.stageAllowed,
           more:Math.max(s.items.length,s.downloads.length)>start+60})
         if(view)return listing(view)
         const delegated=device==='desktop-agent'&&(game==='hy'||game==='spt')
         const r=await request(game==='spt'?'List':game==='hy'?'Files':'Inspect',delegated?{reviewPage:page}:game==='hy'?{reviewUpdates:true}:{})
+        if(readOnly){
+          // World names, folder paths and manifest display text remain local.
+          // Only validated identifiers and fixed status labels can cross LAN.
+          if(r.editionMods?.id!==edition||r.editionMods.readOnly!==true||!Array.isArray(r.files))reject()
+          const labels=['World reference and manifest','Manifest only','Duplicate manifest','World reference only',
+            'Listed in ActiveMods','Listed in -mods','ActiveMods and local folder','Local folder only']
+          const items=r.files.map(f=>{
+            const id=String(f.projectId)
+            if(!(edition==='bed'?/^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i:/^[1-9]\d{0,17}$/).test(id))reject()
+            return {projectId:id,status:labels.includes(f.status)?f.status:'Unknown',
+              version:/^\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(f.version)?f.version:''}
+          })
+          const state={rev,device,prefix,game,edition,id:crypto.randomUUID(),until:Date.now()+600000,editable:false,items,downloads:[],
+            editionMods:{id:edition,readOnly:true,issueCount:r.editionMods.issues?.length||0}}
+          if(views.size>=32)views.delete(views.keys().next().value)
+          views.set(state.id,state)
+          modViews.set(p,views)
+          return listing(state)
+        }
         const rows=game==='mc'?r.minecraft?.mods:game==='pz'?r.pz?.mods:game==='spt'?r.inventory?.installed:r.files.filter(m=>m.kind==='mod')
         if(!Array.isArray(rows))reject()
         const editable=game!=='mc'&&modStopped(p)&&(game!=='pz'||!!r.pz.configHash)
-        const state={rev,device,prefix,game,id:crypto.randomUUID(),until:Date.now()+600000,editable,targets:new Map(),results:new Map()}
+        const state={rev,device,prefix,game,edition,id:crypto.randomUUID(),until:Date.now()+600000,editable,targets:new Map(),results:new Map()}
         if(game==='pz'){
           state.hash=r.pz.configHash
           state.subscribed=new Set(rows.filter(m=>m.subscribed).map(m=>m.workshopId))
@@ -1944,6 +2336,11 @@ function attachLanControls(host){
           if(game==='mc'){
             row.projectId=project(m.projectId)
             row.fileId=project(m.providerFileId)
+            row.loader=clean(m.loader)||state.loader
+            row.side=side(m.side)
+            row.origin=(!m.origin||m.origin==='managed')&&m.managed===true&&!m.changed&&!m.modified&&row.projectId&&row.fileId?
+              'ECC managed':m.origin==='pack'?'Modpack':m.origin==='manual'?'Manual':'Unverified'
+            if(row.origin!=='ECC managed'){row.projectId=null;row.fileId=null}
           }else{
             const target={enabled}
             if(game==='pz'){
@@ -1951,6 +2348,8 @@ function attachLanControls(host){
               row.workshopId=workshop(m.workshopId)
               row.installed=!!m.installed
               row.subscribed=!!m.subscribed
+              row.ambiguous=m.ambiguous===true
+              row.required=Array.isArray(m.requires)&&m.requires.length<=64&&m.requires.every(id=>clean(id))?m.requires:undefined
               if(!m.ambiguous&&row.modId&&(enabled||m.installed)&&(!m.workshopId||row.workshopId))
                 target.toggle={configHash:state.hash,modId:row.modId,workshopId:row.workshopId}
             }else if(game==='spt'){
@@ -1989,9 +2388,10 @@ function attachLanControls(host){
           const modId=number(d.modId),versionId=number(d.versionId)
           if(!modId||!versionId)continue
           const name=clean(d.name)||'Forge '+modId
-          const listing=d.name==='Missing download receipt'?undefined:crypto.randomUUID()
+          const listing=d.restricted||d.name==='Missing download receipt'?undefined:crypto.randomUUID()
           if(listing)state.results.set(listing,{id:modId,name})
-          downloads.push({name,listing,release:clean(d.version)||versionId,spt:clean(d.spt),modId,versionId})
+          downloads.push({name,listing,release:clean(d.version)||versionId,spt:clean(d.spt),modId,versionId,
+            bytes:bytes(d.bytes),restricted:!listing,reason:clean(d.reason)})
         }
         if(views.size>=32)views.delete(views.keys().next().value)
         views.set(state.id,state)
@@ -2030,7 +2430,7 @@ function attachLanControls(host){
               view.stageAllowed&&(!view.pack.projectId||view.pack.projectId===id)
             if(available)view.packFiles.set(key,{projectId:String(id),fileId:String(file)})
             return {key,id:String(file),name:clean(v.name)||'File '+file,version:clean(v.packVersion),
-              status:clean(v.comparison)||'Verify version',available}
+              status:clean(v.comparison)||'Verify version',available,bytes:bytes(v.bytes)}
           })
           return {items,comparison:clean(data.comparison),project:id}
         }
@@ -2083,23 +2483,38 @@ function attachLanControls(host){
       if(op==='search'){
         const query=clean(args.query).trim()
         const browse=args.query===''
-        if(!query&&!browse||query.length>100||game==='hy'&&!browse&&page!==1)reject()
-        if(game==='mc'||game==='hy'&&browse){
-          if(page>200)reject()
-          const packs=args.packs===true&&!!view.pack
+        const catalog=game==='mc'||game==='hy'&&(browse||args.catalog===true)
+        if(!query&&!browse||query.length>100||game==='hy'&&!catalog&&page!==1)reject()
+        const packs=args.packs===true&&!!view.pack
+        // Keep opaque keys usable when scrolling back to an earlier result.
+        // A new search, pack mode or inventory starts a new selection scope.
+        const scope=JSON.stringify([query,packs,catalog])
+        if(page===1||view.searchScope!==scope){
+          view.searchScope=scope
           view.packProjects=new Map()
-          delete view.packFiles
-          delete view.packPlan
-          if(game==='hy')view.market=new Map()
-          const result=await request('Search',{query,page,packs,...(browse?{automatic:true}:{})})
+          view.market=new Map()
+          view.listingKeys=new Map()
+        }
+        delete view.detail
+        delete view.packFiles
+        delete view.packPlan
+        function listingKey(id){
+          if(view.listingKeys.has(id))return view.listingKeys.get(id)
+          if(view.listingKeys.size>=5000)reject()
+          const key=crypto.randomUUID()
+          view.listingKeys.set(id,key)
+          return key
+        }
+        if(catalog){
+          if(page>200)reject()
+          const result=await request('Search',{query,page,packs,...(browse||game==='hy'?{automatic:true}:{})})
           if(result.needsKey)return {items:[],page,more:false,needsKey:true}
           if(!Array.isArray(result.items))reject()
-          const tags=values=>Array.isArray(values)?values.slice(0,8).map(clean).filter(Boolean).join(', '):''
           const items=[]
           for(const m of result.items.slice(0,25)){
             const id=project(m.id)
             if(!id)continue
-            const key=crypto.randomUUID()
+            const key=listingKey(id)
             if(packs)view.packProjects.set(key,id)
             if(game==='hy')view.market.set(key,{id,name:clean(m.name)})
             items.push({key,id:String(id),name:clean(m.name)||'Project '+id,author:clean(m.author),
@@ -2112,12 +2527,10 @@ function attachLanControls(host){
         const r=await request('Search',game==='hy'?{query}:game==='pz'?{query,category:'All',page}:{query,page})
         const market=game==='hy'?{items:r.projects}:game==='pz'?r.market:r.forge
         const items=[]
-        view.market=new Map()
-        delete view.detail
         for(const m of market.items.slice(0,60)){
           const id=game==='hy'?project(m.projectId):game==='pz'?workshop(m.workshopId):number(m.id)
           if(!id)continue
-          const key=crypto.randomUUID(),name=clean(m.name)||'Listing '+id
+          const key=listingKey(id),name=clean(m.name)||'Listing '+id
           view.market.set(key,{id,name})
           const description=typeof m.description==='string'?m.description:m.summary
           items.push({key,id,name,description:safeText(description?.slice?.(0,1200),1200),
@@ -2139,7 +2552,7 @@ function attachLanControls(host){
           const restricted=!!v.restricted
           if(!restricted)view.detail.versions.set(key,{modId:listing.id,versionId})
           const required=Array.isArray(v.required)?v.required.slice(0,32).map(dep=>clean(dep?.name)||number(dep?.id)).filter(Boolean):undefined
-          releases.push({key,versionId,release:clean(v.version)||versionId,spt:clean(v.spt),restricted,
+          releases.push({key,versionId,release:clean(v.version)||versionId,spt:clean(v.spt),restricted,bytes:bytes(v.bytes),
             reason:clean(v.reason),description:description(v.description),fika:clean(v.fika),required})
         }
         return {name:listing.name,modId:listing.id,releases}
@@ -2536,12 +2949,24 @@ function attachLanControls(host){
         (args.prefix===''||modTarget(args.prefix)))
       return window.planningRequest(op,{prefix:args.prefix,range:args.range})
     if(op!=='Capacity'||!Array.isArray(args.targets)||!args.targets.length||args.targets.length>32)throw Error()
+    const seen=new Set()
+    const stopped=p=>p&&fresh(p)&&!p.online&&!p.pending&&!p.shutdown&&!p.launcherPending&&!p.stopTicket
     const targets=args.targets.map(row=>{
+      if(!row||Object.keys(row).some(k=>k!=='prefix'))throw Error()
       const p=modTarget(row.prefix)
-      if(!p||p.online||p.pending||p.shutdown||p.unknown||p.launcherPending)throw Error()
-      return {prefix:p.prefix,revision:p.setup.revision}
+      if(!stopped(p)||seen.has(p))throw Error()
+      seen.add(p)
+      const target={prefix:p.prefix,revision:p.setup.revision}
+      const drive=/^([a-z]:)[\\/]/i.exec(p.setup.directory)?.[1]
+      if(drive)target.drive=drive.toUpperCase()
+      return target
     })
-    return window.planningRequest(op,{targets})
+    const result=await window.planningRequest(op,{targets})
+    for(const t of targets){
+      const p=modTarget(t.prefix)
+      if(!seen.has(p)||!stopped(p)||t.revision!==p.setup.revision)throw Error()
+    }
+    return result
   }
   async function workspaceTask(data){
     const start=performance.now()
@@ -2565,6 +2990,10 @@ function attachLanControls(host){
       result={ok:true,view:view??{}}
     }catch(error){
       result.reported=error?.reported===true
+      // Preserve the native write's correlation without forwarding any error
+      // text, connection fields or browser-provided request identifiers.
+      const write=result.reported&&/^(?:Discord · Save|AI Agents (?:hermes|local|grok|claude|codex|chatgpt) Save) · request ([1-9]\d{0,9})$/.exec(error.journal)
+      if(write)result.saveRequest=Number(write[1])
       window.eccDiagnostic?.('DEBUG','Browser tools','Desktop could not confirm the browser operation. Review the affected view.')
     }finally{
       host.postMessage({type:'lan.result',id:data.id,result})
@@ -2612,7 +3041,7 @@ if(window.eccLan){
     // Tear down open windows and cached data if the accessible profile set
     // or permissions changed. Never reassign a window to a different server.
     const identity=JSON.stringify([data.username,data.role,data.showLogs,data.servers.map(s=>
-      [s.prefix,s.gameId,s.canLogs,s.allowed,s.tools]).sort((a,b)=>a[0].localeCompare(b[0]))])
+      [s.prefix,s.gameId,s.editionId,s.canLogs,s.allowed,s.tools]).sort((a,b)=>a[0].localeCompare(b[0]))])
     if(scope&&scope!==identity){location.reload();return}
     scope=identity
     serverStatusError=''
@@ -2622,10 +3051,10 @@ if(window.eccLan){
       let p=byPrefix.get(s.prefix)
       if(!p){
         const id=gameTemplates.some(g=>g.id===s.gameId)?s.gameId:'custom'
-        p=window.registerPreviewProfile({id,prefix:s.prefix,profile:s.name,capacity:s.capacity,revision:s.revision},true)
+        p=window.registerPreviewProfile({id,editionId:s.editionId,prefix:s.prefix,profile:s.name,capacity:s.capacity,revision:s.revision},true)
         byPrefix.set(s.prefix,p)
       }
-      const changed=p.online!==!!s.online||p.setup.revision!==s.revision||p.hostStarted!==s.started
+      const changed=p.online!==!!s.online||p.setup.revision!==s.revision||p.hostStarted!==s.started||!!p.launcherPending!==(s.status==='Launcher open')
       p.lan=s
       p.setup.revision=s.revision
       p.profile=p.setup.profile=s.name
@@ -2635,6 +3064,8 @@ if(window.eccLan){
       p.online=!!s.online
       p.unknown=s.status==='Unknown'
       p.launcherPending=s.status==='Launcher open'
+      if(changed&&!p.stopTicket&&!p.pending)p.stopFeedback=null
+      settleLanShutdown(p,s)
       p.logAvailable=s.canLogs||s.tools?.includes('chat')||s.tools?.includes('commands')||false
       p.pid=null
       if(!s.online)p.started=0
@@ -2676,8 +3107,9 @@ if(window.eccLan){
     }
     previousLogs=received
     for(const l of freshLines.sort((a,b)=>(a.stamp||0)-(b.stamp||0))){
-      const source=byPrefix.get(l.source)?.name||l.source
-      if(source&&typeof l.text==='string')queuedRows.push({source,text:l.text,time:l.time||'',level:l.level||'INFO',lanId:l.id})
+      const profile=byPrefix.get(l.source)
+      const source=profile?.name||l.source
+      if(source&&typeof l.text==='string')queuedRows.push({source,prefix:profile?.prefix,text:l.text,time:l.time||'',level:l.level||'INFO',lanId:l.id})
     }
     if(queuedRows.length)schedulePendingLogs()
     syncServerTabs()
@@ -2710,6 +3142,8 @@ function acceptServers(servers){
     p.device=s?.device
     const joinable=p.login?.joinable&&oldPid===s?.pid
     p.login=s?.login
+    p.joinable=p.online&&s?.joinable===true
+    p.readyExpired=!!s?.readyExpired
     if(!p.pending&&p.login?.joinable&&!joinable)logServer(p,'Joinable confirmed · PID '+s.pid)
     p.pid=p.online?s.pid:0
     if(!p.unknown){
@@ -2737,6 +3171,7 @@ function acceptServers(servers){
     }
     const released=hadLauncher&&!p.launcherPending&&!p.online&&!p.unknown&&!p.shutdown
     if(wasRunning!==p.online||oldPid!==p.pid||released){
+      if(!p.pending)p.stopFeedback=null
       if(released){
         p.serverError=''
         logServer(p,'Launcher closed. Server is offline.','INFO')
@@ -2761,7 +3196,9 @@ function statusFailed(err){
   if(first||serverLost)record(serverStatusError,'ERROR','Program')
   for(const p of profiles)p.updateLogin?.()
   if(!serverLost)statusRetryAt=performance.now()+Math.min(30000,1000*2**Math.min(++statusFailures,5))
-  syncServerTabs()
+  // A missed poll is not a stop. Keep the last authorized feed in place
+  // while serverLocked pauses delivery. A fresh snapshot reconciles the tabs.
+  if(serverLost)syncServerTabs()
   updateChat()
   if(serverLost)display()
 }
@@ -2778,7 +3215,7 @@ function serverExclusion(action,p){
   if(!window.serverRequest)return 'Desktop server service unavailable.'
   if(!profiles.includes(p))return 'Profile removed.'
   if(window.eccLan&&!lanAllowed(p,action))return 'This action is unavailable for this account or server state.'
-  if(p.pending)return 'An operation is already pending.'
+  if(p.pending||p.stopTicket)return 'An operation is already pending.'
   if(p.editor?.saving)return 'Profile save in progress.'
   if(p.shutdown)return shutdownStage(p).detail
   if(serverLocked(p))return 'Process status unverified.'
@@ -2836,6 +3273,10 @@ async function runServers(action,selected,skipped=[],bulk=false){
   try{
     for(const item of selected){
       item.job=window.eccOperations.lifecycleJob(item.p.prefix,action)
+      item.p.stopFeedback=action==='Stop'||action==='Restart'?{
+        state:'pending',title:action==='Stop'?'Shutdown':'Restart',started:performance.now(),
+        reason:'Queued for process checks. You can cancel in Operations before dispatch.'
+      }:null
       item.p.pending='Queued';item.p.serverError=''
     }
     updateChat()
@@ -2843,8 +3284,9 @@ async function runServers(action,selected,skipped=[],bulk=false){
     await serverPoll
     for(const item of selected){
       const {p,pid,started,revision,job}=item
+      const feedback=p.stopFeedback
       let dispatched=false
-      const changed=()=>serverStatusError||p.unknown||!p.checked||!profiles.includes(p)||pid!==p.pid||started!==p.started||
+      const changed=()=>serverStatusError||p.unknown||p.shutdown||p.launcherPending||!p.checked||!profiles.includes(p)||pid!==p.pid||started!==p.started||
         (action!=='Start'&&item.gameIdentity!==p.gameIdentity)||revision!==p.setup.revision||p.editor?.saving||(action==='Start')===p.online
       try{
         // Classic batches pace dispatch, not completion. Long stops have already
@@ -2864,6 +3306,7 @@ async function runServers(action,selected,skipped=[],bulk=false){
           if(!check.result?.eligible||changed())throw Error('Launch checks changed. Review before retrying.')
         }
         p.pending={Start:'Starting…',Stop:'Stopping…',Restart:'Restarting…'}[action]
+        if(feedback)feedback.reason='Waiting for ECC to confirm the process change. A submitted command cannot be recalled.'
         logServer(p,p.pending+(bulk?' · '+waiting+' waiting':''),'QUEUE')
         display()
         if(!job.stage('Running'))continue
@@ -2872,6 +3315,7 @@ async function runServers(action,selected,skipped=[],bulk=false){
         nextDispatch=performance.now()+interval
         window.eccDiagnostic?.('CONTEXT','Server Control',action+' for '+p.prefix+' passed the profile and process checks. Sending one request.')
         if(window.eccLan){
+          if(feedback)p.stopTicket={action:action.toLowerCase(),revision,until:Date.now()+600000}
           await window.eccLan.action(p.prefix,action.toLowerCase(),revision)
           counts.queued=(counts.queued||0)+1
           logServer(p,action+' queued by ECC. Waiting for the server result.','QUEUE')
@@ -2884,11 +3328,13 @@ async function runServers(action,selected,skipped=[],bulk=false){
         catch{
           let confirmed=false
           if(Array.isArray(reply?.servers))for(const row of reply.servers){
-            if(row?.prefix===p.prefix&&!row.unknown&&!row.launcherPending&&row.online===(action!=='Stop'))confirmed=true
+            if(row?.prefix===p.prefix&&!row.unknown&&!row.launcherPending&&!row.shutdown&&row.online===(action!=='Stop'))confirmed=true
           }
           if(confirmed)counts.completed++
           else counts.unconfirmed=(counts.unconfirmed||0)+1
           counts.refreshFailed=(counts.refreshFailed||0)+1
+          if(feedback)Object.assign(feedback,{state:confirmed?'partial':'stale',
+            reason:'The status refresh failed. Check Server Control and Operations history before sending another command.'})
           p.unknown=true
           p.serverError=action+(confirmed?' confirmed by the worker':' returned without a confirmed process state')+
             ' · ECC could not apply the status update. Check Server Control and Operations history before sending another command.'
@@ -2898,8 +3344,10 @@ async function runServers(action,selected,skipped=[],bulk=false){
         }
         // Snapshot lists owned jobs, so a stopped server can be absent. An
         // uncertain or disconnected worker cannot confirm either outcome.
-        if(p.unknown||serverStatusError){
+        if(p.unknown||serverStatusError||p.launcherPending||p.shutdown){
           counts.unconfirmed=(counts.unconfirmed||0)+1
+          if(feedback)Object.assign(feedback,{state:p.launcherPending?'partial':'stale',
+            reason:'Shutdown is unconfirmed. Check the game and launcher before trying again.'})
           p.serverError=action+' returned without a verified process state. Wait for Server Control to confirm ownership before retrying.'
           logServer(p,p.serverError,'WARN')
           window.eccDiagnostic?.('CONTEXT','Server Control',p.prefix+' · '+p.serverError)
@@ -2907,7 +3355,9 @@ async function runServers(action,selected,skipped=[],bulk=false){
         }
         if(action==='Stop'?p.online:!p.online)throw Error('The requested process state was not reached.')
         counts.completed++
-        logServer(p,p.launcherPending?p.shutdown.message:action==='Stop'?'Process stopped.':'Process started · PID '+p.pid+
+        if(feedback)Object.assign(feedback,{state:'complete',reason:action==='Stop'?
+          'ECC confirmed the server stopped.':'ECC confirmed the replacement process. Check readiness before joining.'})
+        logServer(p,action==='Stop'?'Process stopped.':'Process started · PID '+p.pid+
           (p.login?.joinable?' · Joinable confirmed.':' · Joinability unverified.'))
       }catch(err){
         if(Array.isArray(err?.servers))try{acceptServers(err.servers)}catch{
@@ -2915,6 +3365,15 @@ async function runServers(action,selected,skipped=[],bulk=false){
           window.eccDiagnostic?.('ERROR','Server Control',p.prefix+' · The failure response could not refresh process status. Wait for the next status check before retrying.')
         }
         if(job.cancelled)continue
+        if(feedback){
+          if(window.eccLan&&!err?.serverActionAccepted)delete p.stopTicket
+          const interrupted=dispatched&&(window.eccLan||err?.serverLost||err?.interrupted||p.unknown||serverStatusError)
+          Object.assign(feedback,{state:!dispatched?'stale':interrupted?'interrupted':'failed',
+            reason:!dispatched?'The profile or process changed before dispatch. Review its current status.':
+              interrupted?'Delivery or shutdown is unconfirmed. Check Server Control after reconnecting before repeating the command.':
+              'The requested state was not confirmed. Review the process and Journal before trying again.',
+            journal:err?.journal})
+        }
         if(!dispatched){
           counts.skipped++
           job.finish('Skipped','Launch or process checks failed. See Program logs.')
@@ -2924,6 +3383,7 @@ async function runServers(action,selected,skipped=[],bulk=false){
         window.eccDiagnostic?.(dispatched?'ERROR':'CONTEXT','Server Control',p.prefix+' · '+action+(dispatched?' request failed. Check process status and Journal before retrying.':' was skipped before dispatch. Review profile and launch checks.'))
       }finally{
         if(job.cancelled){
+          if(feedback)Object.assign(feedback,{state:'interrupted',reason:'Cancelled before dispatch. No command was sent.'})
           counts.cancelled++
           job.finish('Cancelled','Cancelled before dispatch.')
           logServer(p,action+' cancelled before dispatch.')
@@ -2947,7 +3407,10 @@ async function runServers(action,selected,skipped=[],bulk=false){
     serverBatch--
     window.eccDiagnostic?.('PERF','Server Control',action+' queue and worker time including checks, dispatch spacing and refresh.',performance.now()-began)
     for(const {p,job,finished} of selected){
-      if(job&&!finished){job.finish('Interrupted','Check server status before retrying.');p.pending=''}
+      if(job&&!finished){
+        if(p.stopFeedback)Object.assign(p.stopFeedback,{state:'interrupted',reason:'The queue stopped. Check the current server state before retrying.'})
+        job.finish('Interrupted','Check server status before retrying.');p.pending=''
+      }
       updateGameTools(p)
     }
     updateChat();display();pollServers()
@@ -3314,7 +3777,7 @@ function openTool(name){
   w.dataset.name=name
   w.setAttribute('aria-label',name)
   const offset=desk.querySelectorAll('.window').length*18
-  const wide=editorNames.includes(name)||name===sim.special||commandApps[name]||['Performance','Server Commands','Log Explorer','Hytale Mods','SPT Mods','Minecraft Mods'].includes(name)
+  const wide=editorNames.includes(name)||name===sim.special||commandApps[name]||['Performance','Server Commands','Log Explorer','Hytale Mods','SPT Mods','Minecraft Mods','Existing mods','Mods & Workshop'].includes(name)
   window.eccCustomize.ensureLayout()
   const startX=$('#shortcuts').offsetLeft+$('#shortcuts').offsetWidth+8
   const endX=control.hidden?desk.clientWidth-8:control.offsetLeft-10

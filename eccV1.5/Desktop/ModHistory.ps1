@@ -68,6 +68,60 @@ function Read-EccModIndex([string]$Store){
     return $index
 }
 
+# Existing local mods keep their original destinations even when disabled or
+# removed files live in a recovery folder. Inspect every profile sharing the
+# installation. A different prefix must not appear to free the same filename.
+function Get-EccLocalModClaims([string]$EccRoot,[string]$GameRoot,[string]$Kind,[string]$PackId){
+    $base=(LocalPath $GameRoot).TrimEnd('\')
+    $roots=@($base)
+    # A separate project folder can itself have a second saved profile.
+    if($Kind -in 'HytalePack','MinecraftPack' -and $PackId -cmatch '\A[1-9][0-9]{0,18}\z'){
+        $roots+=LocalPath "$base\ECC-ServerPacks\$PackId"
+    }
+    if($Kind -eq 'SptServer' -and [IO.Path]::GetFileName($base) -in 'SPT','SPT_Runtime'){
+        $roots+=[IO.Path]::GetDirectoryName($base)
+    }
+    if($Kind -in 'Hytale','HytalePack' -and [IO.Path]::GetFileName($base) -eq 'Server' -and
+       [IO.File]::Exists((LocalPath "$base\HytaleServer.jar"))){
+        $roots+=[IO.Path]::GetDirectoryName($base)
+    }
+    $claims=@{}
+    $count=0
+    $bytes=0L
+    foreach($dir in $roots){
+        $vault=LocalPath "$dir\ECC-Local-Mods"
+        if(![IO.Directory]::Exists($vault)){continue}
+        $scope=Get-EccModScope $EccRoot $dir
+        foreach($path in [IO.Directory]::EnumerateDirectories($vault)){
+            $prefix=[IO.Path]::GetFileName($path)
+            if($prefix -notmatch '\A[A-Z0-9_-]{1,32}\z'){continue}
+            $store=LocalPath $path
+            $index=LocalPath "$store\history.dat"
+            if([IO.File]::Exists($index)){$bytes+=[IO.FileInfo]::new($index).Length}
+            if(++$count -gt 128 -or $bytes -gt 32MB){Refuse 'Too much local mod recovery history to verify safely.'}
+            $history=Read-EccModIndex $store
+            foreach($record in $history.Rows){
+                if($record.scope -cne $scope -or $record.prefix -ne $prefix -or $record.leaf -match '[\\/]' -or
+                   (Resolve-EccModRelativePath $record.leaf) -cne $record.leaf -or
+                   ($record.relativeRoot -cne 'Pal\Content\Paks\~mods' -and (Resolve-EccModRelativePath $record.relativeRoot) -cne $record.relativeRoot)){
+                    Refuse 'The local mod recovery history does not match this installation. Review Existing mods.'
+                }
+                $claims["$dir\$($record.relativeRoot)\$($record.leaf)"]=$true
+            }
+        }
+    }
+    return $claims
+}
+
+function Assert-EccModDestination($Claims,[string]$Root,[string]$Relative){
+    if(!$Claims.Count){return}
+    $path=$Root
+    foreach($part in $Relative.Split('\')){
+        $path+="\$part"
+        if($Claims.ContainsKey($path)){Refuse 'This destination belongs to a local mod. Review Existing mods before changing it.'}
+    }
+}
+
 function Save-EccModIndex($Index){
     $json=ConvertTo-Json -InputObject @{Version=1;Rows=$Index.Rows.ToArray()} -Depth 8 -Compress
     $bytes=[Text.Encoding]::UTF8.GetBytes($json)
@@ -133,6 +187,37 @@ function Get-EccModHistory {
         if($script:eccWork){Complete-EccSpan 'Get-EccModHistory' $watch $failed}
         Write-EccModEvent $Trace PERF 'Get-EccModHistory' $watch.Elapsed.TotalMilliseconds
     }
+}
+
+# Only files from the last verified install in this project folder can be
+# replaced. An update receipt includes every managed mod, including unchanged
+# ones. Removal rows have no After value and confer no future ownership.
+function Get-EccHytalePackMods($Store,$Receipt,$PackId,$Scope){
+    $projectId=$PackId -creplace '^active-',''
+    if(!$Receipt -or $Receipt.Id -cnotmatch '\A[a-f0-9]{32}\z' -or
+       $Receipt.Kind -ne 'HytalePack' -or $Receipt.Status -ne 'Installed' -or $Receipt.PackId -cne $PackId -or
+       $Receipt.Packages.Count -ne 1 -or $Receipt.Packages[0].ProjectId -cne $projectId){
+        Refuse 'No verified Hytale pack installation for this folder. Check Downloads before updating.'
+    }
+    $bytes=Read-EccModBytes (LocalPath "$Store\$($Receipt.Id)\receipt.json") 16MB
+    $hash=[Security.Cryptography.SHA256]::Create()
+    try{$digest=[BitConverter]::ToString($hash.ComputeHash($bytes)).Replace('-','')}finally{$hash.Dispose()}
+    if($digest -ne $Receipt.ReceiptHash){Refuse 'Hytale pack recovery record changed. Check Downloads before updating.'}
+    $record=ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString($bytes))
+    if($record.Id -cne $Receipt.Id -or $record.Kind -ne 'HytalePack' -or $record.PackId -cne $PackId -or
+       $record.Scope -ne $Scope -or $record.Files.Count -ne $Receipt.Files -or $record.Packages.Count -ne 1 -or
+       $record.Packages[0].ProjectId -cne $projectId -or $record.Packages[0].FileId -cne $Receipt.Packages[0].FileId){
+        Refuse 'Hytale pack history does not match this project.'
+    }
+    $mods=@{}
+    foreach($item in $record.Files){
+        if(!$item.After -or $item.Path -notmatch '^mods\\[^\\]+\.(jar|zip)\z'){continue}
+        $path=Assert-EccModFile HytalePack $item.Path -ActivePack
+        if($item.After -notmatch '\A[a-f0-9]{64}\z' -or $mods.ContainsKey($path)){Refuse 'Invalid Hytale pack file record.'}
+        $mods[$path]=$item.After
+    }
+    if(!$mods.Count){Refuse 'No managed JAR or ZIP files directly in this Hytale pack mods folder. Follow the publisher update instructions.'}
+    return $mods
 }
 
 function Get-EccModPackageRecord($Package,[string]$Kind){

@@ -39,6 +39,7 @@ internal static class EccReleaseFeed
         var current = Tag.Match(Current);
         Match? best = null;
         bool packaged = false;
+        long? archiveBytes = null;
         string notes = "", url = "";
         foreach (var item in releases.EnumerateArray())
         {
@@ -65,6 +66,7 @@ internal static class EccReleaseFeed
             if (packaged && !complete) continue;
             if (complete == packaged && best != null && Compare(candidate, best) <= 0) continue;
             packaged = complete;
+            archiveBytes = complete ? ArchiveHint(item.GetProperty("assets"), stem + ".zip") : null;
             best = candidate;
             url = $"https://github.com/{Repo}/releases/tag/{Uri.EscapeDataString(raw)}";
             notes = item.TryGetProperty("body", out var body) && body.ValueKind == JsonValueKind.String
@@ -73,8 +75,24 @@ internal static class EccReleaseFeed
         return new {
             installedVersion = Current, version = best?.Groups["version"].Value ?? "", notes, url,
             available = best != null && Compare(best, current) > 0,
-            packaged, metadataOnly = true, installable = false
+            packaged, archiveBytes, metadataOnly = true, installable = false
         };
+    }
+
+    // Display only. The signed manifest controls the actual download.
+    private static long? ArchiveHint(JsonElement assets, string filename)
+    {
+        long? result = null;
+        foreach (var asset in assets.EnumerateArray())
+        {
+            if (asset.ValueKind != JsonValueKind.Object || !asset.TryGetProperty("name", out var name) ||
+                name.ValueKind != JsonValueKind.String || name.GetString() != filename) continue;
+            if (result.HasValue || !asset.TryGetProperty("size", out var size) ||
+                size.ValueKind != JsonValueKind.Number || !size.TryGetInt64(out var bytes) ||
+                bytes <= 0 || bytes > (512L << 20)) return null;
+            result = bytes;
+        }
+        return result;
     }
 
     internal static bool Newer(string version) => Tag.Match(version) is {Success:true} candidate && Compare(candidate,Tag.Match(Current))>0;

@@ -4,7 +4,14 @@ using System.Threading.Channels;
 
 namespace Ecc.Desktop;
 
-internal sealed record HostReading(long time,double? cpu,double? ram,double? ramTotal);
+internal sealed record VolumeReading(double? Free,double? Total);
+internal sealed record HostReading(long time,double? cpu,double? ram,double? ramTotal)
+{
+    // Session-only. Publish the drive readings and their timestamp as one
+    // snapshot. Only the requested numeric capacity may cross the UI boundary.
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal IReadOnlyDictionary<char,VolumeReading>? Volumes { get; init; }
+}
 internal sealed record HistoryView(string prefix,string range,long stepMs,HistoryPoint?[] points,string? warning);
 internal sealed record HistoryPoint(long time,int samples,double? cpu,double? ram,double? cpuTemp,double? gpuTemp,
     int? players,long? uptimeSec,int crashes,double? diskGrowthGiB,double? read,double? write,string[] markers,
@@ -55,6 +62,22 @@ internal sealed class PerformanceHistory
         Get(row,field) is {ValueKind:JsonValueKind.Number} v&&v.TryGetDouble(out var n)&&n>=0&&n<=max?n:null;
     private static bool Prefix(string s)=>s.Length is >0 and <=32&&s.All(c=>char.IsAsciiLetterOrDigit(c)||c is '_' or '-');
     private static bool Revision(string s)=>s.Length==64&&s.All(char.IsAsciiHexDigit);
+    internal static char? DriveLetter(string? drive)=>
+        drive is {Length:2}&&char.IsAsciiLetter(drive[0])&&drive[1]==':'?char.ToUpperInvariant(drive[0]):null;
+    private static IReadOnlyDictionary<char,VolumeReading>? Volumes(JsonElement disks)
+    {
+        if(disks.ValueKind!=JsonValueKind.Array||disks.GetArrayLength() is <1 or >26)return null;
+        var values=new Dictionary<char,VolumeReading>(disks.GetArrayLength());
+        foreach(var disk in disks.EnumerateArray()){
+            if(DriveLetter(Text(disk,"drive")) is not char key)continue;
+            var total=Value(disk,"total");
+            var free=Value(disk,"free");
+            if(total==0)total=null;
+            if(free>total)free=null;
+            if(!values.TryAdd(key,new(free,total)))values[key]=new(null,null);
+        }
+        return values;
+    }
     private void Submit(Input item)
     {
         if(!queue.Writer.TryWrite(item)&&Interlocked.Increment(ref dropped)==1)
@@ -162,7 +185,7 @@ internal sealed class PerformanceHistory
             var ram=Value(host,"ram");
             var total=Value(host,"ramTotal");
             if(ram>total)ram=null;
-            latest=new(at,cpu,ram,total);
+            latest=new(at,cpu,ram,total){Volumes=Volumes(disks)};
             var uptime=Environment.TickCount64/1000;
             var moved=line.Drive!=null&&line.Drive!=item.Drive;
             string? change=moved?"ECC drive changed":uptime<line.HostUptime?"Host restarted":null;

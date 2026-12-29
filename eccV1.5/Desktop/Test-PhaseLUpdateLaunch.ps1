@@ -54,7 +54,12 @@ try {
     [void][IO.Directory]::CreateDirectory($fixture)
     $branch=Join-Path $fixture 'Consent.ps1'
     $post=Join-Path $fixture 'AfterReady.ps1'
-    [IO.File]::WriteAllText($branch,$files.Extent.Text+[Environment]::NewLine+$guards[0].Extent.Text)
+    $restart=$tree.Find({param($node)
+        $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$workerRestart'
+    },$true)
+    if(!$restart){throw 'Could not locate the launcher restart decision.'}
+    $updateReady=$null
+    [IO.File]::WriteAllText($branch,(@($files.Extent.Text,$restart.Extent.Text,$guards[0].Extent.Text) -join [Environment]::NewLine))
     [IO.File]::WriteAllText($post,$after.Extent.Text)
     $realBridge=Join-Path $PSScriptRoot 'PerformanceBridge.ps1'
     $stub=Join-Path $fixture 'PerformanceBridge.ps1'

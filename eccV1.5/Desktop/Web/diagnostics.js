@@ -161,4 +161,164 @@
     pending.clear();times.clear()
   },{once:true})
   times.set('diagnostics.js',clock()-started)
+})();
+
+// Static, shared guidance. Never inspect the current value or copy form data into help.
+window.eccFieldHelp=(()=>{
+  const entries=new Map(),nodes=new WeakMap()
+  let sequence=0
+  function describe(input,help,key){
+    input.dataset.guide=key
+    const ids=new Set((input.getAttribute('aria-describedby')||'').split(/\s+/).filter(Boolean))
+    ids.add(help.id)
+    input.setAttribute('aria-describedby',[...ids].join(' '))
+  }
+  function attach(input,key,options={}){
+    const field=entries.get(key)
+    if(!input||!field)return
+    const host=options.host||input.closest('label')||input.parentElement
+    if(!host)return
+    const old=nodes.get(input)
+    let help=old?.help
+    const preset=input.type==='password'||options.preset==null||options.preset===''?field.default:options.preset
+    const {note,disabled,correction}=options
+    // Editing one value may refresh an entire group. Keep unchanged text
+    // and accessible descriptions in place across keystrokes and repaints.
+    if(old&&old.field===field&&old.preset===preset&&old.note===note&&old.disabled===disabled&&
+       old.correction===correction&&help.parentElement===host&&!options.peers)return help
+    if(!help){
+      help=document.createElement('span')
+      help.className='ecc-field-help'
+      help.id='ecc-guide-'+(++sequence)
+    }
+    nodes.set(input,{help,field,preset,note,disabled,correction})
+    // Keep the field name short when guidance lives inside its label.
+    if(host.closest('label')?.contains(input)&&!input.hasAttribute('aria-label')&&!input.hasAttribute('aria-labelledby')){
+      const label=host.closest('label').cloneNode(true)
+      for(const extra of label.querySelectorAll('input,textarea,select,button,small,.ecc-field-help'))extra.remove()
+      const name=label.textContent.trim()
+      if(name)input.setAttribute('aria-label',name)
+    }
+    help.replaceChildren()
+    const line=(name,text)=>{
+      const item=document.createElement('span')
+      item.className='efh-'+name
+      item.textContent=text
+      help.append(item)
+      return item
+    }
+    line('purpose',field.purpose)
+    line('rule',field.rule+' '+field.blank)
+    const use=line('use','')
+    const bold=text=>Object.assign(document.createElement('b'),{textContent:text})
+    use.append(bold('Default'),' '+preset+' · ',bold('Example'),' '+field.example+' · '+field.effect)
+    if(field.depends||note)line('note',[field.depends,note].filter(Boolean).join(' '))
+    if(disabled)line('disabled',disabled)
+    if(correction)line('correction',correction)
+    if(help.parentElement!==host)host.append(help)
+    describe(input,help,key)
+    for(const peer of options.peers||[])describe(peer,help,key)
+    return help
+  }
+  attach.register=(group,fields)=>{
+    for(const [key,field] of Object.entries(fields))entries.set(key,Object.freeze({...field,group,key}))
+  }
+  attach.get=key=>entries.get(key)
+  attach.inventory=()=>[...entries.values()]
+  return attach
+})();
+
+// Inline operation feedback is shared by desktop and LAN. It observes work,
+// never starts it. One clock serves all visible operations without host polls.
+window.eccFeedback=(()=>{
+  const views=new WeakMap(),running=new Set()
+  const labels={pending:'Pending',progress:'In progress',waiting:'Waiting for input',complete:'Complete',
+    partial:'Partial',interrupted:'Interrupted',stale:'Stale',failed:'Failed'}
+  let timer
+  function text(el,value){if(el.textContent!==value)el.textContent=value}
+  function elapsed(v,now){
+    const seconds=Math.floor(Math.max(0,now-v.started)/1000)
+    if(seconds===v.seconds)return
+    v.seconds=seconds
+    text(v.time,String(Math.floor(seconds/60)).padStart(2,'0')+':'+String(seconds%60).padStart(2,'0'))
+  }
+  function tick(){
+    const now=performance.now()
+    for(const v of running){
+      if(!v.box.isConnected)running.delete(v)
+      else if(!document.hidden)elapsed(v,now)
+    }
+    if(!running.size){clearInterval(timer);timer=null}
+  }
+  function create(parent){
+    const make=(host,tag,cls)=>{
+      const el=document.createElement(tag)
+      el.className=cls
+      host.append(el)
+      return el
+    }
+    const box=make(parent,'section','ecc-feedback')
+    const line=make(box,'div','ef-line')
+    const label=make(line,'strong','ef-state')
+    label.setAttribute('role','status')
+    label.setAttribute('aria-atomic','true')
+    const title=make(line,'span','ef-title')
+    const time=make(line,'time','ef-time')
+    time.setAttribute('aria-label','Elapsed minutes and seconds')
+    const progress=make(box,'progress','ef-progress')
+    const reason=make(box,'div','ef-reason')
+    const link=make(box,'button','ef-journal')
+    link.type='button'
+    link.textContent='Journal'
+    const v={box,label,title,time,progress,reason,link}
+    link.onclick=()=>{
+      if(v.journal&&canRead())window.eccOpenRequestJournal(v.journal)
+    }
+    views.set(parent,v)
+    return v
+  }
+  function canRead(){
+    const lan=window.eccLan
+    return typeof window.eccOpenRequestJournal==='function'&&(!lan||!lan.ending&&lan.state?.canJournal&&lan.state.role==='Owner'&&lan.readJournal)
+  }
+  return (parent,info)=>{
+    if(!parent)return
+    let v=views.get(parent)
+    if(v&&(!info||v.box.parentNode!==parent)){
+      running.delete(v)
+      v.box.remove()
+      views.delete(parent)
+      v=null
+    }
+    if(!info||!Object.hasOwn(labels,info.state))return
+    v??=create(parent)
+    const {state,title,reason,started,done,total,unit}=info
+    const active=state==='pending'||state==='progress'||state==='waiting'
+    const now=performance.now()
+    if(Number.isFinite(started))v.started=started
+    else if(v.started===undefined||active&&!v.active)v.started=now
+    if(active||v.active||v.active===undefined||v.lastStart!==v.started)elapsed(v,now)
+    v.lastStart=v.started
+    v.active=active
+    if(active){
+      running.add(v)
+      timer??=setInterval(tick,1000)
+    }else running.delete(v)
+    if(v.box.dataset.state!==state)v.box.dataset.state=state
+    text(v.label,labels[state])
+    text(v.title,title||'')
+    const measured=state==='progress'&&Number.isFinite(done)&&Number.isFinite(total)&&total>0&&done>=0&&done<=total
+    v.progress.hidden=!measured
+    if(measured){
+      if(v.progress.max!==total)v.progress.max=total
+      if(v.progress.value!==done||!v.progress.hasAttribute('value'))v.progress.value=done
+      v.progress.setAttribute('aria-label',title||'Operation progress')
+    }
+    const amount=measured?(unit==='%'?Math.floor(done/total*100)+'%':done.toLocaleString()+' / '+total.toLocaleString()+(unit?' '+unit:'')):''
+    text(v.reason,[amount,reason].filter(Boolean).join(' · '))
+    v.reason.hidden=!v.reason.textContent
+    v.journal=typeof info.journal==='string'?info.journal:''
+    v.link.hidden=!(v.journal&&canRead())
+    return v.box
+  }
 })()

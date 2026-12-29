@@ -112,7 +112,7 @@ function attachMetricSource(strip,detail,lan,series,outboundSeries,paintPlots){
     if(labels[i][1].textContent!==b)labels[i][1].textContent=b
   }
   const driveHistory=new Map()
-  let selected='',latest,automatic,previousGpu,staleTimer,menuKey=''
+  let selected='',latest,automatic,previousGpu,staleTimer,sensorTimer,previousInput,menuKey=''
   function toggle(open){
     menu.hidden=!open
     picker.setAttribute('aria-expanded',String(open))
@@ -165,7 +165,8 @@ function attachMetricSource(strip,detail,lan,series,outboundSeries,paintPlots){
   }}
   function resetStrip(){
     clearTimeout(staleTimer)
-    latest=automatic=previousGpu=undefined
+    clearTimeout(sensorTimer)
+    latest=automatic=previousGpu=previousInput=undefined
     selected=menuKey=''
     toggle(false)
     picker.disabled=true
@@ -179,7 +180,11 @@ function attachMetricSource(strip,detail,lan,series,outboundSeries,paintPlots){
   }
   function receive(data){
     if(data?.type!=='performance.sample')return
-    if(Date.now()-data.time>=6000)return
+    const elapsed=Date.now()-data.time
+    if(!Number.isFinite(data.time)||elapsed<0||elapsed>=6000||!data.host||data.time<latest?.time)return
+    if(data.time===latest?.time&&JSON.stringify(data)===JSON.stringify(previousInput))return
+    previousInput=data
+    data=window.eccPerformance?.normalizeSample?.(data,elapsed)??data
     picker.disabled=false
     latest=data
     const h=data.host,ai=data.ai
@@ -193,20 +198,30 @@ function attachMetricSource(strip,detail,lan,series,outboundSeries,paintPlots){
     for(const key of driveHistory.keys())if(!present.has(key))driveHistory.delete(key)
     const disk=disks(data)
     const used=h.ramTotal>0&&Number.isFinite(h.ram)?100*h.ram/h.ramTotal:null
-    const age=Number.isFinite(h.hardwareAgeMs)?fmt(h.hardwareAgeMs/1000,' s old',1):'No sensor sample'
-    const gpuKey=JSON.stringify([h.gpuName,h.gpuSource])
-    if(previousGpu!==gpuKey){series[2].length=0;previousGpu=gpuKey}
-    pair(0,fmt(h.cpu,'%'),fmt(h.cpuTemp,' °C'))
-    detail(0,'Host CPU including ECC · '+fmt(h.cpu,'%',1)+' · '+(h.cpuSource||'Unavailable')+'\n'+
-      (h.cpuTempStatus==='NeedsDriver'?'CPU temperature requires the PawnIO driver':fmt(h.cpuTemp,' °C',1)+' · '+(h.cpuTempSource||'Unavailable')+' · '+(h.cpuTempStatus||'Unavailable'))+' · '+age)
-    pair(1,fmt(h.ram)+' / '+fmt(h.ramTotal,' GiB'),fmt(used,'% used'))
-    const rateLabel=h.ramSpeedSource==='Mixed'?'Mixed speeds':h.ramSpeedMts>0?
-      [h.ramSpeedSource,h.ramSpeedMts,'MT/s'].filter(Boolean).join(' '):'Data rate unavailable'
-    detail(1,'Host physical memory · '+(h.ramType||'Type unavailable')+' · '+rateLabel+
-      '\nCL–tRCD–tRP–tRAS · '+(h.ramTimings||'Not reported by host')+
-      '\nUsed '+fmt(h.ram,' GiB',2)+' ('+fmt(used,'%',1)+') · Available '+fmt(h.ramAvailable,' GiB',2)+' · Usable '+fmt(h.ramTotal,' GiB',2))
-    pair(2,fmt(h.gpu,'%')+' · '+fmt(h.gpuTemp,' °C'),'VRAM '+fmt(h.vram,'',1)+' / '+fmt(h.vramTotal,' GiB'))
-    detail(2,(h.gpuName||'Unknown adapter')+' · '+(h.gpuSource||'Unavailable')+' · '+age+'\nHost GPU '+fmt(h.gpu,'%',1)+' · '+fmt(h.gpuTemp,' °C',1)+' · Dedicated VRAM '+fmt(h.vram,'',2)+' / '+fmt(h.vramTotal,' GiB',2))
+    function sensorLabels(h,delay){
+      const age=[h.hardwareStatus,Number.isFinite(h.hardwareAgeMs)?fmt((h.hardwareAgeMs+delay)/1000,' s old',1):'No sensor sample'].filter(Boolean).join(' · ')
+      const cpuAge=Number.isFinite(h.cpuTempAgeMs)?fmt((h.cpuTempAgeMs+delay)/1000,' s old',1):age
+      const gpuKey=JSON.stringify([h.gpuName,h.gpuSource])
+      if(previousGpu!==gpuKey){series[2].length=0;previousGpu=gpuKey}
+      pair(0,fmt(h.cpu,'%'),fmt(h.cpuTemp,' °C'))
+      detail(0,'Host CPU including ECC · '+fmt(h.cpu,'%',1)+' · '+(h.cpuSource||'Unavailable')+'\n'+
+        (h.cpuTempStatus==='NeedsDriver'?'CPU temperature requires the PawnIO driver':fmt(h.cpuTemp,' °C',1)+' · '+(h.cpuTempSource||'Unavailable')+' · '+(h.cpuTempStatus||'Unavailable'))+' · '+cpuAge)
+      pair(1,fmt(h.ram)+' / '+fmt(h.ramTotal,' GiB'),fmt(used,'% used'))
+      const rateLabel=h.ramSpeedSource==='Mixed'?'Mixed speeds':h.ramSpeedMts>0?
+        [h.ramSpeedSource,h.ramSpeedMts,'MT/s'].filter(Boolean).join(' '):'Data rate unavailable'
+      detail(1,'Host physical memory · '+(h.ramType||'Type unavailable')+' · '+rateLabel+
+        '\nCL–tRCD–tRP–tRAS · '+(h.ramTimings||'Not reported by host')+
+        '\nUsed '+fmt(h.ram,' GiB',2)+' ('+fmt(used,'%',1)+') · Available '+fmt(h.ramAvailable,' GiB',2)+' · Usable '+fmt(h.ramTotal,' GiB',2))
+      pair(2,fmt(h.gpu,'%')+' · '+fmt(h.gpuTemp,' °C'),'VRAM '+fmt(h.vram,'',1)+' / '+fmt(h.vramTotal,' GiB'))
+      detail(2,(h.gpuName||'Unknown adapter')+' · '+(h.gpuSource||'Unavailable')+' · '+age+'\nHost GPU '+fmt(h.gpu,'%',1)+' · '+fmt(h.gpuTemp,' °C',1)+' · Dedicated VRAM '+fmt(h.vram,'',2)+' / '+fmt(h.vramTotal,' GiB',2))
+      clearTimeout(sensorTimer)
+      const due=Math.min(...[h.hardwareAgeMs,h.cpuTempAgeMs].filter(a=>Number.isFinite(a)&&a>=0&&a+delay<=20000).map(a=>20001-a-delay))
+      if(due<6000-delay&&window.eccPerformance?.normalizeSample)sensorTimer=setTimeout(()=>{
+        const age=Date.now()-data.time
+        if(age>=0&&age<6000)sensorLabels(window.eccPerformance.normalizeSample(data,age).host,age)
+      },due)
+    }
+    sensorLabels(h,elapsed)
     const rate=n=>n>=1024?fmt(n/1024,' GiB/s',1):fmt(n,' MiB/s',n>=100?0:1)
     pair(3,'↓ '+rate(h.networkIn),'↑ '+rate(h.networkOut))
     detail(3,'↓ In · Received '+fmt(h.networkIn,' MiB/s',2)+'\n↑ Out · Sent '+fmt(h.networkOut,' MiB/s',2)+'\nExcludes loopback and tunnels')
@@ -227,6 +242,9 @@ function attachMetricSource(strip,detail,lan,series,outboundSeries,paintPlots){
         pair(i,'—','No sample')
         detail(i,'No recent sample')
       }
+      latest=automatic=previousInput=undefined
+      clearTimeout(sensorTimer)
+      delete strip.dataset.sample
       detail(4,'No recent sample')
       toggle(false)
       picker.disabled=true
@@ -238,7 +256,7 @@ function attachMetricSource(strip,detail,lan,series,outboundSeries,paintPlots){
       outboundSeries.length=0
       paintPlots()
       window.eccDiagnostic('WARN','Performance','No host telemetry received for six seconds')
-    },6000)
+    },6000-elapsed)
     if(lan){strip.dataset.sample=String(data.time);return}
     window.eccPerformance.sample({...data,disk,players:Number.isFinite(players.total)?players.total:null,
       bot:discordState?.connected?(discordState.status==='Connected'?'online':'retrying'):'offline',
@@ -495,6 +513,12 @@ function buildHeader(){
     clearTimeout(timer)
     if(!owner)return
     observer.disconnect()
+    const refs=owner.getAttribute('aria-describedby')?.split(/\s+/)
+    if(refs?.includes(card.id)){
+      const rest=refs.filter(v=>v!==card.id).join(' ')
+      if(rest)owner.setAttribute('aria-describedby',rest)
+      else owner.removeAttribute('aria-describedby')
+    }
     if(card.matches(':popover-open'))card.hidePopover()
     card.remove()
     owner=null
@@ -509,12 +533,15 @@ function buildHeader(){
       if(!text)return hide()
       if(card.isConnected&&card.textContent===text)return
       card.textContent=text
+      card.scrollTop=0
       if(!card.isConnected){
         ;(owner.closest('dialog[open]')||document.body).append(card)
         card.showPopover()
         card.classList.add('visible')
+        owner.setAttribute('aria-describedby',[owner.getAttribute('aria-describedby'),card.id].filter(Boolean).join(' '))
         observer.observe(owner,{attributes:true,attributeFilter:['data-tip','aria-label','href']})
       }
+      card.classList.toggle('long-hint',card.scrollHeight>card.clientHeight+1)
       const r=owner.getBoundingClientRect(),w=card.offsetWidth,h=card.offsetHeight
       card.style.left=Math.max(8,Math.min(innerWidth-w-8,r.left+(r.width-w)/2))+'px'
       card.style.top=Math.max(8,Math.min(innerHeight-h-8,r.bottom+h+18<=innerHeight?r.bottom+10:r.top-h-10))+'px'
@@ -524,21 +551,35 @@ function buildHeader(){
     }finally{log('PERF','Displayed an ECC tooltip',performance.now()-start)}
   }
   function enter(e){
-    if(e.pointerType==='touch'||e.buttons)return
+    if(e.pointerType==='touch'||e.buttons||card.contains(e.target))return
     const next=e.target.closest('[data-tip],a[href],button[aria-label],[role=button][aria-label]')
     if(next===owner)return
+    // Opening a dialog can put its backdrop under a stationary pointer after
+    // Tab has already focused a control. Keep that keyboard hint available.
+    if(!next&&owner===document.activeElement&&owner?.matches(':focus-visible'))return
     hide()
     if(!next||next.closest('#metrics'))return
     owner=next
     timer=setTimeout(paint,280)
   }
   document.addEventListener('pointerover',enter,true)
-  document.addEventListener('pointerout',e=>{if(owner&&!owner.contains(e.relatedTarget))hide()},true)
+  document.addEventListener('pointerout',e=>{
+    if(owner===document.activeElement&&owner?.matches(':focus-visible'))return
+    if(owner&&!owner.contains(e.relatedTarget)&&!card.contains(e.relatedTarget))hide()
+  },true)
   document.addEventListener('focusin',e=>{if(e.target.matches(':focus-visible'))enter(e)},true)
   document.addEventListener('focusout',hide,true)
-  document.addEventListener('keydown',e=>{if(e.key==='Escape')hide()},true)
+  document.addEventListener('keydown',e=>{
+    if(e.key==='Escape')hide()
+    if(owner===document.activeElement&&card.isConnected&&card.classList.contains('long-hint')&&
+      !e.altKey&&!e.ctrlKey&&!e.shiftKey&&['PageDown','PageUp'].includes(e.key)){
+      e.preventDefault()
+      card.scrollTop+=(e.key==='PageDown'?1:-1)*Math.max(1,card.clientHeight-24)
+    }
+  },true)
   document.addEventListener('scroll',e=>{if(owner&&e.target.contains(owner))hide()},true)
-  for(const event of ['pointerdown','resize','blur'])window.addEventListener(event,hide,true)
+  window.addEventListener('pointerdown',e=>{if(!card.contains(e.target))hide()},true)
+  for(const event of ['resize','blur'])window.addEventListener(event,hide,true)
   log('DEBUG','Shared tooltip handlers registered.')
   log('CONTEXT','ECC hints are available on hover and keyboard focus.')
 })()

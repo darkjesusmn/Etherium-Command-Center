@@ -98,6 +98,7 @@
 .gt .mv-plan .gt-read,.gt .mv-receipts .gt-read{user-select:text}
 .mv-guidance{font-size:.9em;line-height:1.36;color:#d6e7ff;background:#102343;border-left:3px solid var(--cyan);padding:.42em .7em;overflow-wrap:anywhere}
 .mv-facts .mv-guidance{margin:0 0 .55em}
+.mv-check strong{display:block;color:var(--cyan);margin-bottom:.16em}
 .mv-banner .mv-thumb:has(img){width:clamp(3em,5vh,4em);background:#061126}
 .mv-thumb:has(img){background:#071225}
 .mv-thumb img{min-width:0;min-height:0}

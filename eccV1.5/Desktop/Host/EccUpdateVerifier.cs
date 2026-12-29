@@ -7,8 +7,8 @@ namespace Ecc.Desktop;
 
 internal static class EccUpdateVerifier
 {
-    private const long MaxArchive = 512L << 20;
-    private const long MaxExpanded = 1L << 30;
+    internal const long MaxArchive = 512L << 20;
+    internal const long MaxExpanded = 1L << 30;
 
     internal static long ValidateManifest(byte[] manifest, byte[] signature, string version, string channel)
     {
@@ -58,7 +58,7 @@ internal static class EccUpdateVerifier
     }
 
     // Caller must supply the same bytes authenticated by ValidateManifest.
-    internal static void ValidatePackage(string zipPath, byte[] manifest)
+    internal static long ValidatePackage(string zipPath, byte[] manifest)
     {
         var (length, hash) = ReadManifest(manifest, null, null);
         using var file = File.OpenRead(zipPath);
@@ -92,6 +92,7 @@ internal static class EccUpdateVerifier
                 if ((actual += count) > entry.Length) throw new InvalidDataException("Oversized update entry.");
             if (actual != entry.Length) throw new InvalidDataException("Truncated update entry.");
         }
+        return MaxExpanded-remaining;
     }
 
     private static bool Owned(string name)

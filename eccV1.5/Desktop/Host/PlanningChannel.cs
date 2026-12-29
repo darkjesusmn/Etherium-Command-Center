@@ -103,7 +103,7 @@ internal sealed partial class ServerChannel
                         if(result is ResourcePlanning.Estimate {warning:true} estimate){
                             var targets=input.GetProperty("targets");
                             var scope=targets.GetArrayLength()==1?targets[0].GetProperty("prefix").GetString()!:"MULTI";
-                            DesktopTrace.LaunchPressure(scope,estimate.headline);
+                            DesktopTrace.LaunchPressure(scope,estimate.headline,targets.GetArrayLength()>1);
                         }
                         return JsonSerializer.Serialize(new {requestId=id,ok=true,result});
                     },shutdown);

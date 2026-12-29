@@ -272,6 +272,7 @@ internal sealed partial class DesktopWindow : Form
             AttachAgents(core,home,root,token);
             servers.Attach(core,home);
             profileChannel=new ProfileChannel(root,root,token,servers);
+            storageInventory.ReadLocations=profileChannel.ReadStorageAsync;
             await profileChannel.Attach(core,home);
             telemetry=new PerformanceFeed(root,core,home);
             servers.History=telemetry.History;

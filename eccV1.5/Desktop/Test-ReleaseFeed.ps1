@@ -69,6 +69,28 @@ if (args.Contains("--stable-fixture"))
 }
 var assets=new[]{".json",".json.sig",".zip"}.Select(ext=>new {name=$"ECC-{newer}-win-x64{ext}"}).ToArray();
 var packaged=new {tag_name="v"+newer, prerelease=false, draft=false, body="Notes", assets};
+object Sized(string version, object? size, bool duplicate=false, bool complete=true)
+{
+    var stem=$"ECC-{version}-win-x64";
+    var zip=new {name=stem+".zip",size};
+    var files=new List<object>{new {name=stem+".json",size=81},new {name="other.zip",size=99},zip};
+    if(complete) files.Add(new {name=stem+".json.sig"});
+    if(duplicate) files.Add(zip);
+    return new {tag_name="v"+version, prerelease=false, draft=false, assets=files};
+}
+void Hint(long? expected, params object[] rows)
+{
+    dynamic selected=EccReleaseFeed.SelectRelease(JsonSerializer.SerializeToElement(rows),false);
+    if ((long?)selected.archiveBytes != expected) throw new Exception("Unexpected archive hint " + JsonSerializer.Serialize(selected));
+    passed++;
+}
+Hint(1,Sized(newer,1),Row($"v{next}.2.0"));
+Hint(512L<<20,Sized(newer,512L<<20));
+Hint(null,packaged);
+Hint(null,Sized(newer,12,duplicate:true));
+Hint(null,Sized(newer,12,complete:false));
+foreach (var invalid in new object?[]{null,0,-1,"123",12.5,true,(512L<<20)+1,ulong.MaxValue})
+    Hint(null,Sized("0.1.0",42),Sized(newer,invalid));
 await Check("package beats announcement", false,"v"+newer,true,Row($"v{next}.2.0"),packaged);
 await Check("package remains selected",false,"v"+newer,true,packaged,Row($"v{next}.2.0"));
 await Check("withdrawn",false,"",false,packaged with {draft=true});

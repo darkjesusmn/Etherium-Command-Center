@@ -7,10 +7,16 @@
   if(desktopSession)window.eccSessionStartup={boot}
   const channel=typeof BroadcastChannel==='function'?new BroadcastChannel('ecc-session'):null
   const back=()=>{document.documentElement.hidden=true;location.replace('/ecc')}
-  async function post(op,payload={},timeout=9000){
+  async function post(op,payload={},timeout=9000,review){
     const response=await fetch('/api/'+op,{method:'POST',mode:'same-origin',credentials:'same-origin',cache:'no-store',
       redirect:'error',signal:AbortSignal.timeout(timeout),headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})
+    if(review&&op==='host'&&payload.op==='InstallUpdate'){
+      const id=Number(response.headers?.get('X-ECC-Journal-Request'))
+      if(Number.isInteger(id)&&id>0&&id<=2147483647)review.id=id
+    }
     if(response.status===204)return {}
+    if(op==='status'&&response.status===503&&response.headers?.get('X-ECC-Restart')==='update')
+      throw Object.assign(Error('ECC is restarting for an update.'),{updateRestart:true})
     if(response.status===401||response.status===403){
       if(window.eccLan)disconnect()
       throw Error('Sign in to continue.')
@@ -118,13 +124,13 @@
     return queueFailure([code,Math.max(0,reportActions.indexOf(operation)),Math.max(0,reportReasons.indexOf(reason)),request])
   }
   const levels=['DEBUG','CONTEXT','ERROR','PERF']
-  window.eccDiagnostic=lan.diagnostic=(level,area,message,ms)=>{
+  window.eccDiagnostic=lan.diagnostic=(level,area,message,ms,requestId)=>{
     const index=levels.indexOf(level)
     if(account&&index>=0){
       const slot=(area==='Performance'?0:area==='Navigation'?4:8)+index
       if(events[slot]<65535)events[slot]++
     }
-    console.debug('[ECC LAN]',level,area,message,Number.isFinite(ms)?Math.round(ms)+' ms':'')
+    console.debug('[ECC LAN]',level,Number.isSafeInteger(requestId)?area+' · request '+requestId:area,message,Number.isFinite(ms)?Math.round(ms)+' ms':'')
   }
   const trace=(level,message,start)=>window.eccDiagnostic(level,'Browser',message,start===undefined?undefined:performance.now()-start)
   let cleanup,personalRequest,panelEpoch=0
@@ -374,12 +380,12 @@
     if(op==='Chat')return browserTask('social','agents-chat','',{id:args.provider,text:args.prompt})
     if(op==='Save'){
       const p=providers.find(item=>item.provider===args.provider)
-      if(!p?.revision)throw Error('Refresh provider settings before saving.')
+      if(!p?.revision)throw Object.assign(Error('Refresh provider settings before saving.'),{stale:true})
       const {provider,model,endpoint,clearKey,key=''}=args
       if(p.hasKey&&endpoint!==p.endpoint&&!clearKey&&!key)throw Error('Changing the API server requires clearing or replacing the saved key.')
       const summary='Save '+provider+' for all ECC users?\nModel · '+(model||'None')+
         (endpoint?'\nAPI server · '+endpoint:'')+'\n'+(clearKey?'Remove the saved key.':key?'Store the new key.':'Keep current credentials.')
-      if(!await reviewTool(summary))throw Error('Save cancelled. Your changes are still in this form.')
+      if(!await reviewTool(summary))throw Object.assign(Error('Save cancelled. Your changes are still in this form.'),{interrupted:true,reported:true})
       const result=await browserTask('integration','provider-save','',{revision:p.revision,provider,model,endpoint,key,clearKey,confirmed:true})
       if(!result.saved)throw Error('Save unconfirmed. Check the provider settings before retrying.')
     }else if(op!=='Get')throw Error('Use ECC on the server PC for this operation.')
@@ -391,7 +397,7 @@
       })
       return {providers}
     }catch(error){
-      if(op==='Save')throw Object.assign(Error('Saved. Reload before making another change.'),{reported:!!(error?.reported||error?.hostReported)})
+      if(op==='Save')throw Object.assign(Error('Saved. Reload before making another change.'),{partial:true,reported:!!(error?.reported||error?.hostReported)})
       throw error
     }
   }
@@ -475,10 +481,21 @@
       if(closed||busy)return
       busy=panel.inert=reload.disabled=true
       let receipt=''
+      const started=performance.now(),saving=!!review&&op!=='embed-send'
+      function report(state,reason,error){
+        if(saving&&window.eccFeedback){
+          if(!status.querySelector('.ecc-feedback'))status.replaceChildren()
+          window.eccFeedback(status,{state,title:'Save automated replies',reason,started,journal:error?.journal})
+        }else text(status,reason)
+      }
       try{
         if(review){
-          if(!await reviewTool(review)||closed)return
-          text(status,'Waiting for ECC…')
+          if(saving)report('waiting','Review the changes before saving.')
+          if(!await reviewTool(review)||closed){
+            if(saving&&!closed)report('interrupted','Review cancelled. No request was sent.')
+            return
+          }
+          report('pending','Waiting for ECC…')
           const result=await browserTask('integration',op,'',{...args,confirmed:true})
           if(closed)return
           if(op==='embed-send'?!result.sent:!result.saved)throw Error()
@@ -486,18 +503,22 @@
           receipt=op==='embed-send'?'Embed sent.':'Saved.'
           panel.replaceChildren()
         }
-        text(status,receipt+' Refreshing…')
+        report('pending',receipt+' Refreshing…')
         const data=await browserTask('integration',app,'',{})
         if(closed)return
         panel.replaceChildren()
-        text(status,receipt)
         if(app==='replies')replies(data)
         else editor(data)
+        report('complete',receipt)
         body.scrollTop=0
         return true
-      }catch{
-        if(!closed)failure(receipt?receipt+' Reload to see the latest settings.':op==='embed-send'?'Delivery unconfirmed. Check Discord before retrying.':
-          review?'Save unconfirmed. Review fields and reload to check for changes before retrying.':'Could not refresh. Try again.')
+      }catch(error){
+        if(!closed){
+          report(receipt?'partial':error.stale?'stale':error.interrupted?'interrupted':'failed',
+            receipt?receipt+' Reload to see the latest settings.':op==='embed-send'?'Delivery unconfirmed. Check Discord before retrying.':
+            review?'Save unconfirmed. Review fields and reload to check for changes before retrying.':'Could not refresh. Try again.',error)
+          body.scrollTop=0
+        }
       }finally{busy=panel.inert=reload.disabled=false}
     }
     function replies(data){
@@ -580,6 +601,21 @@
 
 
 
+  function feedbackLink(response,family,op,prefix,provider){
+    const id=response.headers?.get('X-ECC-Journal-Request')
+    if(!lan.state?.canJournal||lan.state.role!=='Owner'||!/^[1-9]\d{0,9}$/.test(id||''))return
+    if(family==='integration'&&!prefix&&['reply-save','reply-delete','reply-batch','provider-save'].includes(op)){
+      if(response.headers?.get('X-ECC-Journal-Source')==='desktop'){
+        if(op!=='provider-save')return 'Discord · Save · request '+id
+        if(['hermes','local','grok','claude','codex','chatgpt'].includes(provider))
+          return 'AI Agents '+provider+' Save · request '+id
+        return
+      }
+      return 'Browser tools · integration '+op+' · request '+id
+    }
+    if(/^[a-z0-9_-]{1,32}$/i.test(prefix)&&/^[a-z]+$/.test(family)&&/^[a-z-]+$/.test(op))
+      return 'Browser tools · '+family+' '+op+' for ['+prefix+'] · request '+id
+  }
   async function browserTask(family,op,prefix='',args={}){
     const device=ownerDevice
     if(!device||!account||goodUntil<=Date.now())throw Error('Refresh your session before continuing.')
@@ -596,9 +632,9 @@
       if(response.status===401||response.status===403)disconnect('Access changed. Sign in again.')
       if(response.status===409&&((family==='integration'&&['providers','provider-save'].includes(op))||(family==='social'&&['agents-list','agents-chat'].includes(op)))){
         trace('CONTEXT','The host declined '+label+'. Check the host Journal.')
-        throw Object.assign(Error(op==='agents-chat'?'Chat was not confirmed. Check the host Journal and provider connection before retrying.':'Refresh AI Agents and check the host Journal for provider settings errors.'),{hostReported:true})
+        throw Object.assign(Error(op==='agents-chat'?'Chat was not confirmed. Check the host Journal and provider connection before retrying.':'Refresh AI Agents and check the host Journal for provider settings errors.'),{hostReported:true,journal:feedbackLink(response,family,op,prefix,args.provider)})
       }
-      if(!response.ok)throw Object.assign(Error('Host request interrupted. Check the Journal before retrying.'),{hostReported:[503,504].includes(response.status)&&response.headers?.get('X-ECC-Reported')==='1'})
+      if(!response.ok)throw Object.assign(Error('Host request interrupted. Check the Journal before retrying.'),{journal:feedbackLink(response,family,op,prefix),hostReported:[503,504].includes(response.status)&&response.headers?.get('X-ECC-Reported')==='1'})
       const data=await response.json()
       if(!data.ok||device!==ownerDevice)throw Error()
       trace('CONTEXT',label+' completed.')
@@ -606,7 +642,7 @@
     }catch(error){
       if(error.hostReported)throw error
       trace('ERROR',label+' unconfirmed.')
-      throw Object.assign(Error('Operation unconfirmed. Refresh and check the current state before retrying.'),{reported:true})
+      throw Object.assign(Error('Operation unconfirmed. Refresh and check the current state before retrying.'),{reported:true,interrupted:true,journal:error.journal})
     }finally{
       activeTasks.delete(controller)
       clearTimeout(timeout)
@@ -631,8 +667,10 @@
         const response=await fetch('/api/config',{method:'POST',mode:'same-origin',redirect:'error',cache:'no-store',
           signal:controller.signal,headers:{'Content-Type':'application/json'},
           body:JSON.stringify({...key,op,...extra})})
-        if(!response.ok)throw Error('Check the file on the host and reload before retrying.')
+        if(!response.ok)throw Object.assign(Error('Check the file on the host and reload before retrying.'),{
+          stale:response.status===409,journal:feedbackLink(response,'config',op,key.prefix)})
         const data=await response.json()
+        if(op==='save'&&data.ok)window.eccProfilesLibrary?.invalidate?.(p)
         trace('CONTEXT','Config '+op+' completed.')
         return data
       }catch(err){
@@ -713,10 +751,10 @@
   }
   lan.account=()=>{closePanel();showPage();personal('Me')};el('personal').onclick=lan.account
   lan.users=()=>{if(lan.state?.canManage)el('manage').click()}
-  lan.host=async(op,args={})=>{
+  lan.host=async(op,args={},review)=>{
     if(!lan.state?.canHost||lan.state.role!=='Owner'||expired||Date.now()>=goodUntil)
       throw Error('An active Owner connection is required.')
-    return (await post('host',{...args,op},30000)).view
+    return (await post('host',{...args,op},30000,review)).view
   }
   lan.overview=()=>showDashboard()
   lan.fullscreen=()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen()
@@ -782,7 +820,7 @@
     if(['Performance','Log Explorer','Server Control'].includes(name))return false
     mount(body,({'Profile Editor':'profile','Config Editor':'config','Java & Memory':'java','Hytale Manager':'special','Fika Headless':'special',
       'Server Manager':'manager','Connection Checks':'checks','Server Commands':'commands','Players':'players','Item Spawner':'items','Vehicle Spawner':'vehicles',
-      'Modded Spawner':'modded','Hytale Mods':'mods','Minecraft Mods':'mods','Mods & Workshop':'mods','SPT Mods':'mods',
+      'Modded Spawner':'modded','Hytale Mods':'mods','Minecraft Mods':'mods','Mods & Workshop':'mods','SPT Mods':'mods','Existing mods':'mods',
       'World Manager':'tools','Save Manager':'tools','Telnet Console':'commands','Palworld Server':'tools'})[name],p.prefix)
     return true
   }
@@ -846,6 +884,7 @@
   // One outstanding result per profile in this page only. Reloading or
   // changing accounts must never replay a previous user's notification.
   const pendingActions=new Map()
+  const readPerformance=(op,args)=>browserTask('performance',op,'',args)
   function snapshot(data){
     if(!data.ecc||!data.username||!Array.isArray(data.servers))return disconnect()
     const next=JSON.stringify([data.username,data.role,data.workspaceDevice,data.timingSession,data.canManage,data.canHost,data.showLogs,data.canJournal,
@@ -854,8 +893,9 @@
     scope=next
     timingSession=Number.isSafeInteger(data.timingSession)&&data.timingSession>=0?data.timingSession:undefined
     account=data.username;ownerDevice=data.workspaceDevice;isOwner=data.role==='Owner'&&!!ownerDevice
-    lan.performanceRead=isOwner?(op,args)=>browserTask('performance',op,'',args):null
-    lan.readJournal=data.canJournal?()=>post('journal'):null
+    lan.performanceRead=isOwner?readPerformance:null
+    lan.readJournal=data.canJournal?change=>post('journal',change||{}):null
+    window.eccJournalBadge?.(data.canJournal?data.journalUnread:0)
     document.getElementById('openJournal').classList.toggle('available',!!lan.readJournal)
     el('manage').hidden=!data.canManage
     savedTheme=data.theme||'ECC Original'
@@ -879,22 +919,39 @@
     }
     for(const [body,clean] of mounts)if(!body.isConnected&&!profiles.some(p=>p.windows?.some(w=>w.contains(body)))){clean();mounts.delete(body)}
     lan.state=data
+    window.eccSettings?.hostChanged?.()
     window.eccOperations.acceptLan?.(data)
     if(resolveReady){resolveReady(data);resolveReady=null;sample()}
     else lan.applySnapshot?.(previewTheme?{...data,theme:previewTheme}:data)
+  }
+  let awaitingUpdate=false
+  function clearHostSettings(){
+    if(!lan.state?.hostSettings)return
+    lan.state.hostSettings=null
+    window.eccSettings?.hostChanged?.()
   }
   async function poll(){
     if(flight)return flight
     clearTimeout(refresh)
     const start=performance.now()
     flight=post('status').then(data=>{
-      if(!expired)snapshot(data)
+      if(!expired){
+        snapshot(data)
+        if(awaitingUpdate&&!expired)note('Reconnected to ECC. Check the installed version in Updates & files.')
+        awaitingUpdate=false
+      }
       return data
     }).catch(err=>{
       goodUntil=0
-      trace('ERROR','Server status unavailable. Controls paused.')
+      clearHostSettings()
+      if(err.updateRestart&&!awaitingUpdate){
+        awaitingUpdate=true
+        trace('CONTEXT','ECC is restarting for an update. Waiting for the host to reconnect.')
+      }
+      if(awaitingUpdate)note('ECC is restarting. Reconnecting… If access stays offline, reopen Browser access on the server PC and sign in again.')
+      else trace('ERROR','Server status unavailable. Controls paused.')
       lan.statusFailed?.(err)
-      if(!lan.state)note('Reconnecting to ECC…',true)
+      if(!lan.state&&!awaitingUpdate)note('Reconnecting to ECC…',true)
       return null
     }).finally(()=>{
       flight=null
@@ -934,11 +991,14 @@
         console.debug('[ECC LAN]','ERROR','Browser',detail)
       else trace('ERROR',detail)
       note(state+' Check server activity before retrying.',true)
+      // Acceptance survives a failed status read. Keep the matching ticket
+      // until a scoped snapshot confirms the outcome or its review expires.
+      if(accepted&&(action==='stop'||action==='restart'))throw Object.assign(Error(state),{serverActionAccepted:true})
       throw e
     }finally{trace('PERF',id+'Server action duration. Retries=0',t)}
   }
   document.addEventListener('visibilitychange',()=>{
-    if(document.hidden){clearTimeout(refresh);goodUntil=0;admin.close();closePanel();el('toolReview').close('cancel')}
+    if(document.hidden){clearTimeout(refresh);goodUntil=0;clearHostSettings();admin.close();closePanel();el('toolReview').close('cancel')}
     else poll()
   })
   window.addEventListener('pageshow',e=>{if(e.persisted)location.reload()})

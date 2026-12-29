@@ -7,6 +7,7 @@
 .personal-grid article{border:1px solid #314b82;background:linear-gradient(135deg,#101f41,#080f24);padding:1.3rem;border-radius:1rem}
 .personal-grid article>*+*{margin-top:1rem}
 .personal-tools{display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:.55rem}
+.personal-tools .shortcut-guide{order:-1}
 .personal-tools label{background:#09132c;cursor:pointer;padding:.85rem;border-radius:.65rem;border:1px solid #263e69;transition:border-color .15s}
 .personal-tools label:hover{border-color:var(--cyan)}
 #personalize input{width:1.1rem;height:1.1rem;accent-color:var(--cyan)}

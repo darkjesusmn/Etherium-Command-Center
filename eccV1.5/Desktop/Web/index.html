@@ -81,16 +81,17 @@
 <div id="identity"><div class="tile"></div><div><h3>Minecraft</h3><span id="profile">Survival [MC]</span><strong id="status" role="status" aria-label="Server status"></strong></div></div>
 <section class="joinInfo" aria-label="Player connection"><button type="button" data-tip="Refresh player connection details" aria-label="Refresh player connection details">↻</button><strong>Player connection</strong><div></div></section>
 <div id="readings"></div>
+<small id="actionHint" hidden></small>
 </div>
-<div id="actions" role="group" aria-label="Server actions"><button id="start" data-icon="play">Start</button><button id="stop" data-icon="stop">Stop</button><button id="restart" data-icon="refresh">Restart</button><button id="serverAuth" hidden>Login</button></div>
+<div id="actions" role="group" aria-label="Server actions" aria-describedby="actionHint"><button id="start" data-icon="play">Start</button><button id="stop" data-icon="stop">Stop</button><button id="restart" data-icon="refresh">Restart</button><button id="serverAuth" hidden>Login</button></div>
 </aside>
 </section></main>
 <section id="logs" aria-label="Live logs">
 <div id="logGrip" role="separator" tabindex="0" aria-label="Resize live logs" aria-controls="feed" aria-orientation="horizontal" aria-valuenow="0" data-tip="Drag or use ↑ ↓ to resize Live Logs. Double-click or press Home to reset."></div>
-<div class="toolbar"><h2 data-icon="terminal">Live logs</h2><div id="channels"></div>
+<div class="toolbar"><h2 data-icon="terminal">Live logs <small id="logFollow">Following latest</small></h2><div id="channels"></div>
 <button type="button" id="serverDevice" class="primary" hidden></button>
 <button type="button" id="openJournal" data-icon="file" data-tip="Open Desktop Journal" aria-label="Open Desktop Journal"><span>Journal</span></button>
-<button id="copy" data-icon="copy">Copy</button><button id="clear" data-icon="trash">Clear</button><button id="collapse" aria-label="Minimize live logs" aria-expanded="true" aria-controls="feed composer" data-tip="Minimize live logs" data-icon="down"></button></div>
+<button id="copy" data-icon="copy" aria-label="Copy"><span id="copyLabel">Copy</span></button><button id="clear" data-icon="trash" data-tip="Clear this view. Saved log files stay on the server PC.">Clear</button><button id="collapse" aria-label="Minimize live logs" aria-expanded="true" aria-controls="feed composer" data-tip="Minimize live logs" data-icon="down"></button></div>
 <div id="feed" role="log" aria-live="off" tabindex="0"></div>
 <button id="latestLog" hidden type="button">↓ Jump to latest</button>
 <form id="composer" autocomplete="off">

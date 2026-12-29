@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('List','Refresh','Defaults','CheckLauncher','Create','Update','Launcher','Credentials','Verify','Join','Remove','Rename','Recoveries','Restore')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('List','Refresh','Defaults','CheckLauncher','InspectSetup','Create','Update','Launcher','Credentials','Verify','Join','Remove','Rename','Recoveries','Restore')][string]$Action,
     [Parameter(Mandatory)][string]$Root
 )
 # One local request per process. Keep module output, console diagnostics and secret fields off the wire.
@@ -143,7 +143,7 @@ function Set-AdvancedField($p,$row,$key,$value){
             }
             LogStrategy {if($value -notin 'SingleFile','NewestFile','PZSessionFolder','SPTSessionFolder','ValheimUserFolder'){Fail 'Unsupported log strategy.'}}
             SaveMethod {if($value -notin 'none','rest','stdin','SatisfactoryApi'){Fail 'Unsupported save method.'}}
-            StopMethod {if($value -notin 'stdin','processKill','processName','SatisfactoryApi'){Fail 'Unsupported stop method.'}}
+            StopMethod {if($value -notin 'stdin','processKill','processName','SatisfactoryApi' -and !($value -eq 'manual' -and $p.KnownGame -eq 'Ark')){Fail 'Unsupported stop method.'}}
             StdinWindowProcessName {if($value -match '[\\/:*?"<>|]'){Fail 'Use a process name without a path.'}}
             ServerLogFile {if($value -and $value -ne '$LOGFILE' -and ($value -match '[\\/:]' -or $value -notmatch '\.(log|txt)$')){Fail 'Choose a log or text file pattern without a path.'}}
             ServerLogSubDir {if([IO.Path]::IsPathRooted($value) -or $value -match '(^|[\\/])\.\.([\\/]|$)|[:*?"<>|]'){Fail 'Use a relative log subfolder.'}}
@@ -183,6 +183,15 @@ function Project($p,[switch]$Defaults){
     if(!$Defaults){
         $d.profile=$p.GameName
         $d.directory=$p.FolderPath
+        if($p.EditionId -is [string] -and $p.EditionId -cin 'bed','ase','asa','terraria','rust'){$d.editionId=$p.EditionId}
+        # Read-only scheduling context for both editors. Keep it outside $extras
+        # so a desktop edit cannot overwrite a legacy profile's own timers.
+        $minutes=0
+        if([int]::TryParse([string]$p.AutoSaveIntervalMinutes,[ref]$minutes) -and $minutes -gt 0){
+            $d.profileSaveMinutes=$minutes
+        }
+        if($null -ne $p.AutoSaveEnabled -and $p.AutoSaveEnabled -ne $true){$d.profileSaveDisabled=$true}
+        if($null -ne $p.ScheduledRestartEnabled -and $p.ScheduledRestartEnabled -ne $true){$d.profileRestartDisabled=$true}
         Add-AdvancedFields $p $d
         if($p.EccDesktop -is [Collections.IDictionary]){
             foreach($field in $extras){
@@ -379,6 +388,254 @@ function Invoke-Recovery($request){
         if($script:eccWork){Complete-EccSpan 'Invoke-Recovery' $eccSpan $eccFailed}
     }
 }
+function Get-SetupLaunchers {
+    [ordered]@{
+        pw='PalServer.exe';vh='valheim_server.exe';mc='server.jar';bed='bedrock_server.exe';hy='Server\HytaleServer.jar'
+        spt='SPT.Server.exe','SPT_Runtime\SPT.Server.exe';pz='StartServer64.bat';sf='FactoryServer.exe'
+        dz='7DaysToDieServer.exe';terraria='TerrariaServer.exe';rust='RustDedicated.exe'
+        ase='ShooterGame\Binaries\Win64\ShooterGameServer.exe';asa='ShooterGame\Binaries\Win64\ArkAscendedServer.exe'
+    }
+}
+# Inspect only known relative package markers. Never load profile data, parse game
+# settings, run the launcher or return names discovered from a directory listing.
+function Inspect-Setup($d){
+    $detail=@{status='blocked';freeBytes=$null;writable=$false;missing=@();found=@();launcher=$null;generated=$null
+        edition=$null;prerequisite=$null;candidates=@()
+        message='Choose an existing server folder on a local fixed drive without links, junctions or backup copies.'}
+    $launchers=Get-SetupLaunchers
+    if($d -isnot [pscustomobject] -or @($d.psobject.Properties).Count -ne 3 -or
+        $d.id -isnot [string] -or $d.route -isnot [string] -or $d.directory -isnot [string] -or
+        $d.route -cnotin 'install','connect' -or $d.id -cnotin (@($launchers.Keys)+'fika'+'head')){
+        Fail 'Choose a supported game, setup route and server folder.'
+    }
+    $id=$d.id
+    $base=if($id -in 'fika','head'){'spt'}else{$id}
+    $path=$d.directory
+    # Check each ancestor before resolving a deeper entry. A final file can also
+    # be a link. Do not follow even an otherwise valid package marker through it.
+    function Test-Marker([string]$relative,[switch]$Directory){
+        $candidate=$folder
+        $parts=$relative.Split('\')
+        for($i=0;$i -lt $parts.Length;$i++){
+            $candidate=[IO.Path]::Combine($candidate,$parts[$i])
+            try{$attr=[IO.File]::GetAttributes($candidate)}
+            catch [IO.FileNotFoundException]{return $false}
+            catch [IO.DirectoryNotFoundException]{return $false}
+            if($attr -band [IO.FileAttributes]::ReparsePoint){Fail 'Linked package entry.'}
+            if($i -lt $parts.Length-1 -and !($attr -band [IO.FileAttributes]::Directory)){return $false}
+        }
+        if($Directory){return [bool]($attr -band [IO.FileAttributes]::Directory)}
+        return !($attr -band [IO.FileAttributes]::Directory) -and [IO.FileInfo]::new($candidate).Length -gt 0
+    }
+    try{
+        if($path.Length -gt 4096 -or $path -notmatch '^[a-zA-Z]:[\\/]' -or $path.Substring(2) -match '[:%*?"<>|\x00-\x1f]|[. ]([\\/]|$)' -or
+            $path -match '(?:^|[\\/])(?:backups?|archives?|archived|old|\.bak)(?:[ _.-][^\\/]*)?(?:[\\/]|$)'){return $detail}
+        $drive=[IO.DriveInfo]::new($path.Substring(0,1))
+        if($drive.DriveType -ne 'Fixed'){return $detail}
+        $folder=[IO.Path]::GetFullPath($path).TrimEnd('\')
+        if($folder.Length -le 3){return $detail}
+        $ancestor=$drive.RootDirectory.FullName
+        foreach($part in $folder.Substring(3).Split('\')){
+            $ancestor=[IO.Path]::Combine($ancestor,$part)
+            $attr=[IO.File]::GetAttributes($ancestor)
+            if(($attr -band [IO.FileAttributes]::ReparsePoint) -or !($attr -band [IO.FileAttributes]::Directory)){return $detail}
+        }
+        $folder=LocalPath $folder
+        $detail.freeBytes=$drive.AvailableFreeSpace
+        $occupied=$false
+        $javaPacks=0
+        $bedrockPack=$false
+        $count=0
+        foreach($entry in [IO.DirectoryInfo]::new($folder).EnumerateFileSystemInfos()){
+            $occupied=$true
+            if(++$count -gt 10000){$detail.message='Choose a more specific server folder with fewer entries.';return $detail}
+            if($entry.Attributes -band [IO.FileAttributes]::ReparsePoint){return $detail}
+            if($entry -is [IO.FileInfo] -and $entry.Name -match '^(minecraft[_-]server|paper|spigot|purpur|fabric-server-launch|forge-server)([._-][\w.+-]+)?\.jar$' -and $entry.Length){$javaPacks++}
+            if($entry -is [IO.DirectoryInfo] -and $entry.Name -in 'behavior_packs','resource_packs'){$bedrockPack=$true}
+        }
+        $packages=@()
+        $candidates=@()
+        foreach($key in $launchers.Keys){
+            foreach($file in $launchers[$key]){
+                if(Test-Marker $file){
+                    $packages+=$key
+                    $candidates+=$file
+                    if($key -eq $base -and !$detail.launcher){$detail.launcher=$file}
+                }
+            }
+        }
+        if($javaPacks){$packages+='mc';$candidates+='Minecraft Java server JAR'}
+        if($bedrockPack -and $base -eq 'mc'){$packages+='bed';$candidates+='Bedrock pack folder'}
+        if($base -eq 'mc' -and (Test-Marker 'Minecraft.Windows.exe')){$packages+='bed';$candidates+='Minecraft Bedrock player client'}
+        if(Test-Marker 'ShooterGameServer.exe'){$packages+='ase';$candidates+='ShooterGameServer.exe'}
+        if(Test-Marker 'ArkAscendedServer.exe'){$packages+='asa';$candidates+='ArkAscendedServer.exe'}
+        if($candidates.Count -gt 1 -or !$detail.launcher){$detail.candidates=$candidates}
+        # Match the browser detector without scanning the rest of the Steam
+        # library. A manifest name can show a conflict, never prove a build.
+        if($detail.launcher){
+            $depots=[ordered]@{ase='376030';asa='2430930';rust='258550'}
+            foreach($target in $depots.Keys){
+                $acf="appmanifest_$($depots[$target]).acf"
+                if((Test-Marker $acf) -or (Test-Marker "steamapps\$acf")){
+                    if($target -ne $base){
+                        $detail.candidates=$candidates+@($acf)
+                        $detail.message='The Steam server package and launcher disagree. Choose a separate installation and verify the app ID.'
+                        return $detail
+                    }
+                    $detail.found+=$acf
+                }
+            }
+            if($base -in 'mc','ase','asa' -and @($packages|Where-Object {$_ -eq $base}).Count -gt 1){
+                $detail.message='Several server launchers found. Select one installation or use manual setup to choose the intended launcher.'
+                return $detail
+            }
+        }
+        if($base -in 'ase','asa'){
+            $otherClients=if($base -eq 'asa'){'ShooterGame.exe','ShooterGame_BE.exe'}else{'ArkAscended.exe','ArkAscended_BE.exe'}
+            foreach($client in $otherClients){
+                if((Test-Marker $client) -or (Test-Marker "ShooterGame\Binaries\Win64\$client")){
+                    $detail.message='The ARK client belongs to another edition. Choose a separate dedicated server folder.'
+                    return $detail
+                }
+            }
+        }
+        $required=@($launchers[$base])
+        if($base -eq 'spt'){
+            if($detail.launcher -eq 'SPT.Server.exe' -and (Test-Marker 'SPT_Runtime\SPT.Server.exe')){
+                $detail.message='Two SPT backends found. Confirm the active package and separate the installations first.'
+                return $detail
+            }
+            $required=@('SPT.Server.exe')
+            if($detail.launcher){$required=@($detail.launcher)}
+        }
+        $steps=@{
+            pw='Preserve the active settings. Verify the game port and advertised port separately.'
+            vh='Keep the original BAT. Set name, world, password and ports in a managed copy before starting.'
+            mc='Verify the matching Java runtime and server JAR. Review the EULA yourself before accepting it. Use the pack guide for custom loaders.'
+            bed='Check the Windows Bedrock release and both UDP ports. Do not use Java launch arguments.'
+            hy='Verify Java 25, memory and matching assets. Server authorization is separate from downloader sign-in.'
+            spt='Verify the licensed base installation. Start the backend before the player launcher and keep solo access local.'
+            fika='Match backend and plugin versions and verify the LAN address before changing the bind setting.'
+            head='Verify the headless profile and wait for the backend before starting one manager on this PC.'
+            pz='After first start and a clean stop, pair the server INI and SandboxVars files under the server account.'
+            sf='Verify the bound ports, claim the running server in Server Manager and create or load a factory.'
+            dz='Use a managed batch file and matching XML copy. Confirm the map, save name and port before launch.'
+            terraria='Choose or create a world. Save and exit before setting the world path in a managed config.'
+            rust='Set a stable identity and separate game and query ports. Check the config under that identity.'
+            ase='Verify the Evolved map and ports. Preserve saves and review both WindowsServer INIs after launch.'
+            asa='Verify the Ascended map and ports. Preserve saves and review both WindowsServer INIs after launch.'
+        }
+        $message=$steps[$id]
+        switch($base){
+            pw {
+                $active='Pal\Saved\Config\WindowsServer\PalWorldSettings.ini'
+                $detail.generated=Test-Marker $active
+                if($detail.generated){$required+=$active}
+                else{
+                    $required+='DefaultPalWorldSettings.ini'
+                    $message='Initialize once and stop. Check the active PalWorldSettings.ini and seed from the default only if needed. Preserve existing values.'
+                }
+            }
+            vh {$required+='start_headless_server.bat'}
+            mc {$detail.generated=Test-Marker 'eula.txt'}
+            bed {$required+='server.properties'}
+            terraria {
+                if(Test-Marker 'TerrariaServer.exe.config'){$required+='TerrariaServer.exe.config'}
+                elseif(Test-Marker 'serverconfig.txt'){$required+='serverconfig.txt'}
+                else{$detail.missing+='TerrariaServer.exe.config or serverconfig.txt'}
+            }
+            rust {
+                if(Test-Marker 'RustDedicated_Data\boot.config'){$required+='RustDedicated_Data\boot.config'}
+                elseif(Test-Marker 'RustDedicated_Data\globalgamemanagers'){$required+='RustDedicated_Data\globalgamemanagers'}
+                else{$detail.missing+='RustDedicated_Data\boot.config or globalgamemanagers'}
+            }
+            {$_ -in 'ase','asa'} {
+                $ini='ShooterGame\Saved\Config\WindowsServer\GameUserSettings.ini'
+                $detail.generated=Test-Marker $ini
+                if($detail.generated){$required+=$ini}
+                elseif(Test-Marker 'ShooterGame\Content' -Directory){$detail.found+='ShooterGame\Content'}
+                else{$detail.missing+='ShooterGame\Content or WindowsServer GameUserSettings.ini'}
+            }
+            hy {$required+='Assets.zip'}
+            dz {$required+='startdedicated.bat','serverconfig.xml'}
+            spt {
+                $required+='SPT.Launcher.exe'
+                if($id -in 'fika','head'){
+                    $mods=if($detail.launcher -like 'SPT_Runtime\*'){'SPT_Runtime\user\mods'}else{'user\mods'}
+                    $required+="$mods\fika-server\Fika.Server.dll",'BepInEx\plugins\Fika\Fika.Core.dll'
+                    if($id -eq 'head'){$required+='FikaHeadlessManager.exe'}
+                }
+            }
+        }
+        foreach($marker in $required){
+            if(Test-Marker $marker){$detail.found+=$marker}else{$detail.missing+=$marker}
+        }
+        if(@($packages|Where-Object {$_ -ne $base}).Count){
+            $detail.message='Different or mixed server packages detected. Select the separate folder for this game and edition.'
+            return $detail
+        }
+        # Evidence is restricted to nonempty known files in this folder. Do
+        # not search PATH, run Java, open configs or infer provider versions.
+        if($detail.launcher){
+            $detail.edition=@{mc='Minecraft Java';bed='Minecraft Bedrock';ase='ARK Survival Evolved';asa='ARK Survival Ascended'
+                pw='Palworld Dedicated Server';vh='Valheim Dedicated Server';hy='Hytale Server';spt='SPT backend'
+                dz='7 Days to Die Dedicated Server';sf='Satisfactory Dedicated Server';pz='Project Zomboid server'
+                terraria='Terraria Server';rust='Rust Dedicated Server'}[$base]
+            if($base -in 'mc','hy'){
+                $detail.prerequisite='Java unverified. Check the configured runtime.'
+                foreach($candidate in 'jre\bin\java.exe','jdk\bin\java.exe','runtime\bin\java.exe','java\bin\java.exe'){
+                    if(Test-Marker $candidate){
+                        $detail.found+=$candidate
+                        $detail.prerequisite='Local Java file found. Version and selected runtime unverified.'
+                        break
+                    }
+                }
+                if($base -eq 'hy'){$detail.prerequisite+=' Check Java 25 and at least 4 GB of system memory.'}
+            }elseif($base -eq 'spt'){
+                $detail.prerequisite='Verify the licensed base game and matching component versions separately.'
+            }
+        }
+        if($occupied){
+            # Reuse client-only detection and bounded literal BAT checks. No
+            # launcher text or worker exception is sent back to the UI.
+            try{
+                $known=if($base -eq 'spt'){'SPT'}else{''}
+                foreach($target in @($required[0])+@($detail.found|Where-Object {$_ -like '*.bat' -and $_ -ne $required[0]})){
+                    Assert-EccDesktopServerFiles $folder $target $known {param($p) LocalPath $p}
+                }
+                if(!$detail.missing.Count -and $base -in 'bed','terraria','rust','ase','asa'){
+                    $family=@{bed='Minecraft';terraria='Terraria';rust='Rust';ase='Ark';asa='Ark'}[$base]
+                    Assert-EccEditionIdentity -Profile @{KnownGame=$family;EditionId=$base;FolderPath=$folder;Executable=$detail.launcher}
+                }
+            }catch{
+                $detail.message='Check for a player client or an unsafe launcher. Select the active dedicated server package and its original launcher.'
+                return $detail
+            }
+        }
+        if($detail.freeBytes -le 0){$detail.message='Free space on this drive before continuing.';return $detail}
+        $detail.message='ECC could not create and remove a temporary file. Check folder permissions and free space.'
+        $probe=[IO.Path]::Combine($folder,'.ecc-setup-'+[guid]::NewGuid().ToString('N')+'.tmp')
+        $stream=[IO.FileStream]::new($probe,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None,4096,[IO.FileOptions]::DeleteOnClose)
+        try{$stream.WriteByte(0);$stream.Flush($true)}finally{$stream.Dispose()}
+        if([IO.File]::Exists($probe)){return $detail}
+        $detail.writable=$true
+        if(!$occupied){
+            $detail.status='empty'
+            $detail.message=if($d.route -eq 'install'){'Empty writable folder. Check package size and prerequisites with the provider before installing.'}else{'This folder is empty. Select the existing server folder or install first.'}
+        }elseif($detail.missing.Count){
+            $detail.status='incomplete'
+            $detail.message='Required files are missing or empty. Check the package root and verify the selected build before continuing.'
+            if($d.route -eq 'install' -and !$detail.launcher){
+                $detail.status='blocked'
+                $detail.message='Choose an empty installation folder. Keep existing files separate or connect to the existing server.'
+            }elseif($id -eq 'mc'){$detail.message='Check the actual server JAR. For custom names, loaders or packs, review the matching launcher manually.'}
+        }else{
+            $detail.status='ready'
+            $detail.message='Expected files present. '+$message
+        }
+    }catch{return $detail}
+    return $detail
+}
 function CreateProfile($d){
     foreach($field in $policyFields.Keys){
         if(!$d.ContainsKey($field)){$d[$field]=if($field -eq 'restartDelay'){10}else{0}}
@@ -402,7 +659,7 @@ function CreateProfile($d){
     else{$d.remote=''}
     foreach($field in $limits.Keys){
         $min=if($field -in 'warning','retries','idleFirst','idleEmpty','restartDelay'){0}else{1}
-        if([string]$d[$field] -notmatch '^\d{1,10}$' -or [int]$d[$field] -lt $min -or [int]$d[$field] -gt $limits[$field]){Fail "Invalid profile number: $field."}
+        if([string]$d[$field] -notmatch '^[0-9]{1,10}$' -or [long]$d[$field] -lt $min -or [long]$d[$field] -gt $limits[$field]){Fail "Enter a whole number from $min to $($limits[$field]) for $field."}
         $d[$field]=[int]$d[$field]
     }
     if($d.auto -and $d.warning -ge $d.restart){Fail 'Warning must be shorter than the restart interval.'}
@@ -418,6 +675,39 @@ function CreateProfile($d){
     try{
         $rows=@(ReadProfiles)
         if($rows.prefix -contains $d.prefix){Fail 'Another profile uses this prefix.'}
+        # Recheck guided ownership under the same lock as creation. Manual
+        # setup still permits deliberate reuse of an installation.
+        if($d.ContainsKey('guideId')){
+            $guide=$d.guideId
+            $family=@{bed='mc';ase='ark';asa='ark';fika='spt'}
+            if($guide -isnot [string] -or $guide -cnotin 'pw','vh','mc','bed','hy','spt','fika','pz','sf','dz','terraria','rust','ase','asa'){
+                Fail 'Choose an available setup guide.'
+            }
+            $expected=if($family.ContainsKey($guide)){$family[$guide]}else{$guide}
+            if($d.id -cne $expected){Fail 'The selected profile does not match the setup guide.'}
+            foreach($existing in $rows){
+                if($existing.directory -and ([string]$existing.directory).Replace('/','\').TrimEnd('\') -eq $folder.TrimEnd('\')){
+                    Fail 'This installation already has a profile. Open Profiles to review it.'
+                }
+            }
+            $inspection=Inspect-Setup ([pscustomobject]@{id=$guide;directory=$folder;route='connect'})
+            if($inspection.status -ne 'ready' -or ($guide -in 'pw','mc' -and !$inspection.generated)){
+                Fail 'The installation changed. Recheck the package and generated files in the guide.'
+            }
+            if($d.ContainsKey('guideSpaceBytes')){
+                $minimum=$d.guideSpaceBytes
+                if(($minimum -isnot [int] -and $minimum -isnot [long]) -or $minimum -lt 1 -or $minimum -gt 9007199254740991){
+                    Fail 'Check the free-space target in the installation guide.'
+                }
+                if($inspection.freeBytes -lt $minimum){Fail 'The selected drive no longer meets the free-space target. Free space or choose another server folder.'}
+            }
+            if($guide -in 'bed','ase','asa','terraria','rust'){
+                if($d.editionId -cne $guide -or $d.overrideExecutable -ne $true -or $d.overrideArgs -ne $true -or
+                    $d.executable.Replace('/','\') -ne $inspection.launcher -or $d.boot -or $d.auto -or $protocol){
+                    Fail 'Keep the checked edition and launcher. Leave automatic startup, restart and remote commands off for testing.'
+                }
+            }
+        }
         # A rename preserves the original filename, so filename checks alone miss collisions.
         if($rows.profile -contains $d.profile){Fail 'Another profile uses that name.'}
         Assert-FreePrefix $d.prefix
@@ -445,6 +735,32 @@ function CreateProfile($d){
         if($d.id -eq 'spt'){& $manager {param($p,$defaults) _ApplyDefaultProfileValues $p $defaults} $p $templates.spt}
         $p.Executable=if($explicitExe -or $detected -eq 'server.exe'){$d.executable}else{$detected}
         if($p.Executable -ne $d.executable){Assert-EccDesktopServerFiles $folder $p.Executable $key {param($path) LocalPath $path}}
+        if($d.ContainsKey('guideId')){
+            # The operator may choose a different working copy in the wizard.
+            # Recheck the actual saved selection as well as the package markers.
+            $selected=LocalPath ([IO.Path]::Combine($folder,$p.Executable))
+            if(!$selected.StartsWith($folder.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase) -or
+                ![IO.File]::Exists($selected) -or [IO.FileInfo]::new($selected).Length -eq 0){
+                Fail 'Select an existing nonempty launcher inside this server installation. Recheck the selected copy before saving.'
+            }
+            $leaf=[IO.Path]::GetFileName($selected)
+            $base=if($guide -eq 'fika'){'spt'}else{$guide}
+            $known=Get-SetupLaunchers
+            $known.vh=@($known.vh,'start_headless_server.bat')
+            $known.dz=@($known.dz,'startdedicated.bat')
+            $known.pw=@($known.pw,'PalServer-Win64-Shipping.exe')
+            $known.sf=@($known.sf,'FactoryServer-Win64-Shipping.exe')
+            foreach($package in $known.Keys){
+                if($package -eq $base){continue}
+                foreach($candidate in $known[$package]){
+                    if($leaf -eq [IO.Path]::GetFileName($candidate)){Fail 'The launcher belongs to another game or edition. Choose the working copy for this installation.'}
+                }
+            }
+            if($guide -in 'vh','dz' -and ($leaf -notmatch '\.bat$' -or
+                ($leaf -in 'start_headless_server.bat','startdedicated.bat' -and $d.launch -ne 'Managed copy'))){
+                Fail 'Select the working BAT for this world or choose Managed copy for the original BAT. Preserve the vendor launcher.'
+            }
+        }
         if($explicitArgs -and $p.LaunchArgs -cne $d.args){
             $p.LaunchArgs=$d.args
             $p.LaunchArgState=Build-LaunchArgState -GameName $key -LaunchArgs $d.args
@@ -464,6 +780,12 @@ function CreateProfile($d){
         if($key -eq 'Palworld' -and !$explicitArgs){
             Sync-PalworldArguments $p
         }
+        Assert-EccEditionIdentity -Profile $p -Bind
+        if($d.ContainsKey('editionId') -and ($d.editionId -isnot [string] -or $d.editionId -cne $p.EditionId)){
+            Fail 'The saved launcher must match the selected edition.'
+        }
+        if($p.EditionId -eq 'bed' -and $protocol -eq 'Rcon'){Fail 'Bedrock does not use Java RCON settings. Choose Console or Disabled.'}
+        if($p.StopMethod -eq 'manual'){$p.EnableAutoRestart=$false}
         CommitProfile $p
     }finally{$lock.Dispose()}
 }
@@ -591,12 +913,99 @@ function Read-SptJoinConfig($p){
 }
 function Get-PlayerJoinInfo($p,$row){
     $game=$games[$row.id]
+    # These fields describe the intended configuration only. No listener or external
+    # reachability can be established from a launch command or network adapter.
+    $publicDisabled=[string]$p.PublicDisabled -in 'true','1' -or [string]$p.PublicEnabled -in 'false','0' -or
+        [string]$p.PublicAccess -in 'false','0','disabled'
+    $portVerified=$false
+    $listed=$true
+    $admins=@($p.RconPassword,$p.AdminPassword,$p.TelnetPassword,$p.RestPassword,$p.ApiPassword,$p.ApiToken)
+    # Satisfactory itself multiplexes its game and management API on one port.
+    # Never substitute a dedicated management-only port for the player endpoint.
+    $adminPorts=@($p.RconPort,$p.TelnetPort,$p.RestPort,$p.WebDashboardPort,$p.ControlPanelPort)
+    if($row.id -ne 'sf'){$adminPorts+=$p.SatisfactoryApiPort}
+    $adminPorts=@($adminPorts|Where-Object {$_ -match '^[1-9][0-9]{0,4}$'}|ForEach-Object {[int]$_})
+    function Test-JoinPort($value){
+        return "$value" -match '^[1-9][0-9]{0,4}$' -and [int]$value -le 65535
+    }
+    function Test-JoinPublicIP($value){
+        $ip=$null
+        return $value -is [string] -and [Net.IPAddress]::TryParse($value,[ref]$ip) -and
+            $ip.AddressFamily -eq 'InterNetwork' -and $ip.ToString() -ceq $value -and
+            $value -notmatch '^(?:0|10|127|169\.254|172\.(?:1[6-9]|2\d|3[01])|192\.168|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])|198\.1[89]|22[4-9]|2[3-5]\d)\.'
+    }
+    function Read-JoinSetting([string]$key){
+        $rows=[regex]::Matches($raw,'(?im)^[ \t]*'+[regex]::Escape($key)+'[ \t]*[=:][ \t]*([^\r\n]*)')
+        if($rows.Count -gt 1){throw 'Repeated setting'}
+        if($rows.Count){return $rows[0].Groups[1].Value}
+    }
     $port=@{mc=25565;pz=16261;hy=5520;vh=2456;pw=8211;sf=7777;dz=26900;spt=6969}[$row.id]
+    $edition=[string]$p.EditionId
+    $bedrock=$edition -eq 'bed' -or ($row.id -eq 'mc' -and $p.Executable -match '(^|[\\/])bedrock_server\.exe$')
+    $editionLookup=$bedrock -or $edition -in 'ase','asa','terraria','rust' -or
+        $p.KnownGame -in 'Ark','Terraria','Rust' -or (!$p.KnownGame -and $row.id -in 'ark','terraria','rust')
+    if($editionLookup){
+        $port=if($bedrock){19132}else{@{terraria=7777;rust=28015;ark=7777}[$row.id]}
+    }
     $source='Game default (unverified)'
     foreach($value in $p.ServerPort,$p.GamePort,$p.EccDesktop.port){
-        if("$value" -match '^\d{1,5}$' -and [int]$value -ge 1 -and [int]$value -le 65535){$port=[int]$value;$source='Profile (unverified)'}
+        if(Test-JoinPort $value){$port=[int]$value;$source='Profile (unverified)'}
     }
-    $join=$p.ServerPassword
+    function Get-JoinAdapters {
+        foreach($nic in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()){
+            if($nic.OperationalStatus -ne 'Up' -or $nic.NetworkInterfaceType -eq 'Loopback'){continue}
+            foreach($u in $nic.GetIPProperties().UnicastAddresses){
+                if($u.Address.AddressFamily -eq 'InterNetwork' -and $u.Address.IPAddressToString -notmatch '^(0|169\.254|127|22[4-9]|2[3-5]\d)\.'){$u.Address.IPAddressToString}
+            }
+        }
+    }
+    if($editionLookup){
+        # Share launch validation. Only project a bounded player port and static labels.
+        # Never expose config paths, command text, server credentials or query/admin ports.
+        $detail=@{status='Player connection unverified';addresses=@();port=$port;publicHost='';publicPort=$null
+            relay=$false;portVerified=$false;publicDisabled=$publicDisabled;localOnly=$false
+            joinPassword='Withheld';source="$source. Check the edition and active settings in Verify before sharing."}
+        $detail.editionId=if($bedrock){'bed'}elseif($edition -in 'ase','asa','rust','terraria'){$edition}else{$row.id}
+        if($port -in $adminPorts){$detail.port=$null}
+        try{$plan=Assert-EccEditionIdentity -Profile $p -PassThru}
+        catch{return $detail}
+        $labels=@{bed='Bedrock server.properties (IPv4)';terraria='Terraria selected configuration'
+            rust='Rust server identity and launch settings';ase='ARK Survival Evolved game port';asa='ARK Survival Ascended game port'}
+        if(!$plan -or !$labels.ContainsKey([string]$plan.edition) -or [string]$plan.gamePort -notmatch '^[1-9][0-9]{0,4}$' -or [int]$plan.gamePort -gt 65535){return $detail}
+        $detail.port=[int]$plan.gamePort
+        $detail.editionId=$plan.edition
+        if($detail.port -in $adminPorts){
+            $detail.port=$null
+            $detail.source='The player port conflicts with a management port. Check the active settings.'
+            return $detail
+        }
+        $label=$labels[$plan.edition]
+        if($plan.gamePortDefaulted){$label+=' (game default)'}
+        if($p.EccDesktop.port -and [string]$p.EccDesktop.port -ne [string]$detail.port){
+            $detail.source="$label differs from the profile. Match the game port in Verify. Player access unverified."
+            return $detail
+        }
+        if($p.LaunchArgs -match '(?:^|\s)-(?:multihome|ip|bind)\b'){
+            $detail.source="$label. Check the selected network interface. Player access unverified."
+            return $detail
+        }
+        $detail.source="$label. LAN candidates only. Listener and player access unverified."
+        $detail.portVerified=$true
+        $detail.localOnly=$plan.bindAddress -match '^(127\.|::1$)'
+        if($detail.localOnly){$detail.publicDisabled=$true;$detail.source="$label. Bound to this PC only."}
+        $detail.addresses=@(Get-JoinAdapters|Where-Object {!$plan.bindAddress -or $plan.bindAddress -eq '0.0.0.0' -or $_ -eq $plan.bindAddress})
+        if(!$detail.publicDisabled -and $detail.portVerified -and $detail.addresses.Count -and (Test-JoinPublicIP $p.PublicIP) -and
+            ($null -eq $p.PublicPort -or [string]$p.PublicPort -eq '' -or (Test-JoinPort $p.PublicPort))){
+            $mapped=if($p.PublicPort){[int]$p.PublicPort}else{$detail.port}
+            if($mapped -notin $adminPorts -and ($mapped -eq $detail.port -or ($mapped -notin $plan.tcp -and $mapped -notin $plan.udp))){
+                $detail.publicHost=$p.PublicIP
+                $detail.publicPort=$mapped
+                $detail.source="$label. Configured address only. Player access unverified."
+            }
+        }
+        return $detail
+    }
+    $join=$null
     $bind=''
     $external=$p.PublicIP
     $outside=$p.PublicPort
@@ -605,6 +1014,7 @@ function Get-PlayerJoinInfo($p,$row){
         $status=if($cfg.localOnly){'Local connections only. Review the bind address in http.json before LAN use.'}
             else{'Check the multiplayer mod for player connection details.'}
         return @{status=$status;apiOnly=$true;localOnly=$cfg.localOnly;addresses=@();port=$cfg.port
+            publicDisabled=$true;relay=$false;portVerified=$false;editionId='spt'
             source='SPT http.json API only. No player endpoint verified.';publicHost='';publicPort=$null;joinPassword='Unknown'}
     }
     # Other games can still supply a profile or launch port. Preserve that
@@ -629,31 +1039,80 @@ function Get-PlayerJoinInfo($p,$row){
             }elseif($row.id -notin 'dz','pz'){$file=Resolve-CredentialConfig $p $game}
             $raw=[Ecc.ConfigFiles]::Read($file,$null).Text
             $configRead=$true
+            if([string]::IsNullOrWhiteSpace($raw) -or $raw.Contains([char]0)){throw 'Empty config'}
             $configured=$null
             switch($row.id){
                 mc {
-                    if($raw -match '(?m)^server-port\s*=\s*(\d+)'){$configured=$Matches[1]}
-                    if($raw -match '(?m)^server-ip[ \t]*=([^\r\n]*)'){$bind=$Matches[1].Trim()}
+                    if($raw -match '(?m)(?<!\\)(?:\\\\)*\\\r?$|^[ \t]*server-(?:port|ip)[ \t]+(?![ \t=:])'){throw 'Ambiguous properties'}
+                    $configured=Read-JoinSetting 'server-port'
+                    $bind=([string](Read-JoinSetting 'server-ip')).Trim()
                 }
                 pz {
-                    if($raw -match '(?m)^DefaultPort\s*=\s*(\d+)'){$configured=$Matches[1]}
-                    if($raw -match '(?m)^Password[ \t]*=([^\r\n]*)'){$join=$Matches[1]}
+                    $configured=Read-JoinSetting 'DefaultPort'
+                    $join=Read-JoinSetting 'Password'
+                    $admins+=Read-JoinSetting 'RCONPassword'
+                    if((Read-JoinSetting 'Public') -eq 'false'){$listed=$false}
                 }
                 dz {
+                    if($raw -match '<!DOCTYPE'){throw 'Unsupported XML'}
                     $xml=[xml]::new();$xml.XmlResolver=$null;$xml.LoadXml($raw)
-                    $configured=$xml.SelectSingleNode('//property[@name="ServerPort"]').value
-                    $join=$xml.SelectSingleNode('//property[@name="ServerPassword"]').value
+                    $fields=@{}
+                    foreach($node in $xml.SelectNodes('/ServerSettings/property')){
+                        $key=$node.GetAttribute('name')
+                        if($key -notin 'ServerPort','ServerPassword','ServerVisibility','TelnetPassword','WebDashboardPassword','ControlPanelPassword'){continue}
+                        if($fields.ContainsKey($key) -or !$node.HasAttribute('value')){throw 'Invalid server property'}
+                        $fields[$key]=$node.GetAttribute('value')
+                    }
+                    $configured=$fields.ServerPort
+                    $join=$fields.ServerPassword
+                    $admins+=@($fields.TelnetPassword,$fields.WebDashboardPassword,$fields.ControlPanelPassword)
+                    if($fields.ServerVisibility -in '0','1'){$listed=$false}
                 }
                 pw {
-                    if($raw -match '(?:\(|,)\s*ServerPassword\s*=\s*"([^"\r\n]*)"'){$join=$Matches[1]}
-                    if($raw -match '(?:\(|,)\s*PublicIP\s*=\s*"([^"]+)"'){$external=$Matches[1]}
-                    if($raw -match '(?:\(|,)\s*PublicPort\s*=\s*(\d+)'){$outside=$Matches[1]}
+                    $options=Read-JoinSetting 'OptionSettings'
+                    if(!$options -or $options.Trim() -notmatch '^\((.*)\)$'){throw 'Missing settings'}
+                    $options=$Matches[1]
+                    # Preserve offsets while masking quoted fields. Description or admin
+                    # text containing a comma must not become a password or address.
+                    $masked=[regex]::Replace($options,'"([^"\\]|\\.)*"',{param($m)'_'*$m.Length})
+                    if($masked.Contains('"')){throw 'Unbalanced setting'}
+                    $fields=@{}
+                    foreach($hit in [regex]::Matches($masked,'(?i)(?:^|,)\s*(ServerPassword|AdminPassword|PublicIP|PublicPort)\s*=([^,]*)')){
+                        $key=$hit.Groups[1].Value
+                        $group=$hit.Groups[2]
+                        $value=$options.Substring($group.Index,$group.Length).Trim()
+                        if($fields.ContainsKey($key)){throw 'Repeated setting'}
+                        if($key -ne 'PublicPort'){
+                            if($value -notmatch '^"([^"]*)"$'){throw 'Ambiguous setting'}
+                            $value=$Matches[1]
+                        }
+                        $fields[$key]=$value
+                    }
+                    $join=$fields.ServerPassword
+                    $admins+=$fields.AdminPassword
+                    if($fields.ContainsKey('PublicIP')){$external=$fields.PublicIP}
+                    if($fields.ContainsKey('PublicPort')){
+                        $outside=$fields.PublicPort
+                        if(!(Test-JoinPort $outside)){$external=''}
+                    }
                 }
-                hy {$cfg=$raw|ConvertFrom-Json;if($cfg.PSObject.Properties['Password']){$join=$cfg.Password}}
+                hy {
+                    if([regex]::Matches($raw,'(?i)"Password"\s*:').Count -gt 1 -or $raw -match '\\u[0-9a-f]{4}[^"]*"\s*:'){throw 'Ambiguous password'}
+                    $cfg=$raw|ConvertFrom-Json
+                    if($cfg -isnot [pscustomobject]){throw 'Invalid server config'}
+                    if($cfg.PSObject.Properties['Password']){$join=$cfg.Password}
+                    $admins+=$cfg.AdminPassword
+                }
             }
-            if($configured){$port=$configured;$source='Server config'}
+            if($null -ne $configured){
+                if(!(Test-JoinPort $configured)){throw 'Invalid game port'}
+                $port=[int]$configured;$source='Server config';$portVerified=$true
+            }
         }
     }catch{
+        $join=$null
+        $external='';$outside=$null
+        $portVerified=$false
         $configHint=if($configRead){'Game config could not be parsed. Check its syntax in Config Editor.'}
             else{switch(Get-EccLocalFailureKind $_.Exception){
                 'missing' {'Game config missing. Verify the saved location after first launch.'}
@@ -663,7 +1122,75 @@ function Get-PlayerJoinInfo($p,$row){
             }}
     }
     $launchSource='Launch options'
-    if($row.id -in 'vh','pw','rust' -and $p.Executable -match '\.(bat|cmd)$' -and $p.EccDesktop.launch -ne 'Managed copy'){
+    if($row.id -eq 'vh'){
+        $mode='unknown'
+        $opts=@{}
+        $exe=[string]$p.Executable
+        try{
+            if($exe -match '\.(bat|cmd)$'){
+                # The verified copy can retain vendor options before %*. Never run the BAT.
+                $managed=$p.EccDesktop.launch -eq 'Managed copy'
+                if($managed){
+                    . "$PSScriptRoot\ManagedLauncher.ps1"
+                    $plan=Invoke-DesktopLauncher -Profile $p -Operation Inspect
+                    if($plan.state -ne 'Ready'){throw 'Launcher changed'}
+                    $exe=$plan.managedFile
+                }
+                $path=[Ecc.ConfigFiles]::PathFor((LocalPath $p.FolderPath),$exe)
+                $batch=[Ecc.ConfigFiles]::Read($path,$null)
+                if($batch.Text.Length -gt 65536 -or ($managed -and $batch.Hash -cne $p.EccDesktop.managedLauncher.copyHash)){throw 'Check launcher'}
+                $tail=$null
+                foreach($raw in (($batch.Text -replace '[ \t]+\^\r?\n[ \t]*',' ') -split '\r?\n')){
+                    $entry=$raw.Trim() -replace '^@',''
+                    if(!$entry -or $entry -match '^(?:pause(?:\s*>\s*nul)?|setlocal(?: enableextensions)?|cd /d "%~dp0"|set (?:"SteamAppId=\d+"|SteamAppId=\d+)|(?:echo |rem |::)[^&|<>^%!]*)$'){continue}
+                    if($null -ne $tail -or $entry -notmatch '^(?:start\s+(?:"[^"%&|<>^!]*"\s+)?(?:/(?:wait|b|normal|high|abovenormal)\s+)*)?("?)(?:\.\\)?valheim_server(?:\.exe)?\1(?=\s|$)'){throw 'Ambiguous launcher'}
+                    $tail=$entry.Substring($Matches[0].Length).Trim()
+                }
+                if($null -eq $tail){throw 'Missing server command'}
+                if($tail -match '(?:^|\s)%\*$'){$tail=$tail.Substring(0,$tail.Length-2)+$launch}
+                if($tail -match '[%!^&|<>]'){throw 'Dynamic launcher'}
+                $launch=$tail
+                $launchSource=if($managed){'Managed copy'}else{'Original script (unverified)'}
+                $port=2456
+                $join=$null
+            }elseif($exe -and $exe -notmatch '(^|[\\/])valheim_server\.exe$'){throw 'Unknown launcher'}
+            if($launch -match '[\r\n\x00]|\\"' -or ($launch.Split('"').Length % 2) -eq 0){throw 'Ambiguous quoting'}
+            # Read whole options. A server name or password may itself contain switch text.
+            $tokens=[Ecc.LaunchTokens]::Tokenize($launch)
+            for($i=0;$i -lt $tokens.Length;$i++){
+                $token=$tokens[$i]
+                if($token -match '^"?[-/]+crossplay\b'){
+                    if($token -ne '-crossplay' -or $opts.crossplay){throw 'Ambiguous crossplay'}
+                    $opts.crossplay=$true
+                }elseif($token -match '^-(name|world|password|public|-?(?:server-)?port)(?:=(.*))?$'){
+                    $key=$Matches[1]
+                    $value=$Matches[2]
+                    if($key -like '*port'){$key='port'}
+                    if($opts.ContainsKey($key)){throw 'Repeated option'}
+                    if($null -eq $value){
+                        $i++
+                        if($i -ge $tokens.Length -or $tokens[$i] -match '^-'){throw 'Missing value'}
+                        $value=$tokens[$i]
+                    }
+                    $opts[$key]=$value.Trim('"')
+                }
+            }
+            if($opts.ContainsKey('public') -and $opts.public -notin '0','1'){throw 'Invalid listing option'}
+            $listed=$opts.public -ne '0'
+            if($opts.ContainsKey('port')){
+                if(!(Test-JoinPort $opts.port)){throw 'Invalid game port'}
+                $port=[int]$opts.port;$source=$launchSource;$portVerified=$true
+            }
+            elseif($exe -match '\.(bat|cmd)$'){$source="$launchSource - default port (unverified)"}
+            if($opts.ContainsKey('password')){$join=$opts.password}
+            if($exe){$mode=if($opts.crossplay){'crossplay'}else{'steam'}}
+        }catch{
+            $join=$port=$null
+            $source='Cannot confirm the server command. Review the selected launcher and arguments in Profiles.'
+        }
+        $launch=''
+    }
+    if($row.id -in 'pw','rust' -and $p.Executable -match '\.(bat|cmd)$' -and $p.EccDesktop.launch -ne 'Managed copy'){
         # Only inspect a single literal server command. Never execute a script or expand variables.
         $launch=''
         $join=$port=$outside=$null
@@ -671,7 +1198,7 @@ function Get-PlayerJoinInfo($p,$row){
         try{
             $path=[Ecc.ConfigFiles]::PathFor((LocalPath $p.FolderPath),$p.Executable)
             $scriptText=[Ecc.ConfigFiles]::Read($path,$null).Text -replace '[ \t]+\^\r?\n[ \t]*',' '
-            $program=@{vh='valheim_server';pw='PalServer';rust='RustDedicated'}[$row.id]
+            $program=@{pw='PalServer';rust='RustDedicated'}[$row.id]
             $commands=[regex]::Matches($scriptText,'(?im)^[ \t]*@?(?:start[ \t]+(?:"[^"]*"[ \t]+)?(?:/[\w]+[ \t]+)*)?"?(?:\.\\)?'+$program+'(?:\.exe)?"?[ \t]+([^\r\n]*)')
             if($commands.Count -eq 1 -and $commands[0].Groups[1].Value -notmatch '[%!^&|<>]'){
                 $launch=$commands[0].Groups[1].Value
@@ -679,23 +1206,98 @@ function Get-PlayerJoinInfo($p,$row){
             }
         }catch{ $source='Original script unreadable. Check the launcher path and permissions.' }
     }
-    $portOption=if($row.id -eq 'rust'){'\+server\.port'}else{'--?(?:port|server-port)'}
-    if($launch -match ('(?:^|\s)'+$portOption+'(?:=|\s+)"?(\d{1,5})"?(?=\s|$)')){$port=$Matches[1];$source=$launchSource}
-    if($row.id -eq 'hy' -and $launch -match '(?:^|\s)--bind(?:=|\s+)"?([\d.]+):(\d{1,5})\b'){$bind=$Matches[1];$port=$Matches[2];$source='Launch options'}
-    if($row.id -eq 'vh' -and $launch -match '(?:^|\s)-password(?:=|\s+)(?:"([^"]*)"|(\S+))'){$join=$Matches[1]+$Matches[2]}
-    if($configHint){$source+=" - $configHint"}
-    if("$port" -notmatch '^\d{1,5}$' -or [int]$port -gt 65535 -or [int]$port -lt 1){$port=$null}
-    if("$outside" -notmatch '^\d{1,5}$' -or [int]$outside -gt 65535 -or [int]$outside -lt 1){$outside=$port}
-    if("$external" -notmatch '^[a-z0-9][a-z0-9.-]{0,252}$' -or $external -in 'localhost','0.0.0.0','127.0.0.1'){$external=''}
-    $ips=@(foreach($nic in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()){
-        if($nic.OperationalStatus -ne 'Up' -or $nic.NetworkInterfaceType -eq 'Loopback'){continue}
-        foreach($u in $nic.GetIPProperties().UnicastAddresses){
-            if($u.Address.AddressFamily -eq 'InterNetwork' -and $u.Address.IPAddressToString -notmatch '^(169\.254|127)\.'){$u.Address.IPAddressToString}
+    # Parse whole options so text inside another option's quoted value cannot
+    # override an endpoint. Only accepted player options may supply a game port.
+    if($row.id -ne 'vh'){
+        try{
+            if($launch.Length -gt 8192 -or $launch -match '[\x00-\x1f]|\\"' -or ($launch.Split('"').Length % 2) -eq 0){throw 'Ambiguous arguments'}
+            $tokens=[Ecc.LaunchTokens]::Tokenize($launch)
+            $options=@{}
+            for($i=0;$i -lt $tokens.Length;$i++){
+                $token=$tokens[$i]
+                if($token -notmatch '^(?:--?(port|server-port|ip|bind|b|host|server-ip|multihome|publicip|publicport)|\+(server\.port))(?:=(.*))?$'){continue}
+                $key=$Matches[1]+$Matches[2]
+                $value=$Matches[3]
+                if($null -eq $value){
+                    $i++
+                    if($i -ge $tokens.Length -or $tokens[$i] -match '^[-+]'){throw 'Missing option value'}
+                    $value=$tokens[$i]
+                }
+                $value=$value.Trim('"')
+                if(!$value){throw 'Empty option'}
+                if($key -in 'publicip','publicport'){
+                    if($row.id -ne 'pw'){continue}
+                }elseif($key -in 'bind','b' -and $row.id -eq 'hy'){
+                    if($value -match '^(?:\[([0-9a-f:]+)\]|([a-z0-9.-]+)):(\d+)$'){
+                        if($options.ContainsKey('bind')){throw 'Repeated bind'}
+                        $options.bind=$Matches[1]+$Matches[2]
+                        $value=$Matches[3]
+                    }
+                    $key='port'
+                }elseif($key -in 'port','server-port','server.port'){
+                    if($row.id -eq 'hy' -or ($key -eq 'server.port') -ne ($row.id -eq 'rust')){throw 'Check the game port option'}
+                    $key='port'
+                }else{$key='bind'}
+                if($options.ContainsKey($key)){throw 'Repeated option'}
+                $options[$key]=$value
+            }
+            if($options.port){
+                if(!(Test-JoinPort $options.port) -or ($portVerified -and $port -ne [int]$options.port)){throw 'Conflicting game ports'}
+                $port=[int]$options.port;$source=$launchSource
+                $portVerified=$row.id -in 'pw','sf','hy','dz','pz','mc','rust' -and $launchSource -ne 'Original script (unverified)'
+            }
+            if($options.bind){
+                if($bind -and $bind -ne $options.bind){throw 'Conflicting interfaces'}
+                $bind=$options.bind
+            }
+            if($options.publicip){$external=$options.publicip}
+            if($options.publicport){$outside=$options.publicport}
+            if($p.Executable -match '\.(bat|cmd|lnk)$' -and $row.id -notin 'dz','pz'){
+                $portVerified=$false;$join=$null
+                $configHint='Check the effective server command before sharing.'
+            }
+        }catch{
+            $join=$port=$null
+            $portVerified=$false
+            $source='Ambiguous launch settings. Check the player port and network interface.'
         }
-    })
-    if($bind -and $bind -notin '0.0.0.0','::'){$ips=@($ips|Where-Object {$_ -eq $bind})}
-    $password=if($row.id -eq 'mc'){'No native password'}elseif($join -isnot [string]){'Unknown'}elseif(!$join){'None'}else{$join}
-    return @{status='Player connection details read';addresses=$ips;port=$port;source=$source;publicHost=$external;publicPort=$outside;joinPassword=$password}
+    }
+    # A known direct launcher can use its documented default when no contrary
+    # override or unreadable settings exist. A profile number alone never suffices.
+    if(!$portVerified -and !$configHint -and $port){
+        $defaults=@{vh=2456;hy=5520;pw=8211;sf=7777}
+        $direct=@{vh='valheim_server.exe';hy='HytaleServer.jar';pw='PalServer.exe';sf='FactoryServer.exe'}
+        if($defaults.ContainsKey($row.id) -and $port -eq $defaults[$row.id] -and
+            ([string]$p.Executable -split '[\\/]')[-1] -eq $direct[$row.id]){
+            $portVerified=$true
+            $source='Direct launcher default. Listener unverified.'
+        }
+    }
+    if($configHint){$source+=" - $configHint"}
+    if($port -and $port -in $adminPorts){
+        $port=$null;$join=$null
+        $source='The player port conflicts with a management port. Check the active settings.'
+    }
+    if(!(Test-JoinPort $port)){$port=$null;$portVerified=$false}
+    if($configHint -or ($row.id -eq 'vh' -and $mode -eq 'unknown')){$portVerified=$false}
+    $relay=$row.id -eq 'vh' -and $mode -eq 'crossplay'
+    $localOnly=$bind -match '^(?:localhost|127\..*|::1|::ffff:127\..*)$'
+    $publicDisabled=$publicDisabled -or $localOnly -or !$listed
+    $ips=@()
+    if($portVerified -and !$relay -and !$localOnly){
+        $ips=@(Get-JoinAdapters|Where-Object {!$bind -or $bind -eq '0.0.0.0' -or $_ -eq $bind}|Select-Object -Unique)
+    }
+    if($null -eq $outside -or [string]$outside -eq ''){$outside=$port}
+    if(!$portVerified -or $publicDisabled -or (!$relay -and !$ips.Count) -or !(Test-JoinPublicIP $external) -or !(Test-JoinPort $outside) -or [int]$outside -in $adminPorts){
+        $external='';$outside=$null
+    }
+    $password=if($row.id -eq 'mc'){'No native password'}
+        elseif(!$portVerified -or $join -isnot [string] -or $join.Length -gt 256 -or $join -match '[\p{Cc}]'){'Unknown'}
+        elseif(!$join){'None'}elseif($join.Trim() -in @($admins|ForEach-Object {([string]$_).Trim()})){'Withheld'}else{$join}
+    $detail=@{status='Player connection details read';addresses=$ips;port=$port;source=$source;publicHost=$external;publicPort=$outside;joinPassword=$password
+        publicDisabled=$publicDisabled;localOnly=$localOnly;relay=$relay;listed=$listed;portVerified=$portVerified;editionId=$row.id}
+    if($row.id -eq 'vh'){$detail.valheimMode=$mode}
+    return $detail
 }
 function UpdateProfile($request){
     $patch=if($Action -eq 'Update'){$request.changes}else{@{maintenance=$true}}
@@ -726,7 +1328,10 @@ function UpdateProfile($request){
         if($Action -in 'Join','Verify' -or ($Action -in 'Launcher','Credentials' -and $request.mode -in 'apply','rescan')){
             $saved=$target.Profile
             if($saved.FolderPath -and $saved.Executable){
-                try{Assert-EccDesktopServerFiles (LocalPath $saved.FolderPath) $saved.Executable $saved.KnownGame {param($path) LocalPath $path}}
+                try{
+                    Assert-EccDesktopServerFiles (LocalPath $saved.FolderPath) $saved.Executable $saved.KnownGame {param($path) LocalPath $path}
+                    Assert-EccEditionIdentity -Profile $saved -Launch:($Action -eq 'Verify')
+                }
                 catch [IO.InvalidDataException]{
                     if($Action -eq 'Verify'){
                         $finding=@{severity='blocked';action='launcher';message=$_.Exception.Message}
@@ -740,7 +1345,10 @@ function UpdateProfile($request){
             $lock.Dispose()
             . "$PSScriptRoot\LocalGuards.ps1"
             . "$PSScriptRoot\Credentials.ps1"
-            return @{ok=$true;profile=$row;detail=(Get-PlayerJoinInfo $target.Profile $row)}
+            . "$PSScriptRoot\ProfileVerification.ps1"
+            $detail=Get-PlayerJoinInfo $target.Profile $row
+            $detail.requirements=Get-EccJoinRequirements $target.Profile $row
+            return @{ok=$true;profile=$row;detail=$detail}
         }
         if($Action -eq 'Verify'){
             $lock.Dispose()
@@ -812,6 +1420,19 @@ function UpdateProfile($request){
                 }
             }
             return @{ok=$true;profile=$row;detail=$detail}
+        }
+        if($patch.ContainsKey('ascendedMods')){
+            if($Action -cne 'Update' -or $row.id -cne 'ark' -or $p.EditionId -cne 'asa' -or
+               $patch.Count -ne 1 -or $patch.Keys -cnotcontains 'ascendedMods'){
+                Fail 'Select only the reviewed Ascended mod change for this profile.'
+            }
+            . "$PSScriptRoot\LocalGuards.ps1"
+            Assert-EccDesktopServerFiles (LocalPath $p.FolderPath) $p.Executable $p.KnownGame {param($path) LocalPath $path}
+            $null=Assert-EccEditionIdentity -Profile $p -PassThru
+            Set-EccAscendedModSelection $p $row.revision $patch.ascendedMods
+            $p.LaunchArgState=Build-LaunchArgState -GameName Ark -LaunchArgs $p.LaunchArgs
+            $null=Assert-EccEditionIdentity -Profile $p -PassThru
+            return CommitProfile $p $target
         }
         if($p.EccDesktop.managedLauncher -and ($patch.ContainsKey('directory') -or $patch.ContainsKey('executable') -or ($patch.ContainsKey('launch') -and $patch.launch -ne 'Managed copy'))){
             Fail 'Restore the vendor launcher before changing the source or folder.'
@@ -909,6 +1530,16 @@ function UpdateProfile($request){
                 if($row.id -eq 'pw' -and $route -eq 'Rest' -and $state.autoPalArgs){Sync-PalworldArguments $p}
             }elseif($state.protocol -notin 'Disabled','Console'){Fail 'Unknown command protocol.'}
         }
+        if($patch.ContainsKey('executable') -or $patch.ContainsKey('directory') -or $patch.ContainsKey('args')){
+            $p.EccDesktop.Remove('ascendedMods')
+            Assert-EccEditionIdentity -Profile $p -Bind:($patch.ContainsKey('executable'))
+        }
+        if($p.StopMethod -eq 'manual' -and $p.EnableAutoRestart -and ($patch.ContainsKey('auto') -or $patch.ContainsKey('StopMethod'))){
+            Fail 'Disable automatic restart when using manual shutdown.'
+        }
+        if($patch.ContainsKey('StopMethod') -and ($p.KnownGame -in 'Ark','Rust','Terraria' -or $p.EditionId -eq 'bed') -and $p.StopMethod -notin 'manual','stdin'){
+            Fail 'Select a graceful console stop or manual ARK shutdown. Forced shutdown is unavailable.'
+        }
         CommitProfile $p $target
     }finally{$lock.Dispose()}
 }
@@ -943,12 +1574,17 @@ try{
             if($Action -eq 'List'){$reply.defaults=@(ReadDefaults)}
         }
         Defaults {$reply=@{ok=$true;profiles=@(ReadDefaults)}}
+        InspectSetup {
+            $inputObject=[Console]::In.ReadToEnd().Trim([char]0xfeff)|ConvertFrom-Json
+            $reply=@{ok=$true;detail=(Inspect-Setup $inputObject)}
+        }
         CheckLauncher {
             $d=ConvertTo-Hashtable -Object ([Console]::In.ReadToEnd()|ConvertFrom-Json)
             if($d.id -isnot [string] -or !$games.Contains($d.id) -or $d.executable -isnot [string] -or $d.directory -isnot [string]){Fail 'Check the game, server folder and launch file.'}
             $folder=LocalPath $d.directory
             if(![IO.Directory]::Exists($folder) -or $folder.Length -le 3){Fail 'Choose an existing local server folder.'}
             Assert-EccDesktopServerFiles $folder $d.executable $games[$d.id] {param($path) LocalPath $path}
+            Assert-EccEditionIdentity -Profile @{FolderPath=$folder;Executable=$d.executable;KnownGame=$games[$d.id]}
             $reply=@{ok=$true}
         }
         Recoveries {$reply=Invoke-Recovery $null}

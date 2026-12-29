@@ -13,11 +13,28 @@ function Assert-EccBackupPath([string]$Path) {
     }
 }
 
-function Get-EccBackupDigest([string]$Path) {
+# One bounded set of stage records per offline worker. Never log file names.
+function Start-EccUpdateWork {
+    $script:EccUpdateWork=[pscustomobject]@{
+        trees=[Collections.Generic.List[object]]::new()
+        copies=[Collections.Generic.List[object]]::new()
+        deletedFiles=0
+    }
+}
+
+function Get-EccUpdateWork {
+    Get-Variable EccUpdateWork -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+}
+
+function Get-EccBackupDigest([string]$Path,[ref]$Length) {
     $hash=[Security.Cryptography.SHA256]::Create()
     try {
         $stream=[IO.File]::OpenRead($Path)
-        try { [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-','') }
+        try {
+            $digest=[BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-','')
+            if ($Length) { $Length.Value=$stream.Position }
+            $digest
+        }
         finally { $stream.Dispose() }
     } finally { $hash.Dispose() }
 }
@@ -55,7 +72,21 @@ function Wait-EccBackupFile([hashtable]$Io,[Exception]$ErrorObject,[int]$Retry) 
     return $true
 }
 
-function Get-EccBackupTree([string]$Base,[switch]$Installed,[switch]$CheckOnly,[switch]$Sizes,[string]$StageName='', [int]$StagePercent=0, [int]$Expected=0,[hashtable]$Io) {
+function Get-EccBackupTree([string]$Base,[switch]$Installed,[switch]$CheckOnly,[switch]$Sizes,[string]$StageName='', [int]$StagePercent=0, [int]$Expected=0,[hashtable]$Io,
+    [ValidateSet('payload','userData','snapshotData','other')][string]$WorkPhase='other',[switch]$RuntimeOnly) {
+    if($RuntimeOnly -and (!$Installed -or !$CheckOnly -or $Sizes)){throw 'Runtime scope is only for installed path checks.'}
+    $work=Get-EccUpdateWork
+    if ($work) {
+        $phase=if($RuntimeOnly){'runtimePaths'}elseif($Sizes){'capacity'}elseif($CheckOnly){'paths'}elseif($Installed){'installed'}
+            elseif($StageName -eq 'Verifying backup'){'backup'}
+            elseif($StageName -eq 'Testing backup restore'){'rehearsalSource'}
+            elseif($StageName -eq 'Checking restored files'){'rehearsal'}
+            elseif($StageName -eq 'Checking rollback'){'rollback'}else{$WorkPhase}
+        $pass=[pscustomobject]@{phase=$phase;files=0;dirs=0;hashed=0;hashedBytes=0L;elapsedMs=0L;complete=$false}
+        $work.trees.Add($pass)
+        $watch=[Diagnostics.Stopwatch]::StartNew()
+    }
+    try {
     $observer=Get-Variable EccProgressCallback -Scope Script -ValueOnly -ErrorAction SilentlyContinue
     $pulse=[Diagnostics.Stopwatch]::StartNew()
     $hashed=0
@@ -76,9 +107,16 @@ function Get-EccBackupTree([string]$Base,[switch]$Installed,[switch]$CheckOnly,[
                 throw 'Unsafe entry in portable installation.'
             }
             if ($attributes -band [IO.FileAttributes]::Directory) {
+                # Before extraction only the prerequisite and verifier paths
+                # are consumed. Admission and the snapshot still walk all data.
+                if($RuntimeOnly -and $relative -notmatch '^(?:(?:Requirements|Modules|Desktop\\Host\\bin\\Portable)(?:\\.*)?|Desktop(?:\\Host(?:\\bin)?)?)$'){continue}
+                if($work){$pass.dirs++}
                 $pending.Push($path)
                 "D $relative"
-            } elseif ($Sizes) {
+                continue
+            }
+            if($work){$pass.files++}
+            if ($Sizes) {
                 ([IO.FileInfo]::new($path)).Length
             } elseif (!$CheckOnly) {
                 $hashed++
@@ -95,7 +133,12 @@ function Get-EccBackupTree([string]$Base,[switch]$Installed,[switch]$CheckOnly,[
                 for ($retry=0;;$retry++) {
                     try {
                         if ($retry) { Assert-EccBackupPath $path }
-                        $digest=Get-EccBackupDigest $path
+                        if($work){
+                            $length=0L
+                            $digest=Get-EccBackupDigest $path ([ref]$length)
+                            $pass.hashed++
+                            $pass.hashedBytes+=$length
+                        }else{$digest=Get-EccBackupDigest $path}
                         if ($retry) { $Io.Category='other' }
                         break
                     } catch {
@@ -108,15 +151,20 @@ function Get-EccBackupTree([string]$Base,[switch]$Installed,[switch]$CheckOnly,[
             }
         }
     }
+    if($work){$pass.complete=$true}
+    }finally{if($work){$pass.elapsedMs=$watch.ElapsedMilliseconds}}
 }
 
-function Copy-EccBackupTree([string[]]$Rows,[string]$Source,[string]$Target,[switch]$Restore,[switch]$Rehearse,[Collections.Generic.List[string]]$CreatedFiles,[hashtable]$Io) {
+function Copy-EccBackupTree([string[]]$Rows,[string]$Source,[string]$Target,[switch]$Restore,[switch]$Rehearse,[Collections.Generic.List[string]]$CreatedFiles,[hashtable]$Io,
+    [switch]$ApplyPayload,[switch]$VerifyTreeAfterCopy,[long]$TotalBytes=-1) {
+    if($ApplyPayload){$Restore=$true}
+    $work=Get-EccUpdateWork
     $count=0
     $pulse=[Diagnostics.Stopwatch]::StartNew()
     $report=Get-Variable EccProgressCallback -Scope Script -ValueOnly -ErrorAction SilentlyContinue
     if($Rehearse){$step='Testing backup restore';$start=64;$span=4}
     elseif(!$Restore){$step='Creating backup';$start=25;$span=30}
-    elseif($Source -like '*\Backups\EccUpdates\*'){
+    elseif(!$ApplyPayload -and $Source -like '*\Backups\EccUpdates\*'){
         $step='Restoring backup';$start=25;$span=70
         # A manual rollback copies selected application rows directly.
         $manual=!$Io
@@ -127,12 +175,41 @@ function Copy-EccBackupTree([string[]]$Rows,[string]$Source,[string]$Target,[swi
         }
     }
     else{$step='Installing update';$start=70;$span=22}
+    if($work){
+        $phase=if($Rehearse){'rehearsal'}elseif(!$Restore){'backup'}elseif($step -eq 'Installing update'){'apply'}else{'restore'}
+        $pass=[pscustomobject]@{phase=$phase;files=0;copied=0;copiedBytes=0L;replaced=0;added=0;unchanged=0;unchangedBytes=0L;verified=0;elapsedMs=0L;complete=$false}
+        # One-based input row numbers identify mutations without copying
+        # private file names or hashes into the diagnostic history.
+        if($Restore -and !$Rehearse){
+            $pass | Add-Member -NotePropertyName replacedRows -NotePropertyValue ([Collections.Generic.List[int]]::new())
+            $pass | Add-Member -NotePropertyName addedRows -NotePropertyValue ([Collections.Generic.List[int]]::new())
+        }
+        $work.copies.Add($pass)
+        $watch=[Diagnostics.Stopwatch]::StartNew()
+        $processed=0L
+        if($TotalBytes -lt 0 -and ($phase -ne 'restore' -or !$manual)){
+            $origin=@{backup='installed';rehearsal='rehearsalSource';apply='payload';restore='rollback'}[$phase]
+            for($i=$work.trees.Count-1;$i -ge 0;$i--){
+                $tree=$work.trees[$i]
+                if($tree.phase -eq $origin){
+                    if($tree.complete -and $tree.files+$tree.dirs -eq $Rows.Count){$TotalBytes=$tree.hashedBytes}
+                    break
+                }
+            }
+        }
+    }
+    try {
     foreach ($row in $Rows) {
         $digest,$relative=$row.Split([char[]]' ',2)
         $count++
         if($report -and ($count -eq 1 -or $count -eq $Rows.Count -or $pulse.ElapsedMilliseconds -ge 160)){
             $pulse.Restart()
-            & $report $step ($start+[int]($span*($count-1)/$Rows.Count)) 'Checking and copying files.' ([IO.Path]::GetFileName($relative)) "Item $count of $($Rows.Count)"
+            $position=$start+[int]($span*($count-1)/$Rows.Count)
+            $name=[IO.Path]::GetFileName($relative)
+            $detail="Item $count of $($Rows.Count)"
+            if($work -and $TotalBytes -ge 0){
+                & $report $step $position 'Checking and copying files.' $name $detail $processed $TotalBytes
+            }else{& $report $step $position 'Checking and copying files.' $name $detail}
         }
         $to=[IO.Path]::Combine($Target,$relative)
         if ($Restore) { Assert-EccBackupPath $to }
@@ -142,6 +219,7 @@ function Copy-EccBackupTree([string[]]$Rows,[string]$Source,[string]$Target,[swi
         }
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($to))
         $from=[IO.Path]::Combine($Source,$relative)
+        if($work){$pass.files++}
         if ($Rehearse) {
             # Never replace an existing entry in the supposedly empty probe.
             [IO.File]::Copy($from,$to,$false)
@@ -152,16 +230,25 @@ function Copy-EccBackupTree([string[]]$Rows,[string]$Source,[string]$Target,[swi
                 try {
                     if ($retry) { Assert-EccBackupPath $to; Assert-EccBackupPath $from }
                     $exists=[IO.File]::Exists($to)
-                    if ($exists -and (Get-EccBackupDigest $to) -ceq $digest) { break }
+                    $length=0L
+                    if ($exists -and (Get-EccBackupDigest $to ([ref]$length)) -ceq $digest) {
+                        if($work){$pass.unchanged++;$pass.unchangedBytes+=$length;$pass.verified++}
+                        break
+                    }
                     # Publish only a verified copy, without writing through a hard link.
                     $operation='copy'
                     $temp=[IO.Path]::Combine([IO.Path]::GetDirectoryName($to),[IO.Path]::GetRandomFileName())
                     [IO.File]::Copy($from,$temp)
                     try {
-                        if ((Get-EccBackupDigest $temp) -cne $digest) { throw 'Restore source changed.' }
+                        if ((Get-EccBackupDigest $temp ([ref]$length)) -cne $digest) { throw 'Restore source changed.' }
+                        if($work){$pass.copied++;$pass.copiedBytes+=$length}
                         $operation='replace'
                         if ($exists) { [IO.File]::Replace($temp,$to,[NullString]::Value) }
                         else { [IO.File]::Move($temp,$to) }
+                        if($work){
+                            if($exists){$pass.replaced++;$pass.replacedRows.Add($count)}
+                            else{$pass.added++;$pass.addedRows.Add($count)}
+                        }
                     } finally {
                         if ([IO.File]::Exists($temp)) {
                             # Copy inherits read-only attributes. Only clear them on our temporary copy.
@@ -174,6 +261,7 @@ function Copy-EccBackupTree([string[]]$Rows,[string]$Source,[string]$Target,[swi
                     }
                     $operation='verify'
                     if ((Get-EccBackupDigest $to) -cne $digest) { throw 'Backup copy verification failed.' }
+                    if($work){$pass.verified++}
                     break
                 } catch {
                     if (!$Io) { throw }
@@ -188,10 +276,26 @@ function Copy-EccBackupTree([string[]]$Rows,[string]$Source,[string]$Target,[swi
                 }
             }
             if ($retry) { $Io.Category='other'; $Io.Operation='validate' }
+            if($work){$processed+=$length}
             continue
         } else { [IO.File]::Copy($from,$to) }
-        if ((Get-EccBackupDigest $to) -cne $digest) { throw 'Backup copy verification failed.' }
+        if($work){
+            $length=([IO.FileInfo]::new($to)).Length
+            $pass.copied++;$pass.copiedBytes+=$length;$processed+=$length
+        }
+        # The transaction always reopens and hashes the entire snapshot and
+        # probe against the original manifest before advancing. Standalone
+        # callers still verify each copy here.
+        if(!$VerifyTreeAfterCopy){
+            if ((Get-EccBackupDigest $to) -cne $digest) { throw 'Backup copy verification failed.' }
+            if($work){$pass.verified++}
+        }
     }
+    if($work -and $report -and $TotalBytes -gt 0 -and $processed -eq $TotalBytes){
+        & $report $step ($start+$span) 'File processing finished.' '' $detail $processed $TotalBytes
+    }
+    if($work){$pass.complete=$true}
+    }finally{if($work){$pass.elapsedMs=$watch.ElapsedMilliseconds}}
 }
 
 function Invoke-EccBackupOperation([ValidateSet('Create','Verify','Restore')][string]$Action,[string]$Root,[string]$Destination) {
@@ -222,7 +326,7 @@ function Invoke-EccBackupOperation([ValidateSet('Create','Verify','Restore')][st
             if (!($original -match '^[A-F0-9]{64} ')) { throw 'Empty installation.' }
             [Array]::Sort($original,[StringComparer]::Ordinal)
             [void][IO.Directory]::CreateDirectory($files)
-            Copy-EccBackupTree $original $base $files
+            Copy-EccBackupTree $original $base $files -VerifyTreeAfterCopy
             [IO.File]::WriteAllLines($manifest,$original)
         }
         $stage='verify-snapshot'

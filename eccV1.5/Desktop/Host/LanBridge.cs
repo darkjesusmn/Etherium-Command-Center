@@ -15,7 +15,7 @@ internal sealed partial class DesktopWindow
     private LanAccounts? browserAccounts;
     private Func<Task>? restoreBrowserAccess;
     private string browserUpdateNotice="";
-    // Browser settings use opaque tokens, and update admission has no caller number.
+    // Other browser settings use opaque tokens without an admission number.
     // Keep those tokens out of the journal and use one positive number per operation.
     private static int browserTraceSequence;
     private static string BrowserTraceArea(string name)=>
@@ -25,16 +25,25 @@ internal sealed partial class DesktopWindow
             if(!active()||updates is not {} updater||!interfaceReady||updateClosing||shutdown.IsCancellationRequested)
                 throw new LanAccountException("Wait for ECC to finish starting.");
             var op=input.GetProperty("op").GetString();
+            if(op=="StorageReview"){
+                if(!updater.TryReserveStorageReview())throw new LanAccountException("Wait for update preparation or settings changes to finish before reviewing storage.");
+                try{
+                    using var review=CancellationTokenSource.CreateLinkedTokenSource(ct,cancel,shutdown.Token);
+                    return await storageInventory.ReviewAsync(root,updater.Status,
+                        BrowserTraceArea("Browser storage review"),review.Token,active);
+                }finally{updater.ReleaseStorageReview();}
+            }
+            int admissionId=input.TryGetProperty("admissionId",out var tag)&&tag.TryGetInt32(out var id)&&id>0?id:0;
             if(op=="FinishInstallUpdate"){
-                browserUpdateNotice=await InstallFromBrowserAsync(input.GetProperty("version").GetString()!,active,shutdown.Token)??"";
-                if(browserUpdateNotice!="")DesktopTrace.Log("CONTEXT","ECC Updates","Browser update postponed. "+browserUpdateNotice);
+                browserUpdateNotice=await InstallFromBrowserAsync(input.GetProperty("version").GetString()!,active,shutdown.Token,admissionId)??"";
+                if(browserUpdateNotice!="")DesktopTrace.Log("CONTEXT",DesktopTrace.Context("ECC Updates · Browser install",admissionId,default),"Browser update postponed. "+browserUpdateNotice);
                 return new {message=browserUpdateNotice};
             }
             if(op=="InstallUpdate"){
                 // This is admission only. The host must recheck after the browser
                 // has received its acknowledgement, before making any changes.
                 var started=Stopwatch.GetTimestamp();
-                var area=BrowserTraceArea("Browser update admission");
+                var area=admissionId>0?DesktopTrace.Context("Browser update admission",admissionId,default):BrowserTraceArea("Browser update admission");
                 DesktopTrace.Log("DEBUG",area,"Checking the requested version, pending changes and server ownership.");
                 try{
                     var status=updater.Status;
@@ -46,7 +55,7 @@ internal sealed partial class DesktopWindow
                     if(owner.UpdateBlocker() is {} reason)throw new LanAccountException(reason);
                     browserUpdateNotice="";
                     DesktopTrace.Log("CONTEXT",area,"The verified version passed initial checks. No files installed. The host must recheck before shutdown.");
-                    return new {message="Installation requested. ECC will recheck safety before disconnecting browsers."};
+                    return new {message="Installation requested. ECC will recheck safety before disconnecting browsers. After restart, sign in again if prompted. If automatic access is off, start Browser access on the server PC."};
                 }catch(LanAccountException ex){
                     DesktopTrace.Log("CONTEXT",area,"Installation stopped before acknowledgement. No server was stopped and ECC files are unchanged.");
                     DesktopTrace.Log("ERROR",area,ex.Message);
@@ -64,8 +73,11 @@ internal sealed partial class DesktopWindow
                 browserUpdateNotice="";
             }
             else if(op!="UpdateStatus")throw new InvalidOperationException();
-            var view=(Dictionary<string,JsonElement>)UpdateView(updater);
-            if(browserUpdateNotice!="")view["message"]=JsonSerializer.SerializeToElement(browserUpdateNotice);
+            var view=UpdateStatusView(updater);
+            if(browserUpdateNotice!=""){
+                view["message"]=JsonSerializer.SerializeToElement(browserUpdateNotice);
+                view["postponed"]=JsonSerializer.SerializeToElement(true);
+            }
             return view;
         },cancel);
 
@@ -127,6 +139,9 @@ internal sealed partial class DesktopWindow
             LanConsole? candidate=null;
             candidate=new LanConsole(root,accounts,settings,(a,p,r,g,check)=>Dispatch(candidate!,a,p,r,g,check));
             candidate.ProgramNotices=DesktopTrace.BrowserNotices;
+            candidate.HostSettings=OwnerSettingsSummary;
+            candidate.JournalView=(reader,change,authorized)=>DesktopTrace.NotificationView(reader,change,true,authorized);
+            candidate.JournalUnread=DesktopTrace.UnreadCount;
             candidate.UpdateWorker=BrowserUpdateAsync;
             candidate.AccessWorker=(input,active,cancel)=>
                 InvokeAsync<object>(async ct=>{
@@ -176,11 +191,30 @@ internal sealed partial class DesktopWindow
                             }
                             DesktopTrace.Log("CONTEXT","Browser access",message);
                         }
+                        // Form values are saved settings. The fingerprint and
+                        // copyable links always belong to this listener.
+                        var pending=endpoint.Ip!=settings.Ip||endpoint.Port!=settings.Port||
+                            !endpoint.Aliases.AsSpan().SequenceEqual(settings.Aliases);
                         return new {addresses,ip=endpoint.Ip,port=endpoint.Port,aliases=endpoint.Aliases,autoStart=endpoint.AutoStart,
+                            activeIp=settings.Ip,activePort=settings.Port,pendingUrls=pending?endpoint.Urls:Array.Empty<string>(),
                             url=candidate.Url,urls=settings.Urls,fingerprint=candidate.Fingerprint,running=op is not ("StopAccess" or "FinishStopAccess"),message};
                     }finally{lanGate.Release();}
                 },cancel);
             if(profileChannel is {} profiles)candidate.ConfigWorker=profiles.BrowserConfig;
+            // The browser editor saves through HTTPS, outside the desktop editor.
+            // Send only the affected prefix. A closing window must not turn a
+            // committed save into a failed response.
+            candidate.ConfigSaved=prefix=>{
+                if(token.IsCancellationRequested)return;
+                try{
+                    BeginInvoke(new Action(()=>{
+                        try{
+                            if(!token.IsCancellationRequested&&interfaceReady&&Local(core.Source))
+                                core.PostWebMessageAsJson(JsonSerializer.Serialize(new {type="profiles.configChanged",prefix}));
+                        }catch(Exception){DesktopTrace.Log("WARN","Profiles","Refresh configuration health after the browser save.");}
+                    }));
+                }catch(InvalidOperationException){DesktopTrace.Log("WARN","Profiles","The browser save finished during shutdown. Verify settings after reopening.");}
+            };
             candidate.PhoneWorker=(prefix,op,args,grant,active,cancel)=>
                 InvokeAsync<object>(async ct=>{
                     bool Current()=>lan==candidate&&!token.IsCancellationRequested&&interfaceReady&&Local(core.Source)&&active();
@@ -267,10 +301,12 @@ internal sealed partial class DesktopWindow
                         var selected=new LanEndpoint(msg.GetProperty("ip").GetString()!,msg.GetProperty("port").GetInt32(),aliases,
                             op=="Start"&&msg.GetProperty("autoStart").GetBoolean());
                         if(op=="CheckAddress"){
-                            bool bound=lan?.Url==selected.Urls.FirstOrDefault();
-                            var message=await Task.Run(()=>selected.CheckAsync(token,bound),token);
+                            selected.Validate();
+                            bool bound=lan!=null&&lan.Url==selected.Urls.FirstOrDefault();
+                            var probe=bound?selected with {Adapter=lan!.Adapter}:selected;
+                            var result=await Task.Run(()=>probe.DiagnoseAsync(token,bound),token);
                             if(!token.IsCancellationRequested&&Local(core.Source))
-                                core.PostWebMessageAsJson(JsonSerializer.Serialize(new{type="lan.settings",id,result=new{message}}));
+                                core.PostWebMessageAsJson(JsonSerializer.Serialize(new{type="lan.settings",id,result}));
                             return;
                         }
                         await Start(selected);
@@ -288,6 +324,7 @@ internal sealed partial class DesktopWindow
                         view["running"]=current!=null;
                         view["url"]=current?.Url??"";
                         view["fingerprint"]=current?.Fingerprint??"";
+                        view["ip"]=shown.Ip;
                         view["port"]=shown.Port;
                         view["aliases"]=JsonSerializer.SerializeToNode(shown.Aliases);
                         view["urls"]=JsonSerializer.SerializeToNode(shown.Urls);

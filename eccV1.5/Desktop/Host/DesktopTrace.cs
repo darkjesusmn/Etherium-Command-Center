@@ -68,18 +68,48 @@ internal sealed class DesktopTrace : IDisposable
         if(trace==null)return [];
         lock(trace.notices)return trace.journal.ToArray();
     }
-    // Session only. Index fixed alert explanations before popup suppression.
+    // Index fixed alert explanations before popup suppression.
     // Never retain the original error, request body or worker output here.
     private sealed record Change(string action,long time);
+    private sealed record Cause(long firstTime,long time,string level,string detail,int? request){
+        // Keep exact feedback links after repeated failures replace the Activity
+        // row. Older snapshots omit this field and retain their latest request.
+        public int[] earlierRequests {get;init;}=[];
+        public Cause Repeat(long now,int? next){
+            var earlier=earlierRequests;
+            if(request!=next){
+                var history=request is >0?earlier.Append(request.Value):earlier;
+                earlier=history.Where(n=>n!=next).TakeLast(HistoryLimit-1).ToArray();
+            }
+            return this with {time=now,request=next,earlierRequests=earlier};
+        }
+    }
+    private const int IncidentLimit=128,ReaderLimit=128,HistoryLimit=8;
+    private static long sequence=Random.Shared.NextInt64(1L<<40,1L<<51);
+    private static long NextRevision()=>Interlocked.Increment(ref sequence);
     private sealed record Incident(long id,string level,string area,string profile,string detail,long firstTime,long time,
         long count,long acknowledgedAt,long resolvedAt,Change[] history){
         internal int? Request {get;init;}
+        public long revision {get;init;}=NextRevision();
+        public bool unread {get;init;}=true;
+        public Cause[] timeline {get;init;}=[];
+        public string kind=>level=="CONTEXT"?"complete":
+            area is "Performance · Host sampling" or "Performance · AI sampling" or "Performance · Sensors" ||
+            detail.StartsWith("Player count unknown.",StringComparison.Ordinal)||
+            area.StartsWith("Performance",StringComparison.Ordinal)&&
+            (detail.Contains("reading",StringComparison.OrdinalIgnoreCase)||detail.Contains("Missing performance sample",StringComparison.Ordinal)||
+             detail.Contains("disk trac",StringComparison.OrdinalIgnoreCase))?"missing":
+            area=="Browser update admission"||detail.StartsWith("Finish recovery or shutdown",StringComparison.Ordinal)||
+            detail.StartsWith("Action blocked",StringComparison.Ordinal)||detail.StartsWith("Run now refused",StringComparison.Ordinal)||
+            detail.Contains("approval pending",StringComparison.OrdinalIgnoreCase)||detail.Contains("approval is pending",StringComparison.OrdinalIgnoreCase)||
+            detail.Contains("not allowed",StringComparison.OrdinalIgnoreCase)||detail.Contains("No command was sent",StringComparison.OrdinalIgnoreCase)||
+            detail.Contains("ECC refused to terminate",StringComparison.Ordinal)?"restriction":"action";
         public bool acknowledged=>acknowledgedAt!=0;
         public bool resolved=>resolvedAt!=0;
         public Incident Transition(string action,long now)=>this with {
             acknowledgedAt=action=="acknowledge"?now:action=="reopen"?0:acknowledgedAt,
             resolvedAt=action is "resolve" or "cleared"?now:action=="reopen"?0:resolvedAt,
-            history=[..history.TakeLast(7),new Change(action,now)]
+            revision=NextRevision(),history=[..history.TakeLast(HistoryLimit-1),new Change(action,now)]
         };
     }
     private long incidentId;
@@ -91,22 +121,37 @@ internal sealed class DesktopTrace : IDisposable
         area=area[..request];
         return valid?id:null;
     }
-    private void ObserveIncident(string level,string area,string reason){
-        var request=StripRequest(ref area);
+    private bool ObserveIncident(string level,string area,string reason,int? correlation=null){
+        var request=StripRequest(ref area)??correlation;
+        if(reason.Length>1024||reason.Any(char.IsControl)||Sensitive(reason))reason="Sensitive diagnostic data withheld.";
         if(!area.All(c=>char.IsAsciiLetterOrDigit(c)||" ·_[]-.".Contains(c)))area="Desktop";
         var key=(level,area,reason);
         lock(notices){
             long now=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            if(incidents.TryGetValue(key,out var current)){
-                if(current.resolved&&level!="CONTEXT")current=current.Transition("reopen",now);
-                incidents[key]=current with {count=current.count+1,time=now,resolvedAt=level=="CONTEXT"?now:0,Request=request};
-                return;
+            bool related=false;
+            if(level!="CONTEXT"&&!incidents.ContainsKey(key)){
+                var match=incidents.FirstOrDefault(p=>p.Value.area==area&&p.Value.level==level&&p.Value.timeline.Any(c=>c.detail==reason));
+                if(match.Value==null&&request is >0)
+                    match=incidents.FirstOrDefault(p=>p.Value.Request==request&&p.Value.area==area&&p.Value.level==level&&!p.Value.resolved);
+                if(match.Value!=null){key=match.Key;related=request is >0&&match.Value.Request==request&&!match.Value.resolved;}
             }
-            if(incidents.Count>=128){
+            var cause=new Cause(now,now,level,reason,request);
+            if(incidents.TryGetValue(key,out var current)){
+                if(current.timeline.FirstOrDefault(c=>c.detail==reason) is {} previous)cause=previous.Repeat(now,request);
+                if(current.resolved&&level!="CONTEXT")current=current.Transition("reopen",now);
+                incidents[key]=current with {count=current.count+1,time=now,resolvedAt=level=="CONTEXT"?now:0,Request=request,
+                    revision=NextRevision(),timeline=[..current.timeline.Where(c=>c.detail!=reason).TakeLast(HistoryLimit-1),cause]};
+                InvalidateReads(current.id);
+                return related;
+            }
+            if(incidents.Count>=IncidentLimit){
                 // Retain open issues ahead of old resolutions and routine successes.
                 var oldest=incidents.MinBy(pair=>(pair.Value.resolved?0:1,pair.Value.time,pair.Value.id));
-                if(level=="CONTEXT"&&!oldest.Value.resolved)return;
+                if(level=="CONTEXT"&&!oldest.Value.resolved)return false;
                 incidents.Remove(oldest.Key);
+                InvalidateReads(oldest.Value.id);
+                if(restoredLogins.TryGetValue(oldest.Value.profile,out var restored)&&restored==oldest.Value.detail)
+                    restoredLogins.Remove(oldest.Value.profile);
                 if(oldest.Value.area.StartsWith("Server Control · Login for [",StringComparison.Ordinal)&&
                    loginWarnings.TryGetValue(oldest.Value.profile,out var active)&&active.Message==oldest.Value.detail)
                     loginWarnings.Remove(oldest.Value.profile);
@@ -114,24 +159,42 @@ internal sealed class DesktopTrace : IDisposable
             int start=area.LastIndexOf('[');
             string profile=start>=0&&area.EndsWith(']')?area[(start+1)..^1]:"";
             if(profile.Length>32||!profile.All(c=>char.IsAsciiLetterOrDigit(c)||c is '_' or '-'))profile="";
-            incidents[key]=new(++incidentId,level,area,profile,reason,now,now,1,0,level=="CONTEXT"?now:0,[]){Request=request};
+            incidents[key]=new(++incidentId,level,area,profile,reason,now,now,1,0,level=="CONTEXT"?now:0,[]){Request=request,timeline=[cause]};
+            QueueSnapshot();
+            return false;
         }
     }
-    internal static void LaunchPressure(string prefix,string headline){
+    internal static void LaunchPressure(string prefix,string headline,bool combined=false){
         if(prefix.Length is <1 or >32||!prefix.All(c=>char.IsAsciiLetterOrDigit(c)||c is '-' or '_'))return;
         var reason=headline switch {
             "Projected memory exceeds host capacity" or "Limited CPU and memory after launch" or
             "Limited memory after launch" or "High CPU demand after launch"=>headline,
             _=>"Resource pressure likely after launch"
         };
-        Volatile.Read(ref current)?.ObserveIncident("WARN","Resource planning · ["+prefix+"]",
+        Volatile.Read(ref current)?.ObserveIncident("WARN",combined?"Resource planning · Multiple profiles":"Resource planning · ["+prefix+"]",
             reason+". Review Performance or start fewer servers. Launch remains available.");
     }
-    internal static object[] Incidents(){
+    internal static object[] Incidents()=>Rows("desktop");
+    internal static object JournalSummary(){
+        var rows=Rows("desktop");
+        return new {
+            schema=1,createdUtc=DateTime.UtcNow,groups=rows.Length,occurrences=rows.Sum(i=>i.count),
+            unread=rows.Count(i=>i.unread),open=rows.Count(i=>!i.resolved),
+            firstTime=rows.Select(i=>(long?)i.firstTime).Min(),lastTime=rows.Select(i=>(long?)i.time).Max(),
+            categories=new {action=rows.Count(i=>i.kind=="action"),restriction=rows.Count(i=>i.kind=="restriction"),
+                missing=rows.Count(i=>i.kind=="missing"),complete=rows.Count(i=>i.kind=="complete")},
+            levels=new {ERROR=rows.Count(i=>i.level=="ERROR"),WARN=rows.Count(i=>i.level=="WARN"),
+                CONTEXT=rows.Count(i=>i.level=="CONTEXT")}
+        };
+    }
+    private static Incident[] Rows(string reader){
         var trace=Volatile.Read(ref current);
         if(trace==null)return [];
         Incident[] rows;
-        lock(trace.notices)rows=trace.incidents.Values.ToArray();
+        lock(trace.notices){
+            trace.reads.TryGetValue(ReaderKey(reader),out var marks);
+            rows=trace.incidents.Values.Select(i=>i with {unread=marks?.Contains(i.id)!=true}).ToArray();
+        }
         return rows.OrderByDescending(i=>i.time).ThenByDescending(i=>i.id).ToArray();
     }
     internal static object? JournalView(JsonElement? update=null){
@@ -143,14 +206,53 @@ internal sealed class DesktopTrace : IDisposable
     }
     internal static bool ChangeIncident(long id,string? action){
         var trace=Volatile.Read(ref current);
-        if(trace==null||id<=0||action is not ("acknowledge" or "resolve" or "reopen"))return false;
-        lock(trace.notices){
-            var pair=trace.incidents.FirstOrDefault(p=>p.Value.id==id);
-            if(pair.Value==null||pair.Value.level=="CONTEXT"||pair.Value.resolved!=(action=="reopen")||
-               action=="acknowledge"&&pair.Value.acknowledged)return false;
-            trace.incidents[pair.Key]=pair.Value.Transition(action,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        return trace!=null&&action!="read"&&trace.ChangeFor("desktop",id,action,null,null);
+    }
+    private readonly Dictionary<string,HashSet<long>> reads=new();
+    private static bool ReaderValid(string reader)=>reader is "desktop"||reader is {Length:64}&&reader.All(char.IsAsciiHexDigitUpper);
+    private static string ReaderKey(string reader)=>Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(reader)));
+    private void InvalidateReads(long id){
+        foreach(var marks in reads.Values)marks.Remove(id);
+        QueueSnapshot();
+    }
+    internal static int UnreadCount(string reader){
+        var trace=Volatile.Read(ref current);
+        if(trace==null||!ReaderValid(reader))return 0;
+        var key=ReaderKey(reader);
+        lock(trace.notices)return trace.incidents.Count-(trace.reads.TryGetValue(key,out var marks)?marks.Count:0);
+    }
+    private bool ChangeFor(string reader,long id,string? action,long? expected,Func<bool>? authorized){
+        if(id<=0||action is not ("acknowledge" or "resolve" or "reopen" or "read"))return false;
+        var key=ReaderKey(reader);
+        lock(notices){
+            var pair=incidents.FirstOrDefault(p=>p.Value.id==id);
+            if(pair.Value==null||expected!=null&&pair.Value.revision!=expected||authorized?.Invoke()==false)return false;
+            if(action!="read"){
+                if(pair.Value.level=="CONTEXT"||pair.Value.resolved!=(action=="reopen")||
+                   action=="acknowledge"&&pair.Value.acknowledged)return false;
+                incidents[pair.Key]=pair.Value.Transition(action,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                if(action=="reopen")InvalidateReads(id);
+            }
+            if(!reads.TryGetValue(key,out var marks)){
+                if(reads.Count>=ReaderLimit)reads.Remove(reads.Keys.First());
+                reads[key]=marks=[];
+            }
+            if(marks.Add(id)||action!="read")QueueSnapshot();
             return true;
         }
+    }
+    internal static object? NotificationView(string reader,JsonElement? change,bool browser,Func<bool>? authorized=null){
+        var trace=Volatile.Read(ref current);
+        if(trace==null||!ReaderValid(reader)||browser==(reader=="desktop")||authorized?.Invoke()==false)return null;
+        if(change is {} input&&(input.ValueKind!=JsonValueKind.Object||
+            !input.TryGetProperty("id",out var key)||key.ValueKind!=JsonValueKind.Number||!key.TryGetInt64(out var id)||
+            !input.TryGetProperty("revision",out var rev)||rev.ValueKind!=JsonValueKind.Number||!rev.TryGetInt64(out var revision)||
+            !input.TryGetProperty("action",out var action)||action.ValueKind!=JsonValueKind.String||
+            !trace.ChangeFor(reader,id,action.GetString(),revision,authorized)))return null;
+        var incidents=Rows(reader);
+        var unread=incidents.Count(i=>i.unread);
+        if(browser)return new {ok=true,events=BrowserNotices(),incidents,unread,notificationState=trace.notificationState};
+        return new {writer=Health(),events=Journal(),incidents,unread};
     }
     private readonly Dictionary<(string Level,string Area,string Message),long> recentAlerts=new();
     private readonly Channel<Entry> events=Channel.CreateBounded<Entry>(
@@ -162,6 +264,7 @@ internal sealed class DesktopTrace : IDisposable
     // The worker sends the same login state on every poll. Retain only its
     // numeric identity and a fixed explanation, never the device link or code.
     private readonly Dictionary<string,(long Started,long Expires,string Message)> loginWarnings=new();
+    private readonly Dictionary<string,string> restoredLogins=new();
     private void ObserveLogin(JsonElement row){
         if(row.ValueKind!=JsonValueKind.Object||!row.TryGetProperty("login",out var login)||login.ValueKind!=JsonValueKind.Object||
            !login.TryGetProperty("state",out var state)||state.ValueKind!=JsonValueKind.String||
@@ -180,6 +283,15 @@ internal sealed class DesktopTrace : IDisposable
         if(message==null)return;
         lock(notices){
             var next=(Started:Number(row,"started"),Expires:Number(device,"expires"),Message:message);
+            // The first authoritative poll reconciles an open warning after restart.
+            // A repeated poll is not another occurrence or a reason to lose read marks.
+            if(restoredLogins.Remove(key,out var restored)){
+                if(restored==message){
+                    loginWarnings[key]=next;
+                    return;
+                }
+                ClearWarning($"Server Control · Login for [{key}]",restored);
+            }
             if(loginWarnings.TryGetValue(key,out var prior)){
                 if(prior==next)return;
                 // The server can report a deadline after the original prompt.
@@ -201,6 +313,7 @@ internal sealed class DesktopTrace : IDisposable
             var key=(level,area,message);
             if(incidents.TryGetValue(key,out var prior)&&!prior.resolved&&prior.Request==request){
                 incidents[key]=prior.Transition("cleared",DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                QueueSnapshot();
                 // A fresh failure after confirmed recovery merits its own alert.
                 recentAlerts.Remove(key);
             }
@@ -269,12 +382,157 @@ internal sealed class DesktopTrace : IDisposable
     private volatile string state="Starting";
     internal static volatile bool DebugEnabled=true;
     private readonly Task writer;
+    // Keep just the curated incident records and pseudonymous read sets.
+    // File-only diagnostics, REC rows and live notices never enter this snapshot.
+    private sealed record Snapshot(int version,Incident[] rows,Dictionary<string,long[]> marks);
+    private const int SnapshotLimit=2*1024*1024;
+    private readonly string notificationPath;
+    private volatile string notificationState="Ready";
+    private readonly Channel<bool> dirty=Channel.CreateBounded<bool>(new BoundedChannelOptions(1){
+        SingleReader=true,FullMode=BoundedChannelFullMode.DropWrite,AllowSynchronousContinuations=false});
+    private readonly Task saver;
+    private void QueueSnapshot(){
+        if(notificationState!="Unavailable")dirty.Writer.TryWrite(true);
+    }
+    // Standalone fixtures also compile this source without a ProtectedData package.
+    private static class SnapshotProtection {
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        private struct Blob { public int size; public IntPtr data; }
+        [System.Runtime.InteropServices.DllImport("crypt32.dll",ExactSpelling=true)]
+        private static extern bool CryptProtectData(ref Blob input,IntPtr description,IntPtr entropy,
+            IntPtr reserved,IntPtr prompt,int flags,out Blob output);
+        [System.Runtime.InteropServices.DllImport("crypt32.dll",ExactSpelling=true)]
+        private static extern bool CryptUnprotectData(ref Blob input,IntPtr description,IntPtr entropy,
+            IntPtr reserved,IntPtr prompt,int flags,out Blob output);
+        [System.Runtime.InteropServices.DllImport("kernel32.dll",ExactSpelling=true)]
+        private static extern IntPtr LocalFree(IntPtr data);
+        internal static byte[] Transform(byte[] bytes,bool protect){
+            if(bytes.Length is <=0 or >SnapshotLimit)throw new InvalidDataException();
+            var handle=System.Runtime.InteropServices.GCHandle.Alloc(bytes,System.Runtime.InteropServices.GCHandleType.Pinned);
+            Blob output=default;
+            try{
+                var input=new Blob{size=bytes.Length,data=handle.AddrOfPinnedObject()};
+                // Current Windows user, no UI. Do not prompt when a moved store cannot be opened.
+                bool ok=protect?CryptProtectData(ref input,0,0,0,0,1,out output):
+                    CryptUnprotectData(ref input,0,0,0,0,1,out output);
+                if(!ok||output.size is <=0 or >SnapshotLimit)throw new InvalidDataException();
+                var result=new byte[output.size];
+                System.Runtime.InteropServices.Marshal.Copy(output.data,result,0,result.Length);
+                return result;
+            }finally{
+                if(output.data!=IntPtr.Zero)LocalFree(output.data);
+                handle.Free();
+            }
+        }
+    }
+    private static void GuardJournalPath(string path){
+        var absolute=Path.GetFullPath(path);
+        if(absolute.StartsWith(@"\\",StringComparison.Ordinal))throw new IOException();
+        string part=Path.GetPathRoot(absolute)!;
+        foreach(string name in absolute[part.Length..].Split(Path.DirectorySeparatorChar,StringSplitOptions.RemoveEmptyEntries)){
+            part=Path.Combine(part,name);
+            try{
+                if((File.GetAttributes(part)&(FileAttributes.ReparsePoint|FileAttributes.Offline))!=0)throw new IOException();
+            }catch(FileNotFoundException){return;}catch(DirectoryNotFoundException){return;}
+        }
+    }
+    private void LoadSnapshot(){
+        try{
+            GuardJournalPath(notificationPath);
+            using var stream=new FileStream(notificationPath,FileMode.Open,FileAccess.Read,FileShare.Read);
+            if(stream.Length is <=0 or >SnapshotLimit)throw new InvalidDataException();
+            var bytes=new byte[(int)stream.Length];
+            stream.ReadExactly(bytes);
+            var saved=JsonSerializer.Deserialize<Snapshot>(SnapshotProtection.Transform(bytes,false));
+            if(saved is not {version:1,rows.Length:<=IncidentLimit,marks.Count:<=ReaderLimit})throw new InvalidDataException();
+            static bool Text(string s)=>s is {Length:>0 and <=1024}&&!s.Any(char.IsControl)&&!Sensitive(s);
+            var ids=new HashSet<long>();
+            foreach(var row in saved.rows){
+                if(row.id is <=0 or >9007199254740991L||!ids.Add(row.id)||row.count<=0||
+                    row.level is not ("ERROR" or "WARN" or "CONTEXT")||row.area.Length>128||
+                    !row.area.All(c=>char.IsAsciiLetterOrDigit(c)||" ·_[]-.".Contains(c))||
+                    row.profile.Length>32||!row.profile.All(c=>char.IsAsciiLetterOrDigit(c)||c is '_' or '-')||
+                    !Text(row.detail)||row.timeline.Length is 0 or >HistoryLimit||
+                    row.timeline.Any(c=>c.level!=row.level||!Text(c.detail)||c.earlierRequests is null or {Length:>=HistoryLimit}||
+                        c.earlierRequests.Any(n=>n<=0||n==c.request)||c.earlierRequests.Distinct().Count()!=c.earlierRequests.Length)||row.history.Length>HistoryLimit||
+                    row.history.Any(h=>h.action is not ("acknowledge" or "resolve" or "reopen" or "cleared")))
+                    throw new InvalidDataException();
+                incidents.Add((row.level,row.area,row.detail),row with {revision=NextRevision()});
+                if(row.level=="WARN"&&!row.resolved&&row.area==$"Server Control · Login for [{row.profile}]"&&
+                    row.detail.StartsWith("Hytale server ",StringComparison.Ordinal))restoredLogins[row.profile]=row.detail;
+                incidentId=Math.Max(incidentId,row.id);
+            }
+            foreach(var (key,marks) in saved.marks){
+                if(key.Length!=64||!key.All(char.IsAsciiHexDigitUpper)||marks.Length>IncidentLimit||marks.Any(id=>!ids.Contains(id)))
+                    throw new InvalidDataException();
+                reads.Add(key,marks.ToHashSet());
+            }
+        }catch(FileNotFoundException){}catch(DirectoryNotFoundException){}
+        catch(Exception){
+            // Preserve an unreadable or foreign snapshot. Never silently overwrite it.
+            reads.Clear();incidents.Clear();restoredLogins.Clear();incidentId=0;notificationState="Unavailable";
+        }
+    }
+    private void SaveSnapshot(){
+        Snapshot snapshot;
+        lock(notices)snapshot=new(1,incidents.Values.ToArray(),reads.ToDictionary(p=>p.Key,p=>p.Value.ToArray()));
+        var bytes=SnapshotProtection.Transform(JsonSerializer.SerializeToUtf8Bytes(snapshot),true);
+        GuardJournalPath(notificationPath);
+        Directory.CreateDirectory(Path.GetDirectoryName(notificationPath)!);
+        GuardJournalPath(notificationPath);
+        string temporary=notificationPath+"."+Guid.NewGuid().ToString("N")+".tmp";
+        bool created=false;
+        try{
+            using(var output=new FileStream(temporary,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
+                created=true;
+                output.Write(bytes);
+                output.Flush(true);
+            }
+            GuardJournalPath(notificationPath);
+            GuardJournalPath(temporary);
+            File.Move(temporary,notificationPath,true);
+            created=false;
+        }finally{if(created){GuardJournalPath(temporary);File.Delete(temporary);}}
+    }
+    private async Task SaveLoop(){
+        // The main writer already reports storage outages. Never feed a second
+        // diagnosis for the same blocked directory back into its emergency reserve.
+        bool CanReport()=>state=="Healthy"&&Volatile.Read(ref closing)==0&&Volatile.Read(ref regular)<RegularLimit;
+        bool retry=false;
+        long saveId=0;
+        while(retry||await dirty.Reader.WaitToReadAsync()){
+            var started=Stopwatch.StartNew();
+            var area="Notification storage · request "+(++saveId);
+            if(DebugEnabled&&!retry&&CanReport())
+                Enqueue("DEBUG",area,"Collecting notification changes for one protected write.",null,fileOnly:true);
+            if(Volatile.Read(ref closing)==0)await Task.Delay(retry?1000:200);
+            dirty.Reader.TryRead(out _);
+            try{
+                SaveSnapshot();
+                if((retry||notificationState=="Ready")&&CanReport())
+                    Enqueue("CONTEXT",area,"Notification history and personal read marks were saved for the next session.",null,fileOnly:true);
+                notificationState="Saved";
+                retry=false;
+            }catch(Exception){
+                if(!retry&&CanReport())Enqueue("ERROR",area,"Could not save notification history. Current changes are in memory. Check disk space and access.",null,fileOnly:true);
+                notificationState="Retrying";
+                retry=Volatile.Read(ref closing)==0;
+            }
+            if(CanReport())
+                Enqueue("PERF",area,"Saving notification history including coalescing wait",started.Elapsed.TotalMilliseconds,fileOnly:true);
+        }
+    }
     private readonly SemaphoreSlim closingSignal=new(0,1);
     private static long pollCount,lines,slowest,lastReport=Environment.TickCount64;
     public DesktopTrace(string root,bool smoke)
     {
+        notificationPath=Path.GetFullPath(Path.Combine(root,"Logs","Desktop","Notifications.dat"));
+        LoadSnapshot();
         Volatile.Write(ref current,this);
         writer=Task.Run(()=>WriteLoop(Path.Combine(root,"Logs","Desktop")));
+        saver=Task.Run(SaveLoop);
+        if(notificationState=="Unavailable")
+            Enqueue("ERROR","Notifications","Previous notification history could not be opened. Changes are in memory only. Check the original Windows account and journal folder.",null,fileOnly:true);
         Log("CONTEXT","Startup",smoke?"Started isolated desktop checks.":"Opening the desktop workspace.");
     }
 
@@ -285,7 +543,7 @@ internal sealed class DesktopTrace : IDisposable
         int queued=trace==null?0:Volatile.Read(ref trace.pending);
         long oldest=trace==null?0:Interlocked.Read(ref trace.oldestPending);
         long flushed=trace==null?0:Interlocked.Read(ref trace.lastFlush);
-        return new {state,
+        return new {state,notificationState=trace?.notificationState??"Stopped",
             droppedByLevel=trace?.fileLoss.Snapshot(),skippedByLevel=trace?.captureLoss.Snapshot(),
             oldestPendingMs=queued==0||oldest==0?0:Math.Max(0,Environment.TickCount64-oldest),
             lastFlushUnixMs=flushed==0?(long?)null:flushed,
@@ -327,12 +585,18 @@ internal sealed class DesktopTrace : IDisposable
         }).ToArray<object>();
     }
 
-    private void Notify(string level,string detail,string area="Diagnostics",bool coalesce=false)
+    private void Notify(string level,string detail,string area="Diagnostics",bool coalesce=false,int? correlation=null)
     {
         lock(notices){
-            ObserveIncident(level,area,area=="Diagnostics"&&detail.StartsWith("Queue full.",StringComparison.Ordinal)
-                ?"Journal capacity was reached. Review dropped entries and check available disk space.":detail);
+            bool related=ObserveIncident(level,area,area=="Diagnostics"&&detail.StartsWith("Queue full.",StringComparison.Ordinal)
+                ?"Journal capacity was reached. Review dropped entries and check available disk space.":detail,correlation);
             if(coalesce && !DesktopPreferences.Recording){
+                // A request link can reveal additional causes in Activity. For
+                // unlinked worker alerts keep each distinct remediation in Live Logs.
+                if(related&&area.Contains(" · request ",StringComparison.Ordinal)){
+                    Remember(level,area,detail);
+                    return;
+                }
                 // Collapse polling retries only in Program. The journal and counters retain every event.
                 var key=(level,area,detail);
                 long now=Environment.TickCount64;
@@ -692,6 +956,7 @@ internal sealed class DesktopTrace : IDisposable
             area.StartsWith("AI Agents",StringComparison.Ordinal)||
             area.AsSpan(0,request) is "Resource planning" or "Browser access" or "Browser update admission" or "ECC Updates");
         var suffix=keepId && long.TryParse(area.AsSpan(request+11),out var id)?$" · request {id}":"";
+        int? correlation=request>=0&&int.TryParse(area.AsSpan(request+11),out var number)?number:null;
         if(request>=0)area=area[..request];
         var safeArea=area.All(c=>char.IsAsciiLetterOrDigit(c)||" ·_[]-.".Contains(c))?area:"Desktop";
         var message=safeArea switch {
@@ -829,6 +1094,10 @@ internal sealed class DesktopTrace : IDisposable
             "ECC Updates" when detail.StartsWith("GitHub returned an invalid release list")=>"GitHub returned an invalid release list. No download started. Retry Check for updates later.",
             "ECC Updates" when detail.StartsWith("GitHub unavailable or timed out")=>"GitHub unavailable or timed out. Check connectivity and retry later in Updates.",
             "ECC Updates"=>"Update interrupted. Review the update history and installed version before retrying.",
+            "ECC Updates · VerifyOffline"=>"Offline verification could not confirm this package. Check the release channel, ZIP and matching signature before selecting it again.",
+            "Prerequisites"=>"ECC could not verify every required runtime file. Check file access and restart ECC to run the portable repair check.",
+            _ when safeArea.StartsWith("Browser tools · ",StringComparison.Ordinal)=>
+                "The host did not confirm this browser operation. Refresh the affected profile and compare its saved state before retrying.",
             "Performance"=>"Check available memory, disk space and sensor status in Performance before starting another server.",
             // A local configuration or model fault is unrelated to Discord
             // channel permissions. Do not echo exception text or channel IDs.
@@ -878,7 +1147,7 @@ internal sealed class DesktopTrace : IDisposable
         if(level=="ERROR" && safeArea.StartsWith("Profiles · Join",StringComparison.Ordinal)){
             message=JoinFailure(detail)+" Open Server Control to retry.";
         }
-        Notify(level,message,safeArea+suffix,coalesce:true);
+        Notify(level,message,safeArea+suffix,coalesce:true,correlation:correlation);
     }
 
     private static readonly System.Text.RegularExpressions.Regex Secret=new(
@@ -978,7 +1247,7 @@ internal sealed class DesktopTrace : IDisposable
             if(detail=="Downloader is waiting for device approval."&&area.StartsWith("Game tools · Hytale ",StringComparison.Ordinal))
                 ObserveIncident("WARN",area,approval);
         }
-        if(!updateHistory && level is "DEBUG" or "PERF" or "CONTEXT"){
+        if(!fileOnly&&!updateHistory && level is "DEBUG" or "PERF" or "CONTEXT"){
             if(known && (DesktopPreferences.Recording || level=="CONTEXT" && area.Contains(" · request ",StringComparison.Ordinal))){
                 Remember(level,area,detail,ms);
             }else if(area.StartsWith("Server monitor · [",StringComparison.Ordinal) &&
@@ -1428,7 +1697,9 @@ internal sealed class DesktopTrace : IDisposable
         try{
             while(count>0||await events.Reader.WaitToReadAsync()){
                 try{
+                    GuardJournalPath(dir);
                     Directory.CreateDirectory(dir);
+                    GuardJournalPath(dir);
                     // Each retry uses a fresh segment. A partially written batch
                     // may appear twice after recovery rather than silently vanish.
                     var path=Path.Combine(dir,$"{name}-{part++:D3}.log");
@@ -1499,8 +1770,9 @@ internal sealed class DesktopTrace : IDisposable
         }
         Enqueue("CONTEXT","Shutdown","Closing the desktop session.",null,final:true);
         events.Writer.TryComplete();
+        dirty.Writer.TryComplete();
         closingSignal.Release();
-        if(!writer.Wait(TimeSpan.FromSeconds(2)))
+        if(!Task.WaitAll([writer,saver],TimeSpan.FromSeconds(2)))
             Console.Error.WriteLine($"Desktop journal shutdown timed out with {Volatile.Read(ref pending)} unconfirmed records.");
     }
 }

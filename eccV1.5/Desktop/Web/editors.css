@@ -31,6 +31,11 @@
 .eccEditor :is(input,select){width:100%;min-width:0;font:inherit;color:white;background:#030b20;padding:.46rem .6rem}
 .eccEditor .edcheck{display:flex;align-items:center;justify-content:space-between;padding:.6rem;background:#0a1630;border:1px solid var(--line);border-radius:.45rem}
 .eccEditor .edcheck input{flex:none;width:1.05rem;height:1.05rem;accent-color:var(--cyan)}
+.eccEditor .edmain .edgrid:has(.ecc-field-help){align-items:start;grid-template-columns:repeat(auto-fit,minmax(min(17rem,100%),1fr));gap:.85rem}
+.eccEditor .edmain label:has(.ecc-field-help){content-visibility:visible;display:grid;gap:.32rem;align-content:start;grid-template-columns:minmax(0,1fr)}
+.eccEditor .edmain .edcheck:has(.ecc-field-help){grid-template-columns:minmax(0,1fr) auto}
+.eccEditor .edmain .edcheck .ecc-field-help{grid-column:1/-1}
+.eccEditor .edmain label:has(.ecc-field-help) :is(input,select,textarea){box-sizing:border-box;max-width:100%}
 .eccEditor :is(.edhint,.edwide){grid-column:1/-1}
 .eccEditor .edextended{display:block;box-sizing:border-box;width:100%;margin-top:.3rem;resize:vertical;padding:.6rem;background:#061022;color:#acf4ff;border:1px solid #355587;border-radius:.45rem;font:13px/1.55 Consolas,monospace;tab-size:2}
 .eccEditor .edhint{white-space:pre-wrap;overflow-wrap:anywhere;padding:.6rem;border-left:2px solid var(--cyan);background:#0b1a33;color:#c8e7ff}

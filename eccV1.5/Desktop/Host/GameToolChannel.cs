@@ -62,7 +62,7 @@ internal sealed partial class ServerChannel
         var clock=Stopwatch.StartNew();
         int id=0;
         string area="Game tools",prefix="";
-        bool locked=false;
+        bool locked=false,sharedLease=false;
         string? job=null;
         EventWaitHandle? cancel=null;
         string response;
@@ -146,8 +146,14 @@ internal sealed partial class ServerChannel
             bool catalog=type=="tools.catalog";
             if(!catalog && type!="tools.game")throw new InvalidDataException();
             string op=catalog?"Catalog":payload.GetProperty("operation").GetString()!;
-            if(op is not ("Catalog" or "Inspect" or "Hytale" or "FikaPreference" or "PzMod" or "SptMod" or "Mod"))throw new InvalidDataException();
-            string part=op is "Hytale" or "PzMod" or "SptMod" or "Mod"?payload.GetProperty("op").GetString()!:"";
+            if(op is not ("Catalog" or "Inspect" or "Hytale" or "FikaPreference" or "PzMod" or "SptMod" or "Mod" or "LocalMods"))throw new InvalidDataException();
+            string part=op is "Hytale" or "PzMod" or "SptMod" or "Mod" or "LocalMods"?payload.GetProperty("op").GetString()!:"";
+            if(op=="LocalMods"){
+                if(part is not ("List" or "Adopt" or "Disable" or "Enable" or "Remove" or "Restore") ||
+                    payload.EnumerateObject().Any(k=>k.Name is not ("prefix" or "profileRevision" or "operation" or "op" or "keys" or "confirmed")) ||
+                    (part!="List" && (!payload.GetProperty("confirmed").GetBoolean() ||
+                        payload.GetProperty("keys").GetArrayLength() is <1 or >512)))throw new InvalidDataException();
+            }
             if(op=="Mod"&&part is not ("History" or "Restore" or "Search" or "Identify" or "Versions" or "Plan" or "Apply" or "Manage"))throw new InvalidDataException();
             if(op=="SptMod"&&part is not ("Search" or "Versions" or "Download" or "PreviewInstall" or "Install" or "List" or "Enable" or "Disable" or "Website"))throw new InvalidDataException();
             if(op=="PzMod"&&part is not ("Workshop" or "Enable" or "Disable" or "Uninstall" or "Search" or "Metadata" or "Details" or "Add" or "PreviewImport" or "Import"))throw new InvalidDataException();
@@ -251,12 +257,24 @@ internal sealed partial class ServerChannel
             }
             area=DesktopTrace.Context(("Game tools · "+op+" "+part).TrimEnd(),id,payload);
             bool stageRunning=part=="ServerUpdate" && payload.TryGetProperty("stageRunning",out var stage) && stage.ValueKind==JsonValueKind.True;
-            if((op=="Mod"&&part is "Apply" or "Restore" or "Manage")||(op=="SptMod"&&part is "Install" or "Enable" or "Disable")||(op=="PzMod"&&part is "Enable" or "Disable" or "Uninstall" or "Add" or "Import")){
-                if(LostWorker||PausedForRecovery||!BeginProfileChange(prefix)){
+            sharedLease=op=="LocalMods"&&part!="List" || op=="Mod"&&part is "Apply" or "Restore" or "Manage" ||
+                op=="SptMod"&&part is "Install" or "Enable" or "Disable" ||
+                op=="PzMod"&&part is "Enable" or "Disable" or "Uninstall" or "Add" or "Import" ||
+                op=="Hytale"&&part is "Toggle" or "Notes" or "Add" or "Delete" or "Link" or "CheckMods" or "UpdateMod";
+            if(sharedLease){
+                if(payload.EnumerateObject().Any(p=>p.Name.Equals("activeProfiles",StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidDataException();
+                if(LostWorker||PausedForRecovery||!BeginProfileChange(prefix,true)){
+                    DesktopTrace.Log("WARN",area,"Refused a change while the server or another operation was active.");
                     core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId=id,ok=false,error="Stop the server and finish pending operations or recovery before changing mods."}));
                     return;
                 }
                 locked=true;
+                // Only the host can name active owners. Keep the start reservation
+                // through the worker's folder checks and the complete mutation.
+                var command=System.Text.Json.Nodes.JsonNode.Parse(input)!.AsObject();
+                command["activeProfiles"]=JsonSerializer.SerializeToNode(ConfigOwners());
+                input=command.ToJsonString();
             }else if(write){
                 if(MaintenanceBusy || pending!=0 || running.Contains(prefix)!=stageRunning || failed || (stageRunning&&(job==null||Exiting||PausedForRecovery)) || !updating.Add(prefix)){
                     DesktopTrace.Log("WARN",area,"Refused a change while the server or another operation was active.");
@@ -344,7 +362,10 @@ internal sealed partial class ServerChannel
                 if(stagedUpdates.Remove(job!,out var update))update.Ready.Dispose();
                 hytaleJobs.Remove(job!);cancel.Dispose();
             }
-            if(locked)updating.Remove(prefix);
+            if(locked){
+                if(sharedLease)EndProfileChange(prefix);
+                else updating.Remove(prefix);
+            }
         }
         if(page==generation && !shutdown.IsCancellationRequested)core.PostWebMessageAsJson(response);
     }
@@ -364,7 +385,7 @@ internal sealed partial class ServerChannel
         using var cutoff=CancellationTokenSource.CreateLinkedTokenSource(shutdown);
         // Device approval, retry, transfer and managed shutdown each have their
         // own worker deadline. Give each validated Hytale stage a fresh idle window.
-        var idleLimit=op is "Hytale" or "Inspect" or "PzMod" or "SptMod" or "Mod"||repair?TimeSpan.FromMinutes(38):TimeSpan.FromSeconds(75);
+        var idleLimit=op is "Hytale" or "Inspect" or "PzMod" or "SptMod" or "Mod" or "LocalMods"||repair?TimeSpan.FromMinutes(38):TimeSpan.FromSeconds(75);
         cutoff.CancelAfter(idleLimit);
         try{
             var errors=process.StandardError.BaseStream.CopyToAsync(Stream.Null);

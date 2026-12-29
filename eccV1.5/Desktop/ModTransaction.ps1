@@ -22,7 +22,7 @@ function Get-EccModTarget([string]$EccRoot,[string]$GameRoot,[string]$Kind,[stri
        $game.Substring($base.Length+1) -notmatch '^(Servers|Games)\\[^\\]+')){
         Refuse 'Choose a dedicated local game installation outside ECC application files.'
     }
-    if(Test-EccActiveMinecraftPack $Kind $PackId){
+    if((Test-EccActiveMinecraftPack $Kind $PackId) -or ($Kind -eq 'HytalePack' -and $PackId -cmatch '\Aactive-[1-9][0-9]{0,18}\z')){
         if(("$base\").StartsWith("$game\",[StringComparison]::OrdinalIgnoreCase)){Refuse 'ECC cannot be located inside the destination.'}
         return $game
     }
@@ -53,7 +53,11 @@ function Assert-EccModLease([scriptblock]$CanApply){
 
 function Assert-EccModFile([string]$Kind,[string]$Path,[switch]$ManagedJar,[switch]$ActivePack){
     $relative=Resolve-EccModRelativePath $Path
-    if($ActivePack){
+    if($ActivePack -and $Kind -eq 'HytalePack'){
+        if($relative -notmatch '\Amods\\[^\\]+\.(jar|zip)\z' -or $relative -match '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]'){
+            Refuse 'Only JAR and ZIP files directly in the Hytale pack mods folder can be updated.'
+        }
+    }elseif($ActivePack){
         if($Kind -ne 'MinecraftPack' -or
            $relative -notmatch '\A(ECC-Pack\.json|mods\\[^\\]+\.jar|(config|defaultconfigs|kubejs|scripts|resourcepacks|global_packs|patchouli_books)\\.+)\z' -or
            $relative -match 'password|passwd|credential|token|secret|api[-_]?key|private[-_]?key|authorization|bearer|(^|\\)\.env(\.|\\|\z)' -or
@@ -196,7 +200,7 @@ function Invoke-EccModTransaction {
           [object[]]$Stage,[hashtable]$Expected=@{},[scriptblock]$CanApply,[scriptblock]$Cancelled,
           [scriptblock]$Progress,[scriptblock]$Trace,[long]$AvailableBytes=[long]::MaxValue,
           [string]$RestoreId,[string]$ReceiptHash,[string]$PackId,[hashtable]$RemoveExpected=@{},
-          $ManagePackage,[string]$ManageAction)
+          $ManagePackage,[string]$ManageAction,[string]$HytalePackReceipt,[switch]$AdoptHytalePack)
     $watch=[Diagnostics.Stopwatch]::StartNew()
     $failed=$true
     $lease=$scratch=$null
@@ -217,10 +221,12 @@ function Invoke-EccModTransaction {
         $lease=[IO.File]::Open((LocalPath "$store\.lock"),'OpenOrCreate','ReadWrite','None')
         [Ecc.ModStageIO]::EnsureRegular($lease)
         $history=Read-EccModIndex $store
-        $selected=$null
+        $selected=$latestPack=$null
         foreach($prior in $history.Rows){
             if($prior.Status -eq 'Interrupted' -and $prior.Id -cne $RestoreId){Refuse 'An interrupted mod operation needs recovery before further changes.'}
             if($RestoreId -and $prior.Id -ceq $RestoreId){$selected=$prior}
+            if(($HytalePackReceipt -or $AdoptHytalePack) -and $prior.Scope -eq $scope -and $prior.Kind -eq 'HytalePack' -and
+               $prior.Status -eq 'Installed' -and ($prior.PackId -ceq $PackId -or ($PackId -like 'active-*' -and $prior.PackId -like 'active-*'))){$latestPack=$prior}
         }
         $pack=$Kind -in 'MinecraftPack','HytalePack'
         if($RestoreId){
@@ -258,7 +264,8 @@ function Invoke-EccModTransaction {
                 $selected.Status='Interrupted'
                 Save-EccModIndex $history
             }
-            Undo-EccModFiles $dest $backup $record.Files $Kind -RequireInstalled:($selected.Status -eq 'Installed') -CanApply $CanApply -BeforeUndo $startUndo -ManagedJar:$managedUndo -ActivePack:(Test-EccActiveMinecraftPack $Kind $PackId)
+            $updateUndo=(Test-EccActiveMinecraftPack $Kind $PackId) -or ($Kind -eq 'HytalePack' -and ($record.HytalePackReceipt -or $record.AdoptHytalePack))
+            Undo-EccModFiles $dest $backup $record.Files $Kind -RequireInstalled:($selected.Status -eq 'Installed') -CanApply $CanApply -BeforeUndo $startUndo -ManagedJar:$managedUndo -ActivePack:$updateUndo
             $selected.Status='Restored'
             Save-EccModIndex $history
             Write-EccModEvent $Trace CONTEXT 'Restored verified mod files. Restart the game to load them.'
@@ -268,7 +275,24 @@ function Invoke-EccModTransaction {
         $dest=Get-EccModTarget $EccRoot $GameRoot $Kind $PackId
         $activePack=Test-EccActiveMinecraftPack $Kind $PackId
         # A separate pack owns a new folder. An active pack owns only reviewed files.
-        if($activePack){
+        if($HytalePackReceipt -or $AdoptHytalePack){
+            if($Kind -ne 'HytalePack' -or $Stage.Count -ne 1 -or $Stage[0].ProjectId -cne ($PackId -creplace '^active-','') -or
+               ($AdoptHytalePack -and ($latestPack -or $HytalePackReceipt)) -or
+               (!$AdoptHytalePack -and $latestPack.Id -cne $HytalePackReceipt) -or ![IO.Directory]::Exists($dest)){
+                Refuse 'The Hytale server pack changed. Review the update again.'
+            }
+            if($HytalePackReceipt){
+                $managed=Get-EccHytalePackMods $store $latestPack $PackId $scope
+                if(($Expected.Count+$RemoveExpected.Count) -ne $managed.Count){Refuse 'Incomplete Hytale pack review.'}
+                foreach($path in $managed.Keys){
+                    if($Expected[$path] -ne $managed[$path] -and $RemoveExpected[$path] -ne $managed[$path]){
+                        Refuse 'Unverified Hytale pack replacement.'
+                    }
+                }
+            }
+            $activePack=$true
+            $pack=$false
+        }elseif($activePack){
             $pack=$false
             if($Stage.Count -ne 1 -or "active-$($Stage[0].ProjectId)" -cne $PackId){Refuse 'Active pack project mismatch.'}
         }
@@ -314,7 +338,8 @@ function Invoke-EccModTransaction {
                 $sources[$rel]=$sourceFile
                 $target=LocalPath "$dest\$rel"
                 if([IO.Directory]::Exists($target)){Refuse 'A folder blocks this mod file.'}
-                if(($Kind -eq 'Hytale' -and [IO.File]::Exists((LocalPath "$GameRoot\mods_disabled\$rel"))) -or
+                if(($activePack -and $Kind -eq 'HytalePack' -and ([IO.File]::Exists((LocalPath "$dest\mods_disabled\$([IO.Path]::GetFileName($rel))")) -or [IO.File]::Exists((LocalPath "$target.disabled")))) -or
+                   ($Kind -eq 'Hytale' -and [IO.File]::Exists((LocalPath "$GameRoot\mods_disabled\$rel"))) -or
                    ($Kind -eq 'Minecraft' -and [IO.File]::Exists((LocalPath "$target.disabled")))){
                     Refuse 'A disabled copy appeared during installation. Refresh the inventory.'
                 }
@@ -354,7 +379,11 @@ function Invoke-EccModTransaction {
             $originals+=[IO.FileInfo]::new($target).Length+4096
             $rows.Add(@{Path=$rel;Before=$RemoveExpected[$old];After=''})
         }
+        # Re-read under the transaction lock after the download. Review may
+        # have preceded local adoption, disabling, removal or recovery.
+        $claims=Get-EccLocalModClaims $EccRoot $GameRoot $Kind $PackId
         foreach($item in $rows){
+            Assert-EccModDestination $claims $dest $item.Path
             $parent=[IO.Path]::GetDirectoryName($item.Path)
             while($parent){
                 if($sources.ContainsKey($parent) -or [IO.File]::Exists("$dest\$parent")){Refuse 'A mod file conflicts with a folder.'}
@@ -392,6 +421,8 @@ function Invoke-EccModTransaction {
         }
         $receipt=LocalPath "$backup\receipt.json"
         $record=@{Id=$id;Kind=$Kind;Prefix=$Prefix;Revision=$Revision;Files=$rows.ToArray();Scope=$scope;PackId=$PackId;Packages=$packages.ToArray()}
+        if($HytalePackReceipt){$record.HytalePackReceipt=$HytalePackReceipt}
+        if($AdoptHytalePack){$record.AdoptHytalePack=$true}
         if($manage){$record.ManageAction=$ManageAction}
         $data=[Text.Encoding]::UTF8.GetBytes(($record|ConvertTo-Json -Depth 8 -Compress))
         if($data.Length -gt 16MB){Refuse 'Too many changes for a single mod receipt.'}

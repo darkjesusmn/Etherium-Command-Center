@@ -61,6 +61,13 @@ function LoadProfile($key,$revision,[switch]$RevisionOnly){
     if(!$ArchiveSearch){
     $exe=[string]$found.Executable
     Assert-EccDesktopServerFiles $folder $exe $found.KnownGame {param($path) LocalPath $path}
+    $editionPlan=Assert-EccEditionIdentity -Profile $found -Launch -PassThru
+    if($editionPlan.edition -in 'bed','terraria' -or
+        ($editionPlan.edition -eq 'rust' -and $found.LaunchArgs -notmatch '(?:^|\s)-logfile(?:\s|=)')){
+        # These direct console launches have no selected file sink. Keep the
+        # per-launch capture separate from game files and prior sessions.
+        $found.DisableFileTail=$true
+    }
     if(($exe -in 'java','java.exe' -or $exe -match '\.jar$') -and $found.DesktopJavaPath){
         $java=LocalPath $found.DesktopJavaPath
         if([IO.Path]::GetFileName($java) -ine 'java.exe' -or ![IO.File]::Exists($java)){Refuse 'Check the Java path in Server Manager before starting.'}
@@ -116,7 +123,7 @@ function LoadProfile($key,$revision,[switch]$RevisionOnly){
         }
     }
     if($ArchiveSearch){return $found}
-    if($found.StopMethod -notin '','stdin','processKill','processName','SatisfactoryApi' -or
+    if(($found.StopMethod -notin '','stdin','processKill','processName','SatisfactoryApi' -and !($found.StopMethod -eq 'manual' -and $found.KnownGame -eq 'Ark')) -or
        $found.SaveMethod -notin '','none','stdin','rest','SatisfactoryApi'){
         Refuse 'This profile uses a shutdown transport not supported by local Server Control.'
     }
@@ -237,6 +244,18 @@ function Start-DesktopLogBatch($source,$tail,$lines){
         $source.Pending=$ps.BeginInvoke()
         $source.Work=$ps
     }catch{$ps.Dispose();throw}
+}
+function Test-DesktopEditionStartup($edition,[string]$Line){
+    # An edition-specific startup observation is not a player connection.
+    # Only new live lines that passed the reader and launch checks reach here.
+    if(!$edition -or $Line.Length -gt 1024 -or $Line -match '[<>\x00-\x1f]|\bchat\b'){return $false}
+    switch($edition.id){
+        bed {return $Line -match '^(?:\[\d{4}-\d\d-\d\d [0-9:.]+ INFO\]\s*)?Server started\.\s*$'}
+        terraria {return $Line -match '^Listening on port ([0-9]{1,5})\.?\s*$' -and [int]$Matches[1] -eq $edition.port}
+        rust {return $Line -match '^Server startup complete[.!]?\s*$'}
+        {$_ -in 'ase','asa'} {return $Line -match '^(?:\[[\d. :-]+\]){0,2}\s*Server:\s*"[^"]{1,128}" has successfully started!\s*$'}
+    }
+    return $false
 }
 function Update-DesktopReaders($tail,[switch]$BeforeLaunch){
     $now=[datetime]::UtcNow
@@ -361,7 +380,12 @@ function Read-DesktopLogs {
                         }
                         if($source.ReadyEligible -and !$tail.ReadyEvidence -and $tail.Launch -and !$tail.Launch.DesktopReadyReported -and
                            [object]::ReferenceEquals($tail.Launch,$state.RunningServers[$tail.Key])){
-                            if(Test-DesktopReadyLine $tail.Profile.KnownGame $raw){
+                            if($tail.Launch.DesktopEdition){
+                                if(!$tail.Launch.DesktopStartupObserved -and (Test-DesktopEditionStartup $tail.Launch.DesktopEdition $raw)){
+                                    $tail.Launch.DesktopStartupObserved=$true
+                                    $script:launcherChecks.Add(@{prefix=$tail.Key;level='INFO';text='The server reported startup. Verify the game port and a matching player connection before inviting players.'})
+                                }
+                            }elseif(Test-DesktopReadyLine $tail.Profile.KnownGame $raw){
                                 $tail.ReadyEvidence=$true
                                 $tail.Launch.DesktopReadyEvidence=$true
                             }
@@ -555,6 +579,10 @@ function Snapshot {
         $row.recoveryOwners=$owners
         $row.profileRevision=$entry.DesktopRevision
         $row.knownGame=[string]$state.Profiles[$key].KnownGame
+        if($entry.DesktopEdition){
+            $row.editionId=$entry.DesktopEdition.id
+            $row.startupObserved=[bool]$entry.DesktopStartupObserved
+        }
         $row.autoRestart=[bool]$state.Profiles[$key].EnableAutoRestart
         $row.joinable=[bool]$entry.DesktopReadyConfirmed
         if($state.Profiles[$key].KnownGame -eq 'Palworld' -and !($entry.DesktopRoster -and
@@ -666,6 +694,10 @@ function Execute($request){
         if($current.Count){Refuse 'This server is already running.'}
         if($request.action -eq 'Preflight'){
             $candidate=LoadProfile $key $request.profileRevision
+            if($candidate.EditionId -or $candidate.KnownGame -in 'Ark','Rust','Terraria' -or $candidate.Executable -match '(^|[\\/])bedrock_server\.exe$'){
+                $preflight=Assert-EccEditionIdentity -Profile $candidate -Launch -PassThru
+                & $manager {param($plan) Assert-EccEditionPortsFree $plan} $preflight
+            }
             if($request.requiredGame -and $candidate.KnownGame -cne $request.requiredGame){
                 Refuse 'The selected profile does not match the requested game.'
             }
@@ -726,6 +758,9 @@ function Execute($request){
     }
     # Stop uses the settings pinned at launch. A later profile edit cannot
     # redirect a running server's shutdown to a different port or command.
+    if($request.action -in 'Stop','Restart' -and $state.Profiles[$key].StopMethod -eq 'manual'){
+        Refuse 'Manual shutdown required. Save and exit through the game and verify it is offline before starting again.'
+    }
     if($request.action -ne 'Stop'){$profile=LoadProfile $key $request.profileRevision}
     if($request.action -eq 'Restart'){
         $delay=if($null -eq $profile.RestartDelaySeconds){10}else{[int]$profile.RestartDelaySeconds}
@@ -1041,7 +1076,8 @@ function Assert-MaintenanceStep($request){
     # A launcher alone can be online while ECC is still looking for the actual game.
     if(!$target[0].gamePids.Count){Refuse 'Game process not verified. Check the launcher before sending another command.'}
     Assert-MaintenanceTransport $key $profile
-    if($profile.KnownGame -notin 'Hytale','Minecraft','ProjectZomboid','Valheim','SPT','7DaysToDie','Satisfactory','Palworld'){
+    if($profile.EditionId -in 'bed','terraria','rust','ase','asa' -or $profile.Executable -match '(^|[\\/])bedrock_server\.exe$' -or
+       $profile.KnownGame -notin 'Hytale','Minecraft','ProjectZomboid','Valheim','SPT','7DaysToDie','Satisfactory','Palworld'){
         Refuse 'No supported startup readiness check for this game.'
     }
     if($request.update -and $profile.KnownGame -ne 'Hytale'){Refuse 'Automatic game updates are only supported for Hytale.'}

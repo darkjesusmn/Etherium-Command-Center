@@ -7,13 +7,32 @@ namespace Ecc.Desktop;
 internal static class EccUpdateDownload
 {
     private const int ManifestLimit = 65536, SignatureLimit = 16 * 1024;
+    internal const long MetadataLimit = ManifestLimit + SignatureLimit;
+    internal sealed class CapacityException(string message) : IOException(message) { }
+    internal interface IStagingProgress : IProgress<string>
+    {
+        void Verified(long archive,long expanded);
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern bool GetDiskFreeSpaceEx(string directory, out long available, IntPtr total, IntPtr free);
+
+    private static long AvailableBytes(string directory) =>
+        GetDiskFreeSpaceEx(directory + Path.DirectorySeparatorChar, out var bytes, IntPtr.Zero, IntPtr.Zero)
+            ? bytes : -1;
     private static readonly HttpClient Client = new(new HttpClientHandler
     {
         AllowAutoRedirect = false, UseCookies = false, UseDefaultCredentials = false
     }) { Timeout = Timeout.InfiniteTimeSpan };
 
     // Keep the selected archive locked while authenticating it. Never extract it here.
-    internal static string VerifyOffline(string zip, string channel, CancellationToken token)
+    internal static string VerifyOffline(string zip, string channel, CancellationToken token) =>
+        CheckOffline(zip,channel,token,null,null);
+
+    internal static void ImportOffline(string zip,string target,string channel,CancellationToken token,Func<string,long>? availableBytes=null) =>
+        CheckOffline(zip,channel,token,target,availableBytes);
+
+    private static string CheckOffline(string zip,string channel,CancellationToken token,string? target,Func<string,long>? availableBytes)
     {
         token.ThrowIfCancellationRequested();
         var path = Path.GetFullPath(zip);
@@ -31,19 +50,88 @@ internal static class EccUpdateDownload
         foreach(var file in new[]{path,json,json+".sig"}) CheckPath(file);
         using var held = File.OpenRead(path);
         var manifest = ReadBounded(json,ManifestLimit);
-        long size = EccUpdateVerifier.ValidateManifest(manifest,ReadBounded(json+".sig",SignatureLimit),version,expected);
+        var signature=ReadBounded(json+".sig",SignatureLimit);
+        long size = EccUpdateVerifier.ValidateManifest(manifest,signature,version,expected);
         if (held.Length != size) throw new InvalidDataException("Wrong package size.");
         token.ThrowIfCancellationRequested();
-        EccUpdateVerifier.ValidatePackage(path,manifest);
+        if(target==null)EccUpdateVerifier.ValidatePackage(path,manifest);
+        else{
+            // The signed metadata and held source stream describe one release.
+            // Verify its temporary copy before displacing any current cache file.
+            if(!Path.IsPathFullyQualified(target)||!char.IsAsciiLetter(target[0])||target[1]!=':'||
+               new DriveInfo(target[..3]).DriveType!=DriveType.Fixed||
+               !Path.GetFileName(target).Equals(Path.GetFileName(path),StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Wrong staging target.");
+            var directory=Path.GetDirectoryName(target)!;
+            var parents=new Stack<string>();
+            for(var dir=new DirectoryInfo(directory);dir!=null;dir=dir.Parent)parents.Push(dir.FullName);
+            while(parents.TryPop(out var parent))CheckPath(parent);
+            var needed=checked(size+manifest.Length+signature.Length);
+            if((availableBytes??AvailableBytes)(directory)<needed)throw new IOException("Insufficient backup space.");
+            token.ThrowIfCancellationRequested();
+            var temp=Path.Combine(directory,Guid.NewGuid().ToString("N"));
+            try{
+                using(var output=File.Open(temp+".part",FileMode.CreateNew,FileAccess.Write,FileShare.None)){
+                    var buffer=new byte[81920];
+                    int read;
+                    while((read=held.Read(buffer))>0){
+                        token.ThrowIfCancellationRequested();
+                        output.Write(buffer,0,read);
+                    }
+                }
+                EccUpdateVerifier.ValidatePackage(temp+".part",manifest);
+                using(var file=File.Open(temp+".json",FileMode.CreateNew))file.Write(manifest);
+                using(var file=File.Open(temp+".json.sig",FileMode.CreateNew))file.Write(signature);
+                token.ThrowIfCancellationRequested();
+                PublishVerified(temp,target);
+            }finally{ClearTemporary(temp);}
+        }
         token.ThrowIfCancellationRequested();
         return version;
+    }
+
+    // Both update paths publish the same three members. A sharing violation on
+    // the final ZIP must not leave a previous cache with unrelated metadata.
+    private static void PublishVerified(string temp,string target)
+    {
+        var journal=new Stack<(string Destination,string? Backup)>();
+        try{
+            foreach(string suffix in new[]{".json",".json.sig",".zip"}){
+                string destination=Path.ChangeExtension(target,suffix);
+                string source=temp+(suffix==".zip"?".part":suffix);
+                string? backup=null;
+                if(File.Exists(destination)){
+                    CheckPath(destination);
+                    backup=source+".previous";
+                    File.Replace(source,destination,backup);
+                }else File.Move(source,destination);
+                journal.Push((destination,backup));
+            }
+        }catch{
+            while(journal.TryPop(out var entry)){
+                if(entry.Backup!=null)File.Replace(entry.Backup,entry.Destination,null);
+                else File.Delete(entry.Destination);
+            }
+            throw;
+        }
+        foreach(var entry in journal)
+            if(entry.Backup!=null)File.Delete(entry.Backup);
+    }
+
+    private static void ClearTemporary(string temp)
+    {
+        foreach(var suffix in new[]{".json",".json.sig",".part"})File.Delete(temp+suffix);
     }
     internal static Task<string> StageAsync(string root, string version, string channel,
         IProgress<string> progress, CancellationToken token) =>
         Task.Run(() => StageAsync(root, version, channel, progress, token, Client), token);
 
+    internal static Task<string> StageAsync(string root, string version, string channel,
+        IProgress<string> progress, CancellationToken token, HttpClient client) =>
+        StageAsync(root,version,channel,progress,token,client,null);
+
     internal static async Task<string> StageAsync(string root, string version, string channel,
-        IProgress<string> progress, CancellationToken token, HttpClient client)
+        IProgress<string> progress, CancellationToken token, HttpClient client, Func<string,long>? availableBytes)
     {
         token.ThrowIfCancellationRequested();
         if (version is not { Length: <= 64 } ||
@@ -51,8 +139,14 @@ internal static class EccUpdateDownload
             channel is not ("Stable" or "Beta") || version.Contains('-') && channel != "Beta")
             throw new InvalidDataException("Unsupported ECC release version or channel.");
 
+        if (!Path.IsPathFullyQualified(root) || !char.IsAsciiLetter(root[0]) || root[1]!=':' ||
+            new DriveInfo(root[..3]).DriveType!=DriveType.Fixed)
+            throw new CapacityException("Download paused. Keep ECC on a local fixed drive so space and recovery can be checked.");
         var directory = Path.GetFullPath(root);
-        CheckPath(directory);
+        var parents = new Stack<string>();
+        for (var parent = new DirectoryInfo(directory); parent != null; parent = parent.Parent)
+            parents.Push(parent.FullName);
+        while (parents.TryPop(out var parentPath)) CheckPath(parentPath);
         foreach (var part in new[] { "Requirements", "Updates", version })
         {
             directory = Path.Combine(directory, part);
@@ -76,8 +170,9 @@ internal static class EccUpdateDownload
                 var size = EccUpdateVerifier.ValidateManifest(metadata, ReadBounded(signaturePath, SignatureLimit), version, channel);
                 if (size == new FileInfo(zip).Length)
                 {
-                    EccUpdateVerifier.ValidatePackage(zip, metadata);
+                    var expanded=EccUpdateVerifier.ValidatePackage(zip, metadata);
                     token.ThrowIfCancellationRequested();
+                    (progress as IStagingProgress)?.Verified(size,expanded);
                     return zip;
                 }
             }
@@ -102,14 +197,25 @@ internal static class EccUpdateDownload
             var length = EccUpdateVerifier.ValidateManifest(manifest, ReadBounded(temp + ".json.sig", SignatureLimit), version, channel);
             if (length <= 0 || length > (512L << 20))
                 throw new InvalidDataException("ECC package size is outside the download limit.");
+            ct.ThrowIfCancellationRequested();
+            // Metadata and any older cache already occupy space. The archive is
+            // renamed in place. Installation and rollback have a separate check.
+            var free = (availableBytes ?? AvailableBytes)(directory);
+            ct.ThrowIfCancellationRequested();
+            if (free < 0)
+                throw new CapacityException("Cannot check ECC download space. Check drive access and retry.");
+            var space = $"ECC download needs {length} bytes. {free} bytes available.";
+            progress.Report(space);
+            if (free < length)
+                throw new CapacityException($"{space} Free space on the ECC drive and retry.");
+            ct.ThrowIfCancellationRequested();
             progress.Report("Downloading ECC update");
             await FetchAsync(client, url + ".zip", temp + ".part", length, progress, ct);
             progress.Report("Verifying ECC update");
-            EccUpdateVerifier.ValidatePackage(temp + ".part", manifest);
+            var expanded=EccUpdateVerifier.ValidatePackage(temp + ".part", manifest);
             ct.ThrowIfCancellationRequested();
-            File.Move(temp + ".json", manifestPath, true);
-            File.Move(temp + ".json.sig", signaturePath, true);
-            File.Move(temp + ".part", zip, true);
+            PublishVerified(temp,zip);
+            (progress as IStagingProgress)?.Verified(length,expanded);
             return zip;
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested && deadline.IsCancellationRequested)
@@ -118,8 +224,7 @@ internal static class EccUpdateDownload
         }
         finally
         {
-            foreach (var suffix in new[] { ".json", ".json.sig", ".part" })
-                File.Delete(temp + suffix);
+            ClearTemporary(temp);
         }
     }
 

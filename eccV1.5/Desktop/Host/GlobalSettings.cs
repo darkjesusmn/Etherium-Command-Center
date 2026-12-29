@@ -8,9 +8,17 @@ namespace Ecc.Desktop;
 internal sealed partial class DesktopWindow
 {
     private EccUpdates? updates;
+    private readonly StorageInventory storageInventory=new();
     private int pendingWrites;
     private bool savingSettings=>pendingWrites!=0;
     private bool pendingSettings, diagnosticsBusy;
+    // Preserve the last applied preference when update preparation temporarily stops capture.
+    private sealed record MonitorPreferences(int PollSeconds,bool MonitorAi,bool Debug,bool Recording);
+    private volatile MonitorPreferences? monitorPreferences;
+    private object? OwnerSettingsSummary()=>monitorPreferences is {} prefs?new {
+        pollSeconds=prefs.PollSeconds,monitorAi=prefs.MonitorAi,debug=prefs.Debug,
+        recordingPreference=prefs.Recording,recording=telemetry?.RecordingSummary
+    }:null;
     // Each process touches one local snapshot. No WebView HTTP routes or server worker locks.
     private void AttachSettings(CoreWebView2 core, Uri home, string dataRoot, CancellationToken token)
     {
@@ -51,6 +59,24 @@ internal sealed partial class DesktopWindow
                 var op = input.GetProperty("op").GetString();
                 area=DesktopTrace.Context("Global Settings",requestId,default);
 
+                if(op=="StorageReview"){
+                    area=DesktopTrace.Context("Storage review",requestId,default);
+                    using var review=CancellationTokenSource.CreateLinkedTokenSource(token);
+                    var job=Guid.NewGuid();
+                    if(!updater.TryReserveStorageReview()){
+                        const string wait="An ECC update is preparing to restart. Review storage again after the update finishes.";
+                        DesktopTrace.Log("CONTEXT",area,wait);
+                        core.PostWebMessageAsJson(JsonSerializer.Serialize(new{requestId,ok=false,error=wait}));
+                        return;
+                    }
+                    jobs.Add(job,review);
+                    try{
+                        var report=await storageInventory.ReviewAsync(dataRoot,updater.Status,area,review.Token);
+                        if(!token.IsCancellationRequested&&page==generation&&!updateClosing)
+                            core.PostWebMessageAsJson(JsonSerializer.Serialize(new{requestId,ok=true,result=report}));
+                    }finally{jobs.Remove(job);updater.ReleaseStorageReview();}
+                    return;
+                }
                 if(op is "InstallUpdate" or "RollbackUpdate"){
                     area=DesktopTrace.Context("ECC Updates · "+op,requestId,default);
                     if(pickingUpdate)throw new InvalidOperationException();
@@ -65,7 +91,7 @@ internal sealed partial class DesktopWindow
                     return;
                 }
                 if(op=="VerifyOffline"){
-                    area="ECC Updates";
+                    area=DesktopTrace.Context("ECC Updates · VerifyOffline",requestId,default);
                     if(pickingUpdate || lan!=null || screenshot!=null || !updater.Status.ready){
                         core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId,ok=false,error="Wait for startup and any current picker, then turn off LAN access to choose a local file."}));
                         return;
@@ -104,19 +130,21 @@ internal sealed partial class DesktopWindow
                     if(op=="SaveUpdatePreferences")
                         await updater.SaveAsync(input.GetProperty("channel").GetString(),input.GetProperty("automatic").GetBoolean(),input.GetProperty("download").GetBoolean());
                     if(!token.IsCancellationRequested&&page==generation)
-                        core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId,ok=true,result=UpdateView(updater)}));
+                        core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId,ok=true,result=UpdateStatusView(updater)}));
                     return;
                 }
                 if(op is "Journal" or "Incident"){
-                    area="Desktop Journal";
-                    DesktopTrace.Log("DEBUG",area,"Preparing the current session's redacted diagnostic view.");
+                    area=DesktopTrace.Context("Desktop Journal",requestId,default);
+                    DesktopTrace.Log("DEBUG",area,"Preparing the redacted Journal for this desktop.");
                     var result=await Task.Run(()=>{
-                        var view=DesktopTrace.JournalView(op=="Incident"?input:null);
+                        var view=input.EnumerateObject().Count()==(op=="Incident"?4:1)
+                            ? DesktopTrace.NotificationView("desktop",op=="Incident"?input:null,false)
+                            : null;
                         if(view==null){
-                            DesktopTrace.Log("DEBUG",area,"Incident action refused. Refresh the current session.");
+                            DesktopTrace.Log("CONTEXT",area,"Entry unavailable or changed since review. Refresh the Journal before trying again.");
                             return JsonSerializer.Serialize(new {requestId,ok=false,error="Incident unavailable or already updated. Refresh the Journal."});
                         }
-                        if(op=="Incident")DesktopTrace.Log("CONTEXT",area,"Updated the incident in this session. No server action was performed.");
+                        if(op=="Incident")DesktopTrace.Log("CONTEXT",area,"Updated the selected notification. No server action was performed.");
                         return JsonSerializer.Serialize(new {requestId,ok=true,result=view});
                     },token);
                     if(!token.IsCancellationRequested&&page==generation){
@@ -130,7 +158,7 @@ internal sealed partial class DesktopWindow
                     var after=input.TryGetProperty("after",out var cursor)?cursor.GetInt64():0;
                     var badge=updater.Status.badge;
                     var feed=telemetry;
-                    var snapshot=await Task.Run(()=>JsonSerializer.Serialize(new {requestId,ok=true,result=new {writer=DesktopTrace.Health(),events=DesktopTrace.Recent(after),recording=feed?.RecordingStatus,updateBadge=badge}}),token);
+                    var snapshot=await Task.Run(()=>JsonSerializer.Serialize(new {requestId,ok=true,result=new {writer=DesktopTrace.Health(),events=DesktopTrace.Recent(after),recording=feed?.RecordingStatus,updateBadge=badge,journalUnread=DesktopTrace.UnreadCount("desktop")}}),token);
                     if(!token.IsCancellationRequested&&generation==page)core.PostWebMessageAsJson(snapshot);
                     return;
                 }
@@ -164,9 +192,13 @@ internal sealed partial class DesktopWindow
                     if(!token.IsCancellationRequested&&generation==page)core.PostWebMessageAsJson(response);
                     return;
                 }
-                if(op is "HistoryPreview" or "HistoryArchive" or "Private" or "Replay" or "Sanitized" or "Preview" or "Cleanup" or "RetryRecording"){
+                if(op is "HistoryPreview" or "HistoryArchive" or "Private" or "Replay" or "Sanitized" or "Preview" or "Cleanup" or "RetryRecording" or "JournalExport"){
                     area=DesktopTrace.Context("Diagnostics · "+op,requestId,default);
-                    if(diagnosticsBusy || servers?.Exiting==true || (op!="RetryRecording" && DesktopPreferences.Recording)){
+                    if(op=="JournalExport" && (diagnosticsBusy || servers?.Exiting==true || input.EnumerateObject().Count()!=1)){
+                        core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId,ok=false,error="Close other diagnostics or shutdown reviews and retry the Journal export."}));
+                        return;
+                    }
+                    if(diagnosticsBusy || servers?.Exiting==true || (op is not ("RetryRecording" or "JournalExport") && DesktopPreferences.Recording)){
                         core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId,ok=false,error="Stop recording, save settings and wait for active diagnostics to finish."}));
                         return;
                     }
@@ -236,6 +268,8 @@ internal sealed partial class DesktopWindow
                     {
                         var result = reply.GetProperty("result");
                         ApplyGlobalSettings(result.GetProperty("values"),area);
+                        monitorPreferences=new(DesktopPreferences.DiscordPollSeconds,DesktopPreferences.MonitorAi,
+                            DesktopPreferences.Verbose,DesktopPreferences.Recording);
                         var settings = result.EnumerateObject().ToDictionary(p => p.Name, p => p.Value);
                         settings["installedVersion"] = JsonSerializer.SerializeToElement(EccReleaseFeed.Current);
                         response = JsonSerializer.Serialize(new { requestId, ok=true, result=settings });

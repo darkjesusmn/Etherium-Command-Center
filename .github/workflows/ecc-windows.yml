@@ -32,7 +32,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@d4c94342e560b34958eacfc5d055d21461ed1c5d
         with:
-          dotnet-version: 10.0.x
+          dotnet-version: 10.0.405
       - name: Build and test without publisher credentials
         env:
           CHANNEL: ${{ inputs.channel || 'Auto' }}
@@ -64,7 +64,7 @@ jobs:
           ref: ${{ github.sha }}
       - uses: actions/setup-dotnet@d4c94342e560b34958eacfc5d055d21461ed1c5d
         with:
-          dotnet-version: 10.0.x
+          dotnet-version: 10.0.405
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           artifact-ids: ${{ needs.build.outputs.artifact }}

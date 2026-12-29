@@ -132,7 +132,8 @@ const {pathToFileURL}=require('node:url')
     assert.equal(await feed.evaluate(el=>el.scrollTop),0)
     await page.evaluate(()=>{
       const area='Global Settings · Save · request 11'
-      window.diagnosticsRequest=async()=>({writer:{message:'Fixture'},events:[
+      // Health polls must not append a second copy and move the link under test.
+      window.diagnosticsRequest=async op=>({writer:{message:'Fixture'},events:op!=='Journal'?[]:[
         {time:Date.now(),area,level:'ERROR',detail:'Draft refused.'},
         {time:Date.now(),area:area+'0',level:'ERROR',detail:'Different request.'}
       ]})

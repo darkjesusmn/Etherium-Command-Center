@@ -28,7 +28,8 @@ function session(prefix){
     updateDisplayText(node,text){node.text=text},requestAnimationFrame:fn=>frames.push(fn),performance:{now:()=>0},
     destinations:new Map(),serverDestination:p=>[p.name,{p}],addProfileNav(){},button(){},Option:class{},
     sourcePicker:{add(){}},sendMode:{},message:{},drafts:new Map(),draftKey:t=>t.p.prefix,updateChat(){},
-    filterLogs(){},$:id=>id==='#clear'?clear:new Element()}
+    ResizeObserver:class{observe(){}},clearTimeout,innerHeight:768,filterLogs(){},$:id=>id==='#clear'?clear:new Element()}
+  ui.document.body=new Element()
   Object.assign(ui,{filteredDiscord:()=>false,hiddenDiscordIds:new Set(),discordState:null,
     revealSelection:{observe(tab){assert(tab.classList.has('selected'))}},
     logTabs:new Map(['Program','All','Minecraft ['+prefix+']','Minecraft [B]'].map(k=>{

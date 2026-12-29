@@ -67,7 +67,7 @@ function Write-EccMetricBlock($view,[long]$offset,[int]$limit,[string]$text){
     [Threading.Thread]::MemoryBarrier()
     $view.Write($offset,[datetime]::UtcNow.Ticks)
 }
-function Read-EccMetricBlock($view,[long]$offset,[int]$limit,[int]$seconds){
+function Read-EccMetricBlock($view,[long]$offset,[int]$limit,[int]$seconds,[ref]$ageMs){
     $stamp=$view.ReadInt64($offset)
     $age=[datetime]::UtcNow.Ticks-$stamp
     if($age -lt 0 -or $age -gt $seconds*10000000L){return}
@@ -77,7 +77,10 @@ function Read-EccMetricBlock($view,[long]$offset,[int]$limit,[int]$seconds){
     $bytes=[byte[]]::new($size)
     if($size){[void]$view.ReadArray($offset+12,$bytes,0,$size)}
     [Threading.Thread]::MemoryBarrier()
-    if($view.ReadInt64($offset) -eq $stamp){return [Text.Encoding]::UTF8.GetString($bytes)}
+    if($view.ReadInt64($offset) -eq $stamp){
+        if($ageMs){$ageMs.Value=[long][math]::Ceiling($age/10000.0)}
+        return [Text.Encoding]::UTF8.GetString($bytes)
+    }
 }
 function ConvertTo-EccMonitorRoots($roots){
     $records=foreach($name in ($roots.Keys|Sort-Object)){
@@ -109,11 +112,19 @@ function Read-EccMonitorCpu($key,[ref]$readState){
     try{
         $access=Open-EccMonitorView $key
         try{
-            $raw=Read-EccMetricBlock $access 32768 8192 16
+            $ageMs=$null
+            $raw=Read-EccMetricBlock $access 32768 8192 16 ([ref]$ageMs)
             if($raw){
                 if($readState){$readState.Value='invalid'}
                 $reading=ConvertFrom-Json -InputObject $raw -ErrorAction Stop
-                if($null -eq $reading -or !$reading.Status){return $null}
+                if($reading -isnot [pscustomobject] -or $reading.Status -isnot [string] -or
+                    $reading.Status -cnotin 'Ready','NeedsDriver','Unavailable','CpuNotDetected','FxSensorUnavailable','CleanupPending'){return $null}
+                $value=$reading.Temperature
+                if($reading.Status -ceq 'Ready'){
+                    if(($value -isnot [double] -and $value -isnot [decimal] -and $value -isnot [int] -and $value -isnot [long]) -or
+                        !($value -gt 0 -and $value -lt 150)){return $null}
+                }elseif($null -ne $value){return $null}
+                Add-Member -InputObject $reading NoteProperty MonitorAgeMs $ageMs -Force
                 if($readState){$readState.Value='read'}
                 return $reading
             }
@@ -284,13 +295,15 @@ namespace Ecc {
                 foreach($key in $samples.Keys){
                     $s=$samples[$key]
                     $item=@{generation=$s.Generation;health=([string]$mail.Fallback+$health);quality=[string]$s.Find('disk.read.bytes_per_second').Quality;
+                        diskAccessDenied=[bool]$status.AccessDenied
                         owned=$collector.Profiles[$key].Owned.Count;sampleMs=$clock.ElapsedMilliseconds;time=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()-$clock.ElapsedMilliseconds}
                     if(!$elevated -and !$status.AccessDenied -and $item.quality -ne 'Valid'){
                         $item.health+=' / Standard access. Disk tracing may require Windows administrator permission. Missing values are unknown.'
                     }
                     foreach($metric in @(@('cpu','cpu.percent',1),@('ram','ram.working_set.bytes',1GB),@('read','disk.read.bytes_per_second',1MB),@('write','disk.write.bytes_per_second',1MB))){
                         $reading=$s.Find($metric[1])
-                        if($reading.Quality -eq 'Valid'){$item[$metric[0]]=$reading.Value/$metric[2]}
+                        if($item.diskAccessDenied -and $metric[0] -in 'read','write'){$item.quality='Unavailable';continue}
+                        if($reading.Quality -eq 'Valid' -and $null -ne $reading.Value){$item[$metric[0]]=$reading.Value/$metric[2]}
                     }
                     $rows[$key]=$item
                 }

@@ -17,6 +17,11 @@ $child=$null
 $ready=$null
 $updateReady=if($env:ECC_UPDATE_READY -cmatch '\ALocal\\ECC-Preview-[a-f0-9]{32}\z'){$env:ECC_UPDATE_READY}
 $env:ECC_UPDATE_READY=$null
+# Restore and rollback launch without an installation token but still have a
+# bounded worker waiting on the private readiness event. This flag never grants
+# permission to skip the Pending.txt or Handoff.lock checks.
+$workerRestart=[bool]($env:ECC_UPDATE_TOKEN -or $updateReady)
+$updateRequest=if($workerRestart -and $env:ECC_UPDATE_REQUEST -cmatch '\A[a-f0-9]{32}\z'){$env:ECC_UPDATE_REQUEST}else{'none'}
 $log=Join-Path $root 'Logs\Startup\Preview.log'
 $startupClock=[Diagnostics.Stopwatch]::StartNew()
 $capture=$null
@@ -24,6 +29,22 @@ $monitor=$null
 $monitorAttempted=$false
 $monitorDeferred=$false
 $monitorDeclined=$false
+function Assert-EccManualHostAvailable {
+    # This check only avoids an unnecessary consent prompt. OpenHost remains
+    # the exclusive admission gate if two first launches race one another.
+    if($Smoke -or $workerRestart){return}
+    $lease=LocalPath (Join-Path $root 'Backups\EccUpdates\Host.lock')
+    try{
+        [IO.File]::Open($lease,'Open','Read','ReadWrite').Dispose()
+    }catch{
+        $cause=$_.Exception.GetBaseException()
+        if($cause -is [IO.FileNotFoundException] -or $cause -is [IO.DirectoryNotFoundException]){return}
+        if($cause -is [IO.IOException] -and ($cause.HResult -band 65535) -eq 32){
+            throw 'ECC is already running or an update is holding Host.lock. Check the tray and wait for any update to finish before reopening ECC.'
+        }
+        throw 'Unable to check Host.lock. Check local folder permissions before reopening ECC.'
+    }
+}
 function Assert-EccMonitorFiles {
     # Check again immediately before RunAs, even if the dashboard took time to open.
     $null=LocalPath (Join-Path $PSScriptRoot 'PerformanceBridge.ps1')
@@ -40,6 +61,7 @@ function Write-SetupLog([string]$Text) {
         $safeLog=LocalPath $log
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($safeLog))
         $link=" request=$startupRequest parent=$startupParent attempt=$startupAttempt stage=$startupStage"
+        if($updateRequest -ne 'none'){$link+=" updateRequest=$updateRequest"}
         [IO.File]::AppendAllText($safeLog,([DateTime]::Now.ToString('s')+'  '+$Text+$link+[Environment]::NewLine))
     } catch {$script:startupDrops++;[Console]::Error.WriteLine('ECC startup log unavailable. Check folder access.')}
 }
@@ -217,6 +239,15 @@ try {
                 & $runtime.DotNet $assembly --smoke (Join-Path $folder 'Dashboard-WebView2.png')
                 if ($LASTEXITCODE) { throw "WebView2 smoke test failed ($LASTEXITCODE)." }
             } else {
+                if(!$workerRestart){
+                    $startupStage='host-check'
+                    $startupRemedy='Check that ECC is closed and the local backup folder is accessible before retrying.'
+                    try{Assert-EccManualHostAvailable}
+                    catch{
+                        if($_.Exception.Message -like 'ECC is already running*'){$startupRemedy=$_.Exception.Message}
+                        throw
+                    }
+                }
                 if (!$monitorAttempted) {
                     $monitorAttempted=$true
                     $watch=[Diagnostics.Stopwatch]::StartNew()
@@ -225,11 +256,11 @@ try {
                         # Readers inherit their private channel at process creation. The
                         # updater's deadline must never include time waiting for Windows.
                         $alreadyAdmin=Test-EccMonitorAdmin
-                        if ($env:ECC_UPDATE_TOKEN -and !$alreadyAdmin) {
+                        if ($workerRestart -and !$alreadyAdmin) {
                             Write-SetupLog '[DEBUG] Update restart detected. Preparing the private hardware monitor channel.'
                             $monitor=New-EccMonitorChannel -PendingConsent
                             $monitorDeferred=$true
-                            Write-SetupLog '[CONTEXT] ECC will request access for CPU temperature and per-server disk tracing after the updater accepts this startup.'
+                            Write-SetupLog '[CONTEXT] ECC will request access for CPU temperature and per-server disk tracing after the restarted desktop signals readiness.'
                         } elseif (!$alreadyAdmin) {
                             Assert-EccMonitorFiles
                             Set-Stage 89 'Approve Windows access for CPU temperature and disk monitoring'
@@ -289,7 +320,7 @@ try {
             $failure=$startupRemedy
             Write-SetupLog "[ERROR] Startup failed after $($startupClock.ElapsedMilliseconds) ms. $failure"
             Write-EccDesktopTranscript $capture failed
-            if ($env:ECC_UPDATE_TOKEN) { exit 1 }
+            if ($workerRestart) { exit 1 }
             if ($Smoke -or !$splash -or ($child -and !$child.HasExited)) { throw }
             if (!$splash.Retry($failure)) { $startupResult='cancelled'; Write-SetupLog '[CONTEXT] Start-Preview.ps1 | Operator exited after startup failure.'; exit 1 }
             Write-SetupLog '[CONTEXT] Start-Preview.ps1 | Operator requested a fresh startup check.'
@@ -304,7 +335,7 @@ try {
     if ($splash) { $splash.Dispose() }
 }
 Write-SetupLog "[PERF] Desktop ready after $($startupClock.ElapsedMilliseconds) ms including prerequisites."
-# The host signals ready only after ConfirmUpdateHealth observes Accepted.txt.
+# On apply the host waits for Accepted.txt. Restores signal ordinary readiness.
 # RunAs may block this launcher, but the dashboard and updater are independent.
 if ($monitorDeferred -and $child -and !$child.HasExited) {
     $monitorDeferred=$false
@@ -314,13 +345,13 @@ if ($monitorDeferred -and $child -and !$child.HasExited) {
     try {
         Assert-EccMonitorFiles
         $monitorStep='starting the hardware monitor'
-        Write-SetupLog '[DEBUG] Updated desktop ready. Requesting Windows approval for the hardware monitor only.'
+        Write-SetupLog '[DEBUG] Restarted desktop ready. Requesting Windows approval for the hardware monitor only.'
         Start-EccMonitorProcess $monitor
         if($child.HasExited){
             $monitor.View.Write(4,[int]1)
             Write-SetupLog '[CONTEXT] ECC closed during approval. Stopping its hardware monitor.'
         }else{
-            Write-SetupLog '[CONTEXT] Started the hardware monitor for this updated session. ECC and game servers retain normal permissions.'
+            Write-SetupLog '[CONTEXT] Started the hardware monitor for this restarted session. ECC and game servers retain normal permissions.'
         }
     } catch {
         # Keep the stopped channel readable until exit so even late workers
@@ -332,7 +363,7 @@ if ($monitorDeferred -and $child -and !$child.HasExited) {
         $reason=if($cause -is [ComponentModel.Win32Exception] -and $cause.NativeErrorCode -eq 1223){
             'Windows approval was cancelled'
         }else{"Failed while $monitorStep ($($cause.GetType().Name))"}
-        Write-SetupLog "[ERROR] $reason. The update was accepted. Local counters remain available. For CPU temperature and per-server disk tracing, reopen ECC and approve the hardware monitor."
+        Write-SetupLog "[ERROR] $reason. The desktop signaled readiness. Local counters remain available. For CPU temperature and per-server disk tracing, reopen ECC and approve the hardware monitor."
     } finally {
         Write-SetupLog "[PERF] Post-update hardware monitor request including Windows consent took $($watch.ElapsedMilliseconds) ms."
     }
