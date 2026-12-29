@@ -6,7 +6,7 @@ const part=(a,b)=>source.slice(source.indexOf(a),source.indexOf(b,source.indexOf
 {
   const queuedRows=[],logs=[]
   const receiveLogs=new Function('queuedRows','logs',`
-    const byPrefix=new Map()
+    const byPrefix=new Map(['A','B'].map(prefix=>[prefix,{prefix,name:'Same game'}]))
     let previousLogs=new Map()
     return data=>{
       ${part('const received=new Map(),freshLines=[]','if(queuedRows.length)schedulePendingLogs()')}
@@ -16,6 +16,8 @@ const part=(a,b)=>source.slice(source.indexOf(a),source.indexOf(b,source.indexOf
   receiveLogs({logs:[bucket,first]})
   receiveLogs({logs:[first,{...first,id:'notice-2',stamp:3},{...bucket,text:'Lines 2'}]})
   assert.deepEqual(queuedRows.map(l=>l.text),['Join lookup failed','Lines 2','Join lookup failed'])
+  receiveLogs({logs:['A','B'].map(source=>({source,id:source,level:'INFO',text:'Saving game data.'}))})
+  assert.deepEqual(queuedRows.slice(-2).map(l=>l.prefix),['A','B'])
 }
 const p={prefix:'MC',profile:'Test',name:'Minecraft',players:1,capacity:8,pid:123,started:Date.now()-1000,
   checked:true,observedAt:Date.now(),online:true,setup:{revision:'private-revision',directory:'private-path'}}
@@ -76,6 +78,15 @@ assert.equal(summaries.find(l=>l.source==='Program').total,2)
 assert.equal(summaries.find(l=>l.source==='Discord').total,1)
 assert(!JSON.stringify(summaries).includes('private-'))
 assert.deepEqual(send().logs.filter(l=>l.system),summaries)
+for(let i=0;i<32;i++)context.eccLanOutput('MC','INFO','private-name joined the game')
+assert.equal(send().logs.filter(l=>l.text==='A player joined the game.').length,33)
+for(let i=0;i<160;i++)context.eccLanOutput('MC','WARN','private-name left the game')
+const burst=send().logs
+assert.equal(burst.filter(l=>l.text==='A player left the game.').length,120)
+assert.equal(new Set(burst.filter(l=>l.id).map(l=>l.id)).size,121)
+assert(burst.some(l=>l.text==='Server output · Lines 197 · Warnings 161 · Errors 1'))
+assert(!JSON.stringify(burst).includes('private-'))
+console.log('PASS repeated permitted events, current totals after bursts, same-game profile separation and private output exclusion')
 context.sim=p
 context.series=[...Array(6),Array.from({length:65},(_,i)=>({time:t+i,value:i})),[]]
 assert.equal(send().servers[0].history.length,60)
@@ -168,13 +179,24 @@ async function testWorkspace(){
   context.window.agentRequest=priorAgent
   console.log('PASS delayed Discord and AI revocation blocked all sends, authorized controls sent once each')
   const previous={...p}
-  p.setup={revision:'a'.repeat(64)}
-  context.window.planningRequest=async(op,args)=>({op,count:args.targets?.length,prefix:args.prefix})
+  p.setup={revision:'a'.repeat(64),directory:'d:\\private-folder'}
+  let selected
+  context.window.planningRequest=async(op,args)=>{
+    selected=structuredClone(args.targets)
+    return {op,count:args.targets?.length,prefix:args.prefix}
+  }
   assert.equal((await task('performance','History',{range:'week',prefix:'MC'})).view.prefix,'MC')
   assert.equal((await task('performance','History',{range:'week',prefix:'UNKNOWN'})).ok,false)
   assert.equal((await task('performance','Schedule')).ok,false)
   p.online=false
   assert.equal((await task('performance','Capacity',{targets:[{prefix:'MC'}]})).view.count,1)
+  assert.deepEqual(selected,[{prefix:'MC',revision:p.setup.revision,drive:'D:'}])
+  for(const targets of [[{prefix:'MC',drive:'C:'}],[{prefix:'MC',directory:'E:'}],[{prefix:'MC'},{prefix:'MC'}]]){
+    assert.equal((await task('performance','Capacity',{targets})).ok,false)
+  }
+  context.window.planningRequest=async()=>{p.setup.revision='b'.repeat(64);return {count:1}}
+  assert.equal((await task('performance','Capacity',{targets:[{prefix:'MC'}]})).ok,false)
+  console.log('PASS capacity accepts prefixes only, derives local drive, rejects duplicate and changed profiles')
   Object.assign(p,previous)
   const {version}= (await task('game','overview',{},'MC')).view
   let reviews=0

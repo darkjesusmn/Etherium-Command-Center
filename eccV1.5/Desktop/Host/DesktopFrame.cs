@@ -48,19 +48,30 @@ internal sealed partial class DesktopWindow
         var monitor=screen.Bounds;
         var work=screen.WorkingArea;
         if(lastMonitor!=monitor||lastWork!=work){
+            // During a monitor change the work area can briefly describe the
+            // previous display. Keep the native limits until both agree.
+            if(work.Width<=0||work.Height<=0||!monitor.Contains(work)){
+                lastMonitor=null;
+                return;
+            }
             var start=Stopwatch.GetTimestamp();
             var query=new AppBarQuery{Size=(uint)Marshal.SizeOf<AppBarQuery>(),Left=monitor.Left,
                 Top=monitor.Top,Right=monitor.Right,Bottom=monitor.Bottom};
             const uint ABM_GETAUTOHIDEBAREX=0x0b;
-            int hiddenEdge=-1;
+            int hiddenEdges=0;
+            var area=MaximizeArea(monitor,work,-1);
             for(int edge=3;edge>=0;edge--){
                 query.Edge=(uint)edge;
-                if(SHAppBarMessage(ABM_GETAUTOHIDEBAREX,ref query)!=0){hiddenEdge=edge;break;}
+                if(SHAppBarMessage(ABM_GETAUTOHIDEBAREX,ref query)==0)continue;
+                // An appbar on a different edge must not mask the taskbar.
+                hiddenEdges|=1<<edge;
+                area=Rectangle.Intersect(area,MaximizeArea(monitor,work,edge));
             }
-            maximizeArea=MaximizeArea(monitor,work,hiddenEdge);
+            if(area.Width<=0||area.Height<=0){lastMonitor=null;return;}
+            maximizeArea=area;
             lastMonitor=monitor;
             lastWork=work;
-            DesktopTrace.Log("DEBUG","Window",$"Maximize area {maximizeArea.Width} x {maximizeArea.Height}, auto-hide edge {hiddenEdge}.");
+            DesktopTrace.Log("DEBUG","Window",$"Maximize area {maximizeArea.Width} x {maximizeArea.Height}, auto-hide edge mask {hiddenEdges}.");
             DesktopTrace.Log("PERF","Window","Read Windows taskbar and work area",Stopwatch.GetElapsedTime(start).TotalMilliseconds);
         }
         var limits=Marshal.PtrToStructure<FrameLimits>(m.LParam);

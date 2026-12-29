@@ -53,8 +53,981 @@ function Lookup {
         if($script:eccWork){Complete-EccSpan 'Lookup' $eccSpan $eccFailed}
     }
 }
+function Assert-LocalModOwners([string]$Target,$Owners){
+    # The host reserves startup and supplies profile identifiers, never paths.
+    # A second server can use the same install, or a nested loader directory.
+    if(!$Owners){return}
+    $pending=@{}
+    foreach($key in $Owners){
+        if($key -isnot [string] -or $key -notmatch '^[A-Z0-9_-]{1,32}$' -or $key -eq $prefix){
+            Refuse 'Stop the selected server and finish any recovery before changing mods.'
+        }
+        $pending[$key]=$true
+    }
+    foreach($file in [IO.DirectoryInfo]::new($profiles).EnumerateFiles('*.json')){
+        if($file.Attributes -band [IO.FileAttributes]::ReparsePoint){continue}
+        $row=ConvertFrom-Json -InputObject ([Ecc.ConfigFiles]::Read($file.FullName,$null)).Text
+        if(!$pending.ContainsKey([string]$row.Prefix)){continue}
+        $base=Local $row.FolderPath
+        $used=@($base)
+        # Distinct launcher folders can still share an SPT client or a Zomboid cache.
+        if($row.KnownGame -eq 'SPT' -and [IO.Path]::GetFileName($base) -in 'SPT','SPT_Runtime'){
+            $client=[IO.Path]::GetDirectoryName($base)
+            if([IO.File]::Exists((Local "$client\EscapeFromTarkov.exe"))){$used+=$client}
+        }
+        if($row.KnownGame -eq 'ProjectZomboid'){
+            if($row.LaunchArgs -match '(?:^|\s)-cachedir(?:=|\s+)(?:"([^"]+)"|(\S+))'){
+                $used+=Local ([IO.Path]::Combine($base,($Matches[1]+$Matches[2])))
+            }elseif(!$row.EccDesktop.config -and !$row.ConfigRoot -and !$row.ConfigRoots){
+                $used+=Local "$env:USERPROFILE\Zomboid"
+            }
+            if($row.EccDesktop.config -match '\.ini$'){$used+=Local ([IO.Path]::Combine($base,$row.EccDesktop.config))}
+            foreach($dir in @($row.ConfigRoot)+@($row.ConfigRoots)){if($dir){$used+=Local $dir}}
+        }
+        foreach($other in $used){
+            if(($Target+'\').StartsWith($other+'\',[StringComparison]::OrdinalIgnoreCase) -or
+               ($other+'\').StartsWith($Target+'\',[StringComparison]::OrdinalIgnoreCase)){
+                Refuse 'Another active profile uses this server folder. Stop all profiles sharing it before changing mods.'
+            }
+        }
+        $pending.Remove($row.Prefix)
+    }
+    if($pending.Count){Refuse 'An active profile could not be verified. Refresh server status before changing mods.'}
+}
+# Read-only Inspect extension. Never resolve a provider, run a launcher or
+# return raw profile arguments, INI lines, world names or file paths.
+function Read-EditionText($State,[string]$Path){
+    $file=LocalPath $Path
+    if(![IO.File]::Exists($file)){return}
+    $size=[IO.FileInfo]::new($file).Length
+    $State.bytes+=$size
+    if($size -gt 1MB -or $State.bytes -gt 16MB){Refuse 'Local mod metadata exceeds the inspection limit.'}
+    if(!$size){return ''}
+    try{
+        $bytes=Read-EccModBytes $file 1MB
+        return [Text.UTF8Encoding]::new($false,$true).GetString($bytes).TrimStart([char]0xfeff)
+    }catch{Refuse 'Cannot safely read local mod metadata. Check file access, links and UTF-8 encoding.'}
+}
+function Get-BedrockPackKey($Id,$Version){
+    $uuid=[guid]::Empty
+    if($Id -isnot [string] -or ![guid]::TryParseExact($Id,'D',[ref]$uuid) -or $uuid -eq [guid]::Empty){return}
+    if($Version -is [array] -and $Version.Count -eq 3){
+        foreach($n in $Version){if(($n -isnot [int] -and $n -isnot [long]) -or $n -lt 0 -or $n -gt 65535){return}}
+        $Version=$Version -join '.'
+    }elseif($Version -isnot [string] -or $Version -notmatch '^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\z'){return}
+    return "$uuid/$Version"
+}
+# Local inventory is private worker state. Only leaf labels, categories and
+# opaque selection tokens go to the UI. Never hash a whole server or save root.
+function Get-EccLocalModDigest([string]$Path,$Budget,$Traits){
+    if(!$Budget){$Budget=@{bytes=0L;nodes=0}}
+    if(!$Traits){$Traits=@{}}
+    if($Path -match '%|(^|[\\/])\.{1,2}([\\/]|$)|[\p{Cc}\p{Cf}]'){Refuse 'Unsafe local mod path.'}
+    $start=Local $Path
+    $null=Resolve-EccModRelativePath ([IO.Path]::GetFileName($start))
+    $pending=[Collections.Generic.Stack[string]]::new()
+    $records=[Collections.Generic.List[string]]::new()
+    $names=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $pending.Push($start)
+    $size=0L
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try{
+        while($pending.Count){
+            if(++$Budget.nodes -gt 60000 -or $records.Count -ge 8192){Refuse 'Local mod inventory entry limit reached.'}
+            $current=$pending.Pop()
+            $relative=$current.Substring($start.Length).TrimStart('\')
+            if($relative){
+                $null=Resolve-EccModRelativePath $relative
+                if(!$names.Add($relative) -or $relative -match '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]'){Refuse 'Ambiguous local mod file name.'}
+                if($relative -match '(^|\\)(saves?|saved|savegames?|worlds?|players?|profiles?|backups?|universe|playerdata|serverconfig|\.env|libraries|versions)(\\|$)|\.(sav|wld|plr|fwl|db|db-wal|exe|sys|lnk|url|bat|cmd|ps1|vbs|msi|scr|pfx|pem|key)$|(^|\\)(server\.properties|server\.jar|HytaleServer\.jar|Assets\.zip|level\.dat|ops\.json|whitelist\.json)$'){
+                    Refuse 'A mod folder contains protected data or another application.'
+                }
+            }
+            $flags=[IO.File]::GetAttributes($current)
+            if($flags -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Device)){Refuse 'Cannot review linked mod content.'}
+            $directory=[bool]($flags -band [IO.FileAttributes]::Directory)
+            if(!$relative){$isDirectory=$directory}
+            if($directory){
+                $records.Add('D|'+$relative)
+                foreach($child in [IO.Directory]::EnumerateFileSystemEntries($current)){
+                    if($records.Count+$pending.Count -ge 8192){Refuse 'Mod folder exceeds the local file count limit.'}
+                    $pending.Push($child)
+                }
+                continue
+            }
+            $stream=[IO.File]::OpenRead($current)
+            try{
+                [Ecc.ModStageIO]::EnsureRegular($stream)
+                $size+=$stream.Length
+                $Budget.bytes+=$stream.Length
+                if($size -gt 2GB -or $Budget.bytes -gt 8GB){Refuse 'Local mod inventory byte limit reached.'}
+                $hash=[BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','')
+            }finally{$stream.Dispose()}
+            if(!$relative){return @{hash=$hash;size=$size;isDirectory=$false}}
+            $records.Add("F|$relative|$hash")
+            if($relative -match '\.dll$'){$Traits.dll=$true}
+            if($relative -match '^(?:mods\\)?[^\\]+\.jar$'){$Traits.jars=[int]$Traits.jars+1}
+            if($relative -match '^(?:mods\\[^\\]+\\)?(?:[0-9]+(?:\.[0-9]+)*\\)?mod\.info$'){$Traits.zomboid=[int]$Traits.zomboid+1}
+            if($relative -match '^(?:[^\\]+\\)?ModInfo\.xml$'){$Traits.seven=[int]$Traits.seven+1}
+            if($relative -match '(^|\\)(spt-core|spt-prepatch|fika|bepinex|spt\.server|0_TFP_|core\.dll)([._-]|$)'){$Traits.protected=$true}
+            if($relative -match '^(manifest\.json|package\.json|modinfo\.xml|pack\.mcmeta|info\.json|mod\.info|scripts\\main\.lua|dlls\\main\.dll|[^\\]+\.uplugin)$'){
+                $Traits[[IO.Path]::GetExtension($relative)]=$true
+                $Traits[$relative]=$true
+            }
+        }
+        $records.Sort([StringComparer]::Ordinal)
+        $hash=[BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($records -join [char]10)))).Replace('-','')
+        return @{hash=$hash;size=$size;isDirectory=$isDirectory}
+    }finally{$sha.Dispose()}
+}
+
+function Get-EccLocalModInventory($Policy,$Profile,[string]$Folder){
+    $Folder=Local $Folder
+    $application=Local $Policy.EccRoot
+    if($Folder -eq $application -or $application.StartsWith("$Folder\",[StringComparison]::OrdinalIgnoreCase) -or
+       ($Folder.StartsWith("$application\",[StringComparison]::OrdinalIgnoreCase) -and
+        $Folder.Substring($application.Length+1) -notmatch '^(Games|Servers)\\[^\\]+')){
+        Refuse 'Choose a dedicated game installation outside ECC application files.'
+    }
+    $gameName=if($Policy.Game){$Policy.Game}else{$Profile.KnownGame}
+    $roots=[Collections.Generic.List[object]]::new()
+    $items=[Collections.Generic.List[object]]::new()
+    $issues=[Collections.Generic.List[string]]::new()
+    $budget=@{bytes=0L;nodes=0}
+    $handled=@{}
+    $layouts=@{}
+    $skipped=0
+    $visited=0
+    function Add-LocalModRoot([string]$relative,[string]$category,[string]$group,[string]$layout,[bool]$manageable=$true){
+        $path=Local "$Folder\$relative"
+        if(!$path.StartsWith("$Folder\",[StringComparison]::OrdinalIgnoreCase) -or $layouts.ContainsKey($path)){Refuse 'Overlapping or unsafe mod roots.'}
+        $layouts[$path]=$layout
+        $roots.Add(@{path=$path;category=$category;group=$group;manageable=$manageable})
+    }
+    function Test-LocalMarker([string]$relative){
+        [IO.File]::Exists((Local "$Folder\$relative"))
+    }
+    $scopeRoot=$Folder
+    switch($gameName){
+        Minecraft {
+            if($Profile.EditionId -eq 'bed' -or (Test-LocalMarker 'bedrock_server.exe')){Refuse 'Use the Bedrock pack inventory for this installation.'}
+            $standalone=[IO.Path]::GetFileName($Folder) -notmatch '^server[-_ ]+pack[-_ ]+'
+            foreach($marker in 'manifest.json','minecraftinstance.json','modrinth.index.json','pack.toml','server-setup-config.yaml','ECC-Pack.json','variables.txt'){
+                if(Test-LocalMarker $marker){$standalone=$false}
+            }
+            if(!$standalone){$issues.Add('Java pack markers found. Use the server pack update or recovery view to keep the installation together.')}
+            Add-LocalModRoot 'mods' Mod 'Java mods' Java $standalone
+            Add-LocalModRoot 'plugins' Plugin 'Java plugins' Java $standalone
+            Add-LocalModRoot 'resourcepacks' Pack 'Java resource packs' Resource $standalone
+            Add-LocalModRoot 'ECC-ServerPacks' Pack 'ECC server packs' Pack $false
+        }
+        Hytale {
+            Add-LocalModRoot 'mods' Mod 'Hytale mods' Hytale
+            if($Profile.Executable -match '^Server[\\/]HytaleServer\.jar$'){
+                Add-LocalModRoot 'Server\mods' Mod 'Hytale Server mods' Hytale
+                if([IO.Directory]::Exists($roots[0].path) -and [IO.Directory]::Exists($roots[1].path)){
+                    foreach($r in $roots){$r.manageable=$false}
+                    $issues.Add('Two Hytale mod folders found. Confirm the server working folder before changing files.')
+                }
+            }
+            Add-LocalModRoot 'ECC-ServerPacks' Pack 'ECC server packs' Pack $false
+        }
+        SPT {
+            $servers=@(foreach($dir in '','SPT','SPT_Runtime'){
+                if(Test-LocalMarker ([IO.Path]::Combine($dir,'SPT.Server.exe'))){$dir}
+            })
+            if($servers.Count -ne 1){Refuse 'Choose a single SPT server installation before reviewing mods.'}
+            $scopeRoot=Local ([IO.Path]::Combine($Folder,$servers[0]))
+            Add-LocalModRoot ([IO.Path]::Combine($servers[0],'user\mods')) Mod 'SPT server mods' Spt
+            if((Test-LocalMarker 'EscapeFromTarkov.exe') -and (Test-LocalMarker 'BepInEx\plugins\spt\spt-core.dll')){
+                Add-LocalModRoot 'BepInEx\plugins' Plugin 'SPT client plugins' Bep
+            }
+        }
+        ProjectZomboid {
+            Add-LocalModRoot 'mods' Mod 'Zomboid local mods' Zomboid
+            Add-LocalModRoot 'steamapps\workshop\content\108600' Pack 'Steam Workshop' Workshop $false
+            $issues.Add('Use the Zomboid Workshop view to review subscriptions, other cache locations and the active server INI.')
+        }
+        Valheim {Add-LocalModRoot 'BepInEx\plugins' Plugin 'BepInEx plugins' Bep}
+        Palworld {
+            Add-LocalModRoot 'Mods\Workshop' Pack 'Palworld Workshop' PalWorkshop $false
+            Add-LocalModRoot 'Pal\Content\Paks\~mods' Mod 'Palworld PAK mods' Pak
+            Add-LocalModRoot 'Pal\Content\Paks\LogicMods' Mod 'Palworld logic mods' Pak
+            Add-LocalModRoot 'Pal\Binaries\Win64\Mods' Mod 'UE4SS mods' UE
+            Add-LocalModRoot 'Pal\Binaries\Win64\ue4ss\Mods' Mod 'UE4SS nested mods' UE
+            $issues.Add('Workshop activation depends on PalModSettings.ini. Check custom paths and UE4SS load order separately.')
+        }
+        7DaysToDie {Add-LocalModRoot 'Mods' Mod '7 Days to Die mods' Seven}
+        Satisfactory {Add-LocalModRoot 'FactoryGame\Mods' Mod 'Satisfactory mods' Factory}
+        Rust {
+            foreach($loader in 'oxide','carbon','umod'){Add-LocalModRoot "$loader\plugins" Plugin "$loader plugins" Rust}
+        }
+        Terraria {
+            $entry=[IO.Path]::GetFileName([string]$Profile.Executable)
+            if($entry -notmatch '^(?:start[-_])?tModLoader(?:Server)?\.(?:bat|cmd|dll|exe)$' -and
+               !($entry -eq 'dotnet.exe' -and $Profile.LaunchArgs -match '(?:^|\s)"?tModLoader\.dll"?(?:\s|$)')){
+                $issues.Add('Vanilla Terraria has no tModLoader mod folder. Select a verified tModLoader server profile to inspect mods.')
+                break
+            }
+            Add-LocalModRoot 'Mods' Mod 'tModLoader' Tmod
+            $issues.Add('Only the server-local Mods folder is reviewed. Check modpath, enabled.json and Workshop subscriptions separately.')
+        }
+        default {Refuse 'No supported local mod layout for this profile.'}
+    }
+    # Read authenticated provider history without creating its lock on List.
+    # Never adopt a loader-managed, previously installed or interrupted entry.
+    if($gameName -in 'Minecraft','Hytale','SPT','ProjectZomboid'){
+        $store=Get-EccModStore $Policy.EccRoot $Policy.Prefix $Policy.Revision
+        $history=Read-EccModIndex $store
+        $scopes=@{}
+        foreach($base in $Folder,$scopeRoot){$scopes[(Get-EccModScope $Policy.EccRoot $base)]=$base}
+        $receiptBytes=0L
+        foreach($record in $history.Rows){
+            if(!$scopes.ContainsKey($record.Scope) -or $record.Status -notin 'Installed','Interrupted'){continue}
+            if($record.Status -eq 'Interrupted'){Refuse 'Complete interrupted mod recovery before changing local files.'}
+            if($record.Kind -in 'MinecraftPack','HytalePack'){
+                if($record.PackId -like 'active-*'){
+                    if($record.Kind -eq 'HytalePack'){
+                        $packMods=Get-EccHytalePackMods $store $record $record.PackId $record.Scope
+                        foreach($rel in $packMods.Keys){$handled["$Folder\$rel"]=$true}
+                    }else{
+                        foreach($r in $roots){$r.manageable=$false}
+                    }
+                }
+                if(!$issues.Contains('ECC server packs are protected. Use the pack update or recovery view.')){$issues.Add('ECC server packs are protected. Use the pack update or recovery view.')}
+                continue
+            }
+            if($record.Id -notmatch '^[0-9a-f]{32}\z'){Refuse 'Invalid provider mod history.'}
+            $bytes=Read-EccModBytes "$store\$($record.Id)\receipt.json" 16MB
+            $receiptBytes+=$bytes.Length
+            if($receiptBytes -gt 32MB){Refuse 'Too many provider receipts to review safely.'}
+            $sha=[Security.Cryptography.SHA256]::Create()
+            try{$digest=[BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','')}finally{$sha.Dispose()}
+            if($digest -cne $record.ReceiptHash){Refuse 'Provider mod receipt changed. Review recovery history.'}
+            $receipt=ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString($bytes))
+            $destination=Get-EccModTarget $Policy.EccRoot $scopes[$record.Scope] $record.Kind $record.PackId
+            foreach($file in $receipt.Files){
+                if($file.After){$handled[$destination+'\'+$file.Path.Split('\')[0]]=$true}
+            }
+        }
+    }
+    foreach($r in $roots){
+        if(!(Test-EccLocalEntry $r.path -Directory)){continue}
+        $layout=$layouts[$r.path]
+        foreach($entry in [IO.DirectoryInfo]::new($r.path).EnumerateFileSystemInfos()){
+            if(++$visited -gt 8192 -or $items.Count -ge 2048){Refuse 'Too many items in the local mod folders.'}
+            $leaf=$entry.Name
+            if($leaf -match '^\.|^ECC[-_.]|^(?:core|config|configs|universe|patchers|backups?|saves?|saved|savegames?|worlds?|players?|profiles?|playerdata|serverconfig|cache|logs|libraries|versions)$|^(?:server|HytaleServer|minecraft_server.*)\.jar$|^Assets\.zip$'){continue}
+            if($gameName -eq 'SPT' -and $leaf -match '^(?:Fika|spt|aki|BepInEx|core)(?:$|[._-])'){continue}
+            if($layout -eq 'Seven' -and $leaf -match '^0_TFP_'){continue}
+            if($layout -eq 'Factory' -and $leaf -in 'SML','FactoryGame','Engine'){continue}
+            if($layout -eq 'UE' -and $leaf -match '^(shared|GameSettings|BPModLoaderMod|BPML_GenericFunctions|ConsoleEnablerMod|ConsoleCommandsMod|Keybinds|CheatManagerEnablerMod|SplitScreenMod|LineTraceMod|ActorDumperMod|DebuggingMod|jsbLuaProfilerMod|ProfilerMod)$'){continue}
+            if($entry.Attributes -band [IO.FileAttributes]::ReparsePoint){$skipped++;continue}
+            $dir=$entry -is [IO.DirectoryInfo]
+            if(!$dir -and $leaf -notmatch '\.(jar|zip|dll|cs|tmod|pak|mrpack)(\.disabled)?$'){continue}
+            if($dir -and $layout -eq 'Rust'){continue}
+            $traits=@{}
+            try{$info=Get-EccLocalModDigest $entry.FullName $budget $traits}
+            catch{
+                if($budget.bytes -gt 8GB -or $budget.nodes -gt 60000){Refuse 'Local inventory exceeds 8 GiB or 60,000 entries. Review smaller groups.'}
+                $skipped++
+                continue
+            }
+            if(!$info.size -or $traits.protected){$skipped++;continue}
+            $known=switch($layout){
+                Java {if($dir){$traits.jars -ge 2}else{$leaf -match '\.jar$'}}
+                Resource {if($dir){$traits['pack.mcmeta']}else{$leaf -match '\.zip$'}}
+                Hytale {if($dir){$traits['manifest.json'] -or $traits.jars -ge 2}else{$leaf -match '\.(jar|zip)$'}}
+                Spt {$dir -and ($traits['package.json'] -or $traits.dll)}
+                Bep {if($dir){$traits.dll}else{$leaf -match '\.dll$'}}
+                Zomboid {$dir -and $traits.zomboid}
+                UE {$dir -and ($traits['scripts\main.lua'] -or $traits['dlls\main.dll'])}
+                Pak {
+                    $stem=[IO.Path]::GetFileNameWithoutExtension($leaf)
+                    !$dir -and $leaf -match '\.pak$' -and $leaf -notmatch '^(pakchunk|Pal-Windows)' -and
+                    ![IO.File]::Exists((Local "$($r.path)\$stem.ucas")) -and ![IO.File]::Exists((Local "$($r.path)\$stem.utoc"))
+                }
+                Seven {$dir -and $traits.seven}
+                Factory {$dir -and $traits['.uplugin']}
+                Rust {!$dir -and $leaf -match '\.cs$'}
+                Tmod {!$dir -and $leaf -match '\.tmod$'}
+                default {$false}
+            }
+            $eligible=$r.manageable -and $known -and !$handled.ContainsKey($entry.FullName)
+            $status=if($eligible){'Enabled'}else{'Unknown'}
+            $category=if($dir -and ($traits.jars -ge 2 -or $traits.zomboid -gt 1 -or $traits.seven -gt 1)){'Pack'}else{$r.category}
+            $items.Add($info+@{root=$r.path;leaf=$leaf;name=$leaf;category=$category;group=$r.group;status=$status})
+        }
+    }
+    if($skipped){$issues.Add("$skipped linked, protected, empty, oversized or unreadable items were omitted. Review the installation manually.")}
+    if($items.Where({$_.status -eq 'Unknown'},'First').Count){$issues.Add('Unknown items are read-only. Check loader metadata. Use the original provider or Downloads and recovery for managed packs.')}
+    return @{roots=$roots.ToArray();items=$items.ToArray();issues=$issues.ToArray()}
+}
+
+function Get-BedrockPacks($State,$Folder,$Files){
+    $props=Read-EditionText $State "$Folder\server.properties"
+    $levels=@($props -split '\r?\n' | Where-Object {$_ -match '^\s*level-name\s*='})
+    $world=$null
+    if($levels.Count -eq 1){
+        $name=($levels[0] -replace '^\s*level-name\s*=','').Trim()
+        if($name -and $name -notmatch '[\\/]' -and (Resolve-EccModRelativePath $name) -ceq $name){
+            $candidate=Local "$Folder\worlds\$name"
+            if([IO.Directory]::Exists($candidate)){$world=$candidate}
+        }
+    }
+    if(!$world){$State.issues.Add('No unique local world was resolved from level-name. World pack references are unknown.')}
+    foreach($type in 'behavior','resource'){
+        $kind=if($type -eq 'behavior'){'Behavior pack'}else{'Resource pack'}
+        $refs=@{};$found=@{}
+        if($world){
+            $text=Read-EditionText $State "$world\world_$($type)_packs.json"
+            if($null -ne $text){
+                if($text -notmatch '^\s*\['){Refuse 'Invalid Bedrock world pack list. Check the selected world.'}
+                try{$items=@(foreach($ref in (ConvertFrom-Json -InputObject $text -ErrorAction Stop)){$ref})}catch{Refuse 'Invalid Bedrock world pack list. Check the selected world.'}
+                if($items.Count -gt 512){Refuse 'Too many world pack references to inspect safely.'}
+                foreach($item in $items){
+                    $key=Get-BedrockPackKey $item.pack_id $item.version
+                    if(!$key -or $refs.ContainsKey($key)){Refuse 'Invalid or repeated Bedrock world pack reference.'}
+                    $refs[$key]=$true
+                }
+            }
+        }
+        $roots=@("$Folder\$($type)_packs")
+        if($world){$roots+="$world\$($type)_packs"}
+        foreach($base in $roots){
+            $dir=Local $base
+            if(![IO.Directory]::Exists($dir)){continue}
+            foreach($child in [IO.Directory]::EnumerateDirectories($dir)){
+                if(++$State.visited -gt 1024){Refuse 'Too many Bedrock pack folders to inspect safely.'}
+                $text=Read-EditionText $State "$child\manifest.json"
+                $key=$null
+                if($text -match '^\s*\{'){
+                    try{
+                        $pack=$text|ConvertFrom-Json -ErrorAction Stop
+                        $types=@($pack.modules | ForEach-Object {$_.type})
+                        if(($type -eq 'resource' -and 'resources' -in $types) -or
+                           ($type -eq 'behavior' -and ('data' -in $types -or 'script' -in $types))){
+                            $key=Get-BedrockPackKey $pack.header.uuid $pack.header.version
+                        }
+                    }catch{$key=$null}
+                }
+                if(!$key){$State.invalid++;continue}
+                $uuid,$version=$key.Split('/')
+                $label=([string]$pack.header.name -replace '[\p{Cc}\p{Cf}]',' ').Trim()
+                if(!$label -or $label.Length -gt 160){$label=$kind}
+                $row=@{kind='mod';name=$label;category=$kind;provider='Bedrock';projectId=$uuid;version=$version
+                    status=if($refs.ContainsKey($key)){'World reference and manifest'}else{'Manifest only'}}
+                if($found.ContainsKey($key)){
+                    $found[$key].status=$row.status='Duplicate manifest'
+                    $State.duplicates++
+                }
+                $found[$key]=$row
+                $Files.Add($row)
+            }
+        }
+        foreach($key in $refs.Keys){
+            if($found.ContainsKey($key)){continue}
+            $uuid,$version=$key.Split('/')
+            $Files.Add(@{kind='mod';name=$kind;category=$kind;provider='Bedrock';projectId=$uuid;version=$version;status='World reference only'})
+            $State.missing++
+        }
+    }
+    if($State.invalid){$State.issues.Add("$($State.invalid) folders have missing, invalid or incompatible pack manifests.")}
+    if($State.duplicates){$State.issues.Add('Duplicate Bedrock manifest identities need review.')}
+    if($State.missing){$State.issues.Add('Some world references have no matching local UUID and version.')}
+}
+function Get-ArkMods($State,$Folder,$Profile,$Files){
+    $evolved=$Profile.EditionId -eq 'ase'
+    $ids=[ordered]@{}
+    $value=$null
+    if($evolved){
+        $ini=Read-EditionText $State "$Folder\ShooterGame\Saved\Config\WindowsServer\GameUserSettings.ini"
+        $server=$false
+        foreach($line in ($ini -split '\r?\n')){
+            if($line -match '^\s*\[([^\]]+)\]'){$server=$Matches[1] -eq 'ServerSettings';continue}
+            if($server -and $line -match '^\s*ActiveMods\s*=(.*)$'){
+                if($null -ne $value){Refuse 'Conflicting ActiveMods settings. Check the Evolved server INI.'}
+                $value=$Matches[1].Trim()
+            }
+        }
+        if($null -eq $value){$State.issues.Add('No ActiveMods setting found in the Windows server INI.')}
+    }else{
+        # Deliberately avoid guessing arguments inside quoted text or wrappers.
+        $argsText=[string]$Profile.LaunchArgs
+        $tokens=[regex]::Matches($argsText,'(?:^|\s)-mods=([^\s]+)(?=\s|$)','IgnoreCase')
+        if($tokens.Count -gt 1){Refuse 'Conflicting Ascended mod lists. Check the saved launch arguments.'}
+        if($tokens.Count -and $argsText -notmatch '["'']'){$value=$tokens[0].Groups[1].Value}
+        else{$State.issues.Add('No unambiguous -mods list in the saved launch arguments. Check the Ascended launcher manually.')}
+    }
+    if($value){
+        foreach($part in $value.Split(',')){
+            $id=$part.Trim()
+            if($id -notmatch '^[1-9][0-9]{0,17}\z' -or $ids.Contains($id) -or $ids.Count -ge 1024){
+                Refuse 'Invalid, repeated or excessive ARK mod IDs. Review the edition-specific mod list.'
+            }
+            $ids[$id]=if($evolved){'Listed in ActiveMods'}else{'Listed in -mods'}
+        }
+    }
+    if($evolved){
+        $mods=Local "$Folder\ShooterGame\Content\Mods"
+        if([IO.Directory]::Exists($mods)){
+            foreach($path in [IO.Directory]::EnumerateDirectories($mods)){
+                if(++$State.visited -gt 2048){Refuse 'Too many local ARK mod folders to inspect safely.'}
+                $id=[IO.Path]::GetFileName((LocalPath $path))
+                if($id -notmatch '^[1-9][0-9]{0,17}\z'){continue}
+                $ids[$id]=if($ids.Contains($id)){'ActiveMods and local folder'}else{'Local folder only'}
+            }
+        }
+    }
+    foreach($id in $ids.Keys){
+        $Files.Add(@{kind='mod';name="$($State.provider) $id";category='Mod ID';provider=$State.provider;projectId=$id;version='';status=$ids[$id]})
+    }
+}
+# The caller sends opaque selections only. Resolve every destination again
+# from the saved profile's adapter, never a path supplied by a client.
+function Get-EccLocalSelectionKey([string[]]$Fields){
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try{[BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($Fields -join [char]0)))).Replace('-','')}
+    finally{$sha.Dispose()}
+}
+function Test-EccLocalModEntry([string]$Path){
+    $full=LocalPath $Path
+    try{
+        if([IO.File]::GetAttributes($full) -band [IO.FileAttributes]::ReparsePoint){Refuse 'A local mod location contains a link.'}
+        return $true
+    }catch{
+        if((Get-EccLocalFailureKind $_.Exception) -eq 'missing'){return $false}
+        throw
+    }
+}
+function Copy-EccLocalModSnapshot([string]$From,[string]$To,[int]$Depth=0){
+    if($Depth -gt 32){Refuse 'Local mod folder nesting exceeds the backup limit.'}
+    $source=LocalPath $From
+    $target=LocalPath $To
+    $flags=[IO.File]::GetAttributes($source)
+    if($flags -band [IO.FileAttributes]::ReparsePoint){Refuse 'Cannot back up a linked mod.'}
+    if($flags -band [IO.FileAttributes]::Directory){
+        [Ecc.ModStageIO]::Reserve($target)
+        foreach($child in [IO.Directory]::EnumerateFileSystemEntries($source)){
+            $part=Resolve-EccModRelativePath ([IO.Path]::GetFileName($child))
+            Copy-EccLocalModSnapshot $child "$target\$part" ($Depth+1)
+        }
+    }else{
+        $reader=[IO.File]::OpenRead($source)
+        try{
+            [Ecc.ModStageIO]::EnsureRegular($reader)
+            $writer=[IO.File]::Open($target,'CreateNew','Write','None')
+            try{$reader.CopyTo($writer);$writer.Flush($true)}finally{$writer.Dispose()}
+        }finally{$reader.Dispose()}
+    }
+}
+function Assert-EccLocalModDigest($Path,$Record){
+    $digest=Get-EccLocalModDigest $Path
+    if($digest.hash -cne $Record.hash -or $digest.size -ne $Record.size -or $digest.isDirectory -ne $Record.isDirectory){
+        Refuse 'Local mod or recovery contents changed. Refresh the list before retrying.'
+    }
+}
+function Move-EccLocalModEntry($From,$To,$Record){
+    Assert-EccLocalModDigest $From $Record
+    if(Test-EccLocalModEntry $To){Refuse 'The mod destination is occupied. Preserve both copies and refresh.'}
+    $source=LocalPath $From
+    $target=LocalPath $To
+    if($Record.isDirectory){[IO.Directory]::Move($source,$target)}
+    else{[IO.File]::Move($source,$target)}
+}
+function Get-EccLocalModState($Policy,$Profile,$Folder){
+    $null=Get-EccModStore $Policy.EccRoot $Policy.Prefix $Policy.Revision
+    $base=(LocalPath $Folder).TrimEnd('\')
+    $scope=Get-EccModScope $Policy.EccRoot $base
+    $vault=LocalPath "$base\ECC-Local-Mods\$($Policy.Prefix)"
+    $history=Read-EccModIndex $vault
+    $inventory=Get-EccLocalModInventory $Policy $Profile $base
+    $interrupted=0
+    $roots=@{}
+    $entries=@{}
+    foreach($rootInfo in $inventory.roots){
+        $dir=(LocalPath $rootInfo.path).TrimEnd('\')
+        if(!$dir.StartsWith("$base\",[StringComparison]::OrdinalIgnoreCase) -or
+           $dir.StartsWith("$base\ECC-Local-Mods\",[StringComparison]::OrdinalIgnoreCase) -or $dir -eq "$base\ECC-Local-Mods"){
+            Refuse 'A local mod folder is outside the supported server locations.'
+        }
+        $roots[$dir]=$rootInfo
+    }
+    foreach($item in $inventory.items){
+        if(!$roots.ContainsKey($item.root) -or $item.leaf -match '[\\/]' -or (Resolve-EccModRelativePath $item.leaf) -cne $item.leaf){
+            Refuse 'Invalid mod inventory location. Check the installation and refresh.'
+        }
+        $active=LocalPath "$($item.root)\$($item.leaf)"
+        if($entries.ContainsKey($active)){Refuse 'Local mod locations overlap. Resolve the duplicate before making changes.'}
+        $entries[$active]=@{item=$item;root=$roots[$item.root];active=$active;source=$active;status=$item.status}
+    }
+    foreach($record in $history.Rows){
+        if($record.scope -cne $scope -or $record.prefix -cne $Policy.Prefix -or $record.id -cnotmatch '^[0-9a-f]{32}\z' -or
+           $record.hash -notmatch '^[0-9a-f]{64}\z' -or $record.isDirectory -isnot [bool] -or
+           $record.leaf -match '[\\/]' -or (Resolve-EccModRelativePath $record.leaf) -cne $record.leaf -or
+           ($record.relativeRoot -cne 'Pal\Content\Paks\~mods' -and (Resolve-EccModRelativePath $record.relativeRoot) -cne $record.relativeRoot)){
+            Refuse 'This local mod snapshot does not match the saved server folder. Preserve the recovery files.'
+        }
+        $dir=LocalPath "$base\$($record.relativeRoot)"
+        if(!$roots.ContainsKey($dir)){Refuse 'A saved mod root is no longer recognized. Check the server edition and loader.'}
+        $active=LocalPath "$dir\$($record.leaf)"
+        $store=LocalPath "$vault\$($record.id)"
+        $entry=$entries[$active]
+        if($entry.record){Refuse 'Duplicate local mod history. Preserve the recovery files.'}
+        if(!$entry){
+            $entry=@{item=$record;root=$roots[$dir];active=$active;source=$null;status='Removed'}
+            $entries[$active]=$entry
+        }
+        $entry.record=$record
+        $entry.store=$store
+        if($record.prior){
+            if($record.prior -cnotin 'Enabled','Disabled','Removed','RemovedDisabled','Missing'){Refuse 'Invalid local mod recovery state.'}
+            $entry.prior=$record.prior
+            $interrupted++
+        }
+        $conflict=(!$entry.source -and (Test-EccLocalModEntry $active)) -or $entry.item.hash -cne $record.hash
+        foreach($state in 'Disabled','Removed','RemovedDisabled'){
+            if(!(Test-EccLocalModEntry "$store\$state")){continue}
+            if($entry.source){$conflict=$true;continue}
+            $entry.source="$store\$state"
+            $entry.status=if($state -eq 'RemovedDisabled'){'Removed'}else{$state}
+            Assert-EccLocalModDigest $entry.source $record
+        }
+        if(!$entry.source){Assert-EccLocalModDigest "$store\snapshot" $record}
+        if($conflict){$entry.status='Unknown'}
+    }
+    $lookup=@{}
+    $public=[Collections.Generic.List[object]]::new()
+    foreach($entry in ($entries.Values | Sort-Object active)){
+        $item=$entry.item
+        $managed=$null -ne $entry.record
+        $safe=$entry.root.manageable -eq $true -and $entry.status -in 'Enabled','Disabled','Removed'
+        $key=Get-EccLocalSelectionKey @($Policy.Prefix,$Policy.Revision,$scope,$entry.active,$item.hash,$entry.status,$entry.record.id,$entry.source,$entry.prior)
+        $restore=$safe -and $managed -and $(if($interrupted){[bool]$entry.prior}else{$entry.status -eq 'Removed'})
+        $safe=$safe -and !$interrupted
+        $row=@{key=$key;name=$item.name;category=$item.category;group=$item.group;status=$entry.status;size=[long]$item.size;managed=$managed
+            canAdopt=($safe -and !$managed -and $entry.status -eq 'Enabled')
+            canDisable=($safe -and $managed -and $entry.status -eq 'Enabled')
+            canEnable=($safe -and $managed -and $entry.status -eq 'Disabled')
+            canRemove=($safe -and $managed -and $entry.status -in 'Enabled','Disabled')
+            canRestore=$restore}
+        $public.Add($row)
+        $entry.row=$row
+        $lookup[$key]=$entry
+    }
+    $message=if($interrupted){"Interrupted local mod change. Restore the $interrupted marked items to their previous state before making other changes. Keep conflicting copies."}
+        else{'Local files only. Adopt a mod to save a verified snapshot before changes. Unknown or conflicting files are protected.'}
+    return @{vault=$vault;history=$history;scope=$scope;lookup=$lookup;interrupted=$interrupted
+        result=@{items=$public.ToArray();issues=@($inventory.issues);message=$message}}
+}
+function Invoke-EccLocalMods($Policy,$Profile,$Folder,$Request){
+    $op=$Request.op
+    if($op -cnotin 'List','Adopt','Disable','Enable','Remove','Restore'){Refuse 'Choose a local mod action.'}
+    if($op -cne 'List'){
+        if($Request.confirmed -isnot [bool] -or !$Request.confirmed -or $Request.keys -isnot [array] -or
+           !$Request.keys.Count -or $Request.keys.Count -gt 512){Refuse 'Review and confirm the selected local mods first.'}
+        Assert-EccModLease $Policy.CanApply
+    }
+    $state=Get-EccLocalModState $Policy $Profile $Folder
+    if($op -ceq 'List'){return $state.result}
+    $selection=[Collections.Generic.List[object]]::new()
+    $seen=@{}
+    foreach($key in $Request.keys){
+        if($key -isnot [string] -or $key -cnotmatch '^[0-9A-F]{64}\z' -or $seen.ContainsKey($key) -or
+           !$state.lookup.ContainsKey($key) -or !$state.lookup[$key].row["can$op"]){Refuse 'Mod selection is stale, duplicated or protected. Refresh and review the current files.'}
+        $seen[$key]=$true
+        $entry=$state.lookup[$key]
+        if($entry.record){Assert-EccLocalModDigest "$($entry.store)\snapshot" $entry.record}
+        $selection.Add($entry)
+    }
+    $vault=$state.vault
+    $journal=[Collections.Generic.List[object]]::new()
+    $marked=$false
+    try{
+        if($op -ceq 'Adopt'){
+            $bytes=($selection | ForEach-Object {$_.item.size} | Measure-Object -Sum).Sum
+            if([IO.DriveInfo]::new([IO.Path]::GetPathRoot($vault)).AvailableFreeSpace -lt $bytes){Refuse 'More space is required for a local mod recovery snapshot.'}
+            [void][IO.Directory]::CreateDirectory((LocalPath $vault))
+        }elseif(!$state.interrupted){
+            # Publish the entire group's pre-change state atomically before
+            # moving anything. A subsequent process offers explicit recovery.
+            foreach($entry in $selection){
+                $before=if(!$entry.source){'Missing'}elseif($entry.source -eq $entry.active){'Enabled'}else{[IO.Path]::GetFileName($entry.source)}
+                Add-Member -InputObject $entry.record -NotePropertyName prior -NotePropertyValue $before -Force
+            }
+            Assert-EccModLease $Policy.CanApply
+            Save-EccModIndex $state.history
+            $marked=$true
+        }
+        foreach($entry in $selection){
+            Assert-EccModLease $Policy.CanApply
+            if($op -ceq 'Adopt'){
+                $item=$entry.item
+                $id=[guid]::NewGuid().ToString('N')
+                $store=LocalPath "$vault\$id"
+                [Ecc.ModStageIO]::Reserve($store)
+                Copy-EccLocalModSnapshot $entry.active "$store\snapshot"
+                Assert-EccLocalModDigest "$store\snapshot" $item
+                Assert-EccLocalModDigest $entry.active $item
+                $state.history.Rows.Add(@{id=$id;scope=$state.scope;prefix=$Policy.Prefix;revision=$Policy.Revision
+                    relativeRoot=$item.root.Substring($Folder.TrimEnd('\').Length+1);leaf=$item.leaf
+                    name=$item.name;group=$item.group;category=$item.category;hash=$item.hash;size=$item.size;isDirectory=$item.isDirectory})
+                continue
+            }
+            $source=$entry.source
+            $dest=switch($op){
+                'Disable' {"$($entry.store)\Disabled"}
+                'Remove' {
+                    if($entry.status -eq 'Disabled'){"$($entry.store)\RemovedDisabled"}
+                    else{"$($entry.store)\Removed"}
+                }
+                'Restore' {
+                    if($entry.prior -eq 'Missing'){"$($entry.store)\Removed"}
+                    elseif($entry.prior -and $entry.prior -ne 'Enabled'){"$($entry.store)\$($entry.prior)"}
+                    elseif(!$entry.prior -and $source -eq "$($entry.store)\RemovedDisabled"){"$($entry.store)\Disabled"}
+                    else{$entry.active}
+                }
+                default {$entry.active}
+            }
+            if($source -eq $dest -or (!$source -and $entry.prior -eq 'Missing')){continue}
+            if(!$source){
+                $source=LocalPath "$($entry.store)\restore-$([guid]::NewGuid().ToString('N'))"
+                Copy-EccLocalModSnapshot "$($entry.store)\snapshot" $source
+            }
+            Move-EccLocalModEntry $source $dest $entry.record
+            $journal.Add(@{source=$source;dest=$dest;record=$entry.record})
+            Assert-EccLocalModDigest $dest $entry.record
+        }
+        Assert-EccModLease $Policy.CanApply
+        if($op -cne 'Adopt'){foreach($entry in $selection){$entry.record.prior=$null}}
+        Save-EccModIndex $state.history
+    }catch{
+        $incomplete=$false
+        for($i=$journal.Count-1;$i -ge 0;$i--){
+            $move=$journal[$i]
+            try{Move-EccLocalModEntry $move.dest $move.source $move.record}
+            catch{$incomplete=$true}
+        }
+        if(!$incomplete -and $marked){
+            try{
+                foreach($entry in $selection){$entry.record.prior=$null}
+                Save-EccModIndex $state.history
+            }catch{$incomplete=$true}
+        }
+        if($incomplete){Refuse 'Mod recovery is incomplete. Keep ECC-Local-Mods and all existing files. Refresh and restore interrupted entries before restarting.'}
+        Refuse 'Local mod operation stopped. Earlier moves were reversed. Preserve any snapshots and check permissions, available space and file changes.'
+    }
+    # The transaction is already durable. A failed refresh cannot undo it.
+    try{$result=(Get-EccLocalModState $Policy $Profile $Folder).result}
+    catch{return @{items=@();issues=@('Refresh the local inventory before making further changes.');message='The local mod change was saved. The new inventory could not be read.'}}
+    if(!$state.interrupted -or $selection.Count -eq $state.interrupted){
+        $result.message="$op completed for $($selection.Count) local item(s). Recovery snapshots retained. Restart the server to load changes."
+    }
+    return $result
+}
+function Get-EditionMods($Profile,$Game,$Folder,$Files){
+    $id=$Profile.EditionId
+    # The bridge has checked the package markers with Assert-EccEditionIdentity.
+    # Resolve relative to the checked executable, including nested Steam packages.
+    $path=LocalPath ([IO.Path]::Combine($Folder,$Profile.Executable))
+    $stream=[IO.File]::OpenRead($path)
+    try{[Ecc.ModStageIO]::EnsureRegular($stream)}finally{$stream.Dispose()}
+    $Folder=[IO.Path]::GetDirectoryName($path)
+    if($Game -eq 'Ark'){$Folder=$Folder -replace '\\ShooterGame\\Binaries\\Win64$',''}
+    $state=@{issues=[Collections.Generic.List[string]]::new();bytes=0L;visited=0;duplicates=0;missing=0;invalid=0
+        provider=@{bed='Bedrock';ase='Steam Workshop';asa='CurseForge'}[$id]}
+    if($id -eq 'bed'){Get-BedrockPacks $state $Folder $Files}
+    else{Get-ArkMods $state $Folder $Profile $Files}
+    return @{id=$id;provider=$state.provider;readOnly=$true;issues=$state.issues.ToArray()
+        message='Local inventory only. Provider identity, downloads, client requirements and actual loading are unverified. File changes are unavailable.'}
+}
+
+# LocalMods edits one reference list at a time. Shared assets stay in place,
+# including when a disabled entry is retired from this world's managed set.
+function Get-EccEditionStamp([string]$Text){
+    [Ecc.ConfigFiles]::Hash([Text.Encoding]::UTF8.GetBytes($Text))
+}
+function Get-EccEditionDocument([string]$Path){
+    $path=LocalPath $Path
+    if(!(Test-EccLocalEntry $path)){return @{path=$path;hash='absent';text='';bom=$false}}
+    $bytes=Read-EccModBytes $path 1MB
+    try{$text=[Text.UTF8Encoding]::new($false,$true).GetString($bytes)}
+    catch{Refuse 'Check the UTF-8 encoding of the selected mod configuration.'}
+    if($text.Contains([char]0)){Refuse 'Binary mod configuration cannot be changed.'}
+    $bom=$text[0] -eq [char]0xfeff
+    if($bom){$text=$text.Substring(1)}
+    return @{path=$path;hash=[Ecc.ConfigFiles]::Hash($bytes);text=$text;bom=$bom}
+}
+function Get-EccEditionConfig($Profile,$Install){
+    $groups=@{}
+    $packs=@{}
+    $scope=$Install
+    $worldStamp=''
+    if($Profile.EditionId -eq 'bed'){
+        $props=Get-EccEditionDocument "$Install\server.properties"
+        $lines=[regex]::Matches($props.text,'(?im)^[ \t]*level-name[ \t]*=([^\r\n]*)')
+        if($lines.Count -ne 1){Refuse 'Set one level-name in server.properties before managing world packs.'}
+        $name=$lines[0].Groups[1].Value.Trim()
+        if(!$name -or $name -match '[\\/]' -or (Resolve-EccModRelativePath $name) -cne $name){Refuse 'Review the Bedrock world folder name.'}
+        $scope=LocalPath "$Install\worlds\$name"
+        if(!(Test-EccLocalEntry $scope -Directory)){Refuse 'The selected Bedrock world is missing. Review level-name.'}
+        $worldStamp=$props.hash
+        foreach($type in 'behavior','resource'){
+            $group=$type+' pack'
+            $doc=Get-EccEditionDocument "$scope\world_$($type)_packs.json"
+            $doc.order=[Collections.Generic.List[string]]::new()
+            $doc.refs=@{}
+            if($doc.hash -ne 'absent'){
+                if($doc.text -notmatch '^\s*\['){Refuse 'Invalid Bedrock world pack list.'}
+                try{$items=ConvertFrom-Json -InputObject $doc.text -ErrorAction Stop}
+                catch{Refuse 'Invalid Bedrock world pack list.'}
+                foreach($item in $items){
+                    $key=Get-BedrockPackKey $item.pack_id $item.version
+                    if(!$key -or $doc.refs.ContainsKey($key) -or $doc.order.Count -ge 512 -or
+                       @($item.PSObject.Properties.Name | Where-Object {$_ -cnotin 'pack_id','version'}).Count){
+                        Refuse 'Unsupported or repeated world pack reference. Review the selected world manually.'
+                    }
+                    $doc.order.Add($key)
+                    $doc.refs[$key]=$item
+                }
+            }
+            $groups[$group]=$doc
+            foreach($base in "$Install\$($type)_packs","$scope\$($type)_packs"){
+                if(!(Test-EccLocalEntry (LocalPath $base) -Directory)){continue}
+                foreach($child in [IO.Directory]::EnumerateDirectories($base)){
+                    if(++$visited -gt 1024){Refuse 'Too many Bedrock pack folders.'}
+                    $child=LocalPath $child
+                    if(!(Test-EccLocalEntry (LocalPath "$child\manifest.json"))){continue}
+                    $manifest=Get-EccEditionDocument "$child\manifest.json"
+                    try{$pack=ConvertFrom-Json -InputObject $manifest.text -ErrorAction Stop}catch{continue}
+                    $key=Get-BedrockPackKey $pack.header.uuid $pack.header.version
+                    if(!$key){continue}
+                    $identity="$group|$key"
+                    if($packs.ContainsKey($identity)){$packs[$identity].duplicate=$true;continue}
+                    $packs[$identity]=@{directory=$child;manifest=$manifest.hash;version=$pack.header.version}
+                }
+            }
+        }
+    }elseif($Profile.EditionId -eq 'ase'){
+        $doc=Get-EccEditionDocument "$Install\ShooterGame\Saved\Config\WindowsServer\GameUserSettings.ini"
+        $doc.order=[Collections.Generic.List[string]]::new()
+        $section=$false
+        $sections=0
+        foreach($line in [regex]::Matches($doc.text,'(?m)^[^\r\n]+')){
+            if($line.Value -match '^\s*\[([^\]]+)\]'){
+                $section=$Matches[1] -eq 'ServerSettings'
+                if($section){$sections++;$doc.insert=$line.Index+$line.Length}
+            }elseif($section -and $line.Value -match '^(\s*ActiveMods\s*=\s*)(.*)$'){
+                if($doc.line){Refuse 'Conflicting ActiveMods settings.'}
+                $doc.line=$line
+                $doc.prefix=$Matches[1]
+                $value=$Matches[2].Trim()
+                if($value){
+                    foreach($part in $value.Split(',')){
+                        $id=$part.Trim()
+                        if($id -notmatch '^[1-9][0-9]{0,17}\z' -or $doc.order.Contains($id)){Refuse 'Check ActiveMods for invalid or repeated IDs.'}
+                        $doc.order.Add($id)
+                    }
+                }
+            }
+        }
+        if($sections -ne 1 -or $Profile.LaunchArgs -match '(?:^|[?\s-])(?:ActiveMods|GameModIds|mods)\s*='){
+            Refuse 'Use one [ServerSettings] section without launcher mod overrides before managing ActiveMods.'
+        }
+        $groups['Mod ID']=$doc
+    }
+    return @{groups=$groups;packs=$packs;scope=$scope;worldStamp=$worldStamp}
+}
+function Get-EccEditionReview($Policy,$Profile,$Folder){
+    $edition=$Profile.EditionId
+    if($edition -cnotin 'bed','ase','asa'){Refuse 'Choose a saved Bedrock or ARK edition.'}
+    $files=[Collections.Generic.List[object]]::new()
+    $game=if($edition -eq 'bed'){'Minecraft'}else{'Ark'}
+    $null=Get-EditionMods $Profile $game $Folder $files
+    $install=[IO.Path]::GetDirectoryName((LocalPath ([IO.Path]::Combine($Folder,$Profile.Executable))))
+    if($game -eq 'Ark'){$install=$install -replace '\\ShooterGame\\Binaries\\Win64$',''}
+    $root=(LocalPath $Policy.EccRoot).TrimEnd('\')
+    if($install -eq $root -or ($root+'\').StartsWith($install+'\',[StringComparison]::OrdinalIgnoreCase) -or
+       ($install.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase) -and $install.Substring($root.Length+1) -notmatch '^(Servers|Games)\\[^\\]+')){
+        Refuse 'Choose a dedicated game installation outside ECC application files.'
+    }
+    $config=Get-EccEditionConfig $Profile $install
+    $scope=Get-EccModScope $root $config.scope
+    $store=LocalPath ((Get-EccModStore $root $Policy.Prefix $Policy.Revision)+"\Local-$edition-$scope")
+    $index=Read-EccModIndex $store
+    $history=if($index.Key){Get-EccModHash $index.Path}else{'new'}
+    $managed=@{}
+    foreach($record in $index.Rows){$managed[$record.identity]=$record}
+    $items=[Collections.Generic.List[object]]::new()
+    $lookup=@{}
+    $budget=@{nodes=0;bytes=0L}
+    $seen=@{}
+    foreach($file in $files){
+        $group=$file.category
+        $id=$file.projectId
+        $doc=$config.groups[$group]
+        $source=$null
+        $hash=$config.worldStamp
+        if($edition -eq 'bed'){
+            $id+='/'+$file.version
+            $source=$config.packs["$group|$id"]
+            if($source.duplicate -or $file.status -in 'Duplicate manifest','World reference only'){$source=$null}
+        }elseif($edition -eq 'ase' -and $file.status -ne 'Listed in ActiveMods'){
+            $source=@{directory=LocalPath "$install\ShooterGame\Content\Mods\$id"}
+        }
+        $identity=Get-EccEditionStamp "$group|$id"
+        if($seen[$identity]){continue}
+        $seen[$identity]=$true
+        $record=$managed[$identity]
+        $eligible=$null -ne $source
+        $size=$null
+        if($eligible){
+            $info=Get-EccLocalModDigest $source.directory $budget
+            $size=$info.size
+            $hash+="|$($doc.hash)|$($source.manifest)|$($info.hash)"
+        }
+        $active=$doc -and $doc.order.Contains($id)
+        $removed=$record -and $record.removed -and !$active
+        $status=if($edition -eq 'asa'){'Enabled'}elseif(!$eligible){'Unknown'}elseif($active){'Enabled'}elseif($removed){'Removed'}else{'Disabled'}
+        $owned=$eligible -and $null -ne $record
+        $canEnable=$owned -and $status -eq 'Disabled'
+        if($canEnable -and $edition -eq 'bed' -and @($doc.order|Where-Object {$_ -like "$($file.projectId)/*"}).Count){$canEnable=$false}
+        $key=Get-EccEditionStamp "$scope|$($Policy.Revision)|$identity|$hash|$history|$status"
+        $label=if($edition -eq 'bed'){"$($file.name) $($file.version)"}else{$file.name}
+        $item=@{key=$key;name=$label;category=$group;group=$group;status=$status;managed=$owned;size=$size
+            canAdopt=$eligible -and !$owned;canDisable=$owned -and $active;canEnable=$canEnable
+            canRemove=$owned -and $status -eq 'Disabled';canRestore=$owned -and $status -eq 'Removed'}
+        $items.Add($item)
+        $lookup[$key]=@{item=$item;id=$id;identity=$identity;record=$record;doc=$doc;source=$source}
+    }
+    return @{items=$items.ToArray();lookup=$lookup;index=$index;store=$store;config=$config}
+}
+
+function Set-EccEditionReferences($Policy,$Profile,$Selection,[string]$Action){
+    $doc=$Selection[0].doc
+    $order=$doc.order
+    if($Action -eq 'Disable'){
+        foreach($entry in $Selection){
+            if(!$order.Remove($entry.id)){Refuse 'Reference changed. Refresh the installed list.'}
+        }
+    }else{
+        foreach($entry in ($Selection|Sort-Object {$_.record.position})){
+            if($Profile.EditionId -eq 'bed'){
+                $uuid=$entry.id.Split('/')[0]
+                if($order.Count -ge 512 -or @($order|Where-Object {$_ -like "$uuid/*"}).Count){
+                    Refuse 'Review the world pack limit and other versions with the same pack ID.'
+                }
+                $doc.refs[$entry.id]=@{pack_id=$uuid;version=$entry.source.version}
+            }elseif($order.Count -ge 1024){Refuse 'Review the Evolved mod count.'}
+            $position=[Math]::Min([int]$entry.record.position,$order.Count)
+            if($position -lt 0){$position=$order.Count}
+            $order.Insert($position,$entry.id)
+        }
+    }
+    if($Profile.EditionId -eq 'bed'){
+        $refs=@(foreach($id in $order){$doc.refs[$id]})
+        $text=ConvertTo-Json -InputObject $refs -Depth 5 -Compress
+    }elseif($doc.line){
+        $text=$doc.text.Remove($doc.line.Index,$doc.line.Length).Insert($doc.line.Index,($doc.prefix+($order -join ',')))
+    }else{
+        $newline=if($doc.text.Contains([char]13)){[Environment]::NewLine}else{[string][char]10}
+        $text=$doc.text.Insert($doc.insert,$newline+'ActiveMods='+($order -join ','))
+    }
+    Assert-EccModLease $Policy.CanApply
+    $path=LocalPath $doc.path
+    $dir=[IO.Path]::GetDirectoryName($path)
+    $name=[IO.Path]::GetFileName($path)
+    if($doc.hash -eq 'absent'){
+        if(Test-EccLocalEntry $path){Refuse 'World references changed. Refresh before enabling packs.'}
+        $written=[Ecc.ConfigFiles]::Create($dir,$name,$text,$null)
+    }else{
+        if((Get-EccModHash $path) -cne $doc.hash){Refuse 'The configuration changed. Review the installed list again.'}
+        # ConfigFiles.Save checks the displaced file and preserves a verified
+        # sibling .bak. Never include its path or any INI text in the reply.
+        $written=[Ecc.ConfigFiles]::Save($dir,$name,$text,$doc.hash,65001,$doc.bom,$null)
+    }
+    if((Get-EccModHash $path) -cne $written.Hash){Refuse 'The saved list could not be verified. Check the current configuration and backup before retrying.'}
+}
+function Invoke-EccEditionMods($Policy,$Profile,$Folder,$Request){
+    $op=$Request.op
+    if($op -isnot [string] -or $op -cnotin 'List','Adopt','Enable','Disable','Remove','Restore'){Refuse 'Choose a supported local mod action.'}
+    if($Profile.EditionId -eq 'asa'){
+        if($op -ne 'List'){Refuse 'Use a confirmed Ascended profile update to change the saved launcher list.'}
+        $null=Assert-EccEditionIdentity -Profile $Profile -PassThru
+        $plan=Get-EccAscendedModSelection $Profile $Policy.Revision
+        return @{items=$plan.items;message='Saved -mods list only. Enable or disable reviewed CurseForge IDs in their original order. Back up the world first. Verify availability, client requirements and the startup log separately.'}
+    }
+    $review=Get-EccEditionReview $Policy $Profile $Folder
+    $message='Adopt a local item to manage its references. Disable before removing. Remove retires the entry only. Shared files stay in place. Back up the world before changing the load list.'
+    if($op -ne 'List'){
+        if($Request.confirmed -isnot [bool] -or !$Request.confirmed -or $Request.keys -isnot [array] -or
+           $Request.keys.Count -lt 1 -or $Request.keys.Count -gt 512){Refuse 'Confirm a selection of 1 to 512 reviewed local entries.'}
+        Assert-EccModLease $Policy.CanApply
+        $selected=[Collections.Generic.List[object]]::new()
+        $seen=@{}
+        foreach($key in $Request.keys){
+            if($key -isnot [string] -or $key -cnotmatch '\A[A-F0-9]{64}\z' -or $seen[$key] -or !$review.lookup.ContainsKey($key)){
+                Refuse 'Inventory changed or the selection was repeated. Refresh the installed list before retrying.'
+            }
+            $seen[$key]=$true
+            $entry=$review.lookup[$key]
+            if(!$entry.item["can$op"]){Refuse 'The selected action is unavailable. Review ownership, activation and duplicate versions.'}
+            if($selected.Count -and $selected[0].item.group -ne $entry.item.group){Refuse 'Select one pack type per change so its reference list can be saved atomically.'}
+            $selected.Add($entry)
+        }
+        $index=$review.index
+        foreach($entry in $selected){
+            if($op -eq 'Adopt'){
+                $index.Rows.Add(@{identity=$entry.identity;removed=$false;position=$entry.doc.order.IndexOf($entry.id)})
+            }elseif($op -in 'Remove','Restore'){
+                $entry.record.removed=$op -eq 'Remove'
+            }elseif($op -eq 'Disable'){
+                # Persist the original position before the single config commit.
+                # Actual activation always comes from the game, never the index.
+                $entry.record.position=$entry.doc.order.IndexOf($entry.id)
+            }
+        }
+        if($op -ne 'Enable'){
+            Assert-EccModLease $Policy.CanApply
+            $null=[IO.Directory]::CreateDirectory((LocalPath $review.store))
+            Save-EccModIndex $index
+        }
+        if($op -in 'Enable','Disable'){
+            if($Profile.EditionId -eq 'bed' -and (Get-EccModHash (Join-Path (Split-Path (Split-Path $review.config.scope)) 'server.properties')) -cne $review.config.worldStamp){
+                Refuse 'The selected world changed. Refresh the pack list.'
+            }
+            Set-EccEditionReferences $Policy $Profile $selected $op
+            $message='Saved the load list. Existing configurations have a verified adjacent .bak copy. Check dependencies and the next startup log. Shared files remain in place.'
+        }else{
+            $message='Updated the ECC managed list only. Shared files and game configuration remain in place.'
+        }
+        $review=Get-EccEditionReview $Policy $Profile $Folder
+        Assert-EccModLease $Policy.CanApply
+    }
+    return @{items=$review.items;message=$message}
+}
+
 function FileId($entry){
     [Ecc.ConfigFiles]::Hash($utf8.GetBytes($entry.FullName+'|'+$entry.LastWriteTimeUtc.Ticks))
+}
+function Read-SptDownloadReceipt([string]$zip,[string]$project,[string]$release){
+    # Check the filename against the original provider selection even on List.
+    # Staging separately verifies the archive digest before preview and install.
+    $receipt=Local "$zip.json"
+    if(![IO.File]::Exists($receipt)){Refuse 'Missing download receipt. Download this release again.'}
+    try{
+        if([IO.FileInfo]::new($receipt).Length -gt 1MB){throw 'Oversized receipt.'}
+        $json=[IO.File]::ReadAllText($receipt).Trim()
+        if(!$json.StartsWith('{')){throw 'Invalid receipt.'}
+        $meta=ConvertFrom-Json -InputObject $json -ErrorAction Stop
+    }catch{Refuse 'Unreadable Forge download receipt. Review the cached archive and download it again.'}
+    if($meta.modId -is [array] -or $meta.versionId -is [array] -or
+       [string]$meta.modId -cne $project -or [string]$meta.versionId -cne $release -or
+       $meta.hash -isnot [string] -or $meta.hash -notmatch '\A[0-9a-f]{64}\z' -or
+       $meta.size -is [array] -or [string]$meta.size -cne [string][IO.FileInfo]::new($zip).Length){
+        Refuse 'Forge receipt does not match the selected project, release or archive. Review the cached files and download this release again.'
+    }
+    return $meta
 }
 # Review only requested targets on the game worker, inside the existing
 # Hytale or Invoke-SptMods diagnostic span.
@@ -323,6 +1296,20 @@ function Hytale {
     $response=$null
     if($operation -eq 'Hytale'){
         $op=[string]$request.op
+        if($op -in 'Add','Toggle','Delete','UpdateMod'){
+            # The legacy Hytale window and Existing mods share this folder.
+            # A disabled or removed file still has an owner and a restore path.
+            . "$PSScriptRoot\ModProvider.ps1"
+            $history=@(Get-EccModHistory -EccRoot $Root -GameRoot $folder -Prefix $prefix -Revision $stored.hash)
+            if($history.Status -contains 'Interrupted'){Refuse 'Complete interrupted mod recovery before changing Hytale files.'}
+            $reserved=Get-ModOwnership @{Policy=$policy;Game='Hytale';Folder=$folder} $history
+            $claims=Get-EccLocalModClaims $Root $folder 'Hytale'
+            foreach($path in $claims.Keys){
+                if([IO.Path]::GetDirectoryName($path) -in "$folder\mods","$folder\mods_disabled"){
+                    $reserved[[IO.Path]::GetFileName($path)]='local'
+                }
+            }
+        }
         if($op -notin 'Files','DownloaderAuthStatus','DownloaderVersion','DownloaderCheck','ServerCheck','DownloaderUpdate','ServerUpdate','DownloaderReauthorize','Conflicts','Toggle','Notes','Add','Delete','Configs','OpenSelected','Folder','ModFolder','SaveDownloader','Search','Link','CheckMods','UpdateMod','MoreMods','ModPage'){Refuse 'Choose a supported Hytale action.'}
         if($op -in 'DownloaderVersion','DownloaderCheck','ServerCheck','DownloaderUpdate','ServerUpdate','DownloaderReauthorize','SaveDownloader'){
             $exe=if($profile.DownloaderPath){$profile.DownloaderPath}else{"$folder\hytale-downloader-windows-amd64.exe"}
@@ -357,6 +1344,7 @@ function Hytale {
             $paths=@(foreach($source in $request.paths){
                 $path=Local $source
                 if(![IO.File]::Exists($path) -or $path -notmatch '\.jar$'){Refuse 'Select local JAR files.'}
+                if($reserved.ContainsKey([IO.Path]::GetFileName($path))){Refuse 'This name is reserved by a managed mod. Use Existing mods or the pack update and recovery view.'}
                 $path
             })
             if(!$paths.Count -or $paths.Count -gt 64){Refuse 'Select 1 to 64 local JAR files.'}
@@ -392,6 +1380,9 @@ function Hytale {
             })
             if($matchesFound.Count -ne 1){Refuse 'This mod changed or moved. Refresh the list.'}
             $mod=$matchesFound[0]
+            if($op -in 'Toggle','Delete','UpdateMod' -and $reserved.ContainsKey($mod.FileName)){
+                Refuse 'This file belongs to a managed mod. Use Existing mods or the pack update and recovery view.'
+            }
             if($op -eq 'Notes' -and ($request.notes -isnot [string] -or $request.notes.Length -gt 4096)){Refuse 'Use up to 4096 characters for mod notes.'}
             if($op -eq 'ModPage'){
                 $url=[string]$before.Metadata[$mod.FileName].WebsiteUrl
@@ -413,6 +1404,7 @@ function Hytale {
                     if(!$linkedId){Refuse 'Link this mod to a CurseForge project first.'}
                     if($linkedId -cne [string]$request.projectId){Refuse 'Project link changed. Refresh and confirm this mod again.'}
                     $options.ConfirmedProject=[int]$linkedId
+                    $options.ReservedMods=$reserved
                     $options.ConfirmedWriteTime=[IO.File]::GetLastWriteTimeUtc($mod.FilePath).Ticks
                 }
                 if($op -eq 'Toggle' -and $request.reviewHash){
@@ -524,7 +1516,10 @@ try{
     $script:reviewBytes=0L
     $prefix=([string]$request.prefix).ToUpperInvariant()
     $operation=[string]$request.operation
-    if($prefix -notmatch '^[A-Z0-9_-]{1,32}$' -or $operation -notin 'Inspect','FikaPreference','Hytale','PzMod','SptMod','Mod'){Refuse 'Select a saved profile and game tool.'}
+    if($prefix -notmatch '^[A-Z0-9_-]{1,32}$' -or $operation -cnotin 'Inspect','FikaPreference','Hytale','PzMod','SptMod','Mod','LocalMods'){Refuse 'Select a saved profile and game tool.'}
+    if($operation -eq 'LocalMods' -and ($request.op -isnot [string] -or $request.op -cnotin 'List','Adopt','Disable','Enable','Remove','Restore')){
+        Refuse 'Select a local mod action and review the saved profile.'
+    }
     $lock=$null
     try{
         if($operation -ne 'Inspect' -and !($operation -eq 'Mod' -and $request.op -eq 'Identify') -and !($operation -eq 'SptMod' -and $request.op -in 'Search','Versions','Website') -and !($operation -eq 'PzMod' -and $request.op -in 'Search','Metadata','Details','Workshop','PreviewImport')){
@@ -536,28 +1531,84 @@ try{
         $folder=Local $profile.FolderPath
         if(![IO.Directory]::Exists($folder)){Refuse 'The server folder is missing.'}
         $game=& $manager {param($p) _GetKnownGameFromProfile $p} $profile
+        # Only an explicitly bound profile can use its edition-specific local
+        # reference editor. Keep Java and general provider operations separate.
+        $editionInventory=$profile.EditionId -in 'bed','ase','asa'
+        if($editionInventory -and $operation -notin 'Inspect','LocalMods'){
+            Refuse 'Only local inventory is available for this edition. Provider actions and file changes are unavailable.'
+        }
+        # Older profiles can share game IDs. Do not run the Java provider or
+        # treat an ARK server as another adapter on the strength of a label.
+        if(!$editionInventory -and $operation -in 'Inspect','Mod','LocalMods'){
+            $entry=[IO.Path]::GetFileName(([string]$profile.Executable).Trim().Trim('"'))
+            if($game -eq 'Minecraft' -and ($entry -eq 'bedrock_server.exe' -or
+                [IO.File]::Exists((Local "$folder\bedrock_server.exe")) -or
+                ([IO.Directory]::Exists((Local "$folder\behavior_packs")) -and [IO.Directory]::Exists((Local "$folder\resource_packs"))))){
+                Refuse 'Bedrock packs need a separate setup. Keep them outside the Java mods folder and use the publisher instructions for the matching Bedrock build.'
+            }
+            if($operation -eq 'Mod' -and $entry -in 'ShooterGameServer.exe','ArkAscendedServer.exe'){
+                Refuse 'ARK mod management is unavailable in ECC. Check the edition before choosing a Workshop item for Evolved or a CurseForge mod for Ascended.'
+            }
+        }
         if($operation -eq 'SptMod' -and ($game -ne 'SPT' -or $request.op -cnotin 'List','Website','Search','Versions','Download','PreviewInstall','Install','Enable','Disable')){Refuse 'Choose a saved SPT profile and a supported mod action.'}
         if($operation -eq 'PzMod' -and ($game -ne 'ProjectZomboid' -or $request.op -cnotin 'Enable','Disable','Uninstall','Workshop','Search','Metadata','Details','Add','PreviewImport','Import')){Refuse 'Choose a Project Zomboid mod action.'}
         if(($operation -eq 'FikaPreference' -and $game -ne 'SPT') -or ($operation -eq 'Hytale' -and $game -ne 'Hytale')){Refuse 'This tool does not match the selected game.'}
         # Check the saved launcher under the profile lock, before staging or changing files.
-        $modWrite=($operation -eq 'Mod' -and $request.op -in 'Apply','Restore','Manage') -or
+        $modWrite=($operation -eq 'LocalMods' -and $request.op -ne 'List') -or
+            ($operation -eq 'Mod' -and $request.op -in 'Apply','Restore','Manage') -or
             ($operation -eq 'SptMod' -and $request.op -in 'Download','Install','Enable','Disable') -or
             ($operation -eq 'PzMod' -and $request.op -in 'Enable','Disable','Uninstall','Add','Import') -or
             ($operation -eq 'Hytale' -and $request.op -in 'Toggle','Notes','Add','Delete','Link','CheckMods','UpdateMod')
         if($modWrite -or $operation -eq 'FikaPreference'){
             Assert-EccDesktopServerFiles $folder $profile.Executable $game {param($path) Local $path}
+            if($modWrite -and !($operation -eq 'SptMod' -and $request.op -eq 'Download')){
+                Assert-LocalModOwners $folder $request.activeProfiles
+            }
         }
         $seen=@{}
         $result=@{game=$game;message='Read local game files.';files=[Collections.Generic.List[object]]::new();profileRevision=$stored.hash}
-        if($operation -eq 'Mod' -or ($game -eq 'Minecraft' -and $operation -eq 'Inspect') -or ($operation -eq 'SptMod' -and $request.op -in 'PreviewInstall','Install','Enable','Disable','List')){
+        if($editionInventory -or $operation -in 'Mod','LocalMods' -or ($game -eq 'Minecraft' -and $operation -eq 'Inspect') -or
+           ($operation -eq 'PzMod' -and $request.op -in 'PreviewImport','Import') -or
+           ($operation -eq 'Hytale' -and $request.op -in 'Add','Toggle','Delete','UpdateMod') -or
+           ($operation -eq 'SptMod' -and $request.op -in 'PreviewInstall','Install','Enable','Disable','List')){
             . "$PSScriptRoot\LocalGuards.ps1"
             . "$PSScriptRoot\ModStaging.ps1"
             . "$PSScriptRoot\ModTransaction.ps1"
             if($game -eq 'SPT'){. "$PSScriptRoot\SptMods.ps1"}
             $policy=@{EccRoot=$Root;Prefix=$prefix;Revision=$stored.hash
                 CanApply={ $lock -and $lock.CanWrite -and (Lookup).hash -ceq $stored.hash }}
+            if($game -eq 'SPT' -and $modWrite -and $request.activeProfiles){
+                $clientRoot=(Get-EccSptRoots $profile).ClientRoot
+                if($clientRoot -and $clientRoot -ne $folder){Assert-LocalModOwners $clientRoot $request.activeProfiles}
+            }
         }
-        if($operation -eq 'Mod'){
+        if($operation -eq 'LocalMods'){
+            $policy.Game=$game
+            if($modWrite -and ($request.confirmed -isnot [bool] -or !$request.confirmed -or $request.keys -isnot [array] -or
+                !$request.keys.Count -or $request.keys.Count -gt 512)){
+                Refuse 'Review and confirm between one and 512 existing entries first.'
+            }
+            if($game -eq 'SPT' -and $modWrite){
+                $sptRoots=Get-EccSptRoots $profile
+                Assert-EccSptStopped $sptRoots
+                $policy.CanApply={Assert-EccSptStopped $sptRoots; $lock -and $lock.CanWrite -and (Lookup).hash -ceq $stored.hash}
+            }
+            if($game -eq 'Ark' -and !$editionInventory){Refuse 'Verify the ARK server executable in Profile Editor before managing mods.'}
+            $modLoader=$game -eq 'Terraria' -and !$profile.EditionId -and
+                [IO.Path]::GetFileName([string]$profile.Executable) -match '^(?:tModLoaderServer\.exe|start-tModLoaderServer\.bat)$'
+            if(!$modLoader -and ($editionInventory -or $game -in 'Terraria','Rust')){
+                & $manager {param($p) Assert-EccEditionIdentity $p} $profile
+            }
+            $result=if($editionInventory){Invoke-EccEditionMods $policy $profile $folder $request}
+                else{Invoke-EccLocalMods $policy $profile $folder $request}
+            $result.profileRevision=$stored.hash
+            $null=Lookup
+        }elseif($editionInventory){
+            & $manager {param($p) Assert-EccEditionIdentity $p} $profile
+            $result.editionMods=Get-EditionMods $profile $game $folder $result.files
+            $result.message=$result.editionMods.message
+            $null=Lookup
+        }elseif($operation -eq 'Mod'){
             if($game -notin 'Minecraft','Hytale','SPT' -or $request.op -cnotin 'History','Restore','Search','Versions','Plan','Apply','Manage','Identify' -or
                ($request.op -eq 'Manage' -and $game -ne 'Minecraft') -or
                ($game -eq 'SPT' -and $request.op -notin 'History','Restore')){Refuse 'Choose a supported mod action for this profile.'}
@@ -626,9 +1677,7 @@ try{
                         }finally{if([IO.File]::Exists($temp)){[IO.File]::Delete($temp)}}
                         $result.message='Downloaded to ECC. Review the release before installing.'
                     }else{
-                        $receipt=Local "$zip.json"
-                        if(![IO.File]::Exists($receipt)){Refuse 'Missing download receipt. Download this release again.'}
-                        $meta=[IO.File]::ReadAllText($receipt)|ConvertFrom-Json
+                        $meta=Read-SptDownloadReceipt $zip $request.modId $request.versionId
                         $policy.Digest=$meta.hash
                         $policy.SptConstraint=$meta.spt
                         $policy.Required=@($meta.required|Where-Object {$_})
@@ -668,9 +1717,13 @@ try{
                         if($item.Name -match '^([1-9]\d{0,12})-([1-9]\d{0,12})\.zip$' -and !($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){
                             $row=@{modId=$Matches[1];versionId=$Matches[2];bytes=$item.Length}
                             try{
-                                $meta=[IO.File]::ReadAllText((Local ($item.FullName+'.json')))|ConvertFrom-Json
+                                $meta=Read-SptDownloadReceipt $item.FullName $row.modId $row.versionId
                                 $row.name=$meta.name;$row.version=$meta.version;$row.spt=$meta.spt
-                            }catch{$row.name='Missing download receipt'}
+                            }catch{
+                                $row.name='Missing download receipt'
+                                $row.restricted=$true
+                                $row.reason='Receipt missing, invalid or mismatched. Check the cached ZIP and receipt before downloading this release again.'
+                            }
                             $row
                         }
                     }
@@ -715,13 +1768,14 @@ try{
                     if($targets -match '(?:^|[\\/])(?:backups?|archives?|archived|old|\.bak)(?:[ _.-][^\\/]*)?(?:[\\/]|$)'){
                         Refuse 'Select the active server INI and cache outside backup or archive folders.'
                     }
+                    foreach($target in $targets){Assert-LocalModOwners $target $request.activeProfiles}
                 }
                 if($operation -eq 'PzMod'){
                     . "$PSScriptRoot\PzChanges.ps1"
                     $null=Lookup
                     if($request.op -in 'PreviewImport','Import'){
                         . "$PSScriptRoot\PzImport.ps1"
-                        $change=Import-PzLocal -Profile $profile -Folder $folder -Inventory $inventory -Request $request
+                        $change=Import-PzLocal -Profile $profile -Folder $folder -Inventory $inventory -Request $request -EccRoot $Root
                         if($request.op -eq 'PreviewImport'){
                             $result.item=$change
                             $result.message='Review the selected local mod.'

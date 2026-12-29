@@ -1,4 +1,13 @@
 ;globalThis.eccScriptTrace?.('start','layout.js');
+window.eccFieldHelp?.register('layout',{
+  layoutServer:{purpose:"Choose whose desktop to customize from the profiles you can see.",rule:"Pick one profile.",blank:"Add a profile if the list is empty.",default:"Current or first profile",example:"Your Minecraft server",effect:"Changes target this profile immediately.",source:"Desktop/Web/layout.js · personalize, Desktop/Host/ProfileChannel.cs · LayoutRequest"},
+  layoutSize:{purpose:"Choose a shortcut size you can read comfortably.",rule:"Small 40, Medium 56 or Large 74 pixels.",blank:"Always selected.",default:"Medium",example:"Large for a distant screen",effect:"Preview now. Open the desktop to see it.",source:"Desktop/Web/layout.js · personalize, Desktop/Host/ProfileChannel.cs · LayoutRequest"},
+  layoutSnap:{purpose:"Line up shortcuts as you move them.",rule:"On or off.",blank:"Off allows free placement.",default:"On",example:"On for even rows",effect:"Applies when moving icons on this desktop.",source:"Desktop/Web/layout.js · personalize, Desktop/Host/ProfileChannel.cs · LayoutRequest"},
+  layoutWallpaper:{purpose:"Choose the background behind your shortcuts.",rule:"Game artwork, Aurora or Midnight.",blank:"Always selected.",default:"Game artwork",example:"Midnight for less detail",effect:"Visible when you open this desktop.",source:"Desktop/Web/layout.js · personalize, Desktop/Host/ProfileChannel.cs · LayoutRequest"},
+  layoutControl:{purpose:"Choose whether Server Control appears the first time you open this desktop.",rule:"On or off.",blank:"Off keeps the window closed.",default:"On",example:"Off for a quieter desktop",effect:"Applies on first open each session.",source:"Desktop/Web/layout.js · personalize, Desktop/Host/ProfileChannel.cs · LayoutRequest"},
+  layoutTitle:{purpose:"Show the game name over the wallpaper to identify this desktop.",rule:"On or off.",blank:"Off hides the name.",default:"On",example:"On for several games",effect:"Visible when you open this desktop.",source:"Desktop/Web/layout.js · personalize, Desktop/Host/ProfileChannel.cs · LayoutRequest"},
+  layoutTool:{purpose:"Choose shortcuts for the tools you use. Hiding one keeps the app installed.",rule:"Check any available tools.",blank:"None checked hides all shortcuts.",default:"All visible",example:"Show Server Manager",effect:"Visible when you open this desktop.",source:"Desktop/Web/layout.js · personalize, Desktop/Host/ProfileChannel.cs · LayoutRequest"}
+});
 (() => {
   'use strict'
   const layouts=new Map()
@@ -80,6 +89,13 @@
     }
     for(const profile of profiles)picker.add(new Option(profile.name+' · '+profile.profile,id(profile)))
     picker.value=id(profiles.includes(sim)?sim:profiles[0])
+    const guidance=window.eccFieldHelp
+    guidance?.(picker,'layoutServer',{note:window.eccLan?'Changes last for this account and browser tab.':'Changes save automatically.'})
+    guidance?.(size,'layoutSize')
+    guidance?.(snap,'layoutSnap')
+    guidance?.(wallpaper,'layoutWallpaper')
+    guidance?.(settingsPage.querySelector('.show-control'),'layoutControl')
+    guidance?.(settingsPage.querySelector('.show-title'),'layoutTitle')
     function displayPreferences(){
       const p=profiles.find(item=>id(item)===picker.value)
       const layout=get(p)
@@ -128,6 +144,8 @@
         row.append(name)
         list.append(row)
       }
+      const [first,...peers]=list.querySelectorAll('input')
+      if(first)guidance?.(first,'layoutTool',{host:list,peers})?.classList.add('shortcut-guide')
     }
     picker.onchange=displayPreferences
     displayPreferences()

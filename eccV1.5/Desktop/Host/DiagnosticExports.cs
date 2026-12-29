@@ -26,11 +26,13 @@ internal sealed class DiagnosticExports(string root)
         if(!await gate.WaitAsync(0))return Reply(false,"A diagnostics operation is already running.");
         var sw=Stopwatch.StartNew();
         string label=op switch{
+            "JournalExport"=>"Journal summary",
             "Private"=>"Private REC archive","Sanitized"=>"Sanitized REC summary","Replay"=>"Desktop REC replay",
             "Preview"=>"Preview export cleanup","Cleanup"=>"Clean export staging",_=>"Unknown diagnostics operation"};
         try{
             DesktopTrace.Log("DEBUG",label,"Checking desktop storage and file ownership on a background worker.");
             return await Task.Run(()=>op switch{
+                "JournalExport"=>ExportJournal(token),
                 "Private" or "Sanitized"=>Export(op=="Private",token,progress),
                 "Replay"=>Replay(token),
                 "Preview"=>Inspect(token),
@@ -41,6 +43,7 @@ internal sealed class DiagnosticExports(string root)
             return Reply(false,"Operation cancelled. No recording was removed.");
         }catch(Exception ex){
             DesktopTrace.Log("ERROR",label,"Storage operation stopped ("+ex.GetType().Name+"). Originals retained.");
+            if(op=="JournalExport")return Reply(false,"Could not save the Journal summary. Check Exports permissions and free space.");
             return Reply(false,ex is JsonException or InvalidDataException?
                 "Incomplete or invalid capture. No shared summary was published.":
                 "Check recording ownership, local disk space and permissions. Originals are retained.");
@@ -64,6 +67,38 @@ internal sealed class DiagnosticExports(string root)
             try{if(File.GetAttributes(p).HasFlag(FileAttributes.ReparsePoint))throw new IOException();}
             catch(FileNotFoundException){}
             catch(DirectoryNotFoundException){}
+        }
+    }
+
+    private object ExportJournal(CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        Check(destination);
+        Directory.CreateDirectory(destination);
+        Check(destination);
+        var id=Guid.NewGuid().ToString("N");
+        var stage=Path.Combine(destination,".ecc-summary-"+id+".partial");
+        var name="ECC-Journal-"+id+".json";
+        var final=Path.Combine(destination,name);
+        bool staged=false;
+        try{
+            long bytes;
+            using(var file=new FileStream(stage,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
+                staged=true;
+                JsonSerializer.Serialize(file,DesktopTrace.JournalSummary());
+                file.Flush(true);
+                bytes=file.Length;
+            }
+            token.ThrowIfCancellationRequested();
+            Check(stage);
+            File.Move(stage,final);
+            staged=false;
+            return Reply(true,"Saved counts and times to Exports/"+name,1,bytes,final);
+        }finally{
+            if(staged){
+                try{Check(stage);File.Delete(stage);}
+                catch(Exception ex){DesktopTrace.Log("ERROR","Journal summary","Staging cleanup failed ("+ex.GetType().Name+"). Use Clean failed exports.");}
+            }
         }
     }
 

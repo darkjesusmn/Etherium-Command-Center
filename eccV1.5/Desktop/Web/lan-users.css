@@ -18,3 +18,5 @@
 .light .lan-users{--lu-input:#fff}
 .light .lan-users dialog{background:#fff;color:#102442}
 .lan-users details fieldset{margin:.65rem 0}
+.lan-users .lu-check:has(.ecc-field-help){flex:1 1 100%;min-width:0;gap:.3rem}
+.lan-users .lu-field:has(.ecc-field-help){min-width:min(100%,14rem)}

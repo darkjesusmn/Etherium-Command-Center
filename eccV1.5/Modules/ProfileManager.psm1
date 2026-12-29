@@ -459,13 +459,13 @@ $script:KnownGames = @{
     #  - Launched via RustDedicated.exe.
     #  - RCON on 28016 (WebSocket RCON - not supported by our TCP RCON client).
     #    We use stdin fallback for save/players.
-    #  - StopMethod = processKill; 'quit' can also be sent via stdin.
+    #  - Send quit only through the owned console. Never fall back to a kill.
     # -------------------------------------------------------------------------
     'Rust' = @{
         Prefix          = 'RS'
-        StopMethod      = 'processKill'
+        StopMethod      = 'stdin'
         ProcessName     = 'RustDedicated'
-        StdinStop       = ''
+        StdinStop       = 'quit'
         SaveMethod      = 'stdin'
         StdinSave       = 'server.save'
         SaveWaitSeconds = 15
@@ -501,8 +501,9 @@ $script:KnownGames = @{
     # -------------------------------------------------------------------------
     'Ark' = @{
         Prefix          = 'ARK'
-        StopMethod      = 'processKill'
-        ProcessName     = 'ShooterGameServer'
+        # No verified automatic shutdown transport for either edition.
+        StopMethod      = 'manual'
+        ProcessName     = ''
         StdinStop       = ''
         SaveMethod      = 'none'
         StdinSave       = ''
@@ -1155,6 +1156,10 @@ function _CollectStringValues {
 function _GetNormalizedExeHints {
     param([System.Collections.IDictionary]$Profile)
 
+    # A bound edition must not reacquire its sibling's launchers on reload.
+    if($Profile.EditionId -in 'ase','asa','bed'){
+        return ,([string[]]@([IO.Path]::GetFileName([string]$Profile.Executable)))
+    }
     $list = New-Object 'System.Collections.Generic.List[string]'
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
@@ -1304,7 +1309,7 @@ function Assert-EccDesktopServerFiles {
         @{Name='Minecraft';Clients='MinecraftLauncher.exe','Minecraft.exe','Minecraft.Windows.exe','MinecraftLauncherBeta.exe';Servers='server.jar','bedrock_server.exe','run.bat','start.bat'}
         @{Name='Hytale';Clients='HytaleClient.exe','HytaleLauncher.exe','Hytale-Launcher.exe';Servers='HytaleServer.jar','Server\HytaleServer.jar'}
         @{Name='SPT';Clients='SPT.Launcher.exe','Aki.Launcher.exe','EscapeFromTarkov.exe','BsgLauncher.exe';Servers='SPT.Server.exe','SPT_Runtime\SPT.Server.exe','Aki.Server.exe','SPT.Server.Core.dll'}
-        @{Name='Terraria';Clients='Terraria.exe';Servers='TerrariaServer.exe','TerrariaServer.bat'}
+        @{Name='Terraria';Clients='Terraria.exe';Servers='TerrariaServer.exe','TerrariaServer.bat','tModLoaderServer.exe','start-tModLoaderServer.bat'}
         @{Name='Rust';Clients='RustClient.exe','Rust.exe';Servers='RustDedicated.exe'}
         @{Name='ARK';Clients='ShooterGame.exe','ArkAscended.exe','ArkAscended_BE.exe','ShooterGame_BE.exe';Servers='ShooterGameServer.exe','ArkAscendedServer.exe','ShooterGame\Binaries\Win64\ShooterGameServer.exe','ShooterGame\Binaries\Win64\ArkAscendedServer.exe'}
     )
@@ -1347,6 +1352,280 @@ function Assert-EccDesktopServerFiles {
             @([IO.Directory]::EnumerateFiles($root,'*.jar')|Where-Object {[IO.Path]::GetFileName($_) -match '^(minecraft[_-]server|paper|spigot|purpur|fabric-server-launch|forge-server)([._-][a-z0-9.+_-]+)?\.jar$'}|Select-Object -First 1).Count){$hasServer=$true}
         if(!$hasServer){throw [IO.InvalidDataException]::new("This looks like the $($game.Name) player client folder. $suggestion")}
     }
+}
+
+function Assert-EccEditionIdentity {
+    param([System.Collections.IDictionary]$Profile,[switch]$Bind,[switch]$Launch,[switch]$PassThru)
+    # Keep the existing family keys. Only an explicit create or launcher selection
+    # can bind a new edition. Discovery, profile reads and restarts never migrate it.
+    $names=@{'bedrock_server.exe'='bed';'TerrariaServer.exe'='terraria';'RustDedicated.exe'='rust'
+        'ShooterGameServer.exe'='ase';'ArkAscendedServer.exe'='asa'}
+    $games=@{bed='Minecraft';terraria='Terraria';rust='Rust';ase='Ark';asa='Ark'}
+    $exe=[string]$Profile.Executable
+    $leaf=[IO.Path]::GetFileName($exe)
+    $id=$names[$leaf]
+    if($Profile.Contains('EditionId') -and ($Profile.EditionId -isnot [string] -or $Profile.EditionId -cne $id)){
+        throw [IO.InvalidDataException]::new('The launcher does not match the saved edition. Restore the original launcher or create a separate profile.')
+    }
+    if(!$Profile.KnownGame -and !$Profile.EditionId){return}
+    if(!$id){
+        if($Profile.KnownGame -eq 'Minecraft' -and $exe -match '(\.jar|^java(?:\.exe)?)$' -and
+            [IO.File]::Exists([IO.Path]::Combine($Profile.FolderPath,'bedrock_server.exe'))){
+            throw [IO.InvalidDataException]::new('Both Java and Bedrock servers were found. Choose a separate Java folder.')
+        }
+        if($Profile.KnownGame -in 'Ark','Terraria','Rust'){
+            throw [IO.InvalidDataException]::new('Select the dedicated server EXE to verify this edition. Keep custom launchers in a separate Custom profile.')
+        }
+        return
+    }
+    if($games[$id] -ne $Profile.KnownGame){
+        throw [IO.InvalidDataException]::new('The selected server executable belongs to another game. Check the profile and edition.')
+    }
+    $root=[IO.Path]::GetFullPath([string]$Profile.FolderPath).TrimEnd('\')
+    $target=[IO.Path]::GetFullPath([IO.Path]::Combine($root,$exe))
+    if($root -notmatch '^[a-z]:\\.' -or !($target.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase)) -or
+        $exe -match '(^|[\\/])\.\.([\\/]|$)|[. ]([\\/]|$)'){
+        throw [IO.InvalidDataException]::new('Select the dedicated executable inside the active local server folder.')
+    }
+    function Test-EditionMarker([string]$Path,[switch]$Directory){
+        $part=[IO.Path]::GetPathRoot($Path)
+        foreach($segment in $Path.Substring($part.Length).Split('\')){
+            $part=[IO.Path]::Combine($part,$segment)
+            try{$attr=[IO.File]::GetAttributes($part)}
+            catch [IO.FileNotFoundException]{return $false}
+            catch [IO.DirectoryNotFoundException]{return $false}
+            if($attr -band [IO.FileAttributes]::ReparsePoint){throw [IO.InvalidDataException]::new('Choose a package without links or junctions.')}
+        }
+        if($Directory){return [bool]($attr -band [IO.FileAttributes]::Directory)}
+        return !($attr -band [IO.FileAttributes]::Directory) -and [IO.FileInfo]::new($Path).Length -gt 0
+    }
+    if(!(Test-EditionMarker $target)){throw [IO.InvalidDataException]::new('The selected dedicated server executable is missing or empty.')}
+    $bin=[IO.Path]::GetDirectoryName($target)
+    $package=$bin
+    if($id -in 'ase','asa'){$package=$bin -replace '\\ShooterGame\\Binaries\\Win64$',''}
+    foreach($dir in @($root,$bin,$package,"$package\ShooterGame\Binaries\Win64")|Select-Object -Unique){
+        foreach($other in $names.Keys){
+            if($names[$other] -ne $id -and (Test-EditionMarker "$dir\$other")){
+                throw [IO.InvalidDataException]::new('Mixed server packages detected. Choose a separate folder for each game and edition.')
+            }
+        }
+    }
+    $evidence=switch($id){
+        bed {
+            if($Profile.LaunchArgs -match '(?:^|\s)(?:-X[mxs]|-jar\b|nogui\b|@.*\.txt)' -or $Profile.StdinSaveCommand -eq 'save-all'){
+                throw [IO.InvalidDataException]::new('Bedrock cannot use Java arguments or save-all. Review launch and save settings.')
+            }
+            if([IO.Directory]::EnumerateFiles($bin,'*.jar')|Where-Object {[IO.Path]::GetFileName($_) -match '^(server|minecraft[_-]server|paper|spigot|purpur|fabric-server|forge-server)([._-].*)?\.jar$'}|Select-Object -First 1){
+                throw [IO.InvalidDataException]::new('Both Java and Bedrock servers were found. Choose a separate Bedrock folder.')
+            }
+            Test-EditionMarker "$bin\server.properties"
+        }
+        terraria {(Test-EditionMarker "$bin\TerrariaServer.exe.config") -or (Test-EditionMarker "$bin\serverconfig.txt")}
+        rust {(Test-EditionMarker "$bin\RustDedicated_Data\boot.config") -or (Test-EditionMarker "$bin\RustDedicated_Data\globalgamemanagers")}
+        default {
+            $clients=if($id -eq 'asa'){'ShooterGame.exe','ShooterGame_BE.exe'}else{'ArkAscended.exe','ArkAscended_BE.exe'}
+            foreach($client in $clients){
+                if((Test-EditionMarker "$bin\$client") -or (Test-EditionMarker "$package\$client")){
+                    throw [IO.InvalidDataException]::new('The ARK player client belongs to another edition. Select the separate server package.')
+                }
+            }
+            (Test-EditionMarker "$package\ShooterGame\Content" -Directory) -or
+                (Test-EditionMarker "$package\ShooterGame\Saved\Config\WindowsServer\GameUserSettings.ini")
+        }
+    }
+    if(!$evidence){
+        $marker=@{bed='server.properties';terraria='TerrariaServer.exe.config or serverconfig.txt';rust='RustDedicated_Data with boot.config or globalgamemanagers'
+            ase='ShooterGame content or WindowsServer settings';asa='ShooterGame content or WindowsServer settings'}[$id]
+        throw [IO.InvalidDataException]::new("Check the full server package. Missing $marker.")
+    }
+    $process=[IO.Path]::GetFileNameWithoutExtension($leaf)
+    if(!$Bind -and $Profile.ProcessName -and $Profile.ProcessName -ne $process){
+        throw [IO.InvalidDataException]::new('The saved process does not match this edition. Select the matching dedicated server EXE before starting.')
+    }
+    if($Launch -and !(($Profile.StopMethod -eq 'manual' -and $Profile.KnownGame -eq 'Ark') -or
+        ($Profile.StopMethod -eq 'stdin' -and ![string]::IsNullOrWhiteSpace($Profile.StdinStopCommand)))){
+        throw [IO.InvalidDataException]::new('Review shutdown in Server Manager. Choose a graceful console command or manual shutdown for ARK. Forced shutdown is unavailable.')
+    }
+    if($Launch -or $PassThru){
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        try{
+            $plan=Get-EccEditionRuntime $Profile $id $root $package $bin
+            if($Launch -and $Profile.EccDesktop.port -and [string]$Profile.EccDesktop.port -ne [string]$plan.gamePort){
+                throw [IO.InvalidDataException]::new('The profile game port differs from the launch settings. Match the game port before starting.')
+            }
+            if($Launch -and $Profile.StopMethod -eq 'manual' -and $Profile.EnableAutoRestart){
+                throw [IO.InvalidDataException]::new('Disable automatic restart before starting a server with manual shutdown.')
+            }
+            if($PassThru){$plan}
+        }catch [IO.InvalidDataException]{throw}
+        catch{throw [IO.InvalidDataException]::new('The edition settings could not be verified. Check local file access, working directory and launch arguments.')}
+        finally{
+            try{_PLog ("Edition $id launch settings check took $($timer.ElapsedMilliseconds) ms. No game started by this check.") DEBUG}catch{}
+        }
+    }
+    if($Bind){$Profile.EditionId=$id;$Profile.ProcessName=$process;$Profile.ExeHints=[string[]]@($leaf)}
+}
+
+function Get-EccEditionRuntime($Profile,$Id,$Root,$Package,$Bin){
+    # Called inside Assert-EccEditionIdentity after checking the EXE and package.
+    # Return the resolved ports and local config only. Never return command text,
+    # credentials, world names or config contents to a caller.
+    function InvalidEdition([string]$Message){throw [IO.InvalidDataException]::new($Message)}
+    function Resolve-EditionPath([string]$Path,[string]$Base){
+        if(!$Path -or $Path -match '^[\\/]|^[a-z]:[^\\/]|[. ]([\\/]|$)|[?*"<>\x00-\x1f]|(^|[\\/])\.\.([\\/]|$)' -or
+            ($Path -replace '^[a-z]:','') -match ':'){InvalidEdition 'Use a direct local path without wildcards or parent traversal.'}
+        $full=[IO.Path]::GetFullPath([IO.Path]::Combine($Base,$Path))
+        if($full -notmatch '^[a-z]:\\' -or [IO.DriveInfo]::new($full.Substring(0,1)).DriveType -ne 'Fixed'){InvalidEdition 'Choose a local fixed drive.'}
+        return $full.TrimEnd('\')
+    }
+    function Read-EditionSettings([string]$Path,[string[]]$Keys,[switch]$Optional,[switch]$Rust,[switch]$Ark){
+        $map=@{}
+        if(!(Test-EditionMarker $Path)){
+            if($Optional -and ![IO.File]::Exists($Path) -and ![IO.Directory]::Exists($Path)){return $map}
+            InvalidEdition 'The selected configuration is missing or empty. Check the active file before starting.'
+        }
+        $text=[Ecc.ConfigFiles]::Read($Path,$null).Text
+        if($text -match '\x00'){InvalidEdition 'Invalid server configuration. Check the text encoding.'}
+        $pattern=if($Rust){'^\s*([a-z0-9_.-]+)\s+(.*?)\s*$'}else{'^\s*([a-z0-9_.-]+)\s*=\s*(.*?)\s*$'}
+        $section=''
+        foreach($line in $text -split '\r\n?|\n'){
+            if($Ark){
+                if($line -match '^\s*\[([^\]]+)\]'){$section=$Matches[1];continue}
+                if($section -notin 'ServerSettings','URL'){continue}
+            }
+            if($line -notmatch $pattern -or $Matches[1] -notin $Keys){continue}
+            $name=$Matches[1];$value=$Matches[2]
+            if($map.ContainsKey($name)){InvalidEdition 'Repeated setting in the active server configuration. Keep one value for each identity, world and port.'}
+            if($Rust -and $value -match '^"([^"]+)"$'){$value=$Matches[1]}
+            $map[$name]=$value
+        }
+        return $map
+    }
+    function Read-EditionPort($Value,[int]$Default=0){
+        if($null -eq $Value -and $Default){return $Default}
+        if([string]$Value -notmatch '^[1-9][0-9]{0,4}$' -or [int]$Value -gt 65535){InvalidEdition 'Check the game and query port settings. Use a single number from 1 to 65535 for each port.'}
+        return [int]$Value
+    }
+    function Get-EditionArgument([string]$Name){
+        $matchesForKey=@(for($i=0;$i -lt $tokens.Count;$i++){
+            if($tokens[$i] -eq $Name){
+                if($i+1 -ge $tokens.Count){InvalidEdition "Supply a value for $Name."}
+                $tokens[$i+1].Trim('"')
+            }elseif($tokens[$i].StartsWith($Name+'=',[StringComparison]::OrdinalIgnoreCase)){
+                $tokens[$i].Substring($Name.Length+1).Trim('"')
+            }
+        })
+        if($matchesForKey.Count -gt 1){InvalidEdition "Repeated $Name argument. Keep a single value."}
+        if($matchesForKey.Count){return $matchesForKey[0]}
+    }
+    $working=if($Profile.WorkingDirectory){Resolve-EditionPath $Profile.WorkingDirectory $Root}else{$Root}
+    if($working -notin $Bin,$Package -or !(Test-EditionMarker $working -Directory)){
+        InvalidEdition 'Use the dedicated executable folder as the working directory, or the selected ARK installation root.'
+    }
+    $line=[string]$Profile.LaunchArgs
+    if($line.Length -gt 8192 -or $line -match '[\x00-\x1f]' -or ($line.Length-$line.Replace('"','').Length)%2 -or
+        $Profile.CaptureOutputMode -eq 'ShellRedirect'){InvalidEdition 'Use direct EXE launch with balanced quotes and native console capture.'}
+    $tokens=@([Ecc.LaunchTokens]::Tokenize($line))
+    $udp=@();$tcp=@();$bindAddress='';$defaultPort=$false
+    switch($Id){
+        bed {
+            $config="$Bin\server.properties"
+            $settings=Read-EditionSettings $config @('level-name','server-port','server-portv6','enable-rcon')
+            if($settings['level-name'] -match '[\\/:*?"<>|\x00-\x1f]|[. ]$' -or ($settings.ContainsKey('level-name') -and !$settings['level-name'])){
+                InvalidEdition 'Use a single local world folder name for Bedrock level-name.'
+            }
+            if($settings['enable-rcon'] -eq 'true' -or $Profile.EccDesktop.protocol -eq 'RCON' -or $Profile.RconPassword){
+                InvalidEdition 'Bedrock cannot use a Java RCON profile. Review the selected edition and command route.'
+            }
+            $gamePort=Read-EditionPort $settings['server-port'] 19132
+            $defaultPort=!$settings.ContainsKey('server-port')
+            $udp=@($gamePort,(Read-EditionPort $settings['server-portv6'] 19133))
+        }
+        terraria {
+            $selected=Get-EditionArgument '-config'
+            if(!$selected -or $tokens -match '^-(?:world|port|worldpath|autocreate)(?:=|$)'){
+                InvalidEdition 'Pass one Terraria -config file. Keep the existing world and port in that file without command-line overrides.'
+            }
+            $config=Resolve-EditionPath $selected $working
+            if($config -notmatch '\.txt$'){InvalidEdition 'Choose the active Terraria text configuration for -config.'}
+            $settings=Read-EditionSettings $config @('world','port','maxplayers')
+            if(!$settings.world -or $settings.world -notmatch '\.wld$' -or !(Test-EditionMarker (Resolve-EditionPath $settings.world $working))){
+                InvalidEdition 'Set world to an existing local .wld file before unattended Terraria startup.'
+            }
+            $gamePort=Read-EditionPort $settings.port 7777
+            $defaultPort=!$settings.ContainsKey('port')
+            $tcp=@($gamePort)
+        }
+        rust {
+            $identity=Get-EditionArgument '+server.identity'
+            if('-batchmode' -notin $tokens -or $identity -notmatch '^[a-z0-9_-][a-z0-9._-]{0,63}$' -or !$identity -or $identity.EndsWith('.')){
+                InvalidEdition 'Add -batchmode and one stable +server.identity folder name for Rust.'
+            }
+            $config="$Bin\server\$identity\cfg\server.cfg"
+            $settings=Read-EditionSettings $config @('server.identity','server.port','server.queryport','rcon.port','server.ip') -Optional -Rust
+            if($settings.ContainsKey('server.identity') -and $settings['server.identity'] -ne $identity){InvalidEdition 'Rust identity differs between server.cfg and the command line.'}
+            foreach($key in 'server.port','server.queryport','rcon.port'){
+                $value=Get-EditionArgument "+$key"
+                if($null -eq $value){continue}
+                if($settings.ContainsKey($key) -and $settings[$key] -ne $value){InvalidEdition 'Rust ports differ between server.cfg and the command line.'}
+                $settings[$key]=$value
+            }
+            $gamePort=Read-EditionPort $settings['server.port'] 28015
+            $defaultPort=!$settings.ContainsKey('server.port')
+            $bindAddress=if($settings.ContainsKey('server.ip')){$settings['server.ip']}else{Get-EditionArgument '+server.ip'}
+            if($bindAddress){
+                $address=$null
+                if($bindAddress -notmatch '^[a-f0-9:.]+$' -or ![Net.IPAddress]::TryParse($bindAddress,[ref]$address)){
+                    InvalidEdition 'Check the Rust server.ip bind address.'
+                }
+                $bindAddress=$address.ToString()
+            }
+            if(!$settings['server.queryport']){InvalidEdition 'Set an explicit +server.queryport for Rust, separate from the game port.'}
+            $udp=@($gamePort,(Read-EditionPort $settings['server.queryport']))
+            if($settings.ContainsKey('rcon.port')){$tcp=@(Read-EditionPort $settings['rcon.port'])}
+        }
+        default {
+            $config="$Package\ShooterGame\Saved\Config\WindowsServer\GameUserSettings.ini"
+            $settings=Read-EditionSettings $config @('Port','QueryPort','RCONPort','RCONEnabled') -Optional -Ark
+            $parts=([string]$tokens[0]).Trim('"').Split('?')
+            if($parts[0] -notmatch '^[a-z0-9_][a-z0-9_./-]*$' -or $parts[0].Contains('..') -or
+                ($Id -eq 'ase' -and $parts[0] -match '_WP$') -or ($Id -eq 'asa' -and $parts[0] -eq 'TheIsland')){
+                InvalidEdition 'Choose a map for the selected ARK edition before launching.'
+            }
+            $options=@{}
+            foreach($part in $parts){
+                if($part -notmatch '^(Port|QueryPort|RCONPort)=(.*)$'){continue}
+                if($options.ContainsKey($Matches[1])){InvalidEdition 'Repeated ARK port option.'}
+                $options[$Matches[1]]=$Matches[2]
+            }
+            if($Id -eq 'ase'){
+                if($tokens -match '^-(?:port|queryport)(?:=|$)' -or !$options.Port -or !$options.QueryPort){InvalidEdition 'Set separate Evolved ?Port and ?QueryPort options on the map.'}
+                $gamePort=Read-EditionPort $options.Port
+                if($gamePort -eq 65535){InvalidEdition 'Leave space for the adjacent Evolved peer port.'}
+                $udp=@($gamePort,($gamePort+1),(Read-EditionPort $options.QueryPort))
+            }else{
+                if($options.Port -or $options.QueryPort -or $tokens -match '^-queryport(?:=|$)'){InvalidEdition 'Use Ascended -port with its own map. Remove Evolved port options.'}
+                $gamePort=Read-EditionPort (Get-EditionArgument '-port')
+                $udp=@($gamePort)
+            }
+            if(($settings.ContainsKey('Port') -and $settings.Port -ne [string]$gamePort) -or
+                ($Id -eq 'ase' -and $settings.ContainsKey('QueryPort') -and $settings.QueryPort -ne $options.QueryPort) -or
+                ($settings.ContainsKey('RCONPort') -and $options.ContainsKey('RCONPort') -and $settings.RCONPort -ne $options.RCONPort)){
+                InvalidEdition 'ARK server INI ports differ from the launch options. Check this edition and its active WindowsServer settings.'
+            }
+            if($options.ContainsKey('RCONPort')){$tcp=@(Read-EditionPort $options.RCONPort)}
+            elseif($settings.RCONEnabled -eq 'true'){$tcp=@(Read-EditionPort $settings.RCONPort 32330)}
+        }
+    }
+    if($Profile.EccDesktop.config){
+        $chosen=Resolve-EditionPath $Profile.EccDesktop.config $Root
+        if($chosen -ne $config -and !($Id -in 'ase','asa' -and $chosen -eq "$Package\ShooterGame\Saved\Config\WindowsServer\Game.ini")){
+            InvalidEdition 'The saved config path differs from the active launch configuration. Select the matching file.'
+        }
+    }
+    $ports=@($udp)+@($tcp)
+    if(@($ports|Select-Object -Unique).Count -ne $ports.Count){InvalidEdition 'Use separate ports for the game, query, peer, IPv6 and command listeners.'}
+    return @{edition=$Id;gamePort=$gamePort;gamePortDefaulted=$defaultPort;udp=$udp;tcp=$tcp;configPath=$config;bindAddress=[string]$bindAddress}
 }
 
 function Initialize-EccDesktopShutdown {
@@ -2158,6 +2437,23 @@ function New-GameProfile {
         $profile.ProcessName='bedrock_server'
         $profile.LaunchArgs=[string]$explicitLaunchArgs
         $profile.LaunchArgState=$null
+        $profile.ExeHints=[string[]]@('bedrock_server.exe')
+        $profile.SaveMethod='none'
+        $profile.StdinSaveCommand=''
+        $profile.RconPort=0
+        $profile.ExtraCommands=@{}
+        foreach($key in 'save','players'){[void]$profile.Commands.Remove($key)}
+        $profile.DisableFileTail=$true
+        $profile.ServerLogRoot=$profile.ServerLogPath=$profile.ServerLogFile=$profile.ServerLogSubDir=$profile.ServerLogNote=''
+    }
+    if($knownKey -eq 'Ark'){
+        $leaf=[IO.Path]::GetFileName($resolvedExecutable)
+        if($leaf -in 'ShooterGameServer.exe','ArkAscendedServer.exe'){
+            $profile.ProcessName=[IO.Path]::GetFileNameWithoutExtension($leaf)
+            $profile.ExeHints=[string[]]@($leaf)
+        }
+        $profile.EnableAutoRestart=$false
+        $profile.ScheduledRestartEnabled=$false
     }
     _NormalizeProfileSchema -Profile $profile
 
@@ -3064,7 +3360,7 @@ function Get-KnownGameKeys {
 
 Export-ModuleMember -Function `
     Get-EccFikaInstallation, Update-EccFikaAutoEnable, Set-EccFikaManualChoice, `
-    ConvertTo-EccPzHeapLauncher, Get-EccProfileMemoryPlan, New-GameProfile, Save-GameProfile, Get-AllProfiles, Initialize-EccProfileSchema, Initialize-EccDesktopShutdown, Assert-EccDesktopServerFiles, `
+    ConvertTo-EccPzHeapLauncher, Get-EccProfileMemoryPlan, New-GameProfile, Save-GameProfile, Get-AllProfiles, Initialize-EccProfileSchema, Initialize-EccDesktopShutdown, Assert-EccDesktopServerFiles, Assert-EccEditionIdentity, `
     Test-ProfileSafety, Test-CommandSafety, `
     Get-AutoPrefix, Find-ServerExecutable, `
     Resolve-KnownGame, Resolve-KnownGameFromFolder, ConvertTo-Hashtable, Get-KnownGameKeys, `

@@ -5,7 +5,7 @@ using System.Net.Http;
 namespace Ecc.Desktop;
 
 internal sealed class EccUpdates(string root, CancellationToken shutdown,
-    Func<TimeSpan,CancellationToken,Task>? delay=null) : IProgress<string>
+    Func<TimeSpan,CancellationToken,Task>? delay=null) : EccUpdateDownload.IStagingProgress
 {
     internal sealed record Snapshot(string channel="Stable", bool automatic=true, bool busy=false,
         string message="Loading preferences…", string version="", string notes="", bool error=false, bool ready=false,
@@ -15,6 +15,14 @@ internal sealed class EccUpdates(string root, CancellationToken shutdown,
         public string badge => busy ? "Updating status…" : canDownload ? "Update available" :
             staged ? "Update ready" : "Updates";
         public bool staged {get;init;}
+        public long? archiveBytes {get;init;}
+        public long? expandedBytes {get;init;}
+        // Status and reconnects describe the same check. Measure on the host,
+        // independent of the browser's clock or the lifetime of a settings view.
+        public int requestId {get;init;}
+        internal long startedAt {get;init;}
+        internal long finishedMs {get;init;}
+        public long elapsedMs=>busy&&startedAt!=0?(long)Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds:finishedMs;
     }
     internal sealed record CheckEntry(string channel,string version,string message,DateTimeOffset timestamp,bool error);
     private sealed record History(DateTimeOffset? lastSuccess,CheckEntry[] history);
@@ -127,8 +135,10 @@ internal sealed class EccUpdates(string root, CancellationToken shutdown,
         {
             WriteJson(Preferences(),new {channel,automatic,download});
             lock(gate) state=state with {channel=channel,automatic=automatic,download=download,error=false,
-                message="Preferences saved",version=channel==state.channel?state.version:"",
+                message="Preferences saved",requestId=0,finishedMs=0,version=channel==state.channel?state.version:"",
                 notes=channel==state.channel?state.notes:"",canDownload=channel==state.channel && state.canDownload,
+                archiveBytes=channel==state.channel?state.archiveBytes:null,
+                expandedBytes=channel==state.channel?state.expandedBytes:null,
                 staged=channel==state.channel && state.staged};
             DesktopTrace.Log("CONTEXT","ECC Updates",$"Saved {channel} preferences. Automatic checks = {automatic}, downloads = {download}.");
         }
@@ -136,23 +146,39 @@ internal sealed class EccUpdates(string root, CancellationToken shutdown,
     },shutdown);
 
     public void Report(string message) { lock(gate) state=state with {message=message}; }
+    public void Verified(long archive,long expanded)
+    {
+        lock(gate)state=state with {archiveBytes=archive,expandedBytes=expanded};
+    }
     internal void Cancel() { lock(gate) _=active?.CancelAsync(); }
 
     internal bool TryReserveHandoff(){
         lock(gate){
-            if(!state.ready || saving || active!=null || shutdown.IsCancellationRequested)return false;
+            if(!state.ready || saving || active!=null || storageReviews!=0 || shutdown.IsCancellationRequested)return false;
             saving=true;
             return true;
         }
     }
     internal void ReleaseHandoff(){lock(gate) saving=false;}
 
+    // A review can outlive its profile read. Keep the entire scan out of the
+    // package review and shutdown window, even while the profile gate is free.
+    private int storageReviews;
+    internal bool TryReserveStorageReview(){
+        lock(gate){
+            if(saving || shutdown.IsCancellationRequested)return false;
+            storageReviews++;
+            return true;
+        }
+    }
+    internal void ReleaseStorageReview(){lock(gate)storageReviews--;}
+
     internal void Later()
     {
         lock(gate)
         {
             if(saving || active!=null || !state.canDownload) return;
-            state=state with {canDownload=false,error=false,message="Download deferred until the next check."};
+            state=state with {canDownload=false,error=false,requestId=0,finishedMs=0,message="Download deferred until the next check."};
         }
         DesktopTrace.Log("CONTEXT","ECC Updates","Download deferred.");
     }
@@ -171,10 +197,11 @@ internal sealed class EccUpdates(string root, CancellationToken shutdown,
             var token=active.Token;
             var channel=state.channel;
             state=manualDownload ? state with {busy=true,error=false,message="Downloading…"} :
-                state with {busy=true,error=false,canDownload=false,staged=false,message="Checking GitHub…",version="",notes=""};
+                state with {busy=true,error=false,canDownload=false,staged=false,message="Checking GitHub…",version="",notes="",archiveBytes=null,expandedBytes=null};
             // Keep the desktop request number. Scheduled and browser jobs have
             // no numeric caller ID, so use a bounded counter above ordinary UI IDs.
             if(requestId<=0)requestId=1_000_000_000+(Interlocked.Increment(ref localRequestSequence)&0x3fff_ffff);
+            state=state with {requestId=requestId,startedAt=Stopwatch.GetTimestamp(),finishedMs=0};
             return Task.Run(()=>Run(channel,token,manualDownload,requestId));
         }
     }
@@ -206,8 +233,12 @@ internal sealed class EccUpdates(string root, CancellationToken shutdown,
             var notes=release.GetProperty("notes").GetString()!;
             var available=release.GetProperty("available").GetBoolean();
             var packaged=available && release.GetProperty("packaged").GetBoolean();
+            // Feed sizes inform the preview only. Staging enforces the signed length.
+            long? size=packaged && release.TryGetProperty("archiveBytes",out var hint) &&
+                hint.ValueKind==JsonValueKind.Number && hint.TryGetInt64(out var bytes) && bytes is >0 and <=(512L<<20)
+                ? bytes : null;
             lock(gate) state=state with {version=version,notes=notes[..Math.Min(notes.Length,8192)],
-                lastSuccess=DateTimeOffset.UtcNow,canDownload=packaged};
+                lastSuccess=DateTimeOffset.UtcNow,canDownload=packaged,archiveBytes=size};
             if(!available)
                 Report(version==""?"No matching release found.":"No newer release found.");
             else if(!packaged)
@@ -236,6 +267,7 @@ internal sealed class EccUpdates(string root, CancellationToken shutdown,
                     => "GitHub could not find the release or asset (HTTP 404). Check for updates again to refresh the release.",
                 JsonException when readingFeed => "GitHub returned an invalid release list. No download started. Retry Check for updates later.",
                 HttpRequestException or TimeoutException or OperationCanceledException => "GitHub unavailable or timed out. Retry later.",
+                EccUpdateDownload.CapacityException capacity => capacity.Message,
                 IOException => "Could not save update. Check folder access and free space.",
                 _ => "Release verification failed. Check the publisher and package."
             };
@@ -254,7 +286,7 @@ internal sealed class EccUpdates(string root, CancellationToken shutdown,
                 try { WriteJson(Preferences("EccUpdateHistory.json"),history); }
                 catch(Exception ex) { DesktopTrace.Log("ERROR",area,$"Could not save check history ({ex.GetType().Name})."); }
             }
-            lock(gate) { active!.Dispose(); active=null; state=state with {busy=false}; }
+            lock(gate) { active!.Dispose(); active=null; state=state with {busy=false,finishedMs=state.elapsedMs}; }
             DesktopTrace.Log("PERF",area,"Background release check and staging",Stopwatch.GetElapsedTime(start).TotalMilliseconds);
         }
     }

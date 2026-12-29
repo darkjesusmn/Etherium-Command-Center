@@ -202,7 +202,7 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
         }
     }
     private string? catalogStamp;
-    private string VerifyRequirements()
+    private string VerifyRequirements(string area)
     {
         var dir=Path.GetFullPath(Path.Combine(root,"Requirements"))+Path.DirectorySeparatorChar;
         using var manifest=JsonDocument.Parse(File.ReadAllBytes(Path.Combine(dir,"Windows-x64.json")));
@@ -214,7 +214,7 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
             checkedFiles++;
             if(new FileInfo(path) is not {Exists:true,Length:>0})missing++;
         }
-        DesktopTrace.Log(missing==0?"CONTEXT":"ERROR","Prerequisites",$"Checked {checkedFiles} runtime files. {missing} missing or empty.");
+        DesktopTrace.Log(missing==0?"CONTEXT":"ERROR",area,$"Checked {checkedFiles} runtime files. {missing} missing or empty.");
         return missing==0?$"All {checkedFiles} required runtime files are present and nonempty.":$"{missing} runtime files are missing or empty. Restart ECC to run automatic repair.";
     }
     private readonly SemaphoreSlim layouts = new(1);
@@ -286,7 +286,9 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
                     if(level is "DEBUG" or "CONTEXT" or "ERROR" or "PERF" or "WARN" &&
                        component is {Length:>0 and <=64} && message is {Length:>0 and <=400} &&
                        !component.Any(char.IsControl) && !message.Any(char.IsControl))
-                        DesktopTrace.Log(level,component,message,body.TryGetProperty("durationMs",out var ms) &&
+                        DesktopTrace.Log(level,body.TryGetProperty("requestId",out var traceId) &&
+                            traceId.ValueKind==JsonValueKind.Number && traceId.TryGetInt32(out var correlation) && correlation>0
+                            ? DesktopTrace.Context(component,correlation,default) : component,message,body.TryGetProperty("durationMs",out var ms) &&
                             ms.ValueKind==JsonValueKind.Number && ms.TryGetDouble(out var elapsed)?elapsed:null);
                     return;
                 }
@@ -320,7 +322,8 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
                 }
                 if(type=="desktop.verify"){
                     area=DesktopTrace.Context("Prerequisites",requestId,default);
-                    var summary=await Task.Run(VerifyRequirements,token);
+                    DesktopTrace.Log("DEBUG",area,"Checking portable runtime files against the local inventory.");
+                    var summary=await Task.Run(()=>VerifyRequirements(area),token);
                     DesktopTrace.Log("PERF",area,"Checked installed runtime files",timer.Elapsed.TotalMilliseconds);
                     if(!token.IsCancellationRequested&&page==generation)core.PostWebMessageAsJson(JsonSerializer.Serialize(new{requestId,ok=true,summary}));
                     return;
@@ -331,7 +334,7 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
                     "config.parse" => "Parse", "profiles.launcher" => "Launcher", "profiles.credentials" => "Credentials",
                     "config.list" => "List", "config.read" => "Read", "config.save" => "Save",
                     "config.history"=>"History","config.preview"=>"Preview","config.revert"=>"Revert",
-                    "profiles.checklauncher"=>"CheckLauncher",
+                    "profiles.checklauncher"=>"CheckLauncher", "profiles.inspectsetup"=>"InspectSetup",
                     "profiles.create" => "Create", "profiles.update" => "Update", "profiles.list" => "List",
                     "profiles.remove"=>"Remove","profiles.restore"=>"Restore","profiles.rename"=>"Rename",
                     "profiles.recoveries"=>"Recoveries","profiles.verify"=>"Verify","profiles.join"=>"Join",
@@ -339,8 +342,11 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
                 };
                 bool maintenance=action is "Launcher" or "Credentials";
                 bool identity=action is "Rename" or "Remove" or "Restore";
-                bool hasBody=config || maintenance || identity || action is "Create" or "Update" or "Verify" or "Join" or "Recoveries" or "CheckLauncher";
+                bool hasBody=config || maintenance || identity || action is "Create" or "Update" or "Verify" or "Join" or "Recoveries" or "CheckLauncher" or "InspectSetup";
                 var payload=hasBody?body.GetProperty("profile"):default;
+                if(action=="InspectSetup"&&(payload.ValueKind!=JsonValueKind.Object||payload.EnumerateObject().Count()!=3||
+                    !new[]{"id","directory","route"}.All(k=>payload.TryGetProperty(k,out var v)&&v.ValueKind==JsonValueKind.String)))
+                    throw new InvalidDataException();
                 area=DesktopTrace.Context((config?"Config Editor":"Profiles")+" · "+action,requestId,payload);
                 DesktopTrace.Log("DEBUG",area,"Request received. Waiting for access to local files.");
                 // Bound queued reads separately so the 65 s worker still fits the UI's 90 s deadline.
@@ -352,9 +358,16 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
                 {
                     if (page != generation) return;
                     long waited=timer.ElapsedMilliseconds;
-                    var key=maintenance || identity || action=="Revert" ? payload.GetProperty("prefix").GetString()! : "";
-                    bool reserve=identity || action=="Revert" || maintenance && payload.GetProperty("mode").GetString()!="inspect";
-                    if(reserve && !servers.BeginProfileChange(key,action=="Revert")){
+                    // PowerShell dictionary lookup is case insensitive. Reserve before
+                    // dispatch even for a malformed variant of this restricted patch.
+                    bool ascendedMods=action=="Update"&&payload.EnumerateObject().Any(field=>
+                        field.Name.Equals("changes",StringComparison.OrdinalIgnoreCase)&&field.Value.ValueKind==JsonValueKind.Object&&
+                        field.Value.EnumerateObject().Any(change=>change.Name.Equals("ascendedMods",StringComparison.OrdinalIgnoreCase)));
+                    var key=maintenance || identity || action=="Revert" || ascendedMods ? payload.GetProperty("prefix").GetString()! : "";
+                    if(ascendedMods&&(string.IsNullOrWhiteSpace(key)||payload.EnumerateObject().Count(f=>f.Name.Equals("prefix",StringComparison.OrdinalIgnoreCase))!=1))
+                        throw new InvalidDataException();
+                    bool reserve=identity || action=="Revert" || ascendedMods || maintenance && payload.GetProperty("mode").GetString()!="inspect";
+                    if(reserve && !servers.BeginProfileChange(key,action=="Revert"||ascendedMods)){
                         DesktopTrace.Log("ERROR",area,"Profile change blocked by Server Control.");
                         response=JsonSerializer.Serialize(new { requestId,ok=false,error="Stop this server and wait for active operations to finish." });
                     }else{
@@ -562,9 +575,21 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
             info.ArgumentList.Add(arg);
         return info;
     }
-    private async Task<string> RunProfile(string action,string input){
+    // Only a fresh, validated host reply can select server folders. Project
+    // the two required fields here so other profile settings stay in this channel.
+    internal async Task<StorageInventory.Locations> ReadStorageAsync(CancellationToken cancel){
+        await gate.WaitAsync(cancel).ConfigureAwait(false);
+        try{
+            using var result=JsonDocument.Parse(await RunProfile("Refresh","",cancel).ConfigureAwait(false));
+            var reply=result.RootElement;
+            if(!reply.GetProperty("ok").GetBoolean())throw new InvalidDataException();
+            return StorageInventory.ProjectLocations(reply);
+        }finally{gate.Release();}
+    }
+    private async Task<string> RunProfile(string action,string input,CancellationToken cancel=default){
+        cancel.ThrowIfCancellationRequested();
         using var process = Process.Start(WorkerInfo(false,action)) ?? throw new InvalidOperationException();
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token,cancel);
         timeout.CancelAfter(TimeSpan.FromSeconds(65));
         try
         {
@@ -586,6 +611,13 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
                 return action == "List"
                     ? JsonSerializer.Serialize(new { requestId, ok=true, files=reply.GetProperty("files") })
                     : JsonSerializer.Serialize(new { requestId, ok=true, document=reply.GetProperty("document") });
+            if(action=="InspectSetup"){
+                var inspection=reply.GetProperty("detail");
+                var status=inspection.GetProperty("status").GetString();
+                if(status is not ("empty" or "ready" or "incomplete" or "blocked"))throw new InvalidDataException();
+                DesktopTrace.Log(status=="blocked"?"WARN":"CONTEXT",area,"Setup folder check · "+status);
+                return JsonSerializer.Serialize(new {requestId,ok=true,detail=inspection});
+            }
             if(action=="CheckLauncher")return JsonSerializer.Serialize(new {requestId,ok=true});
             if(action=="Recoveries")return JsonSerializer.Serialize(new {requestId,ok=true,copies=reply.GetProperty("copies"),skipped=reply.GetProperty("skipped")});
             if(action=="Remove")return JsonSerializer.Serialize(new {requestId,ok=true,removed=reply.GetProperty("removed")});

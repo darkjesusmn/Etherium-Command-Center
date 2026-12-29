@@ -1,4 +1,9 @@
 .content.gt{display:block;padding:.82rem;font-size:.91rem;container-type:inline-size}
+.gt .gt-local-files{max-height:clamp(11rem,44vh,32rem);overflow:auto;scrollbar-gutter:stable}
+.gt .gt-local-files label{border:1px solid var(--line);border-radius:.55rem;padding:.65rem;margin-bottom:.4rem;overflow-wrap:anywhere}
+.gt .gt-local-files label:has(:checked){border-color:var(--cyan)}
+.gt .gt-local-files input[type=checkbox]{flex:none;width:1.1rem;height:1.1rem;accent-color:var(--cyan)}
+.gt .gt-local-files small{max-width:100%;overflow-wrap:anywhere}
 .gt>*+*{margin-top:.68rem}
 .gt .gt-row,.gt .gt-tabs{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap}
 .gt .gt-tabs{border-bottom:1px solid var(--line);padding-bottom:.6rem}

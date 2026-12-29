@@ -21,50 +21,80 @@ internal sealed record LanEndpoint(string Ip,int Port,string[] Aliases,bool Auto
             throw new InvalidDataException("Check the port and unique home.arpa names.");
         return this;
     }
-    internal bool IsAvailable(){
-        try{return Ip!=""&&LanConsole.AdapterIds(Ip) is [var id]&&id.Length>0&&(Adapter==""||Adapter==id);}
-        catch(NetworkInformationException){return false;}
+    private string? SelectedAdapter(){
+        try{return Ip!=""&&LanConsole.AdapterIds(Ip) is [var id]&&id.Length>0&&(Adapter==""||Adapter==id)?id:null;}
+        catch(NetworkInformationException){return null;}
     }
+    internal bool IsAvailable()=>SelectedAdapter()!=null;
+    internal sealed record NameCheck(string name,string state);
+    internal sealed record Diagnosis(string ip,int port,long checkedMs,string state,bool bound,NameCheck[] aliases);
+    internal sealed record AddressCheck(string message,Diagnosis diagnosis);
+
+    // Preserve the browser save check and its existing admission messages.
+    // Only the explicit desktop check requests a full per-alias result.
     internal Task<string> CheckAsync(CancellationToken token)=>CheckAsync(token,false);
-    internal Task<string> CheckAsync(CancellationToken token,bool alreadyBound)=>
-        CheckAsync(token,alreadyBound,static (address,port)=>{
+    internal async Task<string> CheckAsync(CancellationToken token,bool alreadyBound)=>
+        (await DiagnoseAsync(token,alreadyBound).ConfigureAwait(false)).message;
+    internal async Task<string> CheckAsync(CancellationToken token,bool alreadyBound,Action<IPAddress,int> bind,
+        Func<string,CancellationToken,Task<IPAddress[]>> resolve)=>
+        (await DiagnoseAsync(token,alreadyBound,bind,resolve).ConfigureAwait(false)).message;
+    internal Task<AddressCheck> DiagnoseAsync(CancellationToken token,bool alreadyBound)=>
+        DiagnoseAsync(token,alreadyBound,static (address,port)=>{
             using var socket=new Socket(AddressFamily.InterNetwork,SocketType.Stream,ProtocolType.Tcp){ExclusiveAddressUse=true};
             socket.Bind(new IPEndPoint(address,port));
         },static (name,ct)=>Dns.GetHostAddressesAsync(name,ct));
-    internal async Task<string> CheckAsync(CancellationToken token,bool alreadyBound,Action<IPAddress,int> bind,
+    internal async Task<AddressCheck> DiagnoseAsync(CancellationToken token,bool alreadyBound,Action<IPAddress,int> bind,
         Func<string,CancellationToken,Task<IPAddress[]>> resolve){
         token.ThrowIfCancellationRequested();
         Validate();
-        if(!IsAvailable())return "The selected private address is missing, ambiguous or on a different adapter. Restore it or choose another address.";
+        AddressCheck Result(string state,string message,NameCheck[]? names=null)=>
+            new(message,new(Ip,Port,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),state,
+                alreadyBound&&names!=null,names??[]));
+        var adapter=SelectedAdapter();
+        if(adapter==null)return Result("unavailable","The selected private address is missing, ambiguous or on a different adapter. Restore it or choose another address.");
         var address=IPAddress.Parse(Ip);
         if(!alreadyBound){
             try{bind(address,Port);}
-            catch(SocketException){return "This HTTPS port is busy or unavailable on the selected address. Choose another port.";}
+            catch(SocketException){return Result("busy","This HTTPS port is busy or unavailable on the selected address. Choose another port.");}
         }
         using var timeout=CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(TimeSpan.FromSeconds(4));
-        var checks=await Task.WhenAll(Aliases.Select(async name=>{
+        async Task<NameCheck> Lookup(string name){
             try{
                 var results=await resolve(name+".",timeout.Token).WaitAsync(timeout.Token).ConfigureAwait(false);
-                if(results.Length==0)return name+" did not resolve.";
-                if(!results.All(address.Equals))return name+" points to a different or additional address.";
-                return "";
+                if(results.Length==0)return new(name,"missing");
+                // Duplicate records for one address are harmless. Additional
+                // A or AAAA answers make the browser destination uncertain.
+                if(!results.All(results[0].Equals))return new(name,"ambiguous");
+                return new(name,address.Equals(results[0])?"ok":"wrong");
             }catch(SocketException error){
-                return error.SocketErrorCode switch {
-                    SocketError.HostNotFound or SocketError.NoData=>name+" did not resolve. Check the local DNS entry.",
-                    SocketError.TimedOut=>name+" lookup timed out. Check the DNS server and retry.",
-                    _=>name+" did not resolve because the DNS lookup failed ("+error.SocketErrorCode+"). Check local DNS service and retry."
-                };
+                return new(name,error.SocketErrorCode switch {
+                    SocketError.HostNotFound or SocketError.NoData=>"missing",
+                    SocketError.TimedOut=>"timeout",
+                    _=>"failed"
+                });
             }
-            catch(OperationCanceledException) when(!token.IsCancellationRequested){return name+" lookup timed out.";}
-        })).ConfigureAwait(false);
+            catch(OperationCanceledException) when(!token.IsCancellationRequested){return new(name,"timeout");}
+            catch(TimeoutException){return new(name,"timeout");}
+        }
+        var checks=await Task.WhenAll(Aliases.Select(Lookup)).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
-        if(!IsAvailable())return "The adapter changed during the check. Check again.";
-        var problems=string.Join(" ",checks.Where(s=>s.Length>0));
+        if(adapter!=SelectedAdapter())return Result("changed","The adapter changed during the check. Check again.");
+        var problems=string.Join(" ",checks.Where(c=>c.state!="ok").Select(c=>c.name+(c.state switch {
+            "missing"=>" did not resolve. Check the local DNS entry.",
+            "wrong"=>" points to a different address.",
+            "ambiguous"=>" points to additional addresses.",
+            "timeout"=>" lookup timed out. Check the DNS server and retry.",
+            _=>" did not resolve because the DNS lookup failed. Check local DNS service and retry."
+        })));
         DesktopTrace.Log(problems==""?"CONTEXT":"WARN","Browser access",problems==""?"Local address checks passed.":"Local DNS checks failed.");
-        if(problems!="")return problems+" In local DNS, map each name only to "+Ip+"."+ (alreadyBound?" Use "+Urls[0]+" while checking the name.":"");
-        return (alreadyBound?"ECC is using this port.":"The port was available.")+
-            (Aliases.Length>0?" All names resolved locally.":"")+" Verify HTTPS and the certificate fingerprint from a second device.";
+        if(problems!=""){
+            var state=checks.All(c=>c.state==checks[0].state)?checks[0].state:"mixed";
+            return Result(state,problems+" In local DNS, map each name only to "+Ip+"."+
+                (alreadyBound?" Use "+Urls[0]+" while checking the name.":""),checks);
+        }
+        return Result("ok",(alreadyBound?"ECC is using this port.":"The port was available.")+
+            (Aliases.Length>0?" All names resolved locally.":"")+" Verify HTTPS and the certificate fingerprint from a second device.",checks);
     }
     // A stopped listener has no active name. Show the saved selection for the next start.
     internal static LanEndpoint ForDisplay(LanEndpoint saved,LanEndpoint? active)=>active??saved;

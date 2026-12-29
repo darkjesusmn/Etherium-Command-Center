@@ -111,7 +111,7 @@ internal sealed partial class DesktopWindow
 
     // Enter after desktop or browser Owner confirmation on the UI thread with the updater reserved.
     // No server command other than a fresh, correlated Status is issued here.
-    private async Task<string?> ExitForUpdateAsync(Action commit,string area,bool lanGateHeld=false,Func<string?>? validateCommit=null)
+    private async Task<string?> ExitForUpdateAsync(Action commit,string area,bool lanGateHeld,Func<bool,string?> validateCommit)
     {
         if(updateReview || servers is not {} owner || owner.Exiting)
             return "Finish the current shutdown or update review first.";
@@ -136,6 +136,10 @@ internal sealed partial class DesktopWindow
             if(!await ViewIsIdle())return "Check for active players, unsaved edits or pending jobs and retry when idle.";
             if(UpdateBlocker(owner,lanGateHeld) is {} last)return last;
             if(telemetry is not {} feed)return "Monitoring is unavailable.";
+            if(validateCommit(false) is {} expired){
+                DesktopTrace.Log("CONTEXT",area,expired);
+                return expired;
+            }
             // A REC toggle can show idle while the sampler still holds an admitted row.
             restoreRecording=DesktopPreferences.Recording;
             DesktopTrace.Log("CONTEXT",area,"Stopping REC and flushing buffered samples before restart.");
@@ -152,7 +156,7 @@ internal sealed partial class DesktopWindow
 
 
             // No yield between final approval, sealing request channels and recording the handoff.
-            if(validateCommit?.Invoke() is {} refusal){
+            if(validateCommit(true) is {} refusal){
                 DesktopTrace.Log("CONTEXT",area,refusal);
                 return refusal;
             }
@@ -174,7 +178,10 @@ internal sealed partial class DesktopWindow
             if(!exitConfirmed)updateClosing=owner.UpdateClosing=owner.Exiting=updateReview=false;
         }
         DesktopTrace.Log("CONTEXT",area,"Local idle review passed. Closing ECC for maintenance.");
-        await owner.DrainDiscordAsync();
+        // Visible clients poll twice per second. Leave the sealed listener up
+        // for two polls while Discord drains, without waiting for remote ACKs.
+        var notice=lan==null?Task.CompletedTask:Task.Delay(1100);
+        await Task.WhenAll(owner.DrainDiscordAsync(),notice);
         BeginInvoke(new Action(shutdown.Cancel));
         return null;
     }

@@ -41,7 +41,7 @@
     return bar
   }
   const text=value=>value==null?'':String(value).trim()
-  const refs=value=>Array.isArray(value)?value.map(item=>text(item?.name||item?.key||item)).filter(Boolean).join(', ')||'None listed':text(value)
+  const refs=value=>Array.isArray(value)?value.map(item=>text(typeof item==='object'?item?.name||item?.key||item?.id:item)).filter(Boolean).join(', ')||'None listed':text(value)
   const format=new Intl.NumberFormat()
   const sizeFormat=new Intl.NumberFormat(undefined,{maximumFractionDigits:2})
   function fileSize(bytes){
@@ -105,6 +105,31 @@
     return control
   }
   let serial=0
+  // A provider match describes the bytes. Ownership and permission to change
+  // them are independent and remain with the original inventory record.
+  function fileAdvice(game,row){
+    if(game==='pz'){
+      if(row.ambiguous)return ['Check duplicate mod IDs','Resolve conflicting local entries before editing the profile.']
+      if(row.status==='Missing')return [row.subscribed?'Waiting for Workshop files':'Missing local files',
+        'Check Steam retrieval and the exact mod ID before starting. A subscription does not prove installation.']
+      return row.workshopId?['Workshop item linked','One Workshop item can supply several mod IDs. Disabling a mod keeps the subscription and shared files.']:
+        ['Local mod','Check the author’s installation instructions and required mod IDs.']
+    }
+    if(game==='spt')return [row.receiptVerified?'Installation receipt verified':'Verify the project',
+      (row.receiptVerified?'Receipt and entry points agree. ':'Check the Forge author and supported SPT version. ')+
+      'Check server, BepInEx client and headless requirements separately.']
+    if(!['mc','hy'].includes(game))return
+    if(row.identityConflict)return ['Check conflicting IDs','The provider match differs from the recorded project or file. Review the original installation before making changes.']
+    const title=row.exactFile?'Exact file match':row.origin==='ECC managed'?'Managed file verified':
+      row.origin==='Modpack'?'Pack file':row.providerProjectId?'Check the linked project':'Verify the project'
+    const requirement={Both:'Match the required mods on the server and player PCs.',Client:'Client only. Check the publisher’s instructions before using this on a server.',
+      Server:'Server-side release. Review the requirements of its dependencies.'}[row.side]
+    const help=[row.origin==='Modpack'?'Review updates with the whole pack.':'',
+      !row.exactFile&&row.origin!=='ECC managed'?'A name or project link alone cannot verify a release.':'',
+      requirement||'Check the author, game version, loader and player requirements.',
+      row.status==='Disabled'?'Disabled files stay on disk.':'Enabled files still need a successful game start.']
+    return [title,help.filter(Boolean).join(' ')]
+  }
   function catalog(body,{rows=[],selected,onSelect,empty,provider,actions,title='Mods',search=true,gameId=body.dataset.game,more}){
     const start=performance.now(),prefix='mv-'+(++serial)+'-'
     const root=add(body,'section','mv-catalog')
@@ -269,6 +294,12 @@
       back.onclick=()=>{root.classList.remove('mv-open');list.focus()}
       const facts=add(detail,'div','mv-facts')
       facts.tabIndex=0
+      const advice=title==='Installed'&&fileAdvice(gameId,row)
+      if(advice){
+        const panel=add(facts,'div','mv-guidance mv-check')
+        add(panel,'strong','',advice[0])
+        add(panel,'span','',advice[1])
+      }
       if(row.guidance)add(facts,'div','mv-guidance',row.guidance)
       add(facts,'p','',text(row.description)||'Description unavailable.')
       const fields=add(facts,'dl')
@@ -279,10 +310,14 @@
       }
       field('Version',text(row.version))
       if(row.updateStatus)field('Update status',text(row.updateStatus))
+      if(row.workshopId)field('Workshop ID',text(row.workshopId))
+      if(row.modId&&gameId==='pz')field('Mod ID',text(row.modId))
       if(row.providerProjectId||row.projectId)field('Project ID',text(row.providerProjectId||row.projectId))
       if(row.displayFileId||row.providerFileId)field('File ID',text(row.displayFileId||row.providerFileId))
       if(row.confidence)field('Match',text(row.confidence))
       if(row.latestVersion)field('Latest version',text(row.latestVersion))
+      if(row.compatible)field('Release supports',text(row.compatible))
+      if(row.providerCategory&&row.providerCategory!==row.category)field('Provider category',text(row.providerCategory))
       if(fileSize(row.bytes))field('File size',fileSize(row.bytes))
       if(row.searchName&&row.searchName!==row.name)field('Local name',text(row.searchName))
       field('Game / loader',[text(row.game),text(row.loader)].filter(Boolean).join(' · '))
@@ -323,7 +358,10 @@
     }
     list.onclick=e=>{
       const option=e.target.closest('.mv-row')
-      if(option)choose(Number(option.dataset.index),true)
+      if(!option)return
+      const i=Number(option.dataset.index)
+      if(mounted.get(i)!==option||option.dataset.id!==String(visible[i]?.id))return
+      choose(i,true)
     }
     list.onkeydown=e=>{
       const page=Math.max(1,Math.floor(list.clientHeight/height))
@@ -334,6 +372,11 @@
       if(!more||loading)return
       loading=true
       list.setAttribute('aria-busy','true')
+      // Keep the focused list and its selection mounted during pagination.
+      // The provider does not supply a final item count.
+      const current=count.textContent
+      const pending=current+' · Loading more…'
+      count.textContent=pending
       try{
         const next=await more()
         if(!root.isConnected||!next?.length)return
@@ -344,9 +387,11 @@
         }else root.refreshMetadata()
       }finally{
         loading=false
+        if(count.textContent===pending)count.textContent=current
         list.removeAttribute('aria-busy')
       }
     }
+    root.loadMore=continueList
     list.onscroll=()=>{
       if(!frame)frame=requestAnimationFrame(()=>{
         frame=0
@@ -397,6 +442,8 @@
       const sort=dropdown(filters,'Sort by',rows.some(row=>row.downloads!=null)?['Default order','Name','Downloads']:['Default order','Name'])
       const loader=dropdown(filters,'Loader',['All loaders',...loaders])
       loader.hidden=!loaders.length||search==='provider'
+      const states=title==='Installed'?['Enabled','Disabled','Missing'].filter(value=>rows.some(r=>r.status===value)):[]
+      const state=states.length?dropdown(filters,'File status',['All states',...states]):null
       let indexed=rows.length
       filters.oninput=()=>{
         // Later pages can introduce new categories. Keep the active filters and scroll position.
@@ -411,8 +458,9 @@
           indexed=rows.length
         }
         const query=input.value.trim().toLowerCase()
-        visible=!query&&!category.selectedIndex&&!loader.selectedIndex&&!sort.selectedIndex?rows:
-          rows.filter(row=>(!query||(text(row.name)+' '+text(row.author)+' '+text(row.searchName)).toLowerCase().includes(query))&&
+        visible=!query&&!category.selectedIndex&&!loader.selectedIndex&&!sort.selectedIndex&&!state?.selectedIndex?rows:
+          rows.filter(row=>(!query||[row.name,row.author,row.searchName,row.providerProjectId,row.displayFileId||row.providerFileId,row.workshopId,row.modId,row.providerCategory].map(text).join(' ').toLowerCase().includes(query))&&
+          (!state?.selectedIndex||row.status===state.value)&&
           (!category.selectedIndex||text(row.category)===category.value)&&(!loader.selectedIndex||text(row.loader)===loader.value))
         if(sort.selectedIndex===1)visible.sort((a,b)=>text(a.name).localeCompare(text(b.name)))
         if(sort.selectedIndex===2)visible.sort((a,b)=>(Number(b.downloads)||0)-(Number(a.downloads)||0))
@@ -421,10 +469,17 @@
     }else filters.remove()
     root.refreshMetadata=()=>{
       const top=list.scrollTop,open=root.classList.contains('mv-open')
+      const previous=selected,facts=detail.querySelector('.mv-facts'),offset=facts?.scrollTop
+      const focused=facts===document.activeElement
       if(filters.oninput)filters.oninput()
       else paint(false)
       if(open&&visible.length)root.classList.add('mv-open')
-      list.scrollTop=top
+      if(previous===selected&&visible.length){
+        const updated=detail.querySelector('.mv-facts')
+        if(updated&&offset)updated.scrollTop=offset
+        if(focused)updated?.focus({preventScroll:true})
+        list.scrollTop=top
+      }
       draw(true)
     }
     paint(true)

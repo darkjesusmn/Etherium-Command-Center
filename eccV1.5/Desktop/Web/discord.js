@@ -42,10 +42,16 @@ window.eccDiscord=(()=>{
     return section
   }
   function tip(parent,text){return node(parent,'p','',text)}
-  function report(text,error=false){
+  function report(text,error=false,save){
     if(!feedback)return
-    feedback.textContent=text
     feedback.classList.toggle('edc-error',error)
+    if(save&&window.eccFeedback){
+      if(!feedback.querySelector('.ecc-feedback'))feedback.replaceChildren()
+      window.eccFeedback(feedback,{title:'Save Discord settings',reason:text,...save})
+    }else{
+      window.eccFeedback?.(feedback,null)
+      feedback.textContent=text
+    }
   }
   const base=()=>snap.settings
   const routes=s=>s?.channels?.length?s.channels:s?.channelId?[{id:s.channelId,name:'',commands:true,replies:true}]:[]
@@ -67,9 +73,18 @@ window.eccDiscord=(()=>{
   async function request(op,payload={},out){
     if(busy)return false
     const t=performance.now()
+    const saving=op==='Save'
+    const status=(text,state='complete',error)=>{
+      const save=saving?{state,started:t,journal:error?.journal}:null
+      report(text,!!error,save)
+      if(out&&save&&window.eccFeedback){
+        if(!out.querySelector('.ecc-feedback'))out.replaceChildren()
+        window.eccFeedback(out,{...save,title:'Save automated replies',reason:text})
+      }else if(out&&error)out.textContent=text
+    }
     diagnostics('DEBUG','Preparing Discord operation '+op)
     busy=true;activity()
-    report(({ImportClassic:'Reading local classic settings…',Get:'Reading Discord settings…',Save:'Saving Discord settings…',Connect:'Connecting to Discord…',Disconnect:'Disconnecting…',Send:'Sending…'})[op])
+    status(({ImportClassic:'Reading local classic settings…',Get:'Reading Discord settings…',Save:'Saving Discord settings…',Connect:'Connecting to Discord…',Disconnect:'Disconnecting…',Send:'Sending…'})[op],'pending')
     diagnostics('CONTEXT','Requested '+op)
     try{
       const data=await (lanAdapter?lanAdapter.request(op):window.discordRequest(op,payload))
@@ -78,19 +93,19 @@ window.eccDiscord=(()=>{
       if(config&&['Save','ImportClassic'].includes(op)){config.token.value='';config.webhook.value='';config=null}
       update(data)
       if(payload.replyRules){
-        report('Automated replies saved.')
+        status('Automated replies saved.')
         return true
       }
       if(payload.commandPermissions){
-        report(data.settings.commandsEnabled?'Remote command permissions applied.':'Remote commands disabled.')
+        status(data.settings.commandsEnabled?'Remote command permissions applied.':'Remote commands disabled.')
         return true
       }
-      report(({Get:'',ImportClassic:'Imported credentials. Review settings before connecting or enabling notifications.',Save:'Discord settings saved.',Connect:data.connected?'Connected to Discord.':data.status||'Waiting for Discord.',Disconnect:'Disconnected.',Send:'Message sent.'})[op])
+      status(({Get:'',ImportClassic:'Imported credentials. Review settings before connecting or enabling notifications.',Save:'Discord settings saved.',Connect:data.connected?'Connected to Discord.':data.status||'Waiting for Discord.',Disconnect:'Disconnected.',Send:'Message sent.'})[op])
       return true
     }catch(e){
       const error=e.message||'Discord could not confirm this request.'
-      report(error,true)
-      if(out)out.textContent=error
+      status(error,e.stale||/revision|changed since|settings changed/i.test(error)?'stale':
+        e.interrupted||e.name==='AbortError'?'interrupted':'failed',e)
       diagnostics('CONTEXT',op==='Get'?'The Discord settings could not be refreshed. The displayed values may be outdated.':'ECC could not confirm the Discord result. Check the current state before repeating the action.');diagnostics('ERROR',op+' could not be confirmed. Review bot status and permissions.')
       return false
     }finally{
@@ -143,7 +158,7 @@ window.eccDiscord=(()=>{
     const message='Discord settings, the connection or a server profile changed. Review the refreshed panel before saving. No changes were sent.'
     diagnostics('CONTEXT','ECC kept the current Discord permissions because the reviewed settings changed.')
     diagnostics('ERROR',message)
-    report(message,true)
+    report(message,true,{state:'stale',started})
     render()
     diagnostics('PERF','Rejected stale settings and refreshed the Discord panel',performance.now()-started)
     return false

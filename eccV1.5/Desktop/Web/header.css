@@ -90,3 +90,4 @@ header #metrics{flex:1;min-width:0;grid-template-columns:.83fr .93fr 1.26fr 1.04
 .metric-detail strong{display:block;color:var(--cyan);font-size:15px;margin-bottom:5px}
 @media(prefers-reduced-motion:reduce){.metric-detail{transition:none;transform:none}}
 .ecc-hint[popover]{inset:auto;margin:0;width:max-content;max-width:min(24rem,calc(100vw - 16px));padding:8px 12px;font-size:13px;border-radius:9px}
+.ecc-hint.long-hint[popover]{overflow-y:auto;pointer-events:auto;overscroll-behavior:contain;user-select:text}

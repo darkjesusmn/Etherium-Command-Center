@@ -50,8 +50,11 @@ internal sealed class LanAccounts(string root)
     private static Policy Preset(string role,string[] profiles)=>new(role,profiles,LanGrant.Preset(role),libraries:[],tv:role=="Viewer",manageUsers:role=="Owner");
     // Preserve the original array format. The first row carries the global defaults across atomic writes.
     private sealed record Account(string Username,string Role,string[] Profiles,bool Disabled,byte[] Salt,byte[] Hash,Session[] Devices,
-        Policy? Access=null,Policy? Defaults=null)
+        Policy? Access=null,Policy? Defaults=null,string? JournalId=null)
     {
+        // Existing stores need no migration. Preserve this opaque identity on
+        // password reset, and never include it in a grant or account view.
+        internal string Reader {get;}=JournalId??Convert.ToHexString(SHA256.HashData(Salt));
         internal Policy Effective()=>Access??Preset(Role,Profiles);
         internal LanGrant Grant(string id){
             var p=Effective();
@@ -95,8 +98,10 @@ internal sealed class LanAccounts(string root)
                 var rows=JsonSerializer.Deserialize<Account[]>(File.ReadAllBytes(file));
                 if(rows==null||!rows.Any(Owner)||rows.Select(a=>a.Username).Distinct(StringComparer.OrdinalIgnoreCase).Count()!=rows.Length||
                     rows.Any(a=>!ValidName(a.Username)||!ValidRole(a.Role)||!a.Profiles.All(ValidProfile)||
+                    a.JournalId is {} key&&(key.Length!=64||key.Any(c=>!char.IsAsciiHexDigitUpper(c)))||
                     !Valid(a.Effective())||a.Effective().role!=a.Role||!a.Effective().profiles.SequenceEqual(a.Profiles)||
-                    (a.Defaults!=null&&(!Valid(a.Defaults)||a.Defaults.role=="Owner"))||a.Salt.Length!=16||a.Hash.Length!=32||a.Devices.Any(d=>!d.Remember||d.Digest.Length!=64)))
+                    (a.Defaults!=null&&(!Valid(a.Defaults)||a.Defaults.role=="Owner"))||a.Salt.Length!=16||a.Hash.Length!=32||a.Devices.Any(d=>!d.Remember||d.Digest.Length!=64))||
+                    rows.Select(a=>a.Reader).Distinct(StringComparer.Ordinal).Count()!=rows.Length)
                     throw new LanAccountException("Invalid LAN account store.");
                 return state=rows;
             }catch(FileNotFoundException){return state=[];}
@@ -261,7 +266,7 @@ internal sealed class LanAccounts(string root)
                     if(id!=""&&!a.Devices.Any(s=>s.Id==id))throw new LanAccountException("Device no longer exists.");
                     return a with {Devices=a.Devices.Where(s=>id!=""&&s.Id!=id&&Active(s)).ToArray()};
                 }
-                if(op=="Reset")return a with {Salt=salt,Hash=hash,Devices=[]};
+                if(op=="Reset")return a with {JournalId=a.Reader,Salt=salt,Hash=hash,Devices=[]};
                 var p=UpdatePolicy(a.Effective());
                 Authorize(p);
                 return a with {Role=p.role,Profiles=p.profiles,Access=p,Disabled=Flag("disabled",a.Disabled),Devices=[]};
@@ -354,6 +359,14 @@ internal sealed class LanAccounts(string root)
         var digest=Digest(token);
         return snapshot.Any(a=>Owner(a)&&a.Username==grant.Username&&
             a.Devices.Any(s=>s.Id==grant.Device&&s.Digest==digest&&Active(s)));
+    }
+
+    internal string? JournalReader(string token,LanGrant grant)
+    {
+        if(token is not {Length:64}||grant.Role!="Owner"||!grant.Actions.Contains("logs")||state is not {} snapshot)return null;
+        var digest=Digest(token);
+        return snapshot.FirstOrDefault(a=>Owner(a)&&a.Username==grant.Username&&a.Effective().actions.Contains("logs")&&
+            a.Devices.Any(s=>s.Id==grant.Device&&s.Digest==digest&&Active(s)))?.Reader;
     }
 
     internal bool StillAllowed(string token,string action,string prefix)

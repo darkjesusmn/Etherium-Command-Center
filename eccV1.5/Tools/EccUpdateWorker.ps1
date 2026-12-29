@@ -9,6 +9,8 @@ param(
 )
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot\EccUpdateTransaction.ps1"
+Start-EccUpdateWork
+$script:restartTimes=[ordered]@{}
 $timer=[Diagnostics.Stopwatch]::StartNew()
 $request=if($env:ECC_UPDATE_REQUEST -cmatch '\A[a-f0-9]{32}\z' -and $env:ECC_UPDATE_REQUEST -ne $Token){$env:ECC_UPDATE_REQUEST}else{[guid]::NewGuid().ToString('N')}
 $script:workerStage='admission'
@@ -74,7 +76,11 @@ function Write-WorkerEvent([string]$Level,[string]$Outcome,[string]$Message){
         queueMs=$script:workerWaitMs;executionMs=($timer.ElapsedMilliseconds-$script:workerWaitMs);drops=$script:workerDrops;retries=($script:EccBackupRetries+$script:progressRetries);skipped=0
         progressRetries=$script:progressRetries;progressRetryMs=$script:progressRetryMs
         healthReason=$script:healthReason}
-    $line=($event | ConvertTo-Json -Compress)+[Environment]::NewLine
+    if($Level -eq 'PERF'){
+        $event['work']=Get-EccUpdateWork
+        $event['timingsMs']=$script:restartTimes
+    }
+    $line=($event | ConvertTo-Json -Depth 6 -Compress)+[Environment]::NewLine
     Assert-EccBackupPath $history
     $tmp="$store\$([IO.Path]::GetRandomFileName())"
     $outputStream=[IO.File]::Open($tmp,'CreateNew','Write','None')
@@ -96,12 +102,36 @@ function Write-WorkerEvent([string]$Level,[string]$Outcome,[string]$Message){
     }finally{if($reportLock){$reportLock.Dispose()}}
 }
 
+function Format-EccProgressBytes([long]$Count){
+    if($Count -ge 1GB){return ('{0:0.##} GiB' -f ($Count/1GB))}
+    if($Count -ge 1MB){return ('{0:0.##} MiB' -f ($Count/1MB))}
+    if($Count -ge 1KB){return ('{0:0.##} KiB' -f ($Count/1KB))}
+    return "$Count B"
+}
 function Send-EccProgress([string]$Stage,[int]$Percent,[string]$Message,[string]$FileName='',[string]$Detail='',[switch]$Done,[switch]$Failed){
     # Status is advisory. A closed or slow viewer must never interrupt recovery.
     try {
-        if(!$Done -and $Stage -ne $script:workerStage -and $Stage -in @('Preparing ECC','Checking installation','Verifying update','Installing update','Restarting ECC','Preparing rollback','Preparing backup','Verifying backup','Checking rollback','Checking write access','Testing backup restore','Checking restored files','Restoring backup')){
+        if(!$Done -and $Stage -ne $script:workerStage -and $Stage -in @('Preparing ECC','Checking installation','Verifying update','Installing update','Restarting ECC','Preparing rollback','Preparing backup','Creating backup','Verifying backup','Checking rollback','Checking write access','Testing backup restore','Checking restored files','Restoring backup')){
             $script:workerStage=$Stage
             Write-WorkerEvent DEBUG Checking "Entered $Stage."
+        }
+        # Show only public application names. Private backup entries may be
+        # named after people, servers or credentials and never go to the viewer.
+        if($Stage -notin 'Verifying update','Installing update'){$FileName=''}
+        if(!$Done){
+            $next=switch($Stage){
+                'Verifying update' {'Back up and test recovery, install, then restart'}
+                'Checking write access' {'Back up and test recovery before installation'}
+                'Preparing backup' {'Copy and verify the backup, then test recovery'}
+                'Creating backup' {'Verify the backup, then test recovery'}
+                'Verifying backup' {'Test recovery, install, then restart'}
+                'Testing backup restore' {'Check restored files, install, then restart'}
+                'Checking restored files' {'Install, then restart and check ECC'}
+                'Installing update' {'Restart and check ECC'}
+                'Restoring backup' {'Reopen the previous desktop'}
+                'Restarting ECC' {'Confirm desktop readiness. Windows may then request local monitor approval.'}
+            }
+            if($next){if($Detail){$Detail+=' | '};$Detail+="Next: $next"}
         }
         $statusPath="$session\Progress.json"
         $tmp="$session\$([IO.Path]::GetRandomFileName())"
@@ -246,7 +276,10 @@ try{
     Send-EccProgress 'Preparing ECC' 2 'Waiting for the desktop to close safely.'
     Start-EccProgressWindow
     $script:EccProgressCallback={
-        param($step,$percent,$note,$fileName,$detail)
+        param($step,$percent,$note,$fileName,$detail,$processedBytes,$totalBytes)
+        if($null -ne $processedBytes -and $totalBytes -ge 0){
+            $detail+=" | $(Format-EccProgressBytes $processedBytes) of $(Format-EccProgressBytes $totalBytes)"
+        }
         Send-EccProgress $step $percent $note $fileName $detail
     }
     New-WorkerSignal 'Armed.txt'
@@ -266,7 +299,9 @@ try{
     }finally{$script:workerWaitMs=$timer.ElapsedMilliseconds-$waitStart}
     $script:lastConfirmed='desktop-closed'
     Send-EccProgress 'Checking installation' 5 'Checking the portable folder before making changes.'
-    Get-EccBackupTree $Root -Installed -CheckOnly | Out-Null
+    # Only bootstrap dependencies are opened before the full capacity walk.
+    # That walk checks the entire installation again before any replacement.
+    Get-EccBackupTree $Root -Installed -CheckOnly -RuntimeOnly:($Action -eq 'Apply') | Out-Null
     Write-WorkerEvent CONTEXT Offline 'Desktop closed and portable installation checked.'
     if($Action -eq 'Apply'){
         if(Test-Path -LiteralPath "$store\Pending.txt"){throw 'Interrupted update needs recovery.'}
@@ -275,18 +310,33 @@ try{
         }
         . "$Root\Modules\PortableRequirements.ps1"
         Send-EccProgress 'Verifying update' 9 'Checking the runtime and signed package.' "ECC-$Version-win-x64.zip"
-        $runtime=Initialize-EccPortableRequirements -Root $Root -Offline
+        $started=$timer.ElapsedMilliseconds
+        try{$runtime=Initialize-EccPortableRequirements -Root $Root -Offline}
+        finally{$script:restartTimes['prerequisites']=$timer.ElapsedMilliseconds-$started}
         Assert-EccBackupPath $runtime.DotNet
         $dll="$Root\Desktop\Host\bin\Portable\Ecc.Desktop.dll"
-        & $runtime.DotNet $dll --extract-update $Version $Channel $Token | Out-Null
+        $started=$timer.ElapsedMilliseconds
+        try{$signedRows=@(& $runtime.DotNet $dll --extract-update $Version $Channel $Token)}
+        finally{$script:restartTimes['verifyAndExtract']=$timer.ElapsedMilliseconds-$started}
         if($LASTEXITCODE -ne 0){throw 'Installed verifier rejected the package.'}
         $files="$session\Files"
         Assert-EccBackupPath $files
         $inventory=@(Get-EccApplicationPaths $Root)
-        $payload=@(Get-EccBackupTree $files | Where-Object {!$_.StartsWith('D ')})
+        $payload=@(Get-EccBackupTree $files -WorkPhase payload | Where-Object {!$_.StartsWith('D ')})
+        # Require an exact match to the installed verifier's pipe, not a
+        # self-consistent inventory derived solely from mutable staging files.
+        if(!$signedRows.Count -or $signedRows.Count -ne $payload.Count -or
+           (Compare-Object $signedRows $payload -CaseSensitive)){
+            throw 'Extracted files differ from signed payload.'
+        }
         if (!$payload.Count -or (Compare-Object $inventory @($payload | ForEach-Object {$_.Substring(65)}) -CaseSensitive)){
             throw 'Unexpected extracted application inventory.'
         }
+        # Apply rows correspond to the managed inventory, independent of
+        # archive order and directory enumeration order.
+        $byName=@{}
+        foreach($row in $payload){$byName[$row.Substring(65)]=$row}
+        $payload=@(foreach($item in $inventory){$byName[$item]})
         [long]$bytes=0
         foreach($row in $payload){
             $relative=$row.Substring(65)
@@ -320,11 +370,13 @@ try{
             Invoke-EccOfflineTransaction -Root $Root -ParentRequest $request -RequiredBytes $bytes -PreviousVersion $PreviousVersion -VerifiedTargets $inventory -ApplyVerified {
                 $script:lastConfirmed='restore-verified'
                 Send-EccProgress 'Installing update' 70 'Backup restored and verified in temporary storage. Installing application files.'
-                Copy-EccBackupTree $payload $files $Root -Restore
+                Copy-EccBackupTree $payload $files $Root -Restore -ApplyPayload -TotalBytes $bytes
             } -ConfirmHealth {
                 param($snapshot)
                 Send-EccProgress 'Restarting ECC' 94 'Waiting for the updated desktop to pass startup checks.'
-                Test-WorkerHealth $snapshot
+                $started=$timer.ElapsedMilliseconds
+                try{Test-WorkerHealth $snapshot}
+                finally{$script:restartTimes['launcherAndHealth']=$timer.ElapsedMilliseconds-$started}
             } -BeforeRestore $beforeRestore
         }catch{
             if($_.Exception.Message -eq 'Update rejected. Previous files restored.'){
@@ -338,7 +390,9 @@ try{
         $script:lastConfirmed='update-committed'
         New-WorkerSignal 'Accepted.txt'
         $script:lastConfirmed='update-accepted'
-        Wait-WorkerDesktop $script:healthLauncher
+        $started=$timer.ElapsedMilliseconds
+        try{Wait-WorkerDesktop $script:healthLauncher}
+        finally{$script:restartTimes['acceptedToReady']=$timer.ElapsedMilliseconds-$started}
     }else{
         if($Action -eq 'Recover'){
             if(![IO.File]::Exists("$store\Pending.txt")){throw 'No pending update.'}
@@ -399,6 +453,7 @@ try{
         elseif(($cause.HResult -band 65535) -eq 32){'A file is locked. Close other ECC windows and programs using this folder before retrying.'}
         else{switch -Exact ($failure){
             'Installed verifier rejected the package.' {"Package verification failed (exit $LASTEXITCODE). Download the matching signed release again."}
+            'Extracted files differ from signed payload.' {'Staged files did not match the signed package. No application files were replaced. Check the drive, then download and verify the release again.'}
             'Insufficient space for backup and update.' {'Free space on the ECC drive for the update, a complete backup and a temporary restore copy before retrying.'}
             'Update target is read-only.' {'ECC cannot replace a read-only application file. Check the installation folder attributes and Modify permissions before retrying.'}
             'Installed application is incomplete.' {'A required ECC application file is missing. Repair the installation from a verified full package before updating.'}
@@ -430,8 +485,11 @@ try{
             # A normal desktop requires both leases to be free.
             $reopened=$null
             try{
-                $reopened=Start-WorkerDesktop ''
-                Wait-WorkerDesktop $reopened
+                $started=$timer.ElapsedMilliseconds
+                try{
+                    $reopened=Start-WorkerDesktop ''
+                    Wait-WorkerDesktop $reopened
+                }finally{$script:restartTimes['restoredToReady']=$timer.ElapsedMilliseconds-$started}
             }
             catch{
                 $reason=if($_.Exception.GetBaseException() -is [ComponentModel.Win32Exception]){"win32-$($_.Exception.GetBaseException().NativeErrorCode)"}else{'launch-failed'}

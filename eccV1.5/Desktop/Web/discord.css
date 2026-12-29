@@ -23,6 +23,7 @@
 .edc-card strong,.edc-profile{overflow-wrap:anywhere;min-width:0}
 .edc-card small,.edc-dialog small,.edc-foot{font-size:.84rem;color:#acc3df;overflow-wrap:anywhere}
 .edc-foot{min-height:1.25em;max-height:3em;overflow:auto}
+.edc-foot:has(.ecc-feedback){max-height:min(12rem,32dvh);flex-shrink:0}
 .ecc-discord .edc-error,.ecc-discord .edc-remove{color:#ff90a1}
 .edc-avatar{width:2.4rem;height:2.4rem;justify-content:center;flex:none;border-radius:50%;background:linear-gradient(140deg,#13538a,#371581);border:1px solid #67b9ff;font-weight:650;color:#fff;object-fit:contain}
 .edc-bubble{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:start;gap:.68rem;padding:.48rem .28rem;overflow-wrap:anywhere}

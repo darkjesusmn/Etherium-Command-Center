@@ -53,9 +53,11 @@ try {
     await Expect(periodic);
     Assert(first.Status is {ready:true,automatic:true,channel:"Stable",error:false}
         && EccUpdateDownload.channels.SequenceEqual(new[]{"Stable"}),"Startup check");
+    Assert(first.Status is {archiveBytes:100,expandedBytes:300},"Lost verified size");
     var initialSuccess=first.Status.lastSuccess;
     Assert(initialSuccess!=null && first.Status.history.Length==1 && first.Status.staged,"Initial history");
     await first.SaveAsync("Beta",false,false);
+    Assert(first.Status is {archiveBytes:null,expandedBytes:null},"Stale sizes across channels");
     var next=new EccUpdates(root,stop.Token,Delay);
     next.Start();
     await Until(()=>next.Status.ready);
@@ -84,7 +86,7 @@ try {
     Assert(next.Status.lastSuccess==initialSuccess && next.Status.history[0].error,"Offline history");
     EccReleaseFeed.mode="ok";
     await next.Check();
-    Assert(next.Status.canDownload && EccUpdateDownload.channels.Count==1,"Disabled download");
+    Assert(next.Status.canDownload && next.Status.archiveBytes==98 && EccUpdateDownload.channels.Count==1,"Disabled download");
     await next.Download(43);
     await next.Download();
     Assert(DesktopTrace.requests.Where(r=>r.id==43).Select(r=>r.level).SequenceEqual(new[]{"DEBUG","CONTEXT","PERF"}),
@@ -159,14 +161,17 @@ namespace Ecc.Desktop {
             Interlocked.Increment(ref calls);
             if(mode=="wait") await Task.Delay(Timeout.Infinite,token);
             if(mode=="offline") throw new HttpRequestException();
-            return new {version=beta?"1.5.1-beta.1":"1.5.1",notes="fixture",available=true,packaged=true};
+        return new {version=beta?"1.5.1-beta.1":"1.5.1",notes="fixture",available=true,packaged=true,archiveBytes=98};
         }
     }
     static class EccUpdateDownload {
+        internal interface IStagingProgress : IProgress<string> { void Verified(long archive,long expanded); }
+        internal sealed class CapacityException : IOException { }
         internal static readonly List<string> channels=new();
         internal static Task StageAsync(string root,string version,string channel,IProgress<string> progress,CancellationToken token) {
             token.ThrowIfCancellationRequested();
             channels.Add(channel);
+            ((IStagingProgress)progress).Verified(100,300);
             return Task.CompletedTask;
         }
     }

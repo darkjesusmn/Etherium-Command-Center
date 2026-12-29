@@ -1,7 +1,7 @@
 # Dot-sourced only by GameToolsBridge. The host supplies a native file selection.
 # Materialize ordinary files into a unique stage, never loading code from a mod.
 function Import-PzLocal {
-    param([hashtable]$Profile,[string]$Folder,$Inventory,$Request)
+    param([hashtable]$Profile,[string]$Folder,$Inventory,$Request,[string]$EccRoot)
     $clock=[Diagnostics.Stopwatch]::StartNew()
     $failed=$true
     $stage=$null
@@ -151,6 +151,11 @@ function Import-PzLocal {
             return @{mods=@($roots.Values|Sort-Object name);importHash=$digest;files=$entries.Count;bytes=$total}
         }
         if($digest -cne $Request.importHash){Refuse 'The downloaded files changed. Preview the mod again.'}
+        $claims=@{}
+        if([IO.Directory]::Exists((Local "$cache\ECC-Local-Mods"))){
+            if(!$EccRoot){Refuse 'Check the local mod recovery history before importing.'}
+            $claims=Get-EccLocalModClaims $EccRoot $cache ProjectZomboid
+        }
         $rows=[Collections.Generic.List[object]]::new()
         $plan=@{}
         foreach($id in $Request.modIds){
@@ -159,6 +164,7 @@ function Import-PzLocal {
             if($Inventory.mods|Where-Object {$_.id -eq $id -and $_.installed}){Refuse 'This mod ID is already installed. Existing files were preserved.'}
             $leaf=if($dir -eq $stage){'ECC-'+$digest.Substring(0,16)}else{[IO.Path]::GetFileName($dir)}
             $to=Local "$destination\$leaf"
+            if($claims.ContainsKey($to)){Refuse 'This destination belongs to a local mod. Review Existing mods before importing.'}
             if($plan[$to] -or [IO.Directory]::Exists($to) -or [IO.File]::Exists($to)){Refuse 'A destination already exists. No existing mod will be overwritten.'}
             $plan[$to]=$dir
             $rows.Add($roots[$dir])

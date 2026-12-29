@@ -1,4 +1,4 @@
-# Dot-sourced by GameToolsBridge. Local checks every existing path component.
+﻿# Dot-sourced by GameToolsBridge. Local checks every existing path component.
 function Assert-SptName([string]$name){
     if(!$name -or $name -match '[\\/:*?"<>|\x00-\x1f~]|[. ]\z|\A(?:CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]) *(?:\.|\z)'){
         Refuse 'Invalid SPT mod path.'
@@ -123,6 +123,7 @@ function Get-SptUnitMetadata($item){
     $projectConflict=$false
     $review=''
     $partial=$false
+    $size=0L
     $protected=Test-SptProtected $item.Name
     if($item -is [IO.DirectoryInfo]){
         $queue=[Collections.Generic.Queue[IO.DirectoryInfo]]::new()
@@ -134,6 +135,7 @@ function Get-SptUnitMetadata($item){
                     if(++$visited -ge 2048){$partial=$true;break}
                     if($entry.Attributes -band [IO.FileAttributes]::ReparsePoint){$partial=$true;continue}
                     if($entry -is [IO.DirectoryInfo]){$queue.Enqueue($entry);continue}
+                    $size+=$entry.Length
                     if($entry.Extension -in '.dll','.exe' -and (Test-SptProtected $entry.Name)){$protected=$true}
                     if($entry.Extension -eq '.dll'){
                         if($components.Count -ge 32){$partial=$true;continue}
@@ -157,6 +159,7 @@ function Get-SptUnitMetadata($item){
             }
         }catch{$partial=$true}
     }else{
+        $size=$item.Length
         $component=Get-SptComponent $item
         if($component){$components.Add($component)}else{$partial=$true}
     }
@@ -196,8 +199,9 @@ function Get-SptUnitMetadata($item){
         elseif($item.Name -in 'DrakiaXYZ-BigBrain','DrakiaXYZ-BigBrain.dll' -and $files -match '^DrakiaXYZ[.-]BigBrain\.dll$'){$query='BigBrain'}
         elseif($package.name -is [string] -and $package.name -match '\A[\p{L}\p{N}][\p{L}\p{N} ._-]{1,99}\z'){$query=$package.name.Trim()}
     }
+    if($partial){$size=$null}
     if($partial -or $protected){$project=$source=''}
-    @{components=$components.ToArray();version=$version;versionSource=$origin;author=$author;searchName=$query
+    @{components=$components.ToArray();version=$version;versionSource=$origin;author=$author;searchName=$query;size=$size
       source=$source;projectId=$project;projectConflict=$projectConflict;receiptVerified=$false;partial=$partial;protected=$protected;review=$review}
 }
 function Get-SptArchivePlan($stage,$roots,$policy,$id,$version){
@@ -226,6 +230,8 @@ function Get-SptArchivePlan($stage,$roots,$policy,$id,$version){
             $root=if($kind -eq 'Server'){$roots.ServerRoot}else{$roots.ClientRoot}
             if(!$root){Refuse 'This release requires the matching SPT game client with EscapeFromTarkov.exe and BepInEx/plugins/spt/spt-core.dll.'}
             $target=Get-EccModTarget $policy.EccRoot $root "Spt$kind"
+            $claims=Get-EccLocalModClaims $policy.EccRoot $root "Spt$kind"
+            Assert-EccModDestination $claims $target $top
             $disabled=if($kind -eq 'Server'){"$root\user\ECC-disabled-mods"}else{"$root\BepInEx\ECC-disabled-plugins"}
             foreach($candidate in "$target\$top","$disabled\$top"){
                 $safe=Local $candidate
@@ -401,16 +407,19 @@ function Set-SptReceiptLinks($installed,$roots,$policy){
                 foreach($component in $unit.components){$files["$($unit.folder)\$($component.file)"]="$($unit.target)\$($component.file)"}
                 if([IO.File]::Exists("$($unit.target)\package.json")){$files["$($unit.folder)\package.json"]="$($unit.target)\package.json"}
             }else{$files[$unit.folder]=$unit.target}
-            if(!$files.Count -or $files.Count -ne $claim.Hashes.Count){continue}
-            $verified=$true
+            $verified=$files.Count -gt 0 -and $files.Count -eq $claim.Hashes.Count
             foreach($path in $files.Keys){
+                if(!$verified){break}
                 $length=[IO.FileInfo]::new((LocalPath $files[$path])).Length
                 if(!$claim.Hashes[$path] -or $length -gt $remaining){$verified=$false;break}
                 $remaining-=$length
                 if((Get-EccModHash $files[$path]) -ne $claim.Hashes[$path]){$verified=$false;break}
             }
             if($verified){$unit.projectId=$claim.Id;$unit.receiptVerified=$true}
-            else{$unit.review=($unit.review+' Entry points changed or exceeded the scan budget. Verify the installed release manually.').Trim()}
+            else{
+                $unit.projectId=$unit.source=''
+                $unit.review=($unit.review+' Entry points changed or exceeded the scan budget. Verify the installed release manually.').Trim()
+            }
         }
         $failed=$false
     }catch{
@@ -442,6 +451,9 @@ function Invoke-SptMods($request,$profile,$cacheRoot,$Policy){
             Assert-SptName $folder
             if(Test-SptProtected $folder){Refuse 'SPT and Fika components are protected.'}
             $from,$to=$sets[$scope].Active,$sets[$scope].Disabled
+            $root=if($scope -eq 'Server'){$roots.ServerRoot}else{$roots.ClientRoot}
+            $claims=Get-EccLocalModClaims $Policy.EccRoot $root "Spt$scope"
+            Assert-EccModDestination $claims $from $folder
             if($request.op -eq 'Enable'){$from,$to=$to,$from}
             $source=Local "$from\$folder"
             $target=Local "$to\$folder"

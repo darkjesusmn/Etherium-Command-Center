@@ -1,4 +1,8 @@
 ;globalThis.eccScriptTrace?.('start','images.js');
+window.eccFieldHelp?.register('tools',{
+  imageSource:{purpose:"Browse to the installed game client folder or use Auto-detect to find images for item previews.",rule:"Required for repair. Choose an existing local folder below the drive root.",blank:"Blank allows detection only.",default:"Empty",example:"D:\\Games\\ProjectZomboid",effect:"Repair refreshes the cache without restarting.",source:"Desktop/DesktopImages.ps1 · Invoke-DesktopImageAction",depends:"Wait for detection or repair to finish before changing folders."},
+  curseKey:{purpose:"Use your CurseForge developer key for mod searches on this Windows account.",rule:"Optional override. Use 1–512 printable ASCII characters without spaces.",blank:"Blank cannot be saved. Clear override restores the profile or global key.",default:"No override",example:"A key copied from your account",effect:"Save, test and retry the search. No restart.",source:"Desktop/Host/GameToolChannel.cs · CurseKey",depends:"Wait for the current key operation to finish before editing."}
+});
 // Retain the same controls across status repaints. A profile revision owns its own requests.
 const settingsImageState=new WeakMap()
 // Some catalog records describe models or a generic movable, with no separate sprite.
@@ -76,6 +80,7 @@ window.gameImages={
     message.className='gt-talk'
     panel.append(create('summary','Game Images'),controls,message)
     controls.append(source)
+    window.eccFieldHelp?.(source,'imageSource',{host:panel})
     const button=(label,fn)=>{
       const b=create('button',label)
       b.type='button'

@@ -2,6 +2,163 @@
 ;globalThis.eccScriptTrace?.('start','editors.js');
 // Native profile settings and game configs persist independently. Protocol setup is available in desktop mode.
 (() => {
+window.eccFieldHelp?.register('editor',{
+    minRam:{
+      purpose:'Set the initial Java heap from the server pack’s memory guidance.',
+      rule:'Optional · 1–512 whole GiB, at most the maximum heap.',blank:'Blank removes the minimum override.',
+      default:'No override',example:'2',effect:'Next launch. Reapply a managed batch copy first.',
+      depends:'Use a supported Minecraft launcher without conflicting JVM flags.',source:'Desktop/ProfileBridge.ps1 · UpdateProfile'
+    },
+    DesktopJavaPath:{
+      purpose:'Choose the executable in the bin folder of a trusted local Java installation.',
+      rule:'Optional · absolute path to an existing java.exe on a fixed drive.',blank:'Blank uses Java on PATH.',
+      default:'PATH',example:'C:\\Java\\bin\\java.exe',effect:'Next Java or JAR launch.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+    },
+    RestProtocol:{
+      purpose:'Match the scheme in the server’s REST configuration.',
+      rule:'Choice · http or https.',blank:'An unset scheme uses http.',
+      default:'http',example:'http',effect:'Used for REST requests after profile reload.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+    },
+    RestPollOnlyWhenRunning:{
+      purpose:'Limit REST checks to servers ECC tracks as running. Keep this on for Palworld.',
+      rule:'Switch · Palworld requires On.',blank:'Off permits offline polling where supported.',
+      default:'On',example:'On',effect:'Applies when monitoring reloads the profile.',source:'Desktop/ProfileBridge.ps1 · Assert-DesktopRestPolicy'
+    },
+    BlockStartIfRamPercentUsed:{
+      purpose:'Use Task Manager’s Memory reading to choose when ECC should block another start.',
+      rule:'Required number · 0–100 percent. Blocks at or above the limit.',blank:'Enter 0 to disable.',
+      default:'0',example:'90',effect:'Checked before each new launch.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+    },
+    BlockStartIfFreeRamBelowGB:{
+      purpose:'Reserve free memory for Windows and other servers. Check available memory in Task Manager.',
+      rule:'Required number · 0–2147483647 GB. Blocks below this amount.',blank:'Enter 0 to disable.',
+      default:'0',example:'4',effect:'Checked before each new launch.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+    },
+    StartupTimeoutSeconds:{
+      purpose:'Allow enough time for readiness. Check a normal startup in Live Logs.',
+      rule:'Required · 1–2147483647 whole seconds.',blank:'Enter a value. Project Zomboid uses at least 600 seconds.',
+      default:'300 seconds, 600 for Project Zomboid',example:'600',effect:'Next launch.',source:'Modules/ServerManager.psm1 · _GetProfileStartupTimeoutSeconds'
+    },
+    BackupDir:{
+      purpose:'Choose the folder where Hytale should write game backups. Check the launcher settings.',
+      rule:'Optional · local fixed-drive path or server subfolder without .. segments.',blank:'Blank leaves the folder unspecified and prevents ECC backup checks.',
+      default:'Game preset',example:'backup',effect:'Next supported launch.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+    },
+    LogStrategy:{
+      purpose:'Check the game’s log names. Choose one file, the newest matching file or the matching game folder.',
+      rule:'Choice · SingleFile, NewestFile, PZSessionFolder, SPTSessionFolder or ValheimUserFolder.',blank:'Leave the saved strategy unchanged to keep the preset.',
+      default:'Game preset',example:'NewestFile',effect:'Next launch.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+    },
+    ServerLogRoot:{
+      purpose:'Find the folder containing server logs in File Explorer. NewestFile uses this instead of the subfolder.',
+      rule:'Optional · fixed-drive folder or path relative to the server.',blank:'Blank uses strategy-specific discovery.',
+      default:'Game preset',example:'logs',effect:'Next launch.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+    },
+    ServerLogSubDir:{
+      purpose:'For NewestFile without a log root, copy the folder names below the server folder.',
+      rule:'Optional · relative folder without wildcards or .. segments.',blank:'Blank adds no subfolder.',
+      default:'Game preset',example:'Saved\\Logs',effect:'Next launch.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+    },
+    ServerLogFile:{
+      purpose:'Copy the filename from the log folder. Use * for a changing date or number.',
+      rule:'Optional · .log or .txt pattern without folders, or $LOGFILE.',blank:'Blank removes this filename filter.',
+      default:'Game preset',example:'server-*.log',effect:'Next launch.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+    },
+    ServerLogPath:{
+      purpose:'For a fixed log, copy the file path from File Explorer.',
+      rule:'Optional · local .log or .txt path, absolute or server-relative.',blank:'Blank lets the selected strategy find the log.',
+      default:'Game preset',example:'logs\\latest.log',effect:'Next launch.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+    },
+    ServerLogNote:{
+      purpose:'Record how you identified the right log so another operator can find it.',
+      rule:'Optional · one line, up to 4096 characters without credentials.',blank:'Blank clears this note.',
+      default:'Game preset',example:'New file each launch',effect:'Saved with the profile. No restart.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+    },
+    CaptureOutput:{
+      purpose:'Capture console lines for Live Logs when the game lacks its own usable file.',
+      rule:'Switch · On or Off.',blank:'Off requests no capture.',
+      default:'Game preset',example:'On',effect:'Next launch.',
+      depends:'ECC can enable fallback capture or disable it to protect Valheim’s log.',source:'Desktop/ServerBridge.ps1 · LoadProfile'
+    },
+    DisableFileTail:{
+      purpose:'Turn this on if Live Logs repeats lines from both the console and a game log.',
+      rule:'Switch · On or Off.',blank:'Off allows file monitoring.',
+      default:'Off unless preset',example:'Off',effect:'Next launch. ECC can use console capture instead.',source:'Desktop/ServerBridge.ps1 · LoadProfile'
+    },
+    SaveMethod:{
+      purpose:'Choose how to save before stopping. Match the game’s documented console or API support.',
+      rule:'Choice · none, rest, SatisfactoryApi or stdin.',blank:'An unset method falls back to none.',
+      default:'Game preset',example:'stdin',effect:'Used by subsequent stops with this profile.',
+      depends:'Hytale always uses stdin. API methods need a configured route.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+    },
+    SaveWaitSeconds:{
+      purpose:'Give the game time to finish writing. Check save durations in Live Logs.',
+      rule:'Required when edited · 0–600 whole seconds.',blank:'Use 0 for no wait.',
+      default:'Game preset, otherwise 15 seconds',example:'30',effect:'After the next requested save during shutdown.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+    },
+    GracefulStopSeconds:{
+      purpose:'Allow time for a console stop to exit. Use the game’s normal shutdown duration.',
+      rule:'Required · 10–480 whole seconds.',blank:'Enter a duration.',
+      default:'180 seconds',example:'180',effect:'Next supported console stop. Expiry does not authorize a forced stop.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+    },
+    StopMethod:{
+      purpose:'Match the server’s documented shutdown method. Prefer a supported graceful stop.',
+      rule:'Choose a listed method. Only ARK offers manual shutdown.',blank:'Check the game preset before leaving this unset.',
+      default:'Game preset',example:'stdin',effect:'Next stop using this profile.',
+      depends:'Hytale uses stdin. Killing a process can lose unsaved progress.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+    },
+    StdinSaveCommand:{
+      purpose:'Copy the game’s save command from its console documentation for stdin saves.',
+      rule:'Optional · one line, up to 4096 characters without credentials.',blank:'Blank tries the legacy save command if available.',
+      default:'Game preset',example:'save-all',effect:'Next console save.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+    },
+    StdinStopCommand:{
+      purpose:'Find the graceful exit command in the game’s server console help.',
+      rule:'One line up to 4096 characters. Supply a command for stdin.',blank:'Blank can prevent graceful shutdown.',
+      default:'Game preset',example:'stop',effect:'Next console stop.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+    },
+    StdinPreferWindow:{
+      purpose:'Use the game’s console window when the batch launcher receives typed commands instead.',
+      rule:'Switch · On or Off.',blank:'Off prefers the owned input stream where supported.',
+      default:'Game preset',example:'Off',effect:'Next supported console command.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+    },
+    StdinWindowProcessName:{
+      purpose:'Find the process hosting the console in Task Manager and enter its name without the extension.',
+      rule:'Optional · process name without a path or wildcards.',blank:'Blank uses the profile process name.',
+      default:'Profile process',example:'java',effect:'Next window-based command.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+    },
+    Commands:{
+      purpose:'Edit the saved command map using the game preset as a model.',
+      rule:'Optional JSON object · up to 16384 characters and 9 levels. Each command must be an object.',blank:'Use {} to clear the map.',
+      default:'Game preset',example:'{"players":{"Type":"Rcon","Command":"list"}}',effect:'Used after the profile reloads.',
+      depends:'No credentials, forbidden commands or {player} placeholders.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+    },
+    ExtraCommands:{
+      purpose:'Keep extra command definitions from the game template separate from the main map.',
+      rule:'Optional JSON object · up to 16384 characters and 9 levels. Each definition must be an object.',blank:'Use {} to clear extras.',
+      default:'Game preset',example:'{"users":{"Type":"Rcon","Command":"list"}}',effect:'Saved with the profile. Check the active command map separately.',
+      depends:'No credentials, forbidden commands or {player} placeholders.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+    },
+    Misc:{
+      purpose:'Keep game-specific options from the existing profile. Add only documented settings.',
+      rule:'Optional JSON object · up to 16384 characters and 9 levels, without credentials.',blank:'Use {} to clear these options.',
+      default:'Game preset or {}',example:'{"Region":"West"}',effect:'Depends on the feature reading the profile.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+    },
+    Other:{
+      purpose:'Preserve custom fields from imported profiles. Saving replaces the whole extension set.',
+      rule:'Optional JSON object · up to 16384 characters and 9 levels. Keys start with Custom or X_, or are Metadata, Extensions or Tags.',
+      blank:'Use {} to remove these fields.',default:'{}',example:'{"Tags":["Test"]}',effect:'Stored with the profile. No restart for metadata.',
+      source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+    }
+});
+  const failureState=error=>error?.stale?'stale':error?.interrupted||error?.name==='AbortError'||error?.name==='TimeoutError'?'interrupted':'failed'
+  function editorFeedback(body,title,workspace){
+    const started=performance.now()
+    return (state,reason,error)=>{
+      const target=(workspace?.body||body).querySelector('.edfoot,.edstatus')
+      if(target)window.eccFeedback?.(target,state?{state,title,reason,started,journal:error?.journal}:null)
+    }
+  }
   // Only fixed UI operation names and profile identifiers belong in diagnostics.
   // Keep file contents, arguments, credential values and exceptions in the editor.
   function editorTrace(name,p,action){
@@ -146,6 +303,7 @@
     'Misc & other':[['Misc','Miscellaneous settings','json'],['Other','Additional fields','json']]
   }
   const structured=Object.values(advanced).flat().filter(([, ,type])=>type==='json')
+  const advancedText=Object.values(advanced).flat().filter(([, ,type])=>!type)
   function initial(p){
     const [,,,,,file,maxKey,portKey,base,extra,extraBody]=templates[p.id]??templates.custom
     const s=defaults(p)
@@ -590,7 +748,7 @@
         file.fields=data.fields
         file.revision=data.revision
       }else if(!['save','parse'].includes(op)||revision!==file.revision){
-        throw Error('File changed. Reload before continuing.')
+        throw Object.assign(Error('File changed. Reload before continuing.'),{stale:true})
       }
       const edits=new Map(payload.changes?.map(c=>[c.id,c.value]))
       const raw=payload.text?.replace(/\r\n?/g,'\n').trimEnd().split('\n')
@@ -652,6 +810,7 @@
         if(!path(file).toLowerCase().includes(needle))continue
         const b=document.createElement('button')
         b.className='cfgFile'
+        b.fileId=file.fileId
         b.dataset.ext=file.name.split('.').pop().toLowerCase()
         b.dataset.tip=path(file)
         b.setAttribute('aria-current',String(workspace.active===file.fileId))
@@ -693,10 +852,12 @@
       }
       row.querySelector('[aria-current=true]')?.scrollIntoView({block:'nearest',inline:'nearest'})
     }
-    function paint(message,preserve=false){
+    function paint(message,preserve=false,scanOnly=false){
       confirm=''
       drawFiles()
-      drawTabs()
+      // A scan only enumerates files. It must not replace keyboard-focused
+      // tabs or scroll the selected tab into view over the user's position.
+      if(!scanOnly)drawTabs()
       const doc=tabs.get(workspace.active)
       if(preserve&&doc&&stage.rendered===doc){
         btn('save').disabled=!dirty(doc)
@@ -720,6 +881,7 @@
       }
       const update=()=>{
         confirm=''
+        window.eccFeedback?.(q('.edstatus'),null)
         if(btn('save').disabled===dirty(doc))drawTabs()
         btn('save').disabled=!dirty(doc)
         report(dirty(doc)?'Unsaved changes':'On disk')
@@ -730,6 +892,7 @@
     }
     // Closing a floating window preserves its open drafts and in-flight request.
     workspace.paint=paint
+    workspace.body=body
     workspace.setBusy=(busy,label)=>{
       workspace.busy=busy
       q('.cfgExplorer').inert=q('.cfgTabs').inert=q('.edbar').inert=stage.inert=busy
@@ -738,16 +901,29 @@
     async function perform(label,operation){
       if(workspace.busy)return
       const trace=editorTrace('Config Editor',p,label)
+      const feedback=editorFeedback(body,'Save configuration',workspace)
+      let failure
+      if(label==='Save')feedback('pending','Waiting for the host to confirm the file write.')
+      else feedback(null)
+      const resume=body.contains(document.activeElement)?document.activeElement:null
+      const revision=p.setup?.revision
+      const scanning=label==='Scan'
       workspace.setBusy(true,label+'…')
-      let message,preserve=label==='Scan'||(!scoped&&label==='Save'&&tabs.get(workspace.active)?.mode==='Raw')
-      const resume=document.activeElement
+      let message,preserve=scanning||(!scoped&&label==='Save'&&tabs.get(workspace.active)?.mode==='Raw')
       try{message=await operation();trace.context('Received the configuration result.')}
-      catch(err){trace.fail();trace.context('Retained the current editor view.');message=label+' failed · '+err.message;preserve=true}
+      catch(err){failure=err;trace.fail();trace.context('Retained the current editor view.');message=label+' failed · '+err.message;preserve=true}
       finally{
         try{
           workspace.setBusy(false)
-          workspace.paint(message,preserve)
-          if(stage.contains(resume)&&body.isConnected&&document.activeElement===document.body)resume.focus({preventScroll:true})
+          workspace.paint(message,preserve,scanning)
+          if(label==='Save'){
+            if(failure)feedback(failureState(failure),'Draft retained. Check the file on the host before retrying.',failure)
+            else feedback('complete','The host confirmed the saved configuration.')
+          }
+          if(resume&&workspace.body===body&&body.isConnected&&revision===p.setup?.revision&&document.activeElement===document.body){
+            const target=scanning&&resume.fileId?[...list.children].find(b=>b.fileId===resume.fileId):resume
+            if(target&&(scanning?body:stage).contains(target))target.focus({preventScroll:true})
+          }
         }catch(error){trace.fail();throw error}
         finally{trace.finish()}
       }
@@ -774,9 +950,11 @@
       const doc=tabs.get(workspace.active)
       if(!doc||!dirty(doc)||workspace.busy)return
       return perform('Save',async()=>{
+        const revision=p.setup?.revision
         const {document:d}=await request('save',p,payload(doc))
+        if(revision!==p.setup?.revision)throw Object.assign(Error('Profile changed. Check the saved file before retrying.'),{stale:true})
         const saved=d.text.replace(/\r\n?/g,'\n')
-        if(!scoped&&!doc.changes?.size&&saved!==doc.draft)throw Error('Stored text differs. Draft retained. Reload to check disk.')
+        if(!scoped&&!doc.changes?.size&&saved!==doc.draft)throw Object.assign(Error('Stored text differs. Draft retained. Reload to check disk.'),{stale:true})
         Object.assign(doc,d,{text:saved,draft:saved,fields:scoped?d.fields:null,changes:scoped?new Map():null,mode:scoped?doc.mode:'Raw'})
         log('Configuration saved to disk')
         return d.backup?'Saved to disk · Backup: '+d.backup:'Saved to disk · Changes may require a restart'
@@ -981,35 +1159,48 @@
         detail==='apply'?'Apply a managed copy for '+p.prefix+'? The original stays unchanged.':
         'Restore the original launcher for '+p.prefix+'? Previous copies stay on disk.'
       state.saving=body.inert=true
+      const feedback=editorFeedback(body,reload?'Reload settings':'Save profile')
+      const revision=family==='manage'?lan.profile.revision:lan.launcher?.revision
       let saved=false
       try{
-        if((!reload||dirty())&&!await lan.review(prompt))return
+        if(!reload||dirty()){
+          feedback('waiting','Review the proposed changes before continuing.')
+          if(!await lan.review(prompt)){feedback('interrupted','Cancelled. Your edits are unchanged.');return}
+        }
         if(!reload){
+          if(!body.isConnected||revision!==(family==='manage'?lan.profile.revision:lan.launcher?.revision)){
+            feedback('stale','The profile changed. Reload it before saving.');return
+          }
+          feedback('pending','Waiting for the server PC to confirm the change.')
           if(action==='save'){
-            const revision=family==='manage'?lan.profile.revision:lan.launcher.revision
             await lan.task(family,'update',{revision,changes,...(family==='launcher'?{confirmed:true}:{})})
           }else await lan.task('launcher',detail,{revision:lan.launcher.revision,confirmed:true})
           saved=true
           log('Profile settings saved. Review scheduled operations.')
         }
+        feedback('waiting',saved?'Saved. Checking the updated settings.':'Reading the current settings.')
         const next=await lan.read()
         Object.assign(lan,next)
         for(const key of Object.keys(s))delete s[key]
         Object.assign(s,next.launcher?.settings,next.profile?.settings)
         for(const key of Object.keys(draft))delete draft[key]
         paint(saved?'Saved. Review schedules after changing this profile.':'Settings refreshed.')
-      }catch{
+        feedback('complete',saved?'Saved settings confirmed.':'Current settings loaded.')
+      }catch(error){
         status(saved?'Saved. Reload to confirm the current settings.':'Could not confirm changes. Check the host and reload before retrying.')
+        feedback(saved?'partial':failureState(error),saved?'Saved. Reload to confirm before making more edits.':'Check the server PC before retrying. Your draft is retained.',error)
       }finally{state.saving=body.inert=false}
     }
     function issues(){
       const problems=[]
       if(!lan&&!String(val('profile')).trim())problems.push('Profile name is missing.')
+      if(!lan&&nativeProfiles&&Object.hasOwn(draft,'profile')&&/[\[\]]|^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i.test(String(val('profile')).trim()))
+        problems.push('Choose a profile name without square brackets or reserved Windows device names.')
       if(!lan&&(!String(val('directory')).trim()||!String(val('executable')).trim()))problems.push('Set folder and launch file.')
       const numbers=[['capacity','Player limit',Math.max(1,p.players),9999],['port','Game port',1,65535],['poll','Monitor interval',1,300],['cpu','CPU threshold',1,100],['memory','RAM threshold',1,100],['save','Save interval',1,2147483647],['restart','Restart interval',1,2147483647],['warning','Warning',0,1440],['retries','Retry limit',0,50],['idleFirst','Startup timeout',0,10080],['idleEmpty','Empty timeout',0,10080],['restartDelay','Restart delay',0,300]]
       if(val('ram')!=='')numbers.push(['ram','Memory',1,512])
       if(val('minRam')!=='')numbers.push(['minRam','Minimum RAM',1,512])
-      if(val('ram')!==''&&Number(val('minRam'))>Number(val('ram')))problems.push('Minimum RAM exceeds maximum RAM.')
+      if(val('ram')!==''&&Number(val('minRam'))>Number(val('ram')))problems.push('Minimum RAM exceeds maximum RAM. Lower the minimum or raise the maximum.')
       if(hasSecret(val('protocol')))numbers.push(['remote','Connection port',1,65535])
       if(Object.hasOwn(draft,'StartupTimeoutSeconds'))numbers.push(['StartupTimeoutSeconds','Startup timeout',lan?.launcher?.startupMinimum||1,2147483647])
       for(const [key,max] of [['BlockStartIfRamPercentUsed',100],['BlockStartIfFreeRamBelowGB',2147483647]]){
@@ -1017,20 +1208,48 @@
       }
       if(Object.hasOwn(draft,'SaveWaitSeconds'))numbers.push(['SaveWaitSeconds','Save wait',0,600])
       if(Object.hasOwn(draft,'GracefulStopSeconds'))numbers.push(['GracefulStopSeconds','Graceful stop wait',10,480])
+      if(p.id==='pw'&&val('RestPollOnlyWhenRunning')===false)
+        problems.push('In REST & startup, turn on Poll REST only while running for Palworld.')
+      for(const [key,label] of advancedText){
+        if(!Object.hasOwn(draft,key))continue
+        if(draft[key].length>4096||/[\x00-\x1f]/.test(draft[key]))problems.push(label+' must be a single line up to 4096 characters.')
+      }
+      if(draft.DesktopJavaPath&&!/^[a-z]:[\\/](?:[^:*?"<>|]+[\\/])?java\.exe$/i.test(draft.DesktopJavaPath))
+        problems.push('In Launcher, enter the full local path to java.exe or clear the field to use PATH.')
+      if(draft.BackupDir&&/(^|[\\/])\.\.([\\/]|$)/.test(draft.BackupDir))
+        problems.push('In REST & startup, use a backup folder without parent (..) segments.')
+      if(draft.ServerLogSubDir&&/(?:^[\\/]|(^|[\\/])\.\.([\\/]|$)|[:*?"<>|])/.test(draft.ServerLogSubDir))
+        problems.push('In Logs, use a relative subfolder without parent segments or wildcards.')
+      if(draft.ServerLogFile&&!/^\$LOGFILE$/i.test(draft.ServerLogFile)&&
+          (/[\\/:]/.test(draft.ServerLogFile)||!/[.](log|txt)$/i.test(draft.ServerLogFile)))
+        problems.push('In Logs, enter only a .log or .txt filename pattern, such as server-*.log.')
+      if(draft.ServerLogPath&&!/[.](log|txt)$/i.test(draft.ServerLogPath))
+        problems.push('In Logs, choose a path ending in .log or .txt.')
+      if(draft.StdinWindowProcessName&&/[\\/:*?"<>|]/.test(draft.StdinWindowProcessName))
+        problems.push('In Save & shutdown, enter the window process name without a path or wildcards.')
       for(const [key,label] of structured){
         if(!Object.hasOwn(draft,key))continue
         if(draft[key].length>16384){problems.push(label+' exceeds 16,384 characters.');continue}
         try{
           const data=JSON.parse(draft[key])
-          if(!data||typeof data!=='object'||Array.isArray(data))problems.push(label+' must be a JSON object.')
-        }catch{problems.push(label+' contains invalid JSON. Check quotes, commas and braces.')}
+          const object=v=>v!==null&&typeof v==='object'&&!Array.isArray(v)
+          const tooDeep=(value,level)=>value!==null&&typeof value==='object'&&
+            (level>9||Object.values(value).some(child=>tooDeep(child,level+1)))
+          if(!object(data))problems.push(label+' must be a JSON object. Use {} for an empty object.')
+          else if(tooDeep(data,1))problems.push(label+' exceeds 9 levels. Reduce nested objects and arrays.')
+          else if(key==='Other'&&Object.keys(data).some(k=>!/^(?:(?:Custom|X_)[a-z0-9_.-]{0,60}|Metadata|Extensions|Tags)$/i.test(k)))
+            problems.push('Other accepts Custom or X_ prefixes with up to 60 letters, numbers, dots, dashes or underscores, plus Metadata, Extensions or Tags.')
+          else if(key.endsWith('Commands')&&Object.values(data).some(v=>!object(v)))
+            problems.push(label+' requires a JSON object for each command. Check the example below the field.')
+        }catch{problems.push(label+' needs a JSON object. Check quotes, commas and braces or use {} to clear it.')}
       }
       for(const [key,label,min,max] of numbers){
         if(lan&&!Object.hasOwn(draft,key))continue
-        if(!/^\d+$/.test(val(key))||+val(key)<min||+val(key)>max)problems.push(label+' must be '+min+'–'+max+'.')
+        if(!/^\d+$/.test(val(key))||+val(key)<min||+val(key)>max)problems.push(label+' must be a whole number from '+min+' to '+max+'.')
       }
       if(val('auto')&&+val('warning')>=+val('restart'))problems.push('Restart warning must be shorter than the interval.')
       if(hasSecret(val('protocol'))&&!val('address').trim())problems.push('Set the connection address.')
+      else if(hasSecret(val('protocol'))&&/[@/?#\\]/.test(val('address')))problems.push('Use only a host name or IP in Connections. Remove the URL and any credentials.')
       return problems
     }
     function commandHostWarning(){
@@ -1051,7 +1270,8 @@
       return problems
     }
     const field=(k,label,type='text')=>{
-      if(lan&&k==='profile')return '<label>'+label+'<input readonly value="'+esc(p.profile)+'"></label>'
+      if(lan&&k==='profile')return '<label>'+label+'<input readonly data-guide-key="profile" value="'+esc(p.profile)+'"></label>'
+      if(!lan&&k==='DesktopJavaPath'&&p.setup?.protectedFields?.includes(k))return '<div class="edhint">Protected Java path retained. Use the original configuration source.</div>'
       if(lan&&!Object.hasOwn(s,k))return ''
       const value=val(k)??'',attr='data-key="'+k+'"'
       const html=Array.isArray(type)?'<select '+attr+'>'+type.map(o=>'<option '+(value===o?'selected':'')+'>'+o+'</option>').join('')+'</select>':
@@ -1073,9 +1293,11 @@
         if(lan&&!Object.hasOwn(s,key))return ''
         if(p.id==='hy'){
           if(key==='StopMethod')return hint('Hytale shuts down through its owned console. ECC waits for exit without force-closing Java.')
+          if(key==='SaveMethod')return hint('Hytale saves through its owned console. ECC always uses stdin for this game.')
           if(key==='StdinPreferWindow'||key==='StdinWindowProcessName')return ''
         }
         if(p.setup?.protectedFields?.includes(key))return hint(label+' · Protected value retained on disk.')
+        if(key==='StopMethod'&&p.id==='ark')type=['manual',...type]
         const value=val(key)??''
         if(type==='json'){
           return '<label class="edwide">'+esc(label)+' · JSON object'+
@@ -1124,7 +1346,7 @@
           html=hint(p.name+' · '+p.profile+' ['+p.prefix+'] · '+(nativeProfiles?serverState(p):p.online?'Running':'Stopped')+' · '+(p.players??'—')+' / '+p.capacity+' players')+
             hint(window.eccLaunchSource({executable:val('executable'),launch:val('launch')})[0]+' · '+val('executable')+' · '+route)+['Profile Editor','Config Editor','Performance','Server Commands'].map(link).join('');break
         case 'General':
-          html=field('profile','Profile name')+'<label>Profile ID<input readonly value="'+esc(p.prefix)+'"></label>'+
+          html=field('profile','Profile name')+'<label>Profile ID<input readonly data-guide-key="prefix" value="'+esc(p.prefix)+'"></label>'+
             field('capacity','Player limit','number')+field('port','Game port','number')+field('directory','Server folder')+
             field('priority','Process priority',priorities)+field('boot','Start with ECC','check')+(nativeProfiles?field('config','Config path · optional'):'')+link('Server Manager')
           if(val('priority')==='Realtime')html+=hint('Realtime can starve the operating system. Select a lower priority.')
@@ -1214,7 +1436,68 @@
           button.disabled=dirty()||!lan.launcher?.editable
         for(const button of body.querySelectorAll('.edfoot [data-action="save"],.edfoot [data-action="reset"]'))button.disabled=!dirty()
       }
+      function intervalNote(key){
+        if(lan)return 'Check the active interval, global switches and any profile overrides on the server PC.'
+        const override=val('useIntervals'),profile=p.setup||{},prefs=window.eccPreferences
+        const minutes=n=>Number(n)===1?'1 minute':Number(n)+' minutes'
+        const chosen=()=>Number.isInteger(Number(val(key)))&&Number(val(key))>0?
+          'Profile override · '+minutes(val(key))+'.':'Enter a positive whole number of minutes for the override.'
+        if(key==='save'){
+          if(['vh','sf'].includes(p.id))return 'This game manages its own saves.'
+          if(profile.profileSaveDisabled)return 'Automatic saves are disabled in the saved game profile.'
+          if(nativeProfiles&&!['stdin','rest'].includes(String(val('SaveMethod')).toLowerCase()))
+            return 'ECC automatic saves require the stdin or REST save method.'
+          if(prefs?.AutoSaveEnabled===false)return 'Automatic saves are off in Global Settings.'
+          if(override)return chosen()
+          if(profile.profileSaveMinutes)return 'Inherited from the game profile · '+minutes(profile.profileSaveMinutes)+'. This takes priority over Global Settings.'
+          return prefs?.AutoSaveIntervalMinutes?'Inherited from Global Settings · '+minutes(prefs.AutoSaveIntervalMinutes)+'.':
+            'Global interval unavailable. Check Automations in Global Settings.'
+        }
+        if(profile.profileRestartDisabled)return 'Scheduled restarts are disabled in the saved game profile.'
+        if(!val('auto'))return 'Turn on Automatic restart to use this schedule.'
+        if(prefs?.ScheduledRestartEnabled===false)return 'Scheduled restarts are off in Global Settings.'
+        if(key==='warning')return !override?'Standard warnings at 60, 30, 15, 10, 5, 2 and 1 minute when applicable.':
+          String(val(key))==='0'?'No custom warning.':chosen()
+        if(override)return chosen()
+        return prefs?.ScheduledRestartHours?'Inherited from Global Settings · '+minutes(prefs.ScheduledRestartHours*60)+'.':
+          'Global interval unavailable. Check Automations in Global Settings.'
+      }
+      function explainFields(){
+        if(!window.eccFieldHelp)return
+        for(const input of body.querySelectorAll('.edgrid :is([data-key],[data-guide-key],[data-secret])')){
+          const key=input.dataset.key||input.dataset.guideKey||'serverCredential'
+          const options={}
+          if(input.readOnly)options.disabled=lan?'Read only here. Use Profiles on the server PC.':'Read only here. Use Profiles to rename the ID.'
+          else if(input.disabled){
+            if(lan)options.disabled=!editable(key)?'Locked on the server PC. Check access and pending operations.':
+              'Save or discard the current settings group before editing the other group.'
+            else if(val('launch')==='Original')options.disabled='Original uses the vendor launcher. Choose another launch mode to edit overrides.'
+            else options.disabled='Choose a managed batch copy or a supported JAR launch to edit heap limits.'
+          }
+          if(key==='args'&&p.setup?.argsHidden)options.note='Hidden arguments stay intact when left blank. Enter text only to replace them.'
+          if(key==='serverCredential')options.note='Apply credential is a separate operation. Save profile does not apply this value.'
+          if(key==='StopMethod'&&p.id==='ark')options.note='Manual disables automatic stop and restart commands. Save and exit with the game’s own tools, then verify the server is offline.'
+          if(key==='readback')options.note='This saves a preference. Use Rescan & import to read the server configuration now.'
+          if(key==='priority')options.note=lan?'Realtime cannot be selected in a browser.':
+            'Save affects future launches. Save and apply priority also targets the current owned process.'
+          if(key==='StartupTimeoutSeconds'&&p.id==='pz'){
+            options.preset='600 seconds'
+            options.note=lan?'Browser edits require at least 600 seconds.':'Shorter values still allow 600 seconds for Project Zomboid.'
+          }
+          if(key==='RestPollOnlyWhenRunning'&&p.id==='pw')options.note='Turn this on before saving Palworld settings.'
+          if(key==='ServerLogSubDir'&&val('ServerLogRoot'))options.note='An explicit log root takes precedence for NewestFile.'
+          if(key==='CaptureOutput'&&p.id==='vh')options.note='While tailing ValheimUserFolder, ECC turns capture off to protect the game log.'
+          if(key==='StdinSaveCommand'&&p.id==='hy')options.note='Hytale uses the saved backup command or backup when none is set.'
+          if(key==='StdinStopCommand'&&p.id==='hy')options.note='Hytale uses stop when no command is set.'
+          if(['save','restart','warning'].includes(key))options.note=intervalNote(key)
+          // Leave the accessible name short. The helper adds the explanation as a description.
+          const label=input.closest('label')?.firstChild
+          if(label?.nodeType===Node.TEXT_NODE)input.setAttribute('aria-label',label.textContent.trim())
+          window.eccFieldHelp(input,key,options)
+        }
+      }
       function preview(){
+        window.eccFeedback?.(body.querySelector('.edfoot'),null)
         if(lan)return syncLan()
         const code=body.querySelector('.edcommand')
         if(!code)return
@@ -1244,9 +1527,13 @@
           if(summary)summary.hidden=true
           status(dirty()?lan?'Unsaved draft · Save automation separately from launcher settings.':'Unsaved draft':'No changes.')
           if(['protocol','priority','launch'].includes(k))paint()
-          else preview()
+          else{
+            preview()
+            if(lan||['executable','useIntervals','auto','save','restart','warning','ServerLogRoot'].includes(k))explainFields()
+          }
         }
       }
+      explainFields()
       for(const button of body.querySelectorAll('button[data-action]')){
         button.onclick=async()=>{
           if(state.saving)return
@@ -1263,24 +1550,37 @@
           if(action==='insertPath')return window.insertLaunchPath(button,body.querySelector('[data-key="args"]'),val('directory'),status)
           if(nativeProfiles&&action==='check'){
             if(Object.values(state.drafts).some(x=>Object.keys(x).length))return status('Save or discard profile edits first.')
-            if(button.disabled)return
+            if(button.disabled||state.checking)return
+            state.checking=true
             const current=verification
             const revision=p.setup.revision
-            button.disabled=true
+            const feedback=editorFeedback(body,'Verify profile')
+            const checks=[...body.querySelectorAll('[data-action^="check:"]:enabled')]
+            for(const check of checks)check.disabled=true
             status('Checking saved profile…')
+            feedback('pending',detail==='connection'?'Testing the selected connection.':'Checking the saved profile on the server PC.')
             try{
               const result=await window.profileMaintenance(p,'verify',detail)
-              if(current!==verification||p.setup.revision!==revision)return
+              if(current!==verification||p.setup.revision!==revision){
+                if(tab==='Verify')feedback('stale','The profile changed. Verify the current version again.')
+                return
+              }
               if(detail==='offline'){delete current.settings;delete current.files}
               else if(detail!=='connection')delete current.offline
               current[detail]=result
-              if(tab==='Verify')paint(result.status==='attention'?'Review the findings above.':'Check finished.')
+              if(tab==='Verify'){
+                paint(result.status==='attention'?'Review the findings above.':'Check finished.')
+                feedback(result.severity==='untested'?'partial':'complete','Review the findings above before starting.')
+              }
             }catch(err){
               // Keep the error visible in the editor even when the host has
               // already recorded the specific cause under this request ID.
               if(err?.reported!==true)trace.fail()
-              if(current===verification&&tab==='Verify'){delete current[detail];paint(err.message)}
-            }finally{button.disabled=false}
+              if(current===verification&&tab==='Verify'){
+                delete current[detail];paint(err.message)
+                feedback(p.setup.revision!==revision?'stale':failureState(err),'Check the saved profile and retry verification.',err)
+              }
+            }finally{state.checking=false;for(const check of checks)check.disabled=false}
             return
           }
           if(action==='page'){maintenanceMessage='';tab=detail;paint();return}
@@ -1295,6 +1595,12 @@
             const input=body.querySelector('[data-secret]')
             const secret=detail==='apply'?input?.value:undefined
             if(input&&detail==='apply'&&!secret)return status('Enter a password or token.')
+            if(input&&detail==='apply'&&(secret.length>2048||/[\p{Cc}\p{Zl}\p{Zp}]|^\s|\s$/u.test(secret))){
+              input.setAttribute('aria-invalid','true')
+              input.oninput=()=>input.removeAttribute('aria-invalid')
+              input.focus()
+              return status('Use up to 2048 characters. Remove control characters and spaces at either end.')
+            }
             state.saving=true
             for(const el of editorsFor(p))el.inert=true
             status('Checking local profile…')
@@ -1340,7 +1646,7 @@
             const apply=action==='applyPriority'&&nativeProfiles
             const pin={pid:p.pid,started:p.started,revision:p.setup?.revision}
             if(apply&&(!p.online||serverLocked(p)))return status('Wait for a running server with verified ownership, or use Save profile.')
-            let outcome=''
+            let outcome='',saveResult
             const issue=issues()[0]
             if(issue)return status(issue)
             const realtime=val('priority')==='Realtime'
@@ -1394,19 +1700,25 @@
             if(nativeProfiles){
               state.saving=true
               status('Saving profile…')
+              const feedback=editorFeedback(body,'Save profile')
+              feedback('pending','Checking the profile revision and saving changes.')
+              let partial=false,priorityError
               for(const el of editorsFor(p))el.inert=true
               try{
                 if(Object.keys(edits).length)p.setup=await window.updateStoredProfile(p,edits)
                 applySavedSettings(state,p,edits)
                 if(Object.hasOwn(edits,'config'))doc.displayPath=s.config||doc.file
                 if(apply){
+                  feedback('waiting','Profile saved. Waiting for the priority change.')
                   try{
                     if(pin.pid!==p.pid||pin.started!==p.started||!p.online)throw Error('The selected process changed.')
                     const {result}=await window.serverRequest('priority',p,{mode:p.setup.priority.replaceAll(' ',''),op:realtime?'ConfirmRealtime':'Apply'})
                     outcome=result.message
-                    if(!result.success)trace.fail()
+                    if(!result.success){partial=true;trace.fail()}
                   }catch(error){
                     trace.fail()
+                    partial=true
+                    priorityError=error
                     outcome='Profile saved. Priority change unconfirmed. '+error.message
                   }
                   log(outcome)
@@ -1414,12 +1726,14 @@
               }catch(err){
                 trace.fail()
                 status('Save failed · '+err.message)
+                feedback(failureState(err),'Draft retained. Check the current profile before retrying.',err)
                 log(name+' save failed · draft retained')
                 return
               }finally{
                 state.saving=false
                 for(const el of editorsFor(p))el.inert=false
               }
+              saveResult=()=>feedback(partial?'partial':'complete',partial?'Profile saved. Confirm the running process priority before retrying.':'Saved settings confirmed.',priorityError)
             }
             if(nextText!==undefined){doc.previous=doc.text;doc.text=doc.draft=nextText}
             for(const key of touched){
@@ -1435,12 +1749,33 @@
             verification={}
             refresh();notifyEditors(body,p);log(name+(nativeProfiles?' · Profile saved locally':' saved in preview'))
             paint(outcome||(nativeProfiles?'Profile saved locally':p.online?'Saved · launch changes need restart':'Saved for this session'))
+            saveResult?.()
           }
         }
       }
     }
     body.addEventListener('settingsSaved',e=>{
-      if(e.detail===p){verification={};paint(Object.keys(draft).length?'Changes elsewhere · draft retained':'Settings refreshed')}
+      if(e.detail!==p)return
+      // The draft remains authoritative. Rebuild saved values, then restore
+      // location only for the same enabled field. Never copy credential text.
+      const grid=body.querySelector('.edgrid')
+      const top=grid?.scrollTop
+      const active=document.activeElement
+      const key=body.contains(active)&&active.dataset.key
+      const action=body.contains(active)&&active.dataset.action
+      const range=key&&active.selectionStart!=null&&[active.selectionStart,active.selectionEnd,active.selectionDirection]
+      const scroll=range&&[active.scrollLeft,active.scrollTop]
+      verification={}
+      paint(dirty()?'Changes elsewhere · draft retained':'Settings refreshed')
+      if(top)body.querySelector('.edgrid').scrollTop=top
+      if(!key&&!action)return
+      const target=body.querySelector(key?'[data-key="'+CSS.escape(key)+'"]':'[data-action="'+CSS.escape(action)+'"]')
+      if(!target||target.disabled||!body.isConnected||body.inert)return
+      target.focus({preventScroll:true})
+      if(range&&target.value===active.value){
+        target.setSelectionRange(...range)
+        target.scrollTo(...scroll)
+      }
     })
     if(lan&&manager){
       const stage=(revision,patch)=>{

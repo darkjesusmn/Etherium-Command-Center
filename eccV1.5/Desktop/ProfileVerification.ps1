@@ -1,4 +1,247 @@
 # Read-only worker. Return only fixed guidance and locally validated repair candidates.
+function Get-EccJoinRequirements($p,$row){
+    # A pack declaration, subscription or local file alone never proves a client
+    # requirement. Keep raw IDs, filenames, launch text and config values private.
+    $empty=@{version='';loader='';modCount=$null;modSource='';required=@();clientRequiredCount=$null;clientPacksRequired=$null}
+    $facts=$empty.Clone()
+    $budget=@{entries=0;clock=[Diagnostics.Stopwatch]::StartNew()}
+    function Read-JoinMetadata($path){
+        $file=LocalPath $path
+        if(!(Test-EccLocalEntry $file)){return}
+        if([IO.FileInfo]::new($file).Length -gt 128KB){throw 'Large metadata'}
+        [Ecc.ConfigFiles]::Read($file,$null).Text
+    }
+    function Add-JoinCount([int]$count,[string]$label){
+        if($null -eq $facts.modCount){
+            $facts.modCount=0
+            $facts.modSource=($facts.modSource+' '+$label).Trim()
+        }
+        $facts.modCount+=$count
+    }
+    function Measure-JoinFolder($relative,$pattern,$label,$exclude='',$marker=''){
+        # One directory only. No archive reads, recursive inventory or hashing.
+        $dir=LocalPath "$root\$relative"
+        if(!(Test-EccLocalEntry $dir -Directory)){return}
+        $count=0
+        foreach($entry in [IO.DirectoryInfo]::new($dir).EnumerateFileSystemInfos()){
+            if(++$budget.entries -gt 1024 -or $budget.clock.ElapsedMilliseconds -gt 450){throw 'Folder budget'}
+            if($entry.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Linked entry'}
+            $name=$entry.Name
+            if($name -match '^\.|^ECC[-_.]|\.disabled$' -or ($exclude -and $name -match $exclude)){continue}
+            if($entry -is [IO.FileInfo]){
+                if($pattern -and $name -match $pattern -and $entry.Length){$count++}
+            }elseif($marker){
+                $leaf=if($marker -eq '.uplugin'){$name+$marker}else{$marker}
+                $path=[IO.Path]::Combine($entry.FullName,$leaf)
+                if((Test-EccLocalEntry $path) -and [IO.FileInfo]::new($path).Length){$count++}
+            }
+        }
+        Add-JoinCount $count $label
+    }
+    function Get-ExplicitJoinFiles($pack,$text){
+        # Inspect only the client field in the local index. Never follow paths,
+        # infer a client default or load URLs, hashes and provider metadata.
+        if(($pack.formatVersion -isnot [int] -and $pack.formatVersion -isnot [long]) -or $pack.formatVersion -ne 1 -or
+            $pack.files -isnot [array] -or $pack.files.Count -gt 512 -or !$pack.files.Count){return}
+        $paths=@{};$explicit=0;$required=0
+        foreach($item in $pack.files){
+            $relative=$item.path
+            if($item -isnot [pscustomobject] -or $relative -isnot [string] -or $relative.Length -gt 260 -or
+                $relative -match '(?:^|/)(?:$|[. /])|[. ](?:/|$)|[\\:*?"<>|\p{Cc}\p{Cf}]' -or $paths.ContainsKey($relative)){return}
+            $paths[$relative]=$true
+            if(!$item.PSObject.Properties['env']){continue}
+            if($item.env -isnot [pscustomobject]){return}
+            if(!$item.env.PSObject.Properties['client']){continue}
+            $client=$item.env.client
+            if($client -isnot [string] -or $client -cnotin 'required','optional','unsupported'){return}
+            $explicit++
+            if($client -ceq 'required'){$required++}
+        }
+        # ConvertFrom-Json can discard duplicate keys. Withhold a count if the
+        # original declaration and the projected client/path fields disagree.
+        if(!$explicit -or [regex]::Matches($text,'(?i)"client"\s*:').Count -ne $explicit -or
+            [regex]::Matches($text,'(?i)"path"\s*:').Count -ne $paths.Count -or
+            [regex]::Matches($text,'(?i)"(?:formatVersion|files)"\s*:').Count -ne 2){return}
+        return $required
+    }
+    function Read-JoinJavaPack {
+        $versions=@{};$loaders=@{}
+        $clientCount=$null
+        $labels=@{fabric='Fabric';quilt='Quilt';forge='Forge';neoforge='NeoForge'}
+        foreach($marker in 'manifest.json','modrinth.index.json','variables.txt'){
+            $text=Read-JoinMetadata "$root\$marker"
+            if($null -eq $text){continue}
+            $version=$null
+            if($marker -eq 'variables.txt'){
+                if(!(Test-EccLocalEntry "$root\start.bat") -and !(Test-EccLocalEntry "$root\run.bat")){continue}
+                foreach($key in 'MINECRAFT_VERSION','MODLOADER'){
+                    $rows=[regex]::Matches($text,'(?im)^[ \t]*'+$key+'[ \t]*=([^\r\n]*)')
+                    if($rows.Count -gt 1){throw 'Conflicting pack settings'}
+                    if(!$rows.Count){continue}
+                    $value=$rows[0].Groups[1].Value.Trim() -replace '^"([^"]+)"$','$1'
+                    if($key -eq 'MINECRAFT_VERSION'){$version=$value}
+                    elseif($labels.ContainsKey($value)){$loaders[$labels[$value]]=$true}
+                    else{throw 'Unknown loader'}
+                }
+            }else{
+                if($text -notmatch '^\s*\{' -or $text -match '\\u[0-9a-f]{4}[\w-]*"\s*:'){throw 'Invalid declaration'}
+                $pack=ConvertFrom-Json -InputObject $text -ErrorAction Stop
+                if($marker -eq 'manifest.json'){
+                    if($pack.manifestType -isnot [string] -or $pack.manifestType -cne 'minecraftModpack'){continue}
+                    if([regex]::Matches($text,'(?i)"minecraft"\s*:').Count -ne 1 -or
+                        [regex]::Matches($text,'(?i)"version"\s*:').Count -gt 1+[int][bool]$pack.PSObject.Properties['version']){throw 'Repeated declaration'}
+                    $version=$pack.minecraft.version
+                    foreach($loader in $pack.minecraft.modLoaders){
+                        if($loader.primary -isnot [bool] -or !$loader.primary){continue}
+                        if($loader.id -isnot [string] -or $loader.id -notmatch '\A(forge|neoforge|fabric|quilt)-[0-9][a-z0-9.+_-]{0,63}\z'){throw 'Unknown loader'}
+                        $loaders[$labels[$Matches[1]]]=$true
+                    }
+                }else{
+                    if($pack.game -isnot [string] -or $pack.game -cne 'minecraft' -or $pack.dependencies -isnot [pscustomobject] -or
+                        [regex]::Matches($text,'(?i)"(?:game|dependencies|minecraft)"\s*:').Count -ne 3){throw 'Wrong or ambiguous game'}
+                    $version=$pack.dependencies.minecraft
+                    $clientCount=Get-ExplicitJoinFiles $pack $text
+                    foreach($key in 'forge','neoforge','fabric-loader','quilt-loader'){
+                        if($pack.dependencies.$key -is [string] -and $pack.dependencies.$key -match '\A[0-9][a-z0-9.+_-]{0,63}\z'){
+                            $loaders[$labels[($key -replace '-loader$','')]]=$true
+                        }
+                    }
+                }
+            }
+            if($version -isnot [string] -or $version -cnotmatch '\A1\.[0-9]{1,3}(?:\.[0-9]{1,3})?\z'){throw 'Unknown game version'}
+            $versions[$version]=$true
+        }
+        if($versions.Count -eq 1 -and $loaders.Count -le 1){
+            $facts.version=@($versions.Keys)[0]
+            if($loaders.Count){$facts.loader=@($loaders.Keys)[0]}
+            $facts.clientRequiredCount=$clientCount
+            $facts.modSource='Server pack declaration.'
+        }
+    }
+    function Measure-JoinWorld {
+        $props=Read-JoinMetadata "$root\server.properties"
+        $setting=[regex]::Matches($props,'(?im)^[ \t]*texturepack-required[ \t]*[=:]([^\r\n]*)')
+        if($setting.Count -eq 1 -and $setting[0].Groups[1].Value.Trim() -cmatch '^(true|false)\z'){
+            $facts.clientPacksRequired=$Matches[1] -ceq 'true'
+        }
+        $levels=[regex]::Matches($props,'(?im)^[ \t]*level-name[ \t]*=([^\r\n]*)')
+        if($levels.Count -ne 1){return}
+        $name=$levels[0].Groups[1].Value.Trim()
+        if($name -notmatch '\A[\w .()-]{1,100}\z' -or $name -match '^[ .]|[ .]$|^(?:con|aux|nul|prn|com\d|lpt\d)(?:\.|$)'){return}
+        foreach($kind in 'behavior','resource'){
+            $list=Read-JoinMetadata "$root\worlds\$name\world_$($kind)_packs.json"
+            if($null -eq $list){continue}
+            if($list -notmatch '^\s*\['){throw 'World list'}
+            $seen=@{}
+            foreach($item in (ConvertFrom-Json -InputObject $list -ErrorAction Stop)){
+                $id=$item.pack_id
+                if($id -isnot [string] -or $id -notmatch '\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z' -or
+                    [guid]$id -eq [guid]::Empty -or $seen.ContainsKey($id) -or $seen.Count -ge 512 -or
+                    $item.version -isnot [array] -or $item.version.Count -ne 3){throw 'World reference'}
+                foreach($v in $item.version){if(($v -isnot [int] -and $v -isnot [long]) -or $v -lt 0 -or $v -gt 65535){throw 'World revision'}}
+                $seen[$id]=$true
+            }
+            Add-JoinCount $seen.Count 'Selected world pack references'
+        }
+    }
+    try{
+        $game=@{mc='Minecraft';pz='ProjectZomboid';vh='Valheim';hy='Hytale';pw='Palworld';sf='Satisfactory';dz='7DaysToDie';spt='SPT';terraria='Terraria';rust='Rust';ark='Ark'}[$row.id]
+        $edition=[string]$p.EditionId
+        if(!$game -or ($p.KnownGame -and $p.KnownGame -ne $game) -or ($row.editionId -and $edition -ne $row.editionId) -or
+            ($edition -and @{bed='mc';asa='ark';ase='ark';rust='rust';terraria='terraria'}[$edition] -ne $row.id)){return $empty}
+        $root=LocalPath $p.FolderPath
+        if(!(Test-EccLocalEntry $root -Directory)){return $empty}
+        $launcher=[IO.Path]::GetFileName([string]$p.Executable)
+        switch($row.id){
+            mc {
+                $bed=Test-EccLocalEntry "$root\bedrock_server.exe"
+                if($edition -eq 'bed' -or $launcher -eq 'bedrock_server.exe' -or $bed){
+                    if($bed -and $launcher -eq 'bedrock_server.exe'){Measure-JoinWorld}
+                    break
+                }
+                try{Read-JoinJavaPack}catch{} # Independent file count can still be useful.
+                Measure-JoinFolder 'mods' '\.jar$' 'Local mod JAR files' '^(?:server|minecraft_server.*)\.jar$'
+            }
+            ark {
+                if($edition -eq 'asa' -and $p.LaunchArgs -match '(?:^|\s)-mods=' -and $p.EccDesktop.ascendedMods.order.Count -le 1024){
+                    $selected=Get-EccAscendedModSelection $p $row.revision
+                    Add-JoinCount $selected.enabled.Count 'Ascended launch mod IDs'
+                }elseif($edition -eq 'ase' -and $launcher -eq 'ShooterGameServer.exe' -and $p.LaunchArgs -notmatch '(?:^|[\s?-])(?:activemods|gamemodids|mods)\s*='){
+                    $ini=Read-JoinMetadata "$root\ShooterGame\Saved\Config\WindowsServer\GameUserSettings.ini"
+                    $server=$false;$value=$null
+                    foreach($line in ($ini -split '\r?\n')){
+                        if($line -match '^\s*\[([^\]]+)\]'){$server=$Matches[1] -eq 'ServerSettings'}
+                        elseif($server -and $line -match '^\s*ActiveMods\s*=(.*)$'){
+                            if($null -ne $value){return $empty}
+                            $value=$Matches[1].Trim()
+                        }
+                    }
+                    if($null -eq $value){return $empty}
+                    $ids=@{}
+                    if($value){
+                        foreach($part in $value.Split(',')){
+                            $id=$part.Trim()
+                            if($id -notmatch '^[1-9][0-9]{0,17}\z' -or $ids.ContainsKey($id) -or $ids.Count -ge 1024){return $empty}
+                            $ids[$id]=$true
+                        }
+                    }
+                    Add-JoinCount $ids.Count 'Evolved ActiveMods entries'
+                }
+            }
+            pz {
+                $launch=''
+                $ini=Read-JoinMetadata (Resolve-CredentialConfig $p 'ProjectZomboid' ([ref]$launch))
+                $active=[regex]::Matches($ini,'(?im)^[ \t]*Mods[ \t]*=([^\r\n]*)')
+                if($active.Count -ne 1){return $empty}
+                $ids=@{}
+                foreach($part in $active[0].Groups[1].Value.Split(';')){
+                    $id=$part.Trim().TrimStart('\')
+                    if(!$id){continue}
+                    if($id.Length -gt 128 -or $id -match '[\p{Cc}\p{Cf}]' -or $ids.Count -ge 1024){return $empty}
+                    $ids[$id]=$true
+                }
+                Add-JoinCount $ids.Count 'Enabled mod names in the selected server INI'
+            }
+            hy {
+                $folder='mods'
+                if($p.Executable -match '^Server[\\/]HytaleServer\.jar$' -and (Test-EccLocalEntry (LocalPath "$root\Server\mods") -Directory)){
+                    if(Test-EccLocalEntry "$root\mods" -Directory){return $empty}
+                    $folder='Server\mods'
+                }
+                Measure-JoinFolder $folder '\.(?:jar|zip)$' 'Local mod archives and manifest folders' '^(?:HytaleServer\.jar|Assets\.zip)$' 'manifest.json'
+            }
+            spt {
+                $servers=@(foreach($folder in '','SPT','SPT_Runtime'){
+                    if(Test-EccLocalEntry (LocalPath "$root\$folder\SPT.Server.exe")){$folder}
+                })
+                if($servers.Count -eq 1){
+                    Measure-JoinFolder "$($servers[0])\user\mods" '' 'Local SPT server package folders' '^(?:Fika|spt|aki|BepInEx|core)(?:$|[._-])' 'package.json'
+                }
+            }
+            vh {Measure-JoinFolder 'BepInEx\plugins' '\.dll$' 'Top-level BepInEx plugin DLLs'}
+            pw {
+                foreach($folder in '~mods','LogicMods'){
+                    Measure-JoinFolder "Pal\Content\Paks\$folder" '\.pak$' 'Local mod PAK files' '^(pakchunk|Pal-Windows)'
+                }
+            }
+            sf {Measure-JoinFolder 'FactoryGame\Mods' '' 'Local mod descriptor folders' '^(SML|FactoryGame|Engine)$' '.uplugin'}
+            dz {Measure-JoinFolder 'Mods' '' 'Local ModInfo folders' '^0_TFP_' 'ModInfo.xml'}
+            rust {
+                if($launcher -ne 'RustDedicated.exe'){return $empty}
+                foreach($folder in 'oxide','carbon','umod'){Measure-JoinFolder "$folder\plugins" '\.cs$' 'Local server plugin scripts'}
+            }
+            terraria {
+                if(!$edition -and ($launcher -match '^(?:start[-_])?tModLoader(?:Server)?\.(?:bat|cmd|dll|exe)$' -or
+                    ($launcher -eq 'dotnet.exe' -and $p.LaunchArgs -match '(?:^|\s)"?tModLoader\.dll"?(?:\s|$)'))){
+                    $facts.loader='tModLoader'
+                    Measure-JoinFolder 'Mods' '\.tmod$' 'Local tModLoader files'
+                }
+            }
+        }
+        return $facts
+    }catch{return $empty}
+}
+
 function Invoke-DesktopVerification($p,$row,$mode){
     $eccSpan=[Diagnostics.Stopwatch]::StartNew()
     $eccFailed=$false
@@ -118,20 +361,29 @@ function Invoke-DesktopVerification($p,$row,$mode){
                 Add-VerificationResult blocked connections "$field prevents local startup. Review the endpoint in Server Manager."
             }
         }
-        if($p.StopMethod -notin '','stdin','processKill','processName','SatisfactoryApi' -or
+        if(($p.StopMethod -notin '','stdin','processKill','processName','SatisfactoryApi' -and !($p.StopMethod -eq 'manual' -and $p.KnownGame -eq 'Ark')) -or
            $p.SaveMethod -notin '','none','stdin','rest','SatisfactoryApi'){
             Add-VerificationResult blocked shutdown 'Shutdown transport is unsupported. Review the save and stop methods.'
+        }elseif($p.StopMethod -eq 'manual'){
+            if($p.EnableAutoRestart){Add-VerificationResult blocked automation 'Disable automatic restart when using manual shutdown.'}
+            else{Add-VerificationResult untested shutdown 'Manual ARK shutdown. Save and exit through the game, then verify it is offline. Automatic stop and restart are unavailable.'}
+        }
+        if($p.EditionId -in 'bed','terraria','rust','ase','asa'){
+            Add-VerificationResult untested verify 'Edition checks cover local launch settings only. Confirm the actual game listener and a matching client before sharing the server. Startup output alone does not confirm a player can join.'
         }
         try{[void](Test-ProfileSafety -Profile $p)}catch{Add-VerificationResult blocked commands 'Review unsafe profile command definitions.'}
         foreach($field in $limits.Keys){
             if(!$row.ContainsKey($field) -or $field -eq 'remote'){continue}
             $min=if($field -in 'warning','idleFirst','idleEmpty','restartDelay','retries'){0}else{1}
-            if($row[$field] -notmatch '^\d{1,5}$' -or [int]$row[$field] -lt $min -or [int]$row[$field] -gt $limits[$field]){
+            if([string]$row[$field] -notmatch '^[0-9]{1,10}$' -or [long]$row[$field] -lt $min -or [long]$row[$field] -gt $limits[$field]){
                 $page=if($field -in 'capacity','port'){'general'}elseif($field -in 'poll','cpu','memory'){'monitor'}elseif($field -eq 'retries'){'safety'}else{'automation'}
-                Add-VerificationResult mismatch $page "Check $field range."
+                Add-VerificationResult mismatch $page "Enter a whole number from $min to $($limits[$field]) for $field."
             }
         }
-        if($row.auto -and $row.restart -and [int]$row.warning -ge [int]$row.restart){Add-VerificationResult mismatch automation 'Automation: shorten the restart warning.'}
+        if($row.auto -and "$($row.restart)" -match '^[0-9]{1,10}$' -and "$($row.warning)" -match '^[0-9]{1,10}$' -and
+           [long]$row.restart -gt 0 -and [long]$row.warning -le 1440 -and [long]$row.warning -ge [long]$row.restart){
+            Add-VerificationResult mismatch automation 'Automation: shorten the restart warning.'
+        }
         if($row.ram -and [int]$row.minRam -gt [int]$row.ram){Add-VerificationResult blocked launcher 'Launcher: minimum RAM exceeds maximum.'}
         if(!$p.FolderPath){Add-PathFinding blocked folder missing 'Server folder'}
         elseif(!$p.Executable){Add-PathFinding blocked launcher missing 'Launch file'}

@@ -31,3 +31,7 @@
 #fleetPerformance .pf-switch:not(.pf-range){flex-wrap:wrap}
 #fleetPerformance .pf-bar:has(.pf-switch:first-of-type button:nth-child(5)){row-gap:.22rem}
 @container(max-width:54rem){.p12 .p12-split{grid-template-columns:1fr}.p12 .p12-cards{grid-template-columns:repeat(3,1fr)}}
+.p12 .p12-pick label{cursor:pointer;overflow-wrap:anywhere;max-width:100%}
+.p12 .p12-pick label input{flex:none}
+.p12 .p12-evidence .p12-entry{flex-wrap:wrap;overflow-wrap:anywhere}
+.p12 .p12-evidence .p12-entry b{min-width:min(13rem,100%)}

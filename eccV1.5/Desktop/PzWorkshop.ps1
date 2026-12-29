@@ -93,9 +93,18 @@ function Get-PzInventory {
                         if($info.Name -ne 'mod.info'){continue}
                         if(($info.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $info.Length -gt 1MB){$skipped++;continue}
                         $result.metadata++
-                        $meta=@{}
+                        $meta=@{};$conflictingId=$false
                         foreach($line in [IO.File]::ReadLines($info.FullName)){
-                            if($line -match '^\s*(id|name|require)\s*=\s*(.*?)\s*$'){$meta[$Matches[1]]=$Matches[2]}
+                            if($line -match '^\s*(id|name|require|author|description|modversion|version)\s*=\s*(.*?)\s*$'){
+                                $field=$Matches[1];$value=$Matches[2]
+                                if($field -eq 'id' -and $meta.ContainsKey('id') -and $meta.id -cne $value){$conflictingId=$true}
+                                $meta[$field]=$value
+                            }
+                        }
+                        if($conflictingId){
+                            $warnings.Add('Conflicting IDs in a mod.info file. Resolve the duplicate ID before editing mods.')
+                            $result.complete=$false
+                            $meta.id=''
                         }
                         $wid=''
                         if($roots[$rootPath]){
@@ -125,6 +134,20 @@ function Get-PzInventory {
                             }
                         }
                         $row=$records[$key]
+                        # Build directories describe compatibility. A release version
+                        # must come from mod.info and agree across installed builds.
+                        if($meta.modversion){$meta.version=$meta.modversion}
+                        foreach($field in 'version','author','description'){
+                            if(!$meta[$field]){continue}
+                            $limit=switch($field){version{80} author{128} description{600}}
+                            $value=($meta[$field] -replace '[\x00-\x1f]+',' ').Trim()
+                            if($value.Length -gt $limit){
+                                if($field -eq 'version'){continue}
+                                $value=$value.Substring(0,$limit-3)+'...'
+                            }
+                            if(!$row.ContainsKey($field)){$row[$field]=$value}
+                            elseif($row[$field] -cne $value){$row[$field]=''}
+                        }
                         if($version -and $version -notin $row.versions){$row.versions+=$version}
                         foreach($dep in ([string]$meta.require -split '[,;]')){
                             $dep=$dep.Trim().TrimStart('\')
@@ -136,9 +159,9 @@ function Get-PzInventory {
             }
         }
         foreach($row in $mods){
-            if($row.workshopId){$row.shared=($byWorkshop[$row.workshopId].Count -gt 1)}
+            if($row.workshopId){$row.shared=($byWorkshop[$row.workshopId].psbase.Count -gt 1)}
         }
-        foreach($id in $enabled.Keys){
+        foreach($id in $enabled.psbase.Keys){
             if(!$byId[$id]){
                 $mods.Add(@{id=$id;name=$id;workshopId='';installed=$false;enabled=$true;subscribed=$false;folder='';ambiguous=$false;shared=$false;versions=@();requires=@()})
             }

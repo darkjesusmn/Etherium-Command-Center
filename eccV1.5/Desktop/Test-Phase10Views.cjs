@@ -442,16 +442,33 @@ const pixel=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
       assert.match(await change.innerText(),/Fixed <img src=x>/)
       assert.equal(await change.locator('img').count(),0)
       await change.locator('input[type=checkbox]').check()
-      await page.waitForFunction(()=>document.querySelector('.mv-plan input:checked')&&!document.querySelector('#phase10').inert)
+      // Feedback may release the outer host while its controls stay inert.
+      const optionalReady=()=>page.waitForFunction(()=>{
+        const checked=document.querySelector('#phase10 .mv-plan input:checked')
+        return checked&&!checked.closest('[inert]')
+      })
+      await optionalReady()
       assert.equal(await page.evaluate(id=>manualJobs.filter(j=>j.id===id&&j.op==='Apply').length,game),0)
       if(game==='hy'){
-        await page.evaluate(()=>{currentProfile.online=true})
-        await click('Confirm changes')
+        // Simulate the server starting between the enabled state and click.
+        // A periodic repaint can otherwise disable the button before dispatch.
+        await page.evaluate(()=>{
+          const apply=[...document.querySelectorAll('#phase10 button')].find(b=>b.textContent==='Confirm changes')
+          if(!apply||apply.disabled)throw Error('Expected an enabled preview before the server state change')
+          currentProfile.online=true
+          apply.click()
+        })
+        await host.getByText(/Status changed. Stop the server and preview again/).waitFor()
         assert.equal(await page.evaluate(()=>manualJobs.filter(j=>j.op==='Apply').length),0)
-        await page.evaluate(()=>{currentProfile.online=false})
+        await page.evaluate(()=>{
+          currentProfile.online=false
+          document.querySelector('#phase10').refreshTool(currentProfile)
+        })
+        if(!await list.count())throw Error('Expected catalog after stop. '+(await host.innerText()).slice(0,650))
         await list.press('End')
         await pick('publisher.jar')
         await change.locator('input[type=checkbox]').check()
+        await optionalReady()
       }
       await click('Confirm changes')
       await host.getByText(/Install history & recovery/).waitFor()

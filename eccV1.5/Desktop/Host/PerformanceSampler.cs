@@ -119,7 +119,11 @@ internal sealed class PerformanceSampler(string root) : IDisposable
         catch(Exception e){Report("Counters",$"ECC performance counters failed ({e.GetType().Name}). Retrying next sample.",true);}
         now=Environment.TickCount64;
         PollHardware(now);
-        var h=now-received<=20000?hardware:null;
+        var h=now-received is >=0 and <=20000?hardware:null;
+        // A CPU reading published by the optional monitor can be older than the
+        // rest of this packet. Preserve the monitor's original 16 second limit.
+        if(h?.MonitorCpuAgeMs is long prior && (prior<0 || prior>16000-(now-received)))
+            h=h with {CpuTemperature=null,CpuStatus="Stale",CpuSource=null,CpuDetail=null};
         var disks=new List<object>();
         foreach(var volume in volumes)
         {
@@ -127,6 +131,7 @@ internal sealed class PerformanceSampler(string root) : IDisposable
             try
             {
                 double free=volume.TotalFreeSpace/GiB,total=volume.TotalSize/GiB;
+                if(total<=0 || free<0 || free>total)throw new InvalidDataException();
                 var label=h?.Labels?.Drives?.GetValueOrDefault(drive);
                 disks.Add(new {drive,free,total,mediaType=label?.MediaType,busType=label?.BusType,
                     busy=readings.GetValueOrDefault(key+"busy.percent"),
@@ -146,6 +151,8 @@ internal sealed class PerformanceSampler(string root) : IDisposable
             cpu,cpuName=h?.Labels?.CpuName,cpuSource=cpuCounter.HasValue?"Windows PDH":cpu.HasValue?"Windows GetSystemTimes":"Unavailable",
             cpuTemp=h?.CpuTemperature,cpuTempStatus=h==null && hardware!=null?"Stale":h?.CpuStatus,cpuTempSource=h?.CpuSource,cpuDetail=h?.CpuDetail,
             hardwareAgeMs=hardware==null?(long?)null:now-received,
+            hardwareStatus=hardware==null?"Unavailable":h==null?"Stale":"Fresh",
+            cpuTempAgeMs=h?.CpuTemperature==null?(long?)null:now-received+(h.MonitorCpuAgeMs??0),
             ramSpeedMts=h?.Labels?.RamSpeedMts,ramType=h?.Labels?.RamType,ramSpeedSource=h?.Labels?.RamSpeedSource,
             ramTimings=h?.Labels?.RamTimings,ramAvailable=valid?memory.Available/GiB:(double?)null,
             ram=valid?(memory.Total-memory.Available)/GiB:(double?)null,ramTotal=valid?memory.Total/GiB:(double?)null,
@@ -160,7 +167,29 @@ internal sealed class PerformanceSampler(string root) : IDisposable
         string? RamType=null,string? RamSpeedSource=null,string? RamTimings=null);
     private sealed record Hardware(double? CpuTemperature,double? GpuUsage,double? GpuTemperature,
         double? VramUsedGB,double? VramTotalGB,string? GpuName,string? CpuStatus,string? CpuSource,string? Source,string? CpuDetail,
-        HardwareLabels? Labels,double? GpuClockMhz,double? VramClockMhz,string? MonitorRead);
+        HardwareLabels? Labels,double? GpuClockMhz,double? VramClockMhz,string? MonitorRead,long? MonitorCpuAgeMs=null);
+
+    private static Hardware NormalizeHardware(Hardware sample)
+    {
+        // Missing driver values can arrive as numeric zero. Preserve genuine
+        // zero utilization and memory use, including a full idle interval.
+        var cpu=sample.CpuStatus=="Ready" && sample.CpuTemperature is >0 and <150;
+        var labels=sample.Labels;
+        if(labels?.RamSpeedMts is <=0 or >=65535)labels=labels with {RamSpeedMts=null,RamSpeedSource=null};
+        return sample with {
+            CpuTemperature=cpu?sample.CpuTemperature:null,
+            CpuStatus=!cpu && sample.CpuStatus=="Ready"?"Unavailable":sample.CpuStatus,
+            CpuSource=cpu?sample.CpuSource:null,
+            GpuUsage=sample.GpuUsage is >=0 and <=100?sample.GpuUsage:null,
+            GpuTemperature=sample.GpuTemperature is >0 and <150?sample.GpuTemperature:null,
+            GpuClockMhz=sample.GpuClockMhz is >0?sample.GpuClockMhz:null,
+            VramClockMhz=sample.VramClockMhz is >0?sample.VramClockMhz:null,
+            VramTotalGB=sample.VramTotalGB is >0?sample.VramTotalGB:null,
+            VramUsedGB=sample.VramUsedGB is >=0 && (sample.VramTotalGB==null ||
+                sample.VramTotalGB>0 && sample.VramUsedGB<=sample.VramTotalGB)?sample.VramUsedGB:null,
+            Labels=labels
+        };
+    }
 
     // Keep the native sensor wrappers on one PowerShell owner. The only input is a
     // sample trigger. Never pass paths, user commands or driver setup requests over stdin.
@@ -176,6 +205,9 @@ internal sealed class PerformanceSampler(string root) : IDisposable
                 $readState=$null
                 $cpu=if($env:ECC_METRICS_KEY){Read-EccMonitorCpu $env:ECC_METRICS_KEY ([ref]$readState)}
                 $sample=Get-EccHardwareSnapshot -MonitorCpu $cpu -IncludeLabels | Select-Object CpuTemperature,GpuUsage,GpuTemperature,VramUsedGB,VramTotalGB,GpuName,CpuStatus,CpuSource,Source,CpuDetail,Labels,GpuClockMhz,VramClockMhz
+                if($cpu -and $cpu.Status -eq 'Ready' -and $sample.CpuSource -eq $cpu.Source){
+                    Add-Member -InputObject $sample NoteProperty MonitorCpuAgeMs $cpu.MonitorAgeMs
+                }
                 if($script:eccWork.Count){Add-Member -InputObject $sample -MemberType NoteProperty -Name work -Value $script:eccWork}
                 if($readState){Add-Member -InputObject $sample NoteProperty MonitorRead $readState}
                 [Console]::WriteLine((ConvertTo-Json -Depth 5 -Compress -InputObject $sample))
@@ -209,7 +241,7 @@ internal sealed class PerformanceSampler(string root) : IDisposable
                 if(!pending.IsCompleted)return;
                 string line=pending.GetAwaiter().GetResult()??throw new EndOfStreamException();
                 pending=null;
-                hardware=JsonSerializer.Deserialize<Hardware>(line)??throw new InvalidDataException();
+                hardware=NormalizeHardware(JsonSerializer.Deserialize<Hardware>(line)??throw new InvalidDataException());
                 if(line.Contains("\"work\"",StringComparison.Ordinal)){
                     using var packet=JsonDocument.Parse(line);
                     DesktopTrace.Spans(packet.RootElement,sensorArea,false);
