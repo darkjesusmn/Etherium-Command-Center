@@ -84,6 +84,11 @@ public static class SyntheticHost {
         string portable=stage+args[4]+@"\Files\Desktop\Host\bin\Portable\";
         Directory.CreateDirectory(portable);
         File.WriteAllText(portable+"Ecc.Desktop.dll","new");
+        using(var digest=System.Security.Cryptography.SHA256.Create()){
+            var bytes=System.Text.Encoding.UTF8.GetBytes("new");
+            Console.WriteLine(BitConverter.ToString(digest.ComputeHash(bytes)).Replace("-","")+@" Desktop\Host\bin\Portable\Ecc.Desktop.dll");
+        }
+        if(File.Exists(stage+"tamper"))File.WriteAllText(portable+"Ecc.Desktop.dll","bad");
         return 0;
     }
     string id=Environment.GetEnvironmentVariable("ECC_UPDATE_TOKEN");
@@ -128,6 +133,11 @@ public static class SyntheticHost {
 }
 "@
     [void](Invoke-WorkerFixture Apply '3.0.0' 'Installed verifier rejected*')
+    [IO.File]::WriteAllText("$stage\tamper",'')
+    [void](Invoke-WorkerFixture Apply '2.0.0' 'Extracted files differ from signed payload.*')
+    if([IO.File]::ReadAllText($dll) -ne 'old' -or [IO.File]::Exists("$store\Pending.txt")){throw 'Staged tampering reached commit.'}
+    [IO.File]::Delete("$stage\tamper")
+    'PASS modified extraction refused before backup and commit.'
     Test-WorkerProgressLock
     Test-WorkerProgressLock -Release
     'PASS bounded terminal progress retries and temporary file cleanup with real reader locks.'
@@ -180,6 +190,14 @@ public static class SyntheticHost {
     [IO.File]::Delete("$app\change")
     $token=Invoke-WorkerFixture Apply '2.0.0'
     if(![IO.File]::Exists("$app\Requirements\Updates\$token\Accepted.txt") -or [IO.File]::ReadAllText($dll) -ne 'new'){throw 'Commit failed.'}
+    $status=Get-Content -Raw -LiteralPath "$stage\$token\Progress.json" | ConvertFrom-Json
+    $perf=Get-Content -LiteralPath "$store\History.jsonl" | ConvertFrom-Json | Where-Object { $_.request -eq $status.request -and $_.level -eq 'PERF' }
+    $applied=@($perf.work.copies | Where-Object phase -EQ 'apply')
+    if($applied.Count -ne 1 -or !$applied[0].complete -or $applied[0].verified -ne 1 -or $applied[0].copiedBytes -ne 3 -or
+       $perf.work.trees.phase -notcontains 'runtimePaths' -or $perf.work.trees.phase -notcontains 'payload' -or
+       $perf.timingsMs.launcherAndHealth -le 0 -or $perf.timingsMs.acceptedToReady -le 0 -or
+       ($perf | ConvertTo-Json -Depth 6) -match 'settings.json|sample|Desktop.dll'){throw 'Missing or unsafe worker work receipt.'}
+    'PASS bounded apply counts, private file redaction and startup timings.'
     [IO.File]::WriteAllText($settings,'later')
     [void](Invoke-WorkerFixture Rollback '0.9.0' 'Rollback selection changed*')
     $commit=Get-ChildItem -Path "$store\*\Committed.txt" | Select-Object -First 1

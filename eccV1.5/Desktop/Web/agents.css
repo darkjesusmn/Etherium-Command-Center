@@ -42,6 +42,7 @@
 .ea-bar button{font-size:.85rem}
 .ea-bar .ea-config{color:var(--cyan);border-color:#278fae}
 .ea-note{color:var(--cyan);padding:.45rem 1rem;max-height:4.5rem;overflow:auto;overflow-wrap:anywhere;user-select:text}
+.ea-note:has(.ecc-feedback){max-height:min(12rem,32dvh);padding:0 .75rem;flex-shrink:0}
 .ea-transcript,.ea-fields{flex:1;overflow:auto;min-height:0;padding:1rem;user-select:text}
 .ea-empty{align-items:center;justify-content:center;gap:.45rem;text-align:center;min-height:100%;max-width:27rem;margin:auto}
 .ea-empty svg{width:3rem;height:3rem;margin-bottom:.5rem}

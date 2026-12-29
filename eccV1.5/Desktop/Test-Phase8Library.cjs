@@ -244,6 +244,9 @@ if(require.main===module)(async()=>{
       assert.equal(await wizard.locator('[name=directory]').inputValue(),'')
       assert.equal(await wizard.locator('[name=profile]').inputValue(),duplicate?'Navezgane copy':'Navezgane')
       assert.notEqual(await wizard.locator('[name=prefix]').inputValue(),'DZ')
+      // An imported template retains its original name. Use a unique name
+      // when the source profile is already present in this same library.
+      if(!duplicate)await wizard.locator('[name=profile]').fill('Imported Navezgane')
       await wizard.locator('[name=directory]').fill('C:\\Disposable')
       for(let i=0;i<4;i++)await wizard.locator('[type=submit]').click()
       await wizard.locator('[type=submit]').click()
@@ -263,7 +266,7 @@ if(require.main===module)(async()=>{
     await pageRoot.locator('output').filter({hasText:/1 file needs attention/}).waitFor()
     assert.equal(await page.locator('.pl-info [data-severity=untested]').count(),10)
     assert(await pageRoot.getByRole('button',{name:'＋ Create profile'}).isDisabled())
-    assert(await pageRoot.getByRole('button',{name:'Import'}).isDisabled())
+    assert(await pageRoot.getByRole('button',{name:'Import',exact:true}).isDisabled())
     assert(await pageRoot.getByRole('button',{name:'Rename prefix'}).isDisabled())
     assert(await pageRoot.getByRole('button',{name:'Duplicate'}).isDisabled())
     assert.match(await pageRoot.locator('output').textContent(),/1 file needs attention/)

@@ -58,19 +58,32 @@ internal sealed record UpdateHandoff(string Version,string Channel,bool Rollback
             if(EccUpdateDownload.VerifyOffline(package,channel,CancellationToken.None)!=version)return 4;
             using var zip=new ZipArchive(held,ZipArchiveMode.Read);
             Directory.CreateDirectory(dest);
+            // Bind the worker's file checks to the authenticated archive stream.
+            // The private pipe carries only managed relative names and digests.
+            var buffer=new byte[81920];
             foreach(var entry in zip.Entries){
                 var target=Path.GetFullPath(Path.Combine(dest,entry.FullName));
                 if(!target.StartsWith(dest+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase))return 5;
                 Local(target);
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                entry.ExtractToFile(target,false);
+                using var digest=System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+                using var input=entry.Open();
+                using(var output=new FileStream(target,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
+                    int count;
+                    while((count=input.Read(buffer))>0){
+                        digest.AppendData(buffer,0,count);
+                        output.Write(buffer,0,count);
+                    }
+                    if(output.Length!=entry.Length)return 7;
+                }
+                Console.WriteLine(Convert.ToHexString(digest.GetHashAndReset())+" "+entry.FullName.Replace('/','\\'));
             }
             if(FileVersionInfo.GetVersionInfo(Path.Combine(dest,"Desktop","Host","bin","Portable","Ecc.Desktop.dll")).ProductVersion!=version)return 6;
             return 0;
         }catch(Exception ex){Console.Error.WriteLine("Update extraction rejected ("+ex.GetType().Name+").");return 1;}
     }
 
-    internal void Prepare(string root,string? offline,CancellationToken token){
+    internal void Prepare(string root,string? offline,CancellationToken token,string area){
         if(!Valid(Version)||!File.Exists(Path.Combine(root,"Start ECC Preview.exe"))||
             !File.Exists(Path.Combine(root,"Tools","EccUpdateWorker.ps1"))||
             new[]{"ECC-Git","ECC-Signing",".git"}.Any(n=>Directory.Exists(Path.Combine(root,n)))||
@@ -95,39 +108,51 @@ internal sealed record UpdateHandoff(string Version,string Channel,bool Rollback
         var target=Package(root,Version);
         Local(target);
         if(offline!=null && !string.Equals(offline,target,StringComparison.OrdinalIgnoreCase)){
-            if(EccUpdateDownload.VerifyOffline(offline,Channel,token)!=Version)throw new InvalidDataException();
             Directory.CreateDirectory(Stage(root,Version));
-            foreach(var ext in new[]{".json",".json.sig",".zip"}){
-                token.ThrowIfCancellationRequested();
-                var path=Path.ChangeExtension(target,ext);
-                Local(path);
-                var tmp=path+"."+Guid.NewGuid().ToString("N");
-                try{File.Copy(Path.ChangeExtension(offline,ext),tmp); File.Move(tmp,path,true);}
-                finally{File.Delete(tmp);}
-            }
+            EccUpdateDownload.ImportOffline(offline,target,Channel,token);
         }
         if(EccUpdateDownload.VerifyOffline(target,Channel,token)!=Version)throw new InvalidDataException();
         using var zip=ZipFile.OpenRead(target);
-        long needed=2*zip.Entries.Sum(e=>e.Length)+(128L<<20);
-        var dirs=new Stack<DirectoryInfo>();
-        dirs.Push(new(root));
-        while(dirs.TryPop(out var dir)){
-            foreach(var item in dir.EnumerateFileSystemInfos()){
-                token.ThrowIfCancellationRequested();
-                if(item.Attributes.HasFlag(FileAttributes.ReparsePoint))throw new IOException("Linked application entry.");
-                if(item is DirectoryInfo child){
-                    var rel=Path.GetRelativePath(root,child.FullName);
-                    if(!rel.Equals(@"Backups\EccUpdates",StringComparison.OrdinalIgnoreCase) &&
-                       !rel.Equals(@"Requirements\Updates",StringComparison.OrdinalIgnoreCase)){
-                        dirs.Push(child);
-                        needed=checked(needed+8192);
-                    }
-                // Reserve both the full backup and its temporary restore before
-                // asking REC to stop. The worker rechecks space after shutdown.
-                }else if(item is FileInfo file)needed=checked(needed+2*(file.Length+4096));
-            }
-        }
+        var (installed,entries)=MeasureInstalled(root,token,area);
+        // Reserve both the full backup and its temporary restore before
+        // asking REC to stop. The worker rechecks space after shutdown.
+        long needed=StorageInventory.InstallBudget(installed,entries,zip.Entries.Sum(e=>e.Length));
         if(drive.AvailableFreeSpace<needed)throw new IOException("Insufficient backup space.");
+    }
+
+    internal static (long Bytes,long Entries) MeasureInstalled(string root,CancellationToken token,string area){
+        long installed=0,entries=0,files=0;
+        string outcome="failed";
+        DesktopTrace.Log("CONTEXT",area,"Counting installed file sizes for backup and recovery space. Package verification is complete.");
+        var clock=Stopwatch.StartNew();
+        try{
+            var dirs=new Stack<DirectoryInfo>();
+            dirs.Push(new(root));
+            while(dirs.TryPop(out var dir)){
+                token.ThrowIfCancellationRequested();
+                foreach(var item in dir.EnumerateFileSystemInfos()){
+                    token.ThrowIfCancellationRequested();
+                    if(item.Attributes.HasFlag(FileAttributes.ReparsePoint))throw new IOException("Linked application entry.");
+                    if(item is DirectoryInfo child){
+                        var rel=Path.GetRelativePath(root,child.FullName);
+                        if(!rel.Equals(@"Backups\EccUpdates",StringComparison.OrdinalIgnoreCase) &&
+                           !rel.Equals(@"Requirements\Updates",StringComparison.OrdinalIgnoreCase)){
+                            dirs.Push(child);
+                            entries++;
+                        }
+                    }else if(item is FileInfo file){
+                        installed=checked(installed+file.Length);
+                        entries++;
+                        files++;
+                    }
+                }
+            }
+            outcome="complete";
+            return (installed,entries);
+        }catch(OperationCanceledException){outcome="cancelled";throw;}
+        finally{
+            DesktopTrace.Log("PERF",area,$"Backup capacity scan {outcome} files={files} entries={entries} bytes={installed}",clock.Elapsed.TotalMilliseconds);
+        }
     }
 
     // The signed desktop DLL carries its matching worker. Older package inventories
@@ -289,6 +314,38 @@ internal sealed partial class DesktopWindow
         }finally{DesktopTrace.Log("PERF","ECC Updates","Updated startup health review",timer.Elapsed.TotalMilliseconds);}
     }
 
+    // Informational only. Admission and commit must still rerun every update check.
+    internal static object UpdateReadiness(string recording,bool browser,string? blocker)=>new {
+        recording,browser=browser?"On":"Off",blocker,
+        offlineBlocker=browser?"Turn off browser access before installing offline or rolling back.":null
+    };
+
+    // Both request handlers run on the desktop dispatcher. Use a single release
+    // snapshot and the current in-memory status, without starting a preflight.
+    private Dictionary<string,JsonElement> UpdateStatusView(EccUpdates updater){
+        var data=UpdateView(updater);
+        var rec=telemetry?.RecordingSummary;
+        var state=rec switch {
+            null=>"Unknown",
+            {state:"Active",outcome:"Recording"}=>"Recording",
+            {state:"Active"}=>"Waiting for a recent write",
+            _=>rec.state
+        };
+        string? blocker;
+        if(!interfaceReady||servers is not {} owner||telemetry==null)
+            blocker="Wait for startup and monitoring to finish.";
+        else if(updateReview||updateClosing||exitConfirmed||owner.Exiting)
+            blocker="Finish the current shutdown or update review.";
+        else if(pendingSettings||savingSettings||diagnosticsBusy||profileChannel?.Idle!=true||agentRequests.Count!=0)
+            blocker="Save or discard edits and finish pending profile, AI and diagnostics work.";
+        else if(!lanPending.IsEmpty)blocker="Wait for browser requests to finish.";
+        else blocker=owner.UpdateBlocker();
+        data["installedVersion"]=JsonSerializer.SerializeToElement(EccReleaseFeed.Current);
+        data["newer"]=JsonSerializer.SerializeToElement(EccReleaseFeed.Newer(data["version"].GetString()??""));
+        data["readiness"]=JsonSerializer.SerializeToElement(UpdateReadiness(state,lan!=null,blocker));
+        return data;
+    }
+
     private async Task LoadUpdateLedger(CancellationToken token){
         try{
             ledger=await Task.Run(()=>UpdateHandoff.ReadState(root),token);
@@ -315,7 +372,7 @@ internal sealed partial class DesktopWindow
         catch(Exception){DesktopTrace.MonitorError("ECC Updates","Cannot read update history. Check access to Backups/EccUpdates and verify the installed version.");}
     }
 
-    private object UpdateView(EccUpdates updater){
+    private Dictionary<string,JsonElement> UpdateView(EccUpdates updater){
         var data=JsonSerializer.SerializeToElement(updater.Status).EnumerateObject().ToDictionary(p=>p.Name,p=>p.Value);
         data["offlineVersion"]=JsonSerializer.SerializeToElement(offlineVersion);
         data["rollbackAvailable"]=JsonSerializer.SerializeToElement(ledger.rollbackVersion!="");
@@ -326,12 +383,12 @@ internal sealed partial class DesktopWindow
 
     private static int browserUpdateId;
     // Called on the UI thread after the reauthenticated Owner's response has completed.
-    private async Task<string?> InstallFromBrowserAsync(string version,Func<bool> active,CancellationToken token){
+    private async Task<string?> InstallFromBrowserAsync(string version,Func<bool> active,CancellationToken token,int admissionId=0){
         if(lan is not {} listener || !interfaceReady ||
            screenshot!=null || token.IsCancellationRequested || !active() ||
            updates is not {} updater || !updater.TryReserveHandoff())
-            return "Wait for startup and downloads to finish and confirm Owner access.";
-        var area=DesktopTrace.Context("ECC Updates · Browser install",Interlocked.Increment(ref browserUpdateId),default);
+            return "Wait for startup, downloads and storage reviews to finish and confirm Owner access.";
+        var area=DesktopTrace.Context("ECC Updates · Browser install",admissionId>0?admissionId:Interlocked.Increment(ref browserUpdateId),default);
         var elapsed=Stopwatch.StartNew();
         bool prepared=false;
         try{
@@ -341,7 +398,7 @@ internal sealed partial class DesktopWindow
                 return "Check GitHub and select the verified download again.";
             var handoff=new UpdateHandoff(version,version.Contains('-')?"Beta":"Stable",false);
             DesktopTrace.Log("DEBUG",area,"Checking the staged package before taking browser access offline.");
-            await Task.Run(()=>handoff.Prepare(root,null,token),token);
+            await Task.Run(()=>handoff.Prepare(root,null,token,area),token);
             prepared=true;
             await lanGate.WaitAsync(token);
             try{
@@ -352,13 +409,13 @@ internal sealed partial class DesktopWindow
                 if(owner.UpdateBlocker() is {} blocker)return blocker;
                 // A refused update must leave the original port and sessions usable.
                 // Normal application shutdown disposes the listener after a successful commit.
-                string? ValidateCommit(){
+                string? ValidateCommit(bool seal){
                     var current=updater.Status;
                     if(token.IsCancellationRequested || lan!=listener || !active())
                         return "Browser Owner approval expired or was revoked. Sign in and approve the update again.";
                     if(!current.ready || current.busy || !current.staged || current.version!=version || current.channel!=status.channel)
                         return "The verified download or channel changed during shutdown review. Check the version and approve again.";
-                    if(!listener.TrySealForUpdate(active))
+                    if(seal&&!listener.TrySealForUpdate(active,browserInstall:true))
                         return "Browser activity or Owner access changed. Wait for pending requests to finish and confirm access before retrying.";
                     return null;
                 }
@@ -376,12 +433,17 @@ internal sealed partial class DesktopWindow
     }
 
     private async Task<string?> RequestUpdateAsync(EccUpdates updater,JsonElement input,bool rollback,CancellationToken token,string area){
-        if(lan!=null||screenshot!=null||!interfaceReady||!Environment.UserInteractive||!updater.TryReserveHandoff())
-            return "Use the local desktop with browser access off and wait for startup and downloads to finish.";
+        var listener=lan;
+        var sourceKind=input.TryGetProperty("source",out var choice)?choice.GetString():null;
+        if(listener!=null&&(rollback||sourceKind!="download"))
+            return "Turn off browser access before installing offline or rolling back.";
+        if(screenshot!=null||!interfaceReady||!Environment.UserInteractive||!updater.TryReserveHandoff())
+            return "Use the local desktop and wait for startup, downloads and storage reviews to finish.";
         bool prepared=false;
         try{
             var status=updater.Status;
-            bool offline=!rollback && input.GetProperty("source").GetString()=="offline";
+            if(!rollback&&sourceKind is not ("offline" or "download"))return "Choose a verified download or offline package.";
+            bool offline=!rollback && sourceKind=="offline";
             var version=rollback?ledger.rollbackVersion:offline?offlineVersion:status.staged?status.version:"";
             if(version==""||!input.TryGetProperty("version",out var selected)||selected.GetString()!=version)
                 return "Selection changed. Review the version and try again.";
@@ -389,22 +451,29 @@ internal sealed partial class DesktopWindow
             var handoff=new UpdateHandoff(version,version.Contains('-')?"Beta":"Stable",rollback);
             var source=offline?offlinePath:null;
             DesktopTrace.Log("DEBUG",area,rollback?"Checking the selected rollback point.":"Preparing local version and package review.");
-            await Task.Run(()=>handoff.Prepare(root,source,token),token);
+            await Task.Run(()=>handoff.Prepare(root,source,token,area),token);
             prepared=true;
-            if(lan!=null||token.IsCancellationRequested)return "Browser access or shutdown interrupted the review.";
+            if(lan!=listener||token.IsCancellationRequested)return "Browser access or shutdown interrupted the review.";
             var action=rollback?"Roll back to":"Install";
-            if(MessageBox.Show(this,$"{action} ECC {version}? ECC will stop and save any active REC session, verify a backup and restart. Running servers will block this action.",
+            var access=listener==null?"":" Browsers will disconnect. If automatic access is off, restart Browser access on this PC and sign in again.";
+            if(MessageBox.Show(this,$"{action} ECC {version}? ECC will stop and save any active REC session, verify a backup and restart. Running servers will block this action."+access,
                 "Etherium Command Center",MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)
                 return "Restart cancelled. No application files changed.";
-            string? ValidateCommit(){
+            string? ValidateCommit(bool seal){
                 var current=updater.Status;
+                if(lan!=listener)return "Browser access changed. Review the current sessions before approving again.";
                 if(token.IsCancellationRequested || !current.ready || current.busy || current.channel!=status.channel ||
                    (rollback ? ledger.rollbackVersion!=version : offline ? offlineVersion!=version || offlinePath!=source :
                     !current.staged || current.version!=version))
                     return "The update selection or channel changed during shutdown review. Review the version and approve again.";
+                if(seal&&listener!=null&&!listener.TrySealForUpdate(()=>lan==listener&&!token.IsCancellationRequested))
+                    return "Browser activity changed. Wait for pending requests to finish and approve again.";
                 return null;
             }
-            return await ExitForUpdateAsync(()=>PendingUpdate=handoff,area,validateCommit:ValidateCommit);
+            if(listener!=null&&!lanGate.Wait(0))return "Wait for browser access changes to finish, then approve again.";
+            try{
+                return await ExitForUpdateAsync(()=>PendingUpdate=handoff,area,listener!=null,ValidateCommit);
+            }finally{if(listener!=null)lanGate.Release();}
         }catch(OperationCanceledException) when(token.IsCancellationRequested && !prepared){
             return "ECC closed during package review. The installer did not start.";
         }catch(Exception ex){

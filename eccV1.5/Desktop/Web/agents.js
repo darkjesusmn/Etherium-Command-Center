@@ -172,10 +172,7 @@
     find('.ea-config').disabled=locked||!!lanRequest&&!c.revision;
     find('.ea-config').hidden=mode!=='api';
     find('.ea-config').onclick=()=>{settings=!settings; a.notice=''; render();};
-    const note=find('.ea-note');
-    note.textContent=pending || a.notice;
-    note.hidden=!note.textContent;
-    note.classList.toggle('ea-error',!pending && !!a.failed);
+    updateNote(a);
     if (!ready) {
       if (!pending) {
         const retry=document.createElement('button');
@@ -186,6 +183,19 @@
     } else if(mode!=='api')showLink(a,locked)
     else if (settings) showSettings(a);
     else showChat(a,chatReady);
+  }
+
+  function updateNote(a){
+    const note=find('.ea-note'),message=pending||a.notice;
+    note.hidden=!message;
+    note.classList.toggle('ea-error',!pending&&!!a.failed);
+    if(message&&a.saveFeedback&&window.eccFeedback){
+      if(!note.querySelector('.ecc-feedback'))note.replaceChildren();
+      window.eccFeedback(note,{...a.saveFeedback,reason:message});
+    }else{
+      window.eccFeedback?.(note,null);
+      note.textContent=message;
+    }
   }
 
   function showLink(a,locked){
@@ -333,11 +343,12 @@
     diagnostic('DEBUG','Preparing AI operation '+op+'.');
     pending={Get:'Loading connections…',Save:'Saving connection…',Test:'Testing connection…',Open:'Opening web interface…',Chat:'Waiting for a reply…',PickApp:'Choosing app…',LaunchApp:'Opening app…',UnlinkApp:'Removing shortcut…',Website:'Opening website…',SaveWebsite:'Saving website…'}[op];
     a.notice=''; a.failed=false;
-    if (op==='Save') {
-      for (const field of find('.ea-settings').elements) field.disabled=true;
-      root.querySelectorAll('button').forEach(button=>button.disabled=true);
-      find('.ea-note').hidden=false;
-      find('.ea-note').textContent=pending;
+    const saving=op==='Save'||op==='SaveWebsite';
+    a.saveFeedback=saving?{state:'pending',started:start,title:op==='Save'?'Save connection':'Save website'}:null;
+    const controls=saving?[...root.querySelectorAll('button:enabled,input:enabled')]:[];
+    if (saving) {
+      controls.forEach(control=>control.disabled=true);
+      updateNote(a);
     } else render();
     diagnostic('CONTEXT','Started AI operation '+op+'.');
     try {
@@ -353,6 +364,7 @@
         a.notice=!nativeProfiles?'Simulated action only.':({PickApp:'App linked.',LaunchApp:'Launch requested.',UnlinkApp:'App unlinked.',Website:'Website requested in your default browser.'})[op]
       }
       if(op==='SaveWebsite')a.notice=data.webUrl?'Website saved.':'Website removed.'
+      if(saving)a.saveFeedback.state='complete';
       if (op==='Get') ready=true;
       if (op==='Save') {settings=false; a.notice='Connection saved.'; a.messages=[];}
       if (op==='Test') a.notice=result.text || a.config.status;
@@ -366,6 +378,11 @@
       diagnostic('CONTEXT',op==='Get'?'ECC could not refresh provider connections. The displayed status may be outdated.':'The AI action did not return a confirmed result. Check its status before repeating it.');if(!error?.reported&&!error?.hostReported)diagnostic('ERROR','AI operation failed during '+op+'. Reopen AI Agents and check the provider connection and permissions.');
       a.failed=true;
       a.notice=error.message || 'Could not complete this request.';
+      if(saving){
+        a.saveFeedback.state=error.partial?'partial':error.stale?'stale':
+          error.interrupted||error.name==='AbortError'?'interrupted':'failed';
+        a.saveFeedback.journal=error.journal;
+      }
       if (op==='Test' || op==='Chat') {
         try { applyConnections((await (lanRequest||window.agentRequest)('Get')).providers); }
         catch(refreshError){diagnostic(refreshError?.reported||refreshError?.hostReported?'CONTEXT':'ERROR','The provider status could not refresh. Check AI Agents before retrying.')}
@@ -373,12 +390,9 @@
     } finally {
       pending='';
       diagnostic('PERF','Finished AI operation '+op+'.',performance.now()-start);
-      if (op==='Save' && a.failed && find('.ea-settings')) {
-        root.querySelectorAll('button:not([data-mode]),.ea-settings input').forEach(control=>control.disabled=false);
-        find('[name=clearKey]').onchange();
-        const note=find('.ea-note');
-        note.classList.add('ea-error');
-        note.textContent=a.notice;
+      if (saving && a.failed && controls.some(control=>root.contains(control))) {
+        controls.forEach(control=>control.disabled=false);
+        updateNote(a);
       } else {
         render();
         if (op==='Chat') find('.ea-chat textarea')?.focus();

@@ -93,11 +93,19 @@ function Get-SptForgeListing($mod){
       author=(ConvertFrom-SptForgeText $mod.owner.name 128);category=(ConvertFrom-SptForgeText $mod.category.title 128)
       downloads=$mod.downloads;thumbnail=$thumbnail}
 }
+function Get-SptForgeBytes($release){
+    $value=[string]$release.content_length
+    if($value -cmatch '\A[1-9][0-9]{0,14}\z'){return [long]$value}
+}
 function Get-SptForgeRestriction($modId,$release){
     if([string]$release.id -notmatch '\A[1-9][0-9]{0,9}\z' -or
-       $release.link -notlike "https://sp-mod.com/mod/download/$modId/*"){return 'Use the Forge project page for this release.'}
+       $release.link -isnot [string] -or
+       $release.link -cnotmatch "\Ahttps://sp-mod\.com/mod/download/$modId/(?!\.{1,2}(?:/|$))[A-Za-z0-9_+.-]+(?:/(?!\.{1,2}(?:/|$))[A-Za-z0-9_+.-]+)*/?\z"){
+        return 'Use the Forge project page for this release.'
+    }
     if($release.builds.verification_status -contains 'failed'){return 'Forge verification failed. Choose a different release.'}
-    if([long]$release.content_length -lt 4 -or [long]$release.content_length -gt 512MB){return 'Missing or unsupported archive size. Check the Forge project page.'}
+    $size=Get-SptForgeBytes $release
+    if(!$size -or $size -lt 4 -or $size -gt 512MB){return 'Missing or unsupported archive size. Check the Forge project page.'}
     return ''
 }
 function Get-SptForgeRequirements($modId){
@@ -139,12 +147,15 @@ function Invoke-SptForge($request){
             $mod=Get-SptForgeMod $request.modId
             $listing=Get-SptForgeListing $mod
             $requirements=Get-SptForgeRequirements $mod.id
+            $releaseCounts=@{}
+            foreach($v in $mod.versions){$releaseCounts[[string]$v.id]++}
             $versions=@(foreach($v in $mod.versions){
                 if([string]$v.id -notmatch '\A[1-9][0-9]{0,9}\z'){continue}
                 $reason=Get-SptForgeRestriction $mod.id $v
+                if($releaseCounts[[string]$v.id] -gt 1){$reason='Duplicate release ID. Review the Forge project page before downloading.'}
                 @{id=$v.id;version=(ConvertFrom-SptForgeText $v.version 80);spt=(ConvertFrom-SptForgeText $v.spt_version_constraint 120)
                   url=$listing.url;hash=[string]$v.sha256;fika=(ConvertFrom-SptForgeText $v.fika_compatibility 32)
-                  description=(ConvertFrom-SptForgeText $v.description);downloads=$v.downloads
+                  description=(ConvertFrom-SptForgeText $v.description);downloads=$v.downloads;bytes=(Get-SptForgeBytes $v)
                   required=$requirements[[string]$v.id];restricted=[bool]$reason;reason=$reason}
             })
             $listing.versions=$versions

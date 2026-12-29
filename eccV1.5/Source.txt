@@ -387,3 +387,6 @@ Desktop/Test-UpdateHistory.ps1
 Desktop/Test-PhaseLUpdateLaunch.ps1
 Tools/Test-EccUpdateRestoreLocks.ps1
 Recover ECC.cmd
+Desktop/Host/StorageGameFolders.cs
+Desktop/Host/StorageInventory.cs
+Desktop/Host/StoragePolicy.cs

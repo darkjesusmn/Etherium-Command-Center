@@ -256,7 +256,15 @@ function Reset-DesktopRosterSource($tail,$source){
     }
 }
 
+function Test-UnverifiedDesktopRoster($profile){
+    # Family names can survive an upgrade. In particular, bedrock_server.exe
+    # must never enter the Java log parser or consume its "list" response.
+    return $profile.EditionId -in 'bed','terraria','rust','ase','asa' -or
+        $profile.KnownGame -in 'Terraria','Rust','Ark' -or
+        $profile.Executable -match '(^|[\\/])(bedrock_server|TerrariaServer|RustDedicated|ShooterGameServer|ArkAscendedServer)\.exe$'
+}
 function Observe-DesktopPlayers($key,[string]$line,$source=$null){
+    if(Test-UnverifiedDesktopRoster $state.Profiles[$key]){return}
     $probe=$script:desktopRosters[$key]
     if($probe -and $line.Length -gt 8192 -and [object]::ReferenceEquals($source,$probe.source)){$probe.invalid=$true}
     if($line.Length -gt 8192){return}
@@ -399,6 +407,12 @@ function Get-DesktopPlayers($key,$request){
     $observed=[datetime]::UtcNow
     $profile=$state.Profiles[$key]
     $entry=$state.RunningServers[$key]
+    if(Test-UnverifiedDesktopRoster $profile){
+        if($script:desktopRosters){$script:desktopRosters.Remove($key)}
+        if($entry){$entry.DesktopRoster=$null}
+        # A successful empty array would be cached as zero by the Players tab.
+        Refuse 'Player count unknown. This edition has no verified roster reader. Check the game server directly before stopping it.'
+    }
     $observations=@()
     if($entry.DesktopObserved){
         $observations=@($entry.DesktopObserved.get_Values() | Where-Object {$_.until -gt $observed})

@@ -481,6 +481,10 @@ function _InvokeHytaleActionCore {
             $old=_HModPath $root $Parameters;$map=_HRead $root 'cf_mod_metadata.json';$meta=$map[$Parameters.FileName];if(-not $meta){throw 'Link this mod to a CurseForge project first.'}
             if($Parameters.ConfirmedProject -and [int]$meta.ProjectId -ne $Parameters.ConfirmedProject){throw 'Project link changed before download.'}
             $info=_HProject $Api ([int]$meta.ProjectId) $Profile $Operation;$file=$info.Latest;$newName=_HName ([string]$file.fileName)
+            # An update can rename the JAR to a path reserved for local recovery.
+            if($Parameters.ReservedMods -and $Parameters.ReservedMods.ContainsKey($newName)){
+                throw 'The update name belongs to a managed mod. Review Existing mods or pack recovery before updating.'
+            }
             $url=[string]$file.downloadUrl;if(-not $url){$url=[string](_HApi $Api "mods/$($meta.ProjectId)/files/$($file.id)/download-url" $Operation).data};if(-not $url){throw 'CurseForge does not permit downloading this file. Open its mod page.'}
             $temp=[Ecc.HytaleTransfers]::Child($root,('.ecc-mod-download-'+[guid]::NewGuid().ToString('N')+'.jar'))
             $update=@{Id=[guid]::NewGuid().ToString('N');StartedUtc=[datetime]::UtcNow;EndedUtc=$null;ElapsedMs=$null;Phase='download';FailedPhase=$null;DownloadAttempted=$false;DownloadReturned=$false;ValidationReturned=$false;ReplacementAttempted=$false;ReplacementReturned=$false;CleanupAttempted=$false;CleanupReturned=$false;Temporary='not_observed'}

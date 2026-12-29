@@ -122,7 +122,10 @@ internal sealed class DesktopRecording
         DesktopTrace.OpenRecordingCapture();
         writer=Task.Run(Write);
     }
-    internal object Status(bool includeHistory=true)
+    internal sealed record Summary(string state,string outcome,bool enabled,DateTime? lastWriteUtc,
+        string[] categories,long retainedBytes,long budgetBytes,long nextBudgetBytes,long written,long dropped);
+    internal Summary OwnerStatus()=>(Summary)Status(false,true);
+    internal object Status(bool includeHistory=true,bool summaryOnly=false)
     {
         var h=health;
         bool enabled=!closing&&DesktopPreferences.Recording;
@@ -138,13 +141,17 @@ internal sealed class DesktopRecording
             "Active" when item?.lastWriteUtc is DateTime stamp&&DateTime.UtcNow-stamp<TimeSpan.FromSeconds(5)=>"Recording",
             _=>"Idle"
         };
+        long budgetBytes=h.State is "Off" or "Pending"?NextBudget:Interlocked.Read(ref budget);
+        // The browser summary never includes paths, writer messages, session IDs or history.
+        if(summaryOnly)return new Summary(h.State,outcome,enabled,item?.lastWriteUtc,
+            item?.categories??[],Interlocked.Read(ref retained),budgetBytes,NextBudget,item?.written??0,Interlocked.Read(ref dropped));
         long availableBytes=Interlocked.Read(ref usableBytes);
         return new {sessionId=item?.sessionId,startedUtc=item?.startedUtc,endedUtc=item?.endedUtc,
             usableBytes=availableBytes<0?(long?)null:availableBytes,
             elapsedSeconds=item?.elapsedSeconds??0,categories=item?.categories??[],eventCount=item?.eventCount??0,
             diagnosticEvents=item?.eventCount??0,bytesWritten=item?.bytesWritten??0,destination=item?.destination??Folder,
             lastWriteUtc=item?.lastWriteUtc,outcome,history=includeHistory?prior:null,enabled,state=h.State,message=h.Message,retainedBytes=Interlocked.Read(ref retained),
-            budgetBytes=h.State is "Off" or "Pending"?NextBudget:Interlocked.Read(ref budget),
+            budgetBytes,
             nextBudgetBytes=NextBudget,queued=samples.Reader.Count,written=item?.written??0,
             archivedFiles=Interlocked.Read(ref archived),dropped=Interlocked.Read(ref dropped),retries=Interlocked.Read(ref retries)};
     }

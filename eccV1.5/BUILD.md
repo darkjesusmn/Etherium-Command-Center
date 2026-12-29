@@ -2,7 +2,9 @@
 
 The parent tree preserves Classic. This subdirectory contains the eccV1.5 desktop host source. Source.txt lists the explicitly selected inputs. The desktop and release copies use identical process identity and ownership checks. Run Tools/Test-PreviousMinecraftLaunch.ps1 in Windows PowerShell to check restart protection with disposable processes.
 
-On Windows x64 with .NET 10 SDK, PowerShell 7 and Node.js installed, run from this directory:
+Run inside eccV1.5 so global.json selects the same .NET SDK 10.0.405 as both workflow jobs. Check the selected SDK with dotnet --version. Update the SDK pin and workflow together when reviewing a new compiler.
+
+On Windows x64 with that SDK, PowerShell 7 and Node.js installed, run from this directory:
 
     pwsh -NoProfile -File Tools/Test-EccSourceCheckout.ps1
 

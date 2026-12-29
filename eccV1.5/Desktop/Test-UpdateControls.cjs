@@ -16,7 +16,7 @@ function node(parent,tag,cls,textContent){
   return obj
 }
 const ctx={window,performance,queueMicrotask,clearTimeout,setTimeout:()=>0,root:{},current:'updates',
-  profiles:[profile],serverLost:false,serverStatusError:'',w:{},document:{querySelector:()=>null},
+  profiles:[profile],paused:false,serverLost:false,serverStatusError:'',w:{},document:{querySelector:()=>null},
   serverLocked:p=>p.unknown,headerStatusFresh:()=>true,refreshing:false,serverBatch:false,message:{value:''},drafts:new Map(),
   nativeProfiles:true,installedVersion:'1',card:node,node,action:(parent,text,icon,onclick)=>Object.assign(node(parent,'button','',text),{onclick}),
   updateDisplayText:(n,text)=>n.textContent=text}
@@ -30,10 +30,13 @@ vm.runInNewContext(part('wizard','let nextRequest=0','if(nativeProfiles){')+
   part('settings','function releaseCheck()','function browserAccess()')+'releaseCheck()',ctx)
 const flush=()=>new Promise(resolve=>setImmediate(resolve))
 async function testRecordingFeed(){
-  const rows=[],latest={},feed={scrollTop:0,addEventListener(_,callback){this.scroll=callback}}
+  const rows=[],latest={},feed={scrollTop:0,addEventListener(_,callback){this.scroll=callback},
+    setAttribute(key,value){this[key]=value},focus(){ctx.document.activeElement=this}}
   const events=['DEBUG','ERROR','CONTEXT','PERF'].map((level,i)=>({level,id:i+1,time:1700000000000,
     detail:'Worker',area:'Settings for [TEST] · request 42',ms:i===3?12:null}))
-  const ctx={feed,queuedRows:rows,nativeProfiles:true,profiles:[],schedulePendingLogs(){},$:()=>latest,
+  const ctx={feed,queuedRows:rows,nativeProfiles:true,profiles:[],schedulePendingLogs(){},$:id=>id==='#latestLog'?latest:id==='#copy'?ctx.logCopy:id==='#logFollow'?ctx.logFollow:{},
+    channel:'Program',filteredDiscord:()=>false,logLines:{get childElementCount(){return rows.length},dataset:{}},
+    document:{activeElement:latest},logFollow:{},logCopy:{dataset:{}},updateDisplayText:(el,value)=>el.textContent=value,
     recStatus:{dataset:{}},recordingSummary(){return 'Active'},paintHealth(){},window:{
       diagnosticsRequest:async(_,input)=>({recording:{enabled:true},events:events.slice(input.after)})}}
   vm.runInNewContext('let checking=false,after=0,latestWriter,latestRecording;'+
@@ -50,7 +53,10 @@ async function testRecordingFeed(){
   ctx.logArrival(rows.length)
   assert.match(latest.textContent,/4 new/)
   assert.equal(feed.scrollTop,-100)
+  assert.equal(ctx.logFollow.textContent,'Reading earlier')
   latest.onclick()
+  assert.equal(ctx.document.activeElement,feed)
+  assert.equal(ctx.logFollow.textContent,'Following latest')
   assert(latest.hidden&&feed.scrollTop===0)
   console.log('PASS recording feed categories, units, cursor, review and jump to latest')
 }
@@ -69,6 +75,11 @@ async function test(){
   window.eccSettings={hasDraft:()=>true}
   assert.equal(window.eccSafeToUpdate(),false)
   delete window.eccSettings
+  ctx.paused=true
+  assert.match(window.eccUpdateBlocker(),/resume or discard the paused setup/)
+  assert.equal(window.eccSafeToUpdate(),false)
+  ctx.paused=false
+  assert.equal(window.eccSafeToUpdate(),true)
   const find=label=>nodes.find(n=>n.textContent?.startsWith(label))
   const install=find('Install download'),offline=find('Install offline'),rollback=find('Roll back')
   assert(nodes.some(n=>n.textContent?.includes('operator · 1 · Committed · Applied · 123 ms')))
@@ -77,8 +88,12 @@ async function test(){
     assert.equal(window.eccSafeToUpdate(),false)
     delete profile[key]
   }
-  window.eccPatch={ask:async()=> 'cancel'}
+  let warning
+  window.eccPatch={ask:async options=>{warning=options.message;return 'cancel'}}
   await install.onclick()
+  assert.match(warning,/finish REC, disconnect browsers/)
+  assert.match(warning,/server PC to approve hardware monitoring/)
+  assert(!warning.includes('browser access off'))
   window.eccPatch.ask=async()=>{profile.online=true;return 'yes'}
   await offline.onclick()
   assert.deepEqual(calls,[])
@@ -90,7 +105,53 @@ async function test(){
   }
   assert.deepEqual(calls,[['InstallUpdate','download','2'],['InstallUpdate','offline','3'],['RollbackUpdate','rollback','1']])
   console.log('PASS local update history, idle gates, cancellation, race, duplicate clicks and version binding')
+  await testBrowserUpdate()
   if(process.argv.includes('--browser'))await browserFixture()
+}
+async function testBrowserUpdate(){
+  const approvals=[],sent=[],notes=[],timers=[]
+  const lan={state:{role:'Owner',canHost:true},host:async(op,args)=>{
+    if(op==='UpdateStatus')return status
+    sent.push([op,args.version])
+    throw Error('Network unavailable.')
+  }}
+  const list=[]
+  function localNode(...args){
+    const n=node(...args)
+    n.remove=()=>{n.removed=true}
+    n.querySelector=()=>({})
+    list.push(n)
+    return n
+  }
+  const context={...ctx,window:{eccLan:lan},node:localNode,card:localNode,
+    action:(p,t,i,onclick)=>Object.assign(localNode(p,'button','',t),{onclick}),
+    confirmHost:async(p,message)=>{approvals.push(message);return 'fixture'},
+    setTimeout:(fn,ms)=>timers.push([fn,ms])}
+  vm.runInNewContext(part('settings','function releaseCheck()','function browserAccess()')+'releaseCheck()',context)
+  await flush()
+  const install=list.find(n=>n.textContent?.startsWith('Install download'))
+  assert.equal(list.filter(n=>n.removed).length,3)
+  await Promise.all([install.onclick(),install.onclick()])
+  assert.deepEqual(sent,[['InstallUpdate','2']])
+  assert.equal(approvals.length,1)
+  assert.match(approvals[0],/local approval of hardware monitoring/)
+  assert.match(approvals[0],/Sign back in and verify/)
+  assert(list.some(n=>n.textContent?.includes('Installation unconfirmed')))
+  let next={status:503,headers:{get:name=>name==='X-ECC-Restart'?'update':null}}
+  const remote={performance,AbortSignal,clearTimeout,setTimeout:()=>0,fetch:async()=>next,lan,
+    document:{hidden:false},trace(){},note:message=>notes.push(message),snapshot(){},expired:false,goodUntil:0,flight:null,refresh:null}
+  vm.runInNewContext(part('remote','async function post(','if(!desktopSession){')+
+    part('remote','let awaitingUpdate=false','let actionSequence=0'),remote)
+  await remote.poll()
+  assert.match(notes.at(-1),/reopen Browser access/)
+  next={status:503}
+  await remote.poll()
+  assert.match(notes.at(-1),/Reconnecting/)
+  next={status:200,ok:true,json:async()=>({ok:true})}
+  await remote.poll()
+  assert.match(notes.at(-1),/Check the installed version/)
+  assert(!notes.join(' ').includes('Update complete'))
+  console.log('PASS LAN approval, single request, disconnect uncertainty, sealed status and reconnect guidance')
 }
 async function browserFixture(){
   const browser=await require('playwright').chromium.launch({channel:'msedge',headless:true})

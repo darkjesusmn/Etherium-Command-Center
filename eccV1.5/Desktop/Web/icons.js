@@ -55,7 +55,7 @@ Object.assign(paths,{
   tent:'M2 20L14 3M22 20L10 3M2 20h20M8 20l4-7 4 7',
   wrench:'M14 10l6-6a6 6 0 0 1-8 8L5 21l-3-3 8-8a6 6 0 0 1 8-8L12 8z'
 })
-function gameTools(id){
+function gameTools(id,edition){
   const special={
     mc:{'Java & Memory':'java','Minecraft Mods':'mods'},pz:{'Mods & Workshop':'mods'},vh:{'World Manager':'globe'},
     hy:{'Hytale Manager':'hytale'},pw:{'Palworld Server':'paw'},sf:{'Save Manager':'save'},
@@ -63,6 +63,12 @@ function gameTools(id){
   }
   const apps={'Server Commands':'commands',Players:'people',...special[id]}
   if(['mc','hy','pz'].includes(id))apps['Item Spawner']='pack'
+  if(id==='mc'&&edition==='bed'){
+    delete apps['Java & Memory']
+    delete apps['Item Spawner']
+  }
+  if(id==='ark'&&['ase','asa'].includes(edition))apps['Mods & Workshop']='mods'
+  if(['pw','vh','dz','sf','terraria','rust'].includes(id))apps['Existing mods']='mods'
   if(id==='pz')Object.assign(apps,{'Vehicle Spawner':'car','Modded Spawner':'modSpawn'})
   if(id==='hy')apps['Hytale Mods']='mods'
   apps['Connection Checks']='probe'
@@ -72,7 +78,7 @@ function gameTools(id){
 const block = '<svg class="block" viewBox="0 0 40 40" aria-hidden="true"><rect x="1" y="1" width="38" height="38" rx="9" fill="#0b3035" stroke="#6cdc99" stroke-width="1.6"/><circle cx="28.5" cy="11.5" r="4.5" fill="#ffcd64"/><path fill="#30b88a" d="M12 32 26 16 36 30Q35 33 31 33H12Z"/><path fill="#9be965" d="M4 29 16 8 30 33H9Q5 33 4 29Z"/><path fill="#288359" d="M16 8 30 33H12L19 23Z"/><path fill="#e1ffde" d="M10 18.5 16 8 22 19 16 16Z"/><path fill="#163d37" d="M4 29 12 26 20 30 28 26 36 30Q35 35 30 35H10Q5 35 4 29Z"/></svg>'
 Object.assign(paths,{manager:'M3 3h18v8H3zM3 15h8v6H3zM6 7h2M11 7h2M18 14v8M14 18h8M15 15l6 6M15 21l6-6'})
 function desktopTools(p){
-  const catalog=gameTools(p.id)
+  const catalog=gameTools(p.id,p.setup?.editionId)
   return {'Server Control':'Profiles','Server Commands':'commands','Server Manager':'manager',
     ...catalog,'Profile Editor':'editor','Config Editor':'code','Log Explorer':'search','Performance':'Performance'}
 }

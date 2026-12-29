@@ -22,8 +22,8 @@ function Assert-EccUserData([string]$Base,[string]$Snapshot) {
             Assert-EccBackupPath $dir
         }
         if (![IO.Directory]::Exists("$Base\$name") -and ![IO.Directory]::Exists("$Snapshot\Files\$name")){continue}
-        [string[]]$actual=@(Get-EccBackupTree "$Base\$name")
-        [string[]]$expected=@(Get-EccBackupTree "$Snapshot\Files\$name")
+        [string[]]$actual=@(Get-EccBackupTree "$Base\$name" -WorkPhase userData)
+        [string[]]$expected=@(Get-EccBackupTree "$Snapshot\Files\$name" -WorkPhase snapshotData)
         [Array]::Sort($actual,[StringComparer]::Ordinal)
         [Array]::Sort($expected,[StringComparer]::Ordinal)
         if (![string]::Equals(($actual -join "`n"),($expected -join "`n"),[StringComparison]::Ordinal)){
@@ -95,7 +95,7 @@ function Test-EccScratchRestore([string]$Snapshot,[string]$Digest){
     try{[IO.Directory]::Move($empty,$scratch)}
     catch{[IO.Directory]::Delete($empty);throw}
     try{
-        Copy-EccBackupTree $rows $files $scratch -Restore -Rehearse -CreatedFiles $created
+        Copy-EccBackupTree $rows $files $scratch -Restore -Rehearse -CreatedFiles $created -VerifyTreeAfterCopy
         [string[]]$actual=@(Get-EccBackupTree $scratch -StageName 'Checking restored files' -StagePercent 69)
         [Array]::Sort($actual,[StringComparer]::Ordinal)
         if(![string]::Equals(($actual -join "`n"),($rows -join "`n"),[StringComparison]::Ordinal)){
@@ -302,10 +302,20 @@ function Invoke-EccOfflineTransaction {
             Write-Verbose "[CONTEXT] Restoring application files only. Profiles and settings will be kept. $tag stage=$stage"
             Test-EccUpdateBackup $destination
             $paths=@(Get-EccApplicationPaths "$destination\Files")
-            $rows=[IO.File]::ReadAllLines("$destination\Manifest.txt") | Where-Object {
-                !$_.StartsWith('D ') -and $paths -ccontains $_.Substring(65)
+            # Manual rollback rows use the retained application inventory
+            # order. Never enumerate unrelated local catalogs to size them.
+            $lookup=@{}
+            foreach($line in [IO.File]::ReadAllLines("$destination\Manifest.txt")){
+                if(!$line.StartsWith('D ') -and $paths -ccontains $line.Substring(65)){$lookup[$line.Substring(65)]=$line}
             }
-            Copy-EccBackupTree $rows "$destination\Files" $base -Restore
+            $totalBytes=0L
+            $rows=@(foreach($path in $paths){
+                if($lookup.ContainsKey($path)){
+                    $totalBytes+=([IO.FileInfo]::new("$destination\Files\$path")).Length
+                    $lookup[$path]
+                }
+            })
+            Copy-EccBackupTree $rows "$destination\Files" $base -Restore -TotalBytes $totalBytes
         } else {
             Restore-EccUpdateBackup -Root $base -Destination $destination
         }
@@ -314,6 +324,8 @@ function Invoke-EccOfflineTransaction {
         if (![IO.File]::Exists("$destination\Files\$added") -and [IO.File]::Exists("$base\$added")) {
             Assert-EccBackupPath "$base\$added"
             [IO.File]::Move("$base\$added","$destination\Added-$([guid]::NewGuid().ToString('N')).cs")
+            $metrics=Get-EccUpdateWork
+            if($metrics){$metrics.deletedFiles++}
         }
         [IO.File]::Move($pending,"$destination\RolledBack.txt")
         $result='restored'

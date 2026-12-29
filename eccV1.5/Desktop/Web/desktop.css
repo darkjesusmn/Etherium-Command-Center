@@ -86,6 +86,15 @@ nav .game:nth-last-child(2) .icon{color:orange;background:#30190e}nav .game:last
 #control .winhead{font-size:1.08em}
 #control .winhead b{color:var(--cyan)}
 .joinInfo{margin:.4em .65em;padding:.6em .75em;border:1px solid #2381a688;border-radius:.65em;background:#137bb41a;font-size:.9em;overflow-wrap:anywhere}
+.joinInfo{min-width:0;flex-shrink:0}
+.joinInfo summary{cursor:pointer;font-weight:650;color:var(--cyan);padding:.5em 0}
+.joinInfo details{border-top:1px solid var(--line);margin-top:.5em}
+.joinInfo label{display:block;margin:.45em 0}
+.joinInfo label[hidden]{display:none}
+.joinInfo select{width:100%;margin-top:.3em}
+.joinInfo pre{white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;font:inherit;padding:.75em;line-height:1.5;border-radius:.55em;background:#050e21;border:1px solid var(--line)}
+.joinInfo details button{float:none;width:100%;padding:.45em}
+.joinInfo [role=status]:not(:empty){color:#ffd287;display:block;margin:.45em 0}
 .joinInfo strong{color:var(--cyan)}
 .joinInfo button{float:right;padding:0 .45em;min-height:1.6em}
 .joinInfo p{margin:.3em 0;display:flex;flex-wrap:wrap;gap:.25em;justify-content:space-between}
@@ -94,6 +103,7 @@ nav .game:nth-last-child(2) .icon{color:orange;background:#30190e}nav .game:last
 .controlBody{display:flex;flex:1;flex-direction:column;padding:0 .85rem;min-height:0;overflow:auto}
 #control #readings{overflow:visible;flex:1 0 auto}
 #control #actions{padding-inline:.75rem}
+#actionHint:not([hidden]){display:block;color:var(--cyan);font-size:.88em;line-height:1.35;overflow-wrap:anywhere;margin:.3em 0}
 #control .stop-progress:not([hidden]){display:grid;gap:.2em;margin:.35em 0;padding:.6em .7em;border:1px solid #23eeff66;border-radius:.65em;background:linear-gradient(110deg,#103258,#141837);overflow-wrap:anywhere}
 .stop-progress strong,.stop-progress small{color:var(--cyan)}
 .stop-progress span{font-size:.9em}
@@ -182,6 +192,9 @@ body:not(.collapsed):has(#composer.discord:not([hidden]) #message[rows="3"]) dia
 #logs:has(#composer:not([hidden])) #latestLog{bottom:4.2rem}
 .collapsed #latestLog,#latestLog[hidden]{display:none}
 #feed>.log-lines{flex:none;min-height:100%}
+#feed>.log-lines:empty:after{content:attr(data-empty);display:block;color:#afc4e2;white-space:normal;overflow-wrap:anywhere}
+#logFollow{font-weight:400;color:var(--cyan);font-size:.73em;white-space:nowrap}
+@media(max-width:1190px){#logFollow{display:none}}
 .log-block{content-visibility:auto;contain-intrinsic-block-size:auto 12lh}
 /* The live tail can have just one row. Its real height must be available
    on the first layout of the bottom-anchored drawer, even on tab changes. */
@@ -265,9 +278,7 @@ dialog{width:min(410px,95%);color:white;padding:1.5rem}dialog[open]{animation:ap
 }
 @media(max-width:660px),(max-height:550px){
   .lanDesktop body:not(.pf-active){--header-height:76px}
-  .lanDesktop body:not(.collapsed):not(:has(#logs[hidden])){--logs-height:min(40dvh,var(--drawer-size,24dvh));--logs-chat:min(40dvh,calc(3.25rem + var(--drawer-size,24dvh)));--logs-multiline:min(40dvh,calc(6rem + var(--drawer-size,24dvh)))}
   .lanDesktop #logs .toolbar{flex-wrap:wrap;gap:.24rem;padding:.2rem .4rem}
-  .lanDesktop #channels{flex-basis:100%;order:2}
   .lanDesktop #logs button{padding:.3rem .45rem}
   .lanDesktop #composer{gap:.28rem;padding:.28rem}
   .lanDesktop #composer #recipient{display:none}
@@ -278,6 +289,63 @@ dialog{width:min(410px,95%);color:white;padding:1.5rem}dialog[open]{animation:ap
   .lanDesktop header .brand img{max-width:2.3rem}
   .lanDesktop .pf-active header .preview-mode strong{display:none}
   .lanDesktop #metrics .metric>.plot{display:none}
+}
+/* On a phone, let a short viewport pan between the desktop and the drawer
+   instead of shrinking both scrollports to the height of their toolbars. */
+@media(max-width:970px),(max-height:550px){
+  .lanDesktop body{
+    --mobile-log-min:12rem;
+    --mobile-main:23rem;
+    --mobile-drawer:var(--logs-height);
+    --log-base:clamp(var(--mobile-log-min),var(--drawer-size,24dvh),max(50dvh,18rem));
+    min-height:calc(var(--header-height) + var(--mobile-main) + var(--mobile-drawer));
+    overflow-y:auto
+  }
+  .lanDesktop body:not(.collapsed):not(:has(#logs[hidden])){
+    --logs-height:var(--log-base);
+    --logs-chat:calc(var(--log-base) + 4rem);
+    --logs-multiline:calc(var(--log-base) + 7rem)
+  }
+  /* Reserve four rows for the automatic three-column shortcut layout. */
+  .lanDesktop body:has(#desk:not([hidden])){--mobile-main:32rem}
+  .lanDesktop body.collapsed{--mobile-drawer:5rem}
+  .lanDesktop body:has(#composer:not([hidden])):not(.collapsed){--mobile-drawer:var(--logs-chat)}
+  .lanDesktop body:has(#composer.discord:not([hidden]) #message[rows="3"]):not(.collapsed){--mobile-drawer:var(--logs-multiline)}
+  .lanDesktop body.pf-active{--header-height:48px}
+  .lanDesktop #logs .toolbar{flex-wrap:nowrap;overflow-x:auto}
+  .lanDesktop #channels{min-width:6rem}
+  .lanDesktop #logGrip{height:16px}
+  .lanDesktop #feed{padding:.25rem .55rem}
+  .lanDesktop #fleetPerformance{overflow:auto}
+  .lanDesktop .ecc-journal .ej-list{min-height:8rem}
+  .lanDesktop .winhead button{flex:none}
+  .lanDesktop #control #actions{overflow-x:auto}
+  .lanDesktop #control #actions button{min-width:max-content}
+  .lanDesktop :is(main>nav,#channels,#sessionBar,.controlBody,.window>.content){scroll-padding:.4rem}
+}
+@media(max-width:519px){
+  .lanDesktop body{--mobile-log-min:16rem}
+  .lanDesktop body.collapsed{--mobile-drawer:9rem}
+  .lanDesktop body:not(.pf-active):has(header #metrics .metric:not([hidden])){--header-height:114px}
+  .lanDesktop body:not(.pf-active)>header{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:.25rem}
+  .lanDesktop body:not(.pf-active)>header .brand{flex-direction:row;gap:.35rem}
+  .lanDesktop body:not(.pf-active)>header .preview-mode{display:flex;align-items:center;gap:.45rem;min-width:0}
+  .lanDesktop body:not(.pf-active)>header #metrics{grid-column:1/-1;grid-row:2;align-self:stretch}
+  .lanDesktop body>header #metrics:not(:has(.metric:not([hidden]))){display:none}
+  .lanDesktop #logs .toolbar{flex-wrap:wrap}
+  .lanDesktop #channels{flex-basis:100%;order:2}
+  .lanDesktop #feed .entry{grid-template-columns:minmax(0,1.7fr) auto minmax(0,1fr);column-gap:.5rem;padding-block:.2rem}
+  .lanDesktop #feed .entry>span{grid-column:1/-1}
+  .lanDesktop #control:not(.tiled){width:98%;left:1%}
+  .lanDesktop .winhead{padding:.25rem .45rem;gap:.3rem;overflow-wrap:anywhere}
+  .lanDesktop #composer{overflow-x:auto}
+  .lanDesktop #composer #message{min-width:8rem}
+}
+@media(pointer:coarse) and (max-width:970px){
+  .lanDesktop :is(main>nav button,#accountMenu summary,#sessionBar button,#logs button,.lanDialog button,.ecc-journal button,.pf-switch button,.winhead button,#actions button){min-height:44px;min-width:44px}
+  .lanDesktop #accountMenu summary{line-height:2.6rem}
+  .lanDesktop #logs #collapse{margin-left:auto}
+  .lanDesktop #logs .toolbar{padding-block:.1rem}
 }
 .window .content.logStudio{display:flex;flex-direction:column;gap:.55rem;position:relative;padding:.8rem;overflow:auto;background:radial-gradient(ellipse at top right,#181542,transparent 68%),#060d21}
 .logStudio header,.lxTabs{display:flex;align-items:center;gap:.35rem;flex-wrap:wrap}
@@ -304,3 +372,25 @@ dialog{width:min(410px,95%);color:white;padding:1.5rem}dialog[open]{animation:ap
    shadows across the old and new selection triggers cold raster work. */
 nav button{transition:color .14s,border-color .14s}
 nav button.current,nav button:not(:disabled):hover{box-shadow:none;background-color:#07243f;border-color:var(--cyan);color:var(--cyan)}
+.ecc-feedback{--ef-tone:#59eaff;box-sizing:border-box;display:block;flex:1 1 100%;min-width:0;max-width:100%;margin:.45rem 0;padding:.5rem .7rem;background:#071226;color:#ecf5ff;border:1px solid #30466a;border-left:3px solid var(--ef-tone);border-radius:.64rem;font:normal .89rem/1.38 "Segoe UI",sans-serif;text-align:left;overflow-wrap:anywhere;white-space:normal}
+.ecc-feedback:is([data-state=waiting],[data-state=partial],[data-state=interrupted],[data-state=stale]){--ef-tone:#ffd280}
+.ecc-feedback[data-state=complete]{--ef-tone:#58edbb}
+.ecc-feedback[data-state=failed]{--ef-tone:#ff92a7}
+.ecc-feedback .ef-line{display:flex;align-items:baseline;gap:.15rem .55rem;flex-wrap:wrap}
+.ecc-feedback .ef-line .ef-state{color:var(--ef-tone);font-weight:700}
+.ecc-feedback .ef-title{min-width:0;color:#ecf5ff}
+.ecc-feedback .ef-time{margin-left:auto;color:#bbcee9;font-size:.86rem;font-variant-numeric:tabular-nums}
+.ecc-feedback .ef-reason{margin-top:.18rem;color:#bbcee9;user-select:text}
+.ecc-feedback .ef-progress{display:block;width:100%;height:.45rem;margin:.38rem 0;accent-color:#59eaff}
+.ecc-feedback .ef-journal{width:auto;margin-top:.4rem;padding:.25rem .65rem;background:#102449;border:1px solid #678aba;color:#eff7ff;min-height:1.95rem;font-size:.87rem}
+.ecc-feedback .ef-journal:focus-visible{outline:3px solid #fff;outline-offset:2px}
+.ecc-feedback [hidden],.ecc-feedback[hidden]{display:none!important}
+#control .stop-progress[data-feedback]:not([hidden]){padding:0;border:0;background:none;margin:0}
+#exitNotice .ecc-feedback{flex:1;min-width:0}
+.nativeCfg .edstatus:has(.ecc-feedback),#profilesLibrary .pl-summary:has(.ecc-feedback),#profileWizard .wBottom output:has(.ecc-feedback){max-height:min(10rem,28dvh);overflow:auto}
+@media(prefers-reduced-motion:reduce){.ecc-feedback,.ecc-feedback *{transition:none!important;animation:none!important}}
+.ecc-field-help{display:block;flex:1 0 100%;grid-column:1/-1;min-width:0;max-width:100%;margin:.25rem 0 .4rem;color:#bfcee6;font:400 .89rem/1.42 "Segoe UI",sans-serif;text-align:left;text-transform:none;letter-spacing:normal;white-space:normal;overflow-wrap:anywhere;cursor:default}
+.ecc-field-help>span{display:block}
+.ecc-field-help .efh-purpose{color:#edf5ff}
+.ecc-field-help b,.ecc-field-help .efh-note,.ecc-field-help .efh-disabled{color:var(--cyan)}
+.light .ecc-field-help,.light .ecc-field-help>span,.light .ecc-field-help b{color:#18385d}

@@ -1,5 +1,24 @@
 'use strict'
 ;globalThis.eccScriptTrace?.('start','lan-users.js')
+window.eccFieldHelp?.register('accounts',{
+  accountSelection:{purpose:"Choose which accounts to edit together. Select all includes every listed account.",rule:"Select one or more to bulk edit.",blank:"None disables Bulk edit.",default:"None",example:"Two operators",effect:"Review the preview before applying.",source:"Desktop/Host/LanAccounts.cs · Change"},
+  accountName:{purpose:"Pick a unique sign-in name. Capitalization does not make a name unique.",rule:"Required, 1–48 letters A–Z, digits, dots, dashes or underscores.",blank:"Cannot be blank.",default:"None",example:"river.ops",effect:"Used at next sign-in.",source:"Desktop/Host/LanAccounts.cs · Change"},
+  accountPassword:{purpose:"Generate a unique password with your password manager.",rule:"Required, 12–256 characters.",blank:"Blank or spaces alone are invalid.",default:"None",example:"A generated 24-character password",effect:"Resets sign out existing devices.",source:"Desktop/Host/LanAccounts.cs · Change"},
+  accountRepeat:{purpose:"Repeat the new password to catch typing mistakes.",rule:"Required, exact match.",blank:"Cannot be blank.",default:"None",example:"The same generated password",effect:"Checked before submission.",source:"Desktop/Web/lan-users.js · editor"},
+  accountRole:{purpose:"Choose the least access needed. Observer can read, Moderator can help players, Operator can run servers.",rule:"Select an available role. Administrator can be given user management.",blank:"Viewer is TV only. Owner has full access.",default:"Observer or account defaults",example:"Observer for monitoring",effect:"Applies on save. Editing access signs users out.",source:"Desktop/Host/LanAccounts.cs · Change"},
+  accountDisabled:{purpose:"Pause this account without removing it. Keep an active Owner.",rule:"On or off.",blank:"Off allows sign-in.",default:"Off",example:"On during absence",effect:"Saving signs out the user.",source:"Desktop/Host/LanAccounts.cs · Change"},
+  accountManage:{purpose:"Allow an Administrator to manage accounts within their own permissions.",rule:"On or off for Administrator only.",blank:"Off blocks user management.",default:"Off",example:"Off for server staff",effect:"Access changes on save.",source:"Desktop/Host/LanAccounts.cs · Change"},
+  accountServers:{purpose:"Choose the servers this account may use. Owners have all servers and Viewers have none.",rule:"Select any permitted profiles.",blank:"None grants no server access.",default:"None or account defaults",example:"One training server",effect:"Access changes on save.",source:"Desktop/Host/LanAccounts.cs · Change"},
+  accountActions:{purpose:"Choose allowed tasks. Commands allow administration and config allows game edits.",rule:"Check only the actions needed. Role and your access limit the choices.",blank:"None gives no actions. Enable status to unlock dependent choices.",default:"Role or account defaults",example:"Status and logs",effect:"Access changes on save.",source:"Desktop/Host/LanAccounts.cs · Change"},
+  accountReplace:{purpose:"Choose how bulk editing handles existing per-server restrictions.",rule:"On or off.",blank:"Off retains existing limits within the new permissions.",default:"Off",example:"On to add servers to restricted accounts",effect:"Check the preview before applying.",source:"Desktop/Host/LanAccounts.cs · Change"},
+  accountLimit:{purpose:"Reduce the selected actions for this server only.",rule:"On or off. Your own limits may force this on.",blank:"Off inherits the account actions.",default:"Off",example:"On for a shared server",effect:"Access changes on save.",source:"Desktop/Host/LanAccounts.cs · Change"},
+  accountSubset:{purpose:"Keep only the account actions allowed here.",rule:"Choose a subset. Enable status for dependent choices. Your own limits still apply.",blank:"None grants no actions on this server.",default:"Account actions",example:"Status only",effect:"Access changes on save.",source:"Desktop/Host/LanAccounts.cs · Change"},
+  accountTV:{purpose:"Record planned Patch TV access. This does not enable streaming.",rule:"On or off. Always on for Viewer.",blank:"Off clears library assignments on save.",default:"Off except Viewer",example:"Off for ECC only",effect:"Saved with the account.",source:"Desktop/Host/LanAccounts.cs · Change"},
+  accountLibraries:{purpose:"Get library IDs from the Owner. Enable TV access to edit.",rule:"Optional comma-separated IDs. Each uses 1–48 letters A–Z, digits, dots, dashes or underscores.",blank:"Blank assigns no libraries.",default:"None",example:"family, movies",effect:"Saved for planned TV access.",source:"Desktop/Host/LanAccounts.cs · Change"},
+  accountAvatar:{purpose:"Pick a suggested icon ID or enter an identifier.",rule:"Required, 1–32 letters A–Z, digits, underscores or dashes.",blank:"Use user for the standard icon.",default:"user",example:"fox",effect:"Used on next sign-in.",source:"Desktop/Host/LanAccounts.cs · Change"},
+  accountTheme:{purpose:"Choose the browser colors for this account.",rule:"Select a listed palette or mode.",blank:"Always selected.",default:"ECC Original",example:"Inferno",effect:"Used on next sign-in.",source:"Desktop/Host/LanAccounts.cs · Change"},
+  accountCompact:{purpose:"Fit more content on a small screen.",rule:"On or off.",blank:"Off uses standard spacing.",default:"Off",example:"On for a tablet",effect:"Used on next sign-in.",source:"Desktop/Host/LanAccounts.cs · Change"}
+});
 // The native bridge and the HTTPS account route both return the host's filtered view.
 window.eccLanUsers=function(container,request,initial){
   const log=(level,text,ms)=>window.eccDiagnostic?.(level,'Browser users',text,ms)
@@ -44,10 +63,17 @@ window.eccLanUsers=function(container,request,initial){
   }
   let view
   function editor(op,targets=[],device){
+    const guide=window.eccFieldHelp
     const create=op==='Create',bulk=op==='Bulk',defaults=op==='Defaults',bootstrap=create&&!view.hasOwner
     const user=targets[0],seed=bulk?{}:user||view.defaults||{}
     const dialog=add(panel,'dialog')
-    dialog.onclose=()=>dialog.remove()
+    dialog.onclose=()=>{
+      if(password)password.value=repeat.value=''
+      dialog.remove()
+      // A successful save replaces the account list before the close event.
+      // Notify the settings host even when this dialog is already detached.
+      panel.dispatchEvent(new Event('accountClosed',{bubbles:true}))
+    }
     const titles={Create:bootstrap?'Create the first owner':'Create user',Bulk:'Replace access for '+targets.length+' users',Defaults:'New account defaults',
       Edit:'Edit access',Remove:'Remove user',Revoke:device?'Revoke device':'Revoke all devices',Reset:'Reset password'}
     add(dialog,'h2',titles[op]+(user&&!bulk?' · '+user.username:''))
@@ -58,13 +84,19 @@ window.eccLanUsers=function(container,request,initial){
     let replace
     if(create){
       name=field(fields,'Username')
+      guide?.(name,'accountName')
       Object.assign(name,{required:true,maxLength:48,pattern:'[a-zA-Z0-9._\\-]+',title:'Use letters A–Z, digits, periods, underscores or hyphens.',autocomplete:'off'})
     }
     if(create||op==='Reset'){
       password=field(fields,'New password (12–256 characters)','password')
       repeat=field(fields,'Confirm password','password')
       for(const p of [password,repeat])Object.assign(p,{required:true,minLength:12,maxLength:256,autocomplete:'new-password'})
-      repeat.oninput=password.oninput=()=>repeat.setCustomValidity(password.value===repeat.value?'':'Passwords must match.')
+      guide?.(password,'accountPassword')
+      guide?.(repeat,'accountRepeat')
+      repeat.oninput=password.oninput=()=>{
+        password.setCustomValidity(password.value&&!password.value.trim()?'Use a password that contains more than spaces.':'')
+        repeat.setCustomValidity(password.value===repeat.value?'':'Passwords must match.')
+      }
     }
     if(op==='Remove')add(fields,'p','This permanently removes the account and revokes all its devices.')
     if(op==='Revoke')add(fields,'p','Sign-in will be required again on '+(device?.name||'all devices')+'.')
@@ -81,6 +113,9 @@ window.eccLanUsers=function(container,request,initial){
       role=select(head,'Role',roles,seed.role||'Observer')
       if(!bulk&&!defaults)disabled=field(head,'Disabled','checkbox',seed.disabled)
       manage=field(head,'Manage users','checkbox',seed.manageUsers)
+      guide?.(role,'accountRole',{note:create?'New account defaults fill the starting choices.':defaults?'Changes only affect future accounts.':''})
+      if(disabled)guide?.(disabled,'accountDisabled')
+      guide?.(manage,'accountManage')
       const scope=add(fields,'fieldset')
       add(scope,'legend','Assigned servers')
       const choices=row(scope)
@@ -88,24 +123,28 @@ window.eccLanUsers=function(container,request,initial){
       for(const id of seed.profiles||[])if(!prefixes.has(id))prefixes.set(id,'Unavailable')
       for(const [id,title] of prefixes)servers.push([id,field(choices,title+' ['+id+']','checkbox',seed.profiles?.includes(id))])
       if(!servers.length)add(choices,'span','No servers available.')
+      else guide?.(servers[0][1],'accountServers',{host:scope,peers:servers.slice(1).map(item=>item[1])})
       const rights=add(fields,'fieldset')
       add(rights,'legend','Actions on assigned servers')
       const options=row(rights)
       const optional=['players','chat','commands','config','verify']
       for(const id of ['status','logs','start','stop','restart',...optional])actions.push([id,field(options,id,'checkbox',seed.actions?.includes(id))])
-      add(options,'small','Commands allow server administration. Config allows gameplay edits. New permissions start off.')
+      if(!guide?.(actions[0][1],'accountActions',{host:rights,peers:actions.slice(1).map(item=>item[1])}))
+        add(options,'small','Commands allow server administration. Config allows gameplay edits. New permissions start off.')
       const hint=add(fields,'small')
       const restrictions=add(fields,'details')
+      restrictions.open=true
       add(restrictions,'summary','Limit actions by server')
       if(bulk){
         replace=field(restrictions,'Replace all server limits for selected users','checkbox')
-        add(restrictions,'small','Leave unchecked to retain existing limits. Check to replace them, including when adding servers.')
+        guide?.(replace,'accountReplace')
         replace.onchange=syncLimits
       }
       for(const [id,assigned] of servers){
         const group=add(restrictions,'fieldset')
         add(group,'legend',id)
         const restrict=field(group,'Limit '+id,'checkbox',!!seed.overrides?.[id])
+        guide?.(restrict,'accountLimit')
         const line=row(group)
         const checks=actions.map(([key,c])=>{
           const box=field(line,key,'checkbox',seed.overrides?.[id]?.includes(key)??true)
@@ -113,17 +152,19 @@ window.eccLanUsers=function(container,request,initial){
           box.onchange=syncLimits
           return {key,c,box}
         })
+        guide?.(checks[0].box,'accountSubset',{host:line,peers:checks.slice(1).map(item=>item.box)})
         assigned.onchange=restrict.onchange=syncLimits
-        limits.push({id,assigned,group,restrict,checks})
+        limits.push({id,assigned,group,restrict,checks,line})
       }
       function syncLimits(){
         restrictions.hidden=scope.hidden||!servers.some(([,c])=>c.checked)
-        for(const {assigned,group,restrict,checks,id} of limits){
+        for(const {assigned,group,restrict,checks,id,line} of limits){
           group.hidden=!assigned.checked||(bulk&&!replace.checked)
           const cap=view.actorOverrides?.[id]
           const capped=cap&&checks.some(({key,c})=>c.checked&&!cap.includes(key))
           if(capped)restrict.checked=true
           restrict.disabled=!!capped
+          line.hidden=!restrict.checked
           for(const {key,c,box} of checks){
             box.parentElement.hidden=!restrict.checked||!c.checked||c.disabled
             box.disabled=box.parentElement.hidden||(cap&&!cap.includes(key))||(key!=='status'&&!checks[0].box.checked)
@@ -136,6 +177,9 @@ window.eccLanUsers=function(container,request,initial){
       add(media,'legend','Patch TV · planned access only')
       tv=field(media,'TV access','checkbox',seed.tv)
       libraries=field(media,'Library IDs (comma-separated)','text',(seed.libraries||[]).join(', '))
+      guide?.(tv,'accountTV')
+      guide?.(libraries,'accountLibraries')
+      libraries.oninput=()=>libraries.setCustomValidity(libraries.value.split(',').some(s=>s.trim()&&!/^[a-zA-Z0-9._-]{1,48}$/.test(s.trim()))?'Enter 1–48 letters A–Z, digits, dots, dashes or underscores per library ID.':'')
       if(!media.hidden&&!view.isOwner)add(media,'small','Assignable libraries · '+view.actorLibraries.join(', '))
       tv.onchange=()=>{libraries.disabled=!tv.checked}
       function permissions(reset){
@@ -177,6 +221,9 @@ window.eccLanUsers=function(container,request,initial){
       for(const id of ['user','fox','owl','wolf','star','moon'])add(suggestions,'option').value=id
       theme=select(prefs,'Theme',['ECC Original','Neon Black','Inferno','Discord','TeamSpeak','Mumble','Codex Dark','system','light','dark'],seed.theme)
       compact=field(prefs,'Compact layout','checkbox',seed.compact)
+      guide?.(avatar,'accountAvatar')
+      guide?.(theme,'accountTheme')
+      guide?.(compact,'accountCompact')
     }
     const preview=add(form,'div','','lu-preview')
     const status=add(form,'output')
@@ -289,6 +336,7 @@ window.eccLanUsers=function(container,request,initial){
         button(line,'Revoke',()=>editor('Revoke',[user],d))
       }
     }
+    window.eccFieldHelp?.(all,'accountSelection',{host:tools,peers:entries.map(e=>e.check)})
     selection()
   }
   render(initial)

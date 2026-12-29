@@ -102,6 +102,27 @@ namespace Ecc {
 '@
 }
 
+function Get-ModThumbnail($Project){
+    $url=[string]$Project.logo.thumbnailUrl
+    if(!$url){$url=[string]$Project.logo.url}
+    if($url.Length -gt 600 -or $url -cnotmatch '\Ahttps://(?:media|mediafilez)\.forgecdn\.net/avatars/[a-zA-Z0-9_./%-]+\.(?:png|jpe?g|webp)\z' -or
+       $url -match '\.\.|%2[eEfF]|%5[cC]'){return ''}
+    return $url
+}
+
+function Get-ModRelations($File){
+    $refs=@{required=$null;optional=$null;conflicts=$null}
+    if($null -ne $File.dependencies){
+        foreach($kind in 'required','optional','conflicts'){
+            $relation=@{required=3;optional=2;conflicts=5}[$kind]
+            $refs[$kind]=@(foreach($edge in $File.dependencies){
+                if($edge.relationType -eq $relation){"Project $(Get-ModNumber $edge.modId)"}
+            })
+        }
+    }
+    return $refs
+}
+
 function Resolve-ModMatchBatch($Context,$Batch){
     $ids=@($Batch|ForEach-Object {$_.identity.Fingerprint}|Sort-Object -Unique)
     $data=(Read-ModApi $Context "fingerprints/$($Context.GameId)" @{fingerprints=$ids}).data
@@ -138,6 +159,13 @@ function Resolve-ModMatchBatch($Context,$Batch){
         $row.author=Get-ModText ($project.authors|Select-Object -First 1).name
         $row.description=Get-ModText $project.summary 750
         $installed=$entry.hit.file
+        $row.category=Get-ModText ($project.categories|Select-Object -First 1).name
+        $row.thumbnail=Get-ModThumbnail $project
+        $row.side=Get-ModSide $installed.gameVersions
+        $row.loaders=@(Get-ModLoaders $installed.gameVersions)
+        $row.gameVersions=@($installed.gameVersions | Where-Object {$_ -notin 'Client','Server','Forge','Fabric','NeoForge','Quilt'} | Select-Object -First 36 | ForEach-Object {Get-ModText $_ 90})
+        $refs=Get-ModRelations $installed
+        foreach($kind in $refs.Keys){$row[$kind]=$refs[$kind]}
         $loader=$Context.Loader
         $version=$Context.Version
         if($Context.Game -eq 'Minecraft'){
@@ -161,6 +189,28 @@ function Resolve-ModMatchBatch($Context,$Batch){
     }
 }
 
+function Get-ModOwnership($Context,$Receipts){
+    $paths=@{}
+    $seen=@{}
+    foreach($receipt in $Receipts){
+        if($receipt.Status -ne 'Installed'){continue}
+        if($receipt.Kind -eq $Context.Game){
+            foreach($item in $receipt.Packages){
+                if($seen[$item.ProjectId]){continue}
+                $seen[$item.ProjectId]=$true
+                if($item.State -ne 'Removed' -and $item.Path){$paths[$item.Path]='managed'}
+            }
+        }elseif($Context.Game -eq 'Hytale' -and $receipt.Kind -eq 'HytalePack' -and $receipt.PackId -like 'active-*' -and !$seen.activePack){
+            $seen.activePack=$true
+            $store=Get-EccModStore $Context.Policy.EccRoot $Context.Policy.Prefix $Context.Policy.Revision
+            $scope=Get-EccModScope $Context.Policy.EccRoot $Context.Folder
+            $mods=Get-EccHytalePackMods $store $receipt $receipt.PackId $scope
+            foreach($rel in $mods.Keys){$paths[[IO.Path]::GetFileName($rel)]='pack'}
+        }
+    }
+    return $paths
+}
+
 function Get-InstalledModMatches($Context){
     if(!$Context.Policy.ApiFixture -and !$Context.Policy.Api.ApiKey){return @{items=@();needsKey=$true;message='Configure CurseForge access to identify installed mods.'}}
     Initialize-ModFileIdentity
@@ -176,6 +226,11 @@ function Get-InstalledModMatches($Context){
     $batch=[Collections.Generic.List[object]]::new()
     $message='Checked installed JARs against CurseForge stable releases.'
     try{
+        $owners=@{}
+        if($Context.Game -eq 'Hytale'){
+            $history=Get-EccModHistory -EccRoot $Context.Policy.EccRoot -GameRoot $Context.Folder -Prefix $Context.Policy.Prefix -Revision $Context.Policy.Revision
+            $owners=Get-ModOwnership $Context $history
+        }
         foreach($folder in $folders){
             $dir=LocalPath "$($Context.Folder)\$folder"
             if(![IO.Directory]::Exists($dir)){continue}
@@ -184,6 +239,7 @@ function Get-InstalledModMatches($Context){
                 Assert-ModJob $Context.Policy
                 if($items.Count -ge 2000 -or $clock.Elapsed.TotalSeconds -ge 75){Refuse 'Partial CurseForge results. Inventory or time limit reached.'}
                 $row=@{name=$file.Name;disabled=($folder -eq 'mods_disabled' -or $file.Extension -eq '.disabled');status='Unchecked';update=$false}
+                if($owners[$file.Name]){$row.origin=$owners[$file.Name];$row.managed=$row.origin -eq 'managed'}
                 $items.Add($row)
                 if(!$file.Length -or $file.Length -gt 1GB){continue}
                 try{$identity=[Ecc.ModFileIdentity]::new($file.FullName)}catch{continue}
@@ -249,10 +305,7 @@ function Find-ModProjects($Context,$InputData){
     $categories=@{}
     $items=@(foreach($row in $rows){
         if($row.gameId -ne $Context.GameId -or $row.classId -notin $Context.Classes){continue}
-        $thumbnail=[string]$row.logo.thumbnailUrl
-        if(!$thumbnail){$thumbnail=[string]$row.logo.url}
-        if($thumbnail.Length -gt 600 -or $thumbnail -cnotmatch '\Ahttps://(?:media|mediafilez)\.forgecdn\.net/avatars/[a-zA-Z0-9_./%-]+\.(?:png|jpe?g|webp)\z' -or
-           $thumbnail -match '\.\.|%2[eEfF]|%5[cC]'){$thumbnail=''}
+        $thumbnail=Get-ModThumbnail $row
         $source=[string]$row.links.websiteUrl
         if($source -notmatch '\Ahttps://www\.curseforge\.com/(minecraft|hytale)/(mc-mods|server-mods|mods|modpacks|packs)/[a-z0-9_-]{1,160}/?\z' -or
            $Matches[1] -ne $Context.Game){$source=''}
@@ -399,8 +452,59 @@ function Get-ModFingerprint([string]$Text){
     try{[BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text))).Replace('-','')}
     finally{$hash.Dispose()}
 }
+function Get-ExactLocalJar($Context,$Id,$FileId,$Owners){
+    $project=Get-ModProject $Context $Id
+    $file=Get-ModRelease $Context $project $FileId
+    $sha1=($file.hashes|Where-Object algo -eq 1|Select-Object -First 1).value
+    $mods=LocalPath "$($Context.Folder)\mods"
+    if(![IO.Directory]::Exists($mods)){Refuse 'No local mods folder. Refresh installed mods.'}
+    Initialize-ModFileIdentity
+    $candidate=$null
+    $count=0
+    $roots=@($mods)
+    if($Context.Game -eq 'Hytale'){$roots+=LocalPath "$($Context.Folder)\mods_disabled"}
+    foreach($dir in $roots){
+        if(![IO.Directory]::Exists($dir)){continue}
+        foreach($path in [IO.Directory]::EnumerateFiles($dir)){
+            if($path -notmatch '\.jar(?:\.disabled)?\z'){continue}
+            Assert-ModJob $Context.Policy
+            if(++$count -gt 2000){Refuse 'Too many local JARs to verify a unique match.'}
+            $name=[IO.Path]::GetFileName((LocalPath $path))
+            if([IO.FileInfo]::new($path).Length -ne $file.fileLength){continue}
+            $stream=[IO.File]::OpenRead($path)
+            try{
+                [Ecc.ModStageIO]::EnsureRegular($stream)
+                $local=[Ecc.ModFileIdentity]::new($path)
+                if($local.Sha1 -ne $sha1){continue}
+                if($candidate -or $dir -ne $mods -or $name -match '\.disabled\z' -or $Owners[$name] -or
+                   $name -match '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]' -or [IO.File]::Exists((LocalPath "$path.disabled")) -or
+                   ($Context.Game -eq 'Hytale' -and [IO.File]::Exists((LocalPath "$($Context.Folder)\mods_disabled\$name")))){
+                    Refuse 'The matching JAR is disabled, already managed or ambiguous. Review the installed copies.'
+                }
+                $candidate=@{ProjectId=$Id;FileId=$FileId;Path=(Assert-EccModFile $Context.Kind $name)
+                    Sha256=(Get-EccModHash $path);Fingerprint=$local.Fingerprint
+                    Required=@($file.dependencies|Where-Object relationType -eq 3|ForEach-Object {Get-ModNumber $_.modId})}
+                Assert-EccModDestination $Context.LocalClaims $mods $name
+            }finally{$stream.Dispose()}
+        }
+    }
+    if(!$candidate){Refuse 'The installed JAR no longer matches this release. Refresh installed mods.'}
+    $hits=(Read-ModApi $Context "fingerprints/$($Context.GameId)" @{fingerprints=@($candidate.Fingerprint)}).data
+    $matchesFound=@(foreach($hit in $hits.exactMatches){
+        $f=$hit.file
+        if($f.gameId -ne $Context.GameId -or $f.isServerPack -or $f.fileFingerprint -ne $candidate.Fingerprint){continue}
+        $hashes=@($f.hashes|Where-Object algo -eq 1)
+        if($hashes.Count -eq 1 -and $hashes[0].value -eq $sha1){$f}
+    })
+    if($matchesFound.Count -ne 1 -or "$($matchesFound[0].modId)" -cne $Id -or "$($matchesFound[0].id)" -cne $FileId){
+        Refuse 'A unique CurseForge project and file match could not be verified. Refresh installed mods.'
+    }
+    return $candidate
+}
+
 function Resolve-ModDependency($Context,[string]$Id){
     Assert-ModJob $Context.Policy
+    $adoptLocal=$false
     if($Context.Stack.ContainsKey($Id)){Refuse 'Circular mod dependency. Review the affected projects.'}
     if($Context.Stack.Count -ge 48 -or $Context.Chosen.Count -ge 128){Refuse 'Dependency graph too large. Review a smaller batch.'}
     if($Context.Chosen.ContainsKey($Id)){return}
@@ -452,10 +556,32 @@ function Resolve-ModDependency($Context,[string]$Id){
             Refuse 'The server archive does not match this Minecraft version or loader.'
         }
     }elseif($Context.Packs){
-        $target=Get-EccModTarget $Context.Policy.EccRoot $Context.Folder $Context.Kind $Id
-        if([IO.Directory]::Exists($target) -or [IO.File]::Exists($target)){Refuse 'This server pack already has a folder. ECC will not merge or replace it.'}
+        $target=Get-EccModTarget $Context.Policy.EccRoot $Context.Folder $Context.Kind $Context.PackId
+        if($Context.HytalePackReview){
+            if(![IO.Directory]::Exists($target)){Refuse 'The managed Hytale pack folder is missing. Check Downloads before updating.'}
+            if($existing.FileId -eq "$($file.id)"){return}
+            $Context.PackFolder=$target
+            if($Context.HytaleActive){Assert-HytalePackRoot $target}
+            if($Context.AdoptingPack){
+                $Context.ActiveHashes=Get-HytaleAdoptionHashes $Context
+            }else{
+                $store=Get-EccModStore $Context.Policy.EccRoot $Context.Policy.Prefix $Context.Policy.Revision
+                $scope=Get-EccModScope $Context.Policy.EccRoot $Context.Folder
+                $Context.ActiveHashes=Get-EccHytalePackMods $store $Context.HytalePackReceipt $Context.PackId $scope
+                foreach($path in $Context.ActiveHashes.Keys){
+                    Assert-ModJob $Context.Policy
+                    Assert-EccModDestination $Context.LocalClaims $target $path
+                    $oldPath=LocalPath "$target\$path"
+                    if(![IO.File]::Exists($oldPath) -or (Get-EccModHash $oldPath) -ne $Context.ActiveHashes[$path]){
+                        Refuse 'A managed Hytale pack mod is missing, disabled or changed. Review the installation before updating.'
+                    }
+                }
+            }
+        }elseif([IO.Directory]::Exists($target) -or [IO.File]::Exists($target)){Refuse 'This server pack already has a folder. ECC will not merge or replace it.'}
     }else{
-        $name=$file.fileName
+        $adoptLocal=$Context.AdoptProject -eq $Id -and $existing.FileId -eq "$($file.id)"
+        $name=if($adoptLocal){$existing.Path}else{$file.fileName}
+        Assert-EccModDestination $Context.LocalClaims "$($Context.Folder)\mods" $name
         $target=LocalPath "$($Context.Folder)\mods\$name"
         if($Context.Game -eq 'Hytale' -and [IO.File]::Exists((LocalPath "$($Context.Folder)\mods_disabled\$name"))){
             Refuse 'A disabled Hytale mod already uses this filename. Review the disabled copy first.'
@@ -464,7 +590,7 @@ function Resolve-ModDependency($Context,[string]$Id){
             $old=Assert-EccModFile $Context.Kind $existing.Path
             $oldFile=LocalPath "$($Context.Folder)\mods\$old"
             if(![IO.File]::Exists($oldFile) -or (Get-EccModHash $oldFile) -ne $existing.Sha256){Refuse 'Managed JAR is missing, disabled or changed. Review it before updating.'}
-            if($existing.FileId -eq "$($file.id)"){return}
+            if($existing.FileId -eq "$($file.id)" -and !$adoptLocal){return}
             if($old -eq $name){$Context.Expected[$old]=$existing.Sha256}
             else{$Context.Remove[$old]=$existing.Sha256}
         }
@@ -474,7 +600,7 @@ function Resolve-ModDependency($Context,[string]$Id){
         }
         $Context.Names[$name]=$true
     }
-    $action=if($existing -or $Context.UpdatePack){'update'}else{'install'}
+    $action=if($existing -or $Context.UpdatePack -or $Context.AdoptingPack){'update'}else{'install'}
     $manual=$Id -eq $Context.ManualProject
     $change=[ordered]@{projectId=$Id;fileId="$($file.id)";name=(Get-ModText $project.name)
         version=(Get-ModText $file.displayName);action=$action;path=$file.fileName;bytes=[long]$file.fileLength
@@ -482,7 +608,12 @@ function Resolve-ModDependency($Context,[string]$Id){
         addedRequired=@($required | Where-Object {$_ -notin $existing.Required})
         removedRequired=@($existing.Required | Where-Object {$_ -and $_ -notin $required})
         sha1=($file.hashes|Where-Object algo -eq 1|Select-Object -First 1).value;required=$required.ToArray()}
-    if($manual){
+    if($adoptLocal){
+        $change.path=$existing.Path
+        $change.adoptLocal=$true
+        $change.localHash=$existing.Sha256
+        Assert-ModJar $oldFile $Context
+    }elseif($manual){
         # Pin the selected bytes into the plan. Do not write a staging file until confirmation.
         $change.localHash=Save-ModTransfer $Context $change ''
         Assert-ModJar $Context.Policy.ManualJar $Context
@@ -518,6 +649,7 @@ function Get-ActivePackHashes($Context){
             $rel="$dir\$([IO.Path]::GetFileName($entry))"
             if($dir -eq 'mods' -and $rel -notmatch '\.jar\z'){continue}
             $path=LocalPath $entry
+            if($Context.LocalClaims[$path]){continue}
             if([IO.Directory]::Exists($path)){
                 if($dir -ne 'mods'){$paths.Push($rel)}
             }elseif(!(Test-EccModConfig $rel)){
@@ -527,11 +659,88 @@ function Get-ActivePackHashes($Context){
     }
     return $hashes
 }
+function Assert-HytalePackRoot($Folder){
+    $jar=LocalPath "$Folder\HytaleServer.jar"
+    if(![IO.File]::Exists($jar) -or ![IO.FileInfo]::new($jar).Length -or
+       ![IO.Directory]::Exists((LocalPath "$Folder\mods")) -or [IO.File]::Exists((LocalPath "$Folder\server.jar"))){
+        Refuse 'Select the stopped Hytale server folder containing HytaleServer.jar and mods.'
+    }
+    $file=[IO.File]::OpenRead($jar)
+    try{[Ecc.ModStageIO]::EnsureRegular($file)}finally{$file.Dispose()}
+}
+
+function Get-HytaleAdoptionHashes($Context){
+    $target=$Context.PackFolder
+    $mods=LocalPath "$target\mods"
+    if(![IO.Directory]::Exists($mods)){Refuse 'Choose an existing Hytale pack with JAR or ZIP files in mods.'}
+    $hashes=@{}
+    $length=0
+    foreach($path in [IO.Directory]::EnumerateFiles($mods)){
+        if($path -notmatch '\.(jar|zip)\z'){continue}
+        Assert-ModJob $Context.Policy
+        $name=[IO.Path]::GetFileName($path)
+        $rel=Assert-EccModFile HytalePack "mods\$name" -ActivePack
+        if($Context.Owners[$name] -or $Context.LocalClaims[$path]){continue}
+        if([IO.File]::Exists((LocalPath "$target\mods_disabled\$name")) -or [IO.File]::Exists((LocalPath "$path.disabled"))){
+            Refuse 'An enabled and a disabled mod share a name. Resolve the conflict before adopting the pack.'
+        }
+        $length+=$name.Length
+        if($hashes.Count -ge 1024 -or $length -gt 49152){Refuse 'Too many local files to review in one Hytale pack adoption.'}
+        $hashes[$rel]=Get-EccModHash $path
+    }
+    if(!$hashes.Count){Refuse 'No unmanaged Hytale pack JAR or ZIP files found in mods.'}
+    return $hashes
+}
+
+function Select-HytalePackFiles($Context,$Stage){
+    # Keep the existing launcher, server settings, universe and manual files.
+    $files=[Collections.Generic.List[object]]::new()
+    if(!$Context.AdoptingPack){
+        foreach($path in $Context.ActiveHashes.Keys){$Context.Remove[$path]=$Context.ActiveHashes[$path]}
+    }
+    $added=[Collections.Generic.List[string]]::new()
+    $length=0
+    foreach($file in $Stage.Files){
+        $rel=$file.RelativePath
+        if($rel -notmatch '^mods\\[^\\]+\.(jar|zip)\z'){continue}
+        $null=Assert-EccModFile HytalePack $rel -ActivePack
+        Assert-EccModDestination $Context.LocalClaims $Context.PackFolder $rel
+        $length+=$rel.Length
+        if($files.Count -ge 1024 -or $length -gt 49152){Refuse 'Too many Hytale mods for one pack review.'}
+        $target=LocalPath "$($Context.PackFolder)\$rel"
+        $disabled=LocalPath "$($Context.PackFolder)\mods_disabled\$([IO.Path]::GetFileName($rel))"
+        if([IO.File]::Exists($disabled) -or [IO.File]::Exists((LocalPath "$target.disabled")) -or [IO.Directory]::Exists($target)){
+            Refuse 'A disabled mod or folder conflicts with this Hytale pack update.'
+        }
+        if($Context.ActiveHashes.ContainsKey($rel)){
+            $Context.Expected[$rel]=$Context.ActiveHashes[$rel]
+            $Context.Remove.Remove($rel)
+        }elseif([IO.File]::Exists($target)){Refuse 'An unmanaged Hytale mod already uses this name. No automatic overwrite.'}
+        else{$added.Add([IO.Path]::GetFileName($rel))}
+        $files.Add($file)
+    }
+    if(!$files.Count){Refuse 'Choose a Hytale server pack with JAR or ZIP files directly in mods. Follow publisher instructions for other layouts.'}
+    $Context.AddedJars=$added.ToArray()
+    if($Context.AdoptingPack){
+        $Context.ManualJars=@(foreach($rel in $Context.ActiveHashes.Keys){
+            if(!$Context.Expected.ContainsKey($rel)){[IO.Path]::GetFileName($rel)}
+        })
+        foreach($name in $Context.RemoveManual){
+            if($name -isnot [string] -or $name -cnotin $Context.ManualJars -or $Context.Remove.ContainsKey("mods\$name")){
+                Refuse 'Choose each removal once from the reviewed manual mod list.'
+            }
+            $Context.Remove["mods\$name"]=$Context.ActiveHashes["mods\$name"]
+        }
+    }
+    $Stage.Files=$files.ToArray()
+}
+
 function Select-ActivePackFiles($Context,$Stage,$Change){
     $files=[Collections.Generic.List[object]]::new()
     $mods=LocalPath "$($Context.Folder)\mods"
     if([IO.Directory]::Exists($mods)){
         foreach($path in [IO.Directory]::EnumerateFiles($mods,'*.jar')){
+            if($Context.LocalClaims[$path]){continue}
             if($path -match '\.jar\z' -and !$Context.ActiveHashes.Contains("mods\$([IO.Path]::GetFileName($path))")){
                 Refuse 'A new mod appeared during download. Review the pack again.'
             }
@@ -545,6 +754,7 @@ function Select-ActivePackFiles($Context,$Stage,$Change){
         $rel=$file.RelativePath
         if($rel -notmatch '^(mods\\[^\\]+\.jar\z|(?:config|defaultconfigs|kubejs|scripts|resourcepacks|global_packs|patchouli_books)\\)'){continue}
         $null=Assert-EccModFile MinecraftPack $rel -ActivePack
+        Assert-EccModDestination $Context.LocalClaims $Context.Folder $rel
         if($rel -match '^mods\\'){
             $jars++
             $Context.Remove.Remove($rel)
@@ -590,6 +800,11 @@ function New-ModPlan($Context,$InputData){
         }
         $Context.ManualProject=$id
     }
+    if($null -ne $InputData.hytalePackTarget -and ($Context.Kind -ne 'HytalePack' -or $InputData.hytalePackTarget -isnot [string] -or
+       $InputData.hytalePackTarget -cnotin 'active','folder')){Refuse 'Choose a supported Hytale server pack destination.'}
+    $Context.HytaleActive=$InputData.hytalePackTarget -ceq 'active'
+    $Context.PackId=if($Context.HytaleActive -or $Context.UpdatePack){"active-$id"}else{$id}
+    $Context.LocalClaims=Get-EccLocalModClaims $Context.Policy.EccRoot $Context.Folder $Context.Kind $Context.PackId
     $oldJarCount=0
     $destination=if($Context.UpdatePack){
         $layout=Get-MinecraftLayout $Context.Folder
@@ -600,21 +815,42 @@ function New-ModPlan($Context,$InputData){
         $Context.ActiveHashes=Get-ActivePackHashes $Context
         $oldJarCount=@($Context.ActiveHashes.Keys -match '^mods\\').Count
         'Active Minecraft server folder'
-    }elseif($Context.Packs){"ECC-ServerPacks\$id"}else{'mods'}
+    }elseif($Context.HytaleActive){'Active Hytale server folder'}
+    elseif($Context.Packs){"ECC-ServerPacks\$id"}else{'mods'}
     $receipts=@(Get-EccModHistory -EccRoot $Context.Policy.EccRoot -GameRoot $Context.Folder -Prefix $Context.Policy.Prefix -Revision $Context.Policy.Revision)
     $seen=@{}
     foreach($receipt in $receipts){
         if($receipt.Status -eq 'Interrupted'){Refuse 'Finish recovery in Downloads before installing mods.'}
         if($receipt.Status -ne 'Installed' -or $receipt.Kind -ne $Context.Kind){continue}
-        if($Context.Packs -and ($Context.UpdatePack -ne ($receipt.PackId -like 'active-*'))){continue}
+        if($Context.Packs -and (($Context.UpdatePack -or $Context.HytaleActive) -ne ($receipt.PackId -like 'active-*'))){continue}
+        if($Context.HytaleActive -and $receipt.PackId -cne $Context.PackId){Refuse 'Select the previously confirmed project for this active Hytale pack.'}
         foreach($item in $receipt.Packages){
             $key=[string]$item.ProjectId
             if(!$key -or $seen.ContainsKey($key)){continue}
             $seen[$key]=$true
             if($item.State -ne 'Removed'){$Context.Installed[$key]=$item}
+            if($Context.Kind -eq 'HytalePack' -and $key -eq $id -and $receipt.PackId -ceq $Context.PackId){$Context.HytalePackReceipt=$receipt}
         }
     }
+    $Context.AdoptingPack=($InputData.hytalePackTarget -and !$Context.HytalePackReceipt)
+    $Context.HytalePackReview=($Context.AdoptingPack -or $Context.HytalePackReceipt)
+    if($Context.AdoptingPack){
+        $Context.Owners=if($Context.HytaleActive){Get-ModOwnership $Context $receipts}else{@{}}
+        if($null -ne $InputData.removeManual -and ($InputData.removeManual -isnot [array] -or $InputData.removeManual.Count -gt 1024)){
+            Refuse 'Select Hytale mod removals from the review list.'
+        }
+        $Context.RemoveManual=$InputData.removeManual
+    }elseif($InputData.removeManual.Count){Refuse 'Manual removals are available only during initial Hytale pack adoption.'}
+    if($null -ne $InputData.adoptFileId){
+        if($Context.Packs -or $roots.Count -ne 1 -or !$roots[$id] -or $Context.ManualProject -or $Context.Installed[$id]){
+            Refuse 'Choose one unmanaged exact JAR match and an explicit target release.'
+        }
+        $Context.AdoptProject=$id
+        $Context.Installed[$id]=Get-ExactLocalJar $Context $id (Get-ModNumber $InputData.adoptFileId) (Get-ModOwnership $Context $receipts)
+        $Context.AdoptedJar=$Context.Installed[$id].Path
+    }
     foreach($key in $roots.Keys){Resolve-ModDependency $Context $key}
+    if($Context.HytalePackReview){$oldJarCount=$Context.ActiveHashes.Count}
     if($Context.ManualProject -and !($Context.Changes | Where-Object { $_.manual })){
         Refuse 'The selected release is already installed.'
     }
@@ -633,6 +869,13 @@ function New-ModPlan($Context,$InputData){
     }
     $identity=[ordered]@{game=$Context.Kind;prefix=$Context.Policy.Prefix;revision=$Context.Policy.Revision
         version=$Context.Version;loader=$Context.Loader;changes=$Context.Changes.ToArray();history=@($receipts|ForEach-Object {"$($_.Id)/$($_.Status)"})}
+    if($Context.AdoptProject){
+        $identity.adopt=@($Context.AdoptProject,$Context.AdoptedJar,$Context.Installed[$Context.AdoptProject].Sha256)
+    }
+    if($Context.HytalePackReview){
+        $identity.hytale=@($Context.PackId,$Context.PackFolder,$Context.AdoptingPack)
+        $identity.files=@($Context.ActiveHashes.Keys | Sort-Object | ForEach-Object {"$_/$($Context.ActiveHashes[$_])"})
+    }
     if($Context.UpdatePack){
         $identity.active=@($Context.Folder,$layout.packName,$layout.packProjectId,$layout.packFileId,$layout.packVersion,$layout.version,$layout.loader,$layout.loaderVersion)
         $identity.files=@($Context.ActiveHashes.Keys | Sort-Object | ForEach-Object {"$_/$($Context.ActiveHashes[$_])"})
@@ -647,7 +890,7 @@ function New-ModPlan($Context,$InputData){
             $budget--
         }
     }
-    @{ok=$Context.Changes.Count -gt 0;changes=$Context.Changes.ToArray();optional=@($Context.Optional.Values);oldJarCount=$oldJarCount
+    @{ok=$Context.Changes.Count -gt 0;changes=$Context.Changes.ToArray();optional=@($Context.Optional.Values);oldJarCount=$oldJarCount;adoptedJar=$Context.AdoptedJar
       issues=@(if(!$Context.Changes.Count){'All selected releases are already installed.'});destination=$destination;token=$token}
 }
 
@@ -668,8 +911,10 @@ function Save-ModTransfer($Context,$Change,[string]$Target){
     try{
         $file=$Context.Chosen[$Change.projectId]
         if($Target -and [IO.DriveInfo]::new($Target.Substring(0,1)).AvailableFreeSpace -lt $Change.bytes+4096){Refuse 'Insufficient download space.'}
-        if($Change.manual){
-            $stream=[IO.File]::Open((LocalPath $Context.Policy.ManualJar),'Open','Read','Read')
+        $local=$Change.manual -or $Change.adoptLocal
+        if($local){
+            $source=if($Change.adoptLocal){"$($Context.Folder)\mods\$($Context.AdoptedJar)"}else{$Context.Policy.ManualJar}
+            $stream=[IO.File]::Open((LocalPath $source),'Open','Read','Read')
             [Ecc.ModStageIO]::EnsureRegular($stream)
             if($stream.Length -ne $Change.bytes){Refuse 'The local JAR size differs from the selected release. Choose the exact publisher file.'}
         }else{
@@ -677,9 +922,9 @@ function Save-ModTransfer($Context,$Change,[string]$Target){
             if(!$url){$url=[string](Read-ModApi $Context "mods/$($Change.projectId)/files/$($Change.fileId)/download-url").data}
             $uri=Resolve-ModDownloadUri $url
         }
-        if(!$Change.manual -and $Context.Policy.DownloadFixture -is [scriptblock]){
+        if(!$local -and $Context.Policy.DownloadFixture -is [scriptblock]){
             $stream=& $Context.Policy.DownloadFixture $file
-        }elseif(!$Change.manual){
+        }elseif(!$local){
             # Edge downloads may redirect to a different CDN host. Revalidate
             # every hop and never attach the catalog API key to a file request.
             for($hop=0;$hop -le 3;$hop++){
@@ -722,7 +967,7 @@ function Save-ModTransfer($Context,$Change,[string]$Target){
             Refuse 'Incomplete transfer or checksum mismatch. Existing mods were kept.'
         }
         $digest=[BitConverter]::ToString($sha256.Hash).Replace('-','')
-        if($Change.manual -and $Target -and $digest -cne $Change.localHash){Refuse 'The local JAR changed after review. Select it again.'}
+        if($local -and $Target -and $digest -cne $Change.localHash){Refuse 'The local JAR changed after review. Select it again.'}
         $failed=$false
         $digest
     }catch [OperationCanceledException]{throw}
@@ -794,6 +1039,14 @@ function Assert-ModInstallState($Context){
     $failed=$true
     try{
         Assert-MinecraftLayout $Context
+        if($Context.HytaleActive){Assert-HytalePackRoot $Context.PackFolder}
+        if($Context.AdoptingPack){
+            $current=Get-HytaleAdoptionHashes $Context
+            if($current.Count -ne $Context.ActiveHashes.Count){Refuse 'Hytale mods changed during download. Review the plan again.'}
+            foreach($rel in $current.Keys){
+                if($current[$rel] -ne $Context.ActiveHashes[$rel]){Refuse 'Hytale mods changed during download. Review the plan again.'}
+            }
+        }
         if($Context.UpdatePack){
             $current=Get-MinecraftLayout $Context.Folder
             foreach($field in 'protectedPack','packConflict','packName','packProjectId','packFileId','packVersion','version','loader','loaderVersion'){
@@ -801,6 +1054,13 @@ function Assert-ModInstallState($Context){
             }
         }
         if(!$Context.Packs){
+            if($Context.AdoptProject){
+                $localName=$Context.AdoptedJar
+                if([IO.File]::Exists((LocalPath "$($Context.Folder)\mods\$localName.disabled")) -or
+                   ($Context.Game -eq 'Hytale' -and [IO.File]::Exists((LocalPath "$($Context.Folder)\mods_disabled\$localName")))){
+                    Refuse 'A disabled copy of the adopted JAR appeared. Refresh and review the selection.'
+                }
+            }
             # The transfer can outlive a manual change to a previously verified dependency.
             foreach($id in $Context.Chosen.Keys){
                 Assert-ModJob $Context.Policy
@@ -825,7 +1085,7 @@ function Assert-ModInstallState($Context){
 function Install-ModPlan($Context,$Plan,[switch]$PreviewPack,[string]$ReviewedToken){
     $policy=$Context.Policy
     if($PreviewPack){
-        if(!$Context.UpdatePack){Refuse 'Only Minecraft server pack updates support archive preview.'}
+        if(!$Context.UpdatePack -and !$Context.HytalePackReview){Refuse 'Only verified server pack updates support archive preview.'}
     }else{Assert-EccModLease $policy.CanApply}
     $stages=[Collections.Generic.List[object]]::new()
     $root=LocalPath "$($policy.EccRoot)\Requirements\Downloads\ModStaging"
@@ -853,27 +1113,37 @@ function Install-ModPlan($Context,$Plan,[switch]$PreviewPack,[string]$ReviewedTo
                 Refuse 'This archive has a client pack layout. No server folder was created.'
             }
             if($Context.UpdatePack){Select-ActivePackFiles $Context $staged $change}
+            elseif($Context.HytalePackReview){Select-HytalePackFiles $Context $staged}
             [IO.File]::Delete((LocalPath $temp))
         }
-        if($Context.UpdatePack){
+        if($Context.UpdatePack -or $Context.HytalePackReview){
             # The catalog has no file inventory. Compare the verified ZIP with the
             # local JARs and bind the review to its bytes and exact removal list.
             $names=[Collections.Generic.List[string]]::new()
             $length=0
             foreach($relative in ($Context.Remove.Keys | Sort-Object)){
-                $safe=Assert-EccModFile MinecraftPack $relative -ActivePack
+                $safe=Assert-EccModFile $Context.Kind $relative -ActivePack
                 $name=[IO.Path]::GetFileName($safe)
                 if($safe -cne "mods\$name" -or $name -match '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]'){
-                    Refuse 'A local JAR name cannot be shown safely. Review the mods folder before updating.'
+                    Refuse 'A local mod name cannot be shown safely. Review the mods folder before updating.'
                 }
                 $length+=$name.Length
-                if($names.Count -ge 1024 -or $length -gt 49152){Refuse 'Too many JAR removals for one review. Check the server pack manually.'}
+                if($names.Count -ge 1024 -or $length -gt 49152){Refuse 'Too many mod removals for one review. Check the server pack manually.'}
                 $names.Add($name)
             }
             $bound=Get-ModFingerprint (ConvertTo-Json -Compress -InputObject @($Plan.token,$hash,$names.ToArray()) -Depth 3)
             if($PreviewPack){
                 $Plan.token=$bound
                 $Plan.removedJars=$names.ToArray()
+                if($Context.HytalePackReview){
+                    $Plan.hytalePackUpdate=$true
+                    $Plan.adoptingPack=$Context.AdoptingPack
+                    $Plan.requiresProjectConfirmation=$Context.AdoptingPack
+                    $Plan.replacedJars=@($Context.Expected.Keys | Sort-Object | ForEach-Object {[IO.Path]::GetFileName($_)})
+                    $Plan.manualJars=@($Context.ManualJars | Sort-Object)
+                    $Plan.addedJars=@($Context.AddedJars | Sort-Object)
+                    return
+                }
                 $Plan.packGameVersion=$Context.Layout.version
                 $Plan.packLoader=$Context.Layout.loader
                 $Plan.requiresProjectConfirmation=!$Context.Layout.packProjectId
@@ -883,8 +1153,9 @@ function Install-ModPlan($Context,$Plan,[switch]$PreviewPack,[string]$ReviewedTo
         }
         $argsTx=@{GameRoot=$Context.Folder;Kind=$Context.Kind;Stage=$stages.ToArray();Expected=$Context.Expected;RemoveExpected=$Context.Remove
             EccRoot=$policy.EccRoot;Prefix=$policy.Prefix;Revision=$policy.Revision;CanApply=$policy.CanApply;Cancelled=$policy.Cancelled}
-        if($Context.Packs){$argsTx.PackId=$Plan.changes[0].projectId}
-        if($Context.UpdatePack){$argsTx.PackId="active-$($argsTx.PackId)"}
+        if($Context.Packs){$argsTx.PackId=$Context.PackId}
+        if($Context.HytalePackReceipt){$argsTx.HytalePackReceipt=$Context.HytalePackReceipt.Id}
+        if($Context.AdoptingPack){$argsTx.AdoptHytalePack=$true}
         if($policy.Progress){
             $last=[Diagnostics.Stopwatch]::StartNew()
             $argsTx.Progress={param($n,$total) if($n -eq 1 -or $n -eq $total -or $last.ElapsedMilliseconds -gt 300){
@@ -895,6 +1166,7 @@ function Install-ModPlan($Context,$Plan,[switch]$PreviewPack,[string]$ReviewedTo
         Assert-ModInstallState $Context
         $tx=Invoke-EccModTransaction @argsTx
         $message=if($Context.UpdatePack){"Updated the active pack and removed $($Context.Remove.Count) obsolete JARs. Kept existing configuration, scripts and resources. Check these files and loader requirements before starting."}
+        elseif($Context.HytalePackReview){"Updated reviewed mods in $($Plan.destination). Kept worlds, settings, scripts and unselected manual files. Review publisher setup and client requirements before starting."}
         elseif($Context.Packs){"Server pack installed in $($Plan.destination). Review its setup instructions before using it. No scripts ran and the active profile was not replaced."}
         else{"Installed $($Plan.changes.Count) verified releases. Start the server to load them."}
         @{transactionId=$tx.Id;message=$message;restartRequired=$true}
@@ -925,7 +1197,7 @@ function Invoke-ModHistoryAction($InputData,$Policy,$Game,$Folder,$SavedProfile)
         if($entry.Status -ne 'Installed'){continue}
         foreach($package in $entry.Packages){
             $key="$($entry.Kind)/$($package.ProjectId)"
-            if($entry.Kind -eq 'MinecraftPack' -and $entry.PackId -like 'active-*'){$key='MinecraftPack/active'}
+            if($entry.Kind -in 'MinecraftPack','HytalePack' -and $entry.PackId -like 'active-*'){$key="$($entry.Kind)/active"}
             if($active.ContainsKey($key)){$entry.CanRestore=$false}else{$active[$key]=$package}
         }
     }
@@ -994,21 +1266,15 @@ function Invoke-EccModProvider($InputData,$Policy,[string]$Game,[string]$Folder,
                     $releases=@(Get-ModReleases $ctx $project)
                     $versions=@(foreach($release in $releases){
                         $side=Get-ModSide $release.gameVersions
-                        $refs=@{required=$null;optional=$null;conflicts=$null}
-                        if($null -ne $release.dependencies){
-                            foreach($kind in 'required','optional','conflicts'){
-                                $relation=@{required=3;optional=2;conflicts=5}[$kind]
-                                $refs[$kind]=@(foreach($edge in $release.dependencies){
-                                    if($edge.relationType -eq $relation){"Project $(Get-ModNumber $edge.modId)"}
-                                })
-                            }
-                        }
+                        $refs=Get-ModRelations $release
                         $row=@{id=(Get-ModNumber $release.id);name=(Get-ModText $release.displayName)
                           required=$refs.required;optional=$refs.optional;conflicts=$refs.conflicts
                           loaders=@(Get-ModLoaders $release.gameVersions);side=$side
                           manual=(Test-ModManualJar $ctx $project $release)
                           versions=@($release.gameVersions|Select-Object -First 36|ForEach-Object {Get-ModText $_ 90})
                           available=(($packs -or $side -ne 'Client') -and $release.isAvailable -eq $true -and !$release.isEarlyAccessContent -and $project.allowModDistribution -ne $false)}
+                        $size=0L
+                        if([long]::TryParse([string]$release.fileLength,[ref]$size) -and $size -gt 0){$row.bytes=$size}
                         if($localPack -and $localPack.protectedPack){
                             $fileLabel=Get-ModText $release.fileName
                             $exclude=@($release.gameVersions)+@($localPack.version,$localPack.loaderVersion)
@@ -1035,7 +1301,7 @@ function Invoke-EccModProvider($InputData,$Policy,[string]$Game,[string]$Folder,
                 {$_ -in 'Plan','Apply'} {
                     try{
                         $plan=New-ModPlan $ctx $InputData
-                        if($ctx.UpdatePack -and $plan.ok -and $InputData.op -eq 'Plan'){
+                        if(($ctx.UpdatePack -or $ctx.HytalePackReview) -and $plan.ok -and $InputData.op -eq 'Plan'){
                             Install-ModPlan $ctx $plan -PreviewPack
                         }
                     }
@@ -1046,8 +1312,11 @@ function Invoke-EccModProvider($InputData,$Policy,[string]$Game,[string]$Folder,
                     if($InputData.op -eq 'Plan'){$reply=@{plan=$plan;message='Reviewed proposed changes. No files were installed.'}}
                     else{
                         if(!$plan.ok -or $InputData.token -isnot [string] -or $InputData.token -cnotmatch '\A[A-F0-9]{64}\z' -or
-                           (!$ctx.UpdatePack -and $plan.token -cne $InputData.token)){Refuse 'The release or inventory changed. Review the plan again.'}
-                        if($ctx.UpdatePack -and !$ctx.Layout.packProjectId -and ($InputData.confirmedProjectId -isnot [string] -or
+                           (!$ctx.UpdatePack -and !$ctx.HytalePackReview -and $plan.token -cne $InputData.token)){Refuse 'The release or inventory changed. Review the plan again.'}
+                        if(($ctx.AdoptingPack -or $ctx.AdoptProject) -and ($InputData.confirmedAdoption -isnot [bool] -or !$InputData.confirmedAdoption)){
+                            Refuse 'Confirm adoption of these local files after reviewing all replacements and removals.'
+                        }
+                        if(($ctx.AdoptingPack -or ($ctx.UpdatePack -and !$ctx.Layout.packProjectId)) -and ($InputData.confirmedProjectId -isnot [string] -or
                            $InputData.confirmedProjectId -cne $plan.changes[0].projectId)){Refuse 'Confirm the matching CurseForge project for this local pack before updating.'}
                         $reply=Install-ModPlan $ctx $plan -ReviewedToken $InputData.token
                     }

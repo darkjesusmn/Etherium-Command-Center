@@ -210,28 +210,46 @@
     if(op==='exit'||op==='restart')await exit(op==='restart')
   }
   window.eccMaintenance=()=>window.eccSettings.leave(maintenance)
-  function blockInput(on){
+  function blockInput(on,step,started){
     for(const node of document.querySelectorAll('body > main,body > #logs,body > footer'))node.inert=on
     document.body.classList.toggle('ecc-shutting-down',on)
-    if(!on)delete document.body.dataset.exitProgress
+    if(on){
+      // Existing display ticks update this elapsed clock. Preparation and
+      // process drain have no measurable completion percentage.
+      window.eccExitMessage=()=>step+' · '+duration(Math.max(0,(performance.now()-started)/1000))+' elapsed'
+      document.body.dataset.exitProgress=window.eccExitMessage()
+    }else{
+      window.eccExitMessage=null
+      delete document.body.dataset.exitProgress
+    }
   }
-  function showExitNotice(p){
+  function showExitNotice(p,problem){
     let notice=document.getElementById('exitNotice')
     if(!notice){
       notice=document.createElement('aside')
       notice.id='exitNotice'
-      notice.innerHTML='<span role="status"></span><button type="button">View control</button><button type="button" aria-label="Dismiss">×</button>'
+      notice.innerHTML='<div role="status"></div><button type="button">View control</button><button type="button" aria-label="Dismiss">×</button>'
       document.body.append(notice)
     }
     const [text,view,dismiss]=notice.children
     const update=()=>{
+      if(problem){
+        view.hidden=true
+        window.eccFeedback(text,problem)
+        window.eccUpdateExitNotice=null
+        return
+      }
       const stage=shutdownStage(p)
       const detail=stage?stage.label+'. '+stage.detail:p.pending||'Operation finished. You can review the result and close ECC again.'
-      updateDisplayText(text,'ECC is still open · '+p.prefix+' · '+detail)
+      if(window.eccFeedback){
+        const info=shutdownFeedback(p,stage)||{state:p.pending?'pending':'stale',reason:p.pending?
+          'Wait for the server operation before exiting.':'Review Server Control before attempting to exit again.'}
+        window.eccFeedback(text,{...info,title:'ECC is still open · '+p.prefix})
+      }else updateDisplayText(text,'ECC is still open · '+p.prefix+' · '+detail)
       view.hidden=!profiles.includes(p)
       if(!stage&&!p.pending)window.eccUpdateExitNotice=null
     }
-    const hide=()=>{notice.hidden=true;window.eccUpdateExitNotice=null}
+    const hide=()=>{notice.hidden=true;window.eccUpdateExitNotice=null;window.eccFeedback?.(text,null)}
     dismiss.onclick=hide
     view.onclick=()=>{
       hide()
@@ -242,8 +260,9 @@
     window.eccUpdateExitNotice=update
     update()
   }
+  let detaching=false
   async function emergencyExit(reason){
-    if(!nativeProfiles||dialogOpen())return
+    if(!nativeProfiles||dialogOpen()||detaching)return
     const writing=()=>window.eccChangesPending()||profiles.some(p=>p.editor?.saving||p.editor?.workspace?.busy||Object.values(p.tools||{}).some(t=>t?.busy))
     if(writing())return error('Exit paused','Finish the pending file or tool operation first.')
     const stamp=generation
@@ -253,9 +272,12 @@
     if(answer!=='leave')return
     if(writing()||generation!==stamp)return error('Exit paused','Changes occurred during review. Check them before exiting.')
     log('CONTEXT','Operator confirmed exit without additional server commands. Recovery will remain paused.')
-    await request('ExitWithoutStop')
+    detaching=true
+    try{await request('ExitWithoutStop')}
+    catch(e){detaching=false;throw e}
   }
   async function exit(restart){
+    if(detaching)return
     if(exiting){
       if(!restart&&profiles.some(p=>p.pending||p.shutdown))await emergencyExit('A shutdown is already underway.').catch(e=>error('Exit paused',e.message))
       return
@@ -290,7 +312,7 @@
           choices:[cancel,choice('checked','Games stopped · exit ECC',true)]})
         if(answer!=='checked'||!nativeProfiles)return
         if(busy())throw Error('Wait for pending changes and retry.')
-        blockInput(true)
+        blockInput(true,'Checking manual shutdown with ECC',performance.now())
         await request('Prepare')
         prepared=true
         await request('ExitDisconnected')
@@ -324,13 +346,15 @@
       if(result!=='confirm'||!nativeProfiles)return
       if(stamp!==generation)throw Error('A draft changed. Review before exiting.')
       if(busy())throw Error('A new operation has started. Wait for it to finish before exiting.')
-      blockInput(true)
+      const confirmedAt=performance.now()
+      blockInput(true,'Preparing to '+action.toLowerCase()+' ECC',confirmedAt)
       await request('Prepare')
       prepared=true
       if(selected.length && !state.lost){
         await pollServers()
         if(serverStatusError||selected.some(({p,pid,started,revision})=>serverLocked(p)||p.pid!==pid||p.started!==started||p.setup.revision!==revision))
           throw Error('Server status changed. Review the dashboard before retrying.')
+        blockInput(true,'Stopping managed servers before '+action.toLowerCase(),confirmedAt)
         await runServers('Stop',selected)
         await pollServers()
         const unresolved=selected.find(({p})=>p.online||p.serverError||p.shutdown)?.p
@@ -338,6 +362,7 @@
           throw Error(serverStatusError||(unresolved?unresolved.prefix+' · '+(unresolved.shutdown?.message||unresolved.serverError||'Server exit is unconfirmed. Open Server Control to check the process.'):'Server status changed. Review the dashboard before retrying.'))
       }
       if(busy())throw Error('A pending change still needs to finish.')
+      blockInput(true,'Waiting for ECC to finish shutdown',confirmedAt)
       await request(restart?'Restart':'Exit')
       closing=true
     }catch(e){
@@ -345,6 +370,9 @@
       if(prepared)await request('Cancel').catch(()=>log('ERROR','Could not cancel the pending exit. Check recovery status.'))
       blockInput(false)
       await error('ECC is still open',e.message||'Check Program logs and retry.')
+      if(e.journal&&window.eccFeedback)showExitNotice(null,{title:'ECC is still open',started,
+        state:e.interrupted?'interrupted':'failed',journal:e.journal,
+        reason:'ECC could not confirm shutdown. Check Server Control and the Journal before trying again.'})
     }finally{
       if(!closing){blockInput(false);exiting=false}
       log('CONTEXT',closing?'The host accepted the exit request.':'The desktop remained open.')

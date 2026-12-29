@@ -13,7 +13,7 @@ try {
     . ./Desktop/LocalGuards.ps1
     . ./Desktop/ProfileVerification.ps1
     function Fail($message){throw $message}
-    $limits=@{port=65535}
+    $limits=@{port=65535;save=2147483647;restart=2147483647}
     [void][IO.Directory]::CreateDirectory($root)
     foreach($variable in 'USERPROFILE','LOCALAPPDATA','APPDATA','ProgramFiles','ProgramFiles(x86)','JAVA_HOME','PATH'){
         $previous[$variable]=[Environment]::GetEnvironmentVariable($variable)
@@ -139,6 +139,16 @@ try {
     New-Fixture spt SPT SPT.Server.exe
     Test-Fixture ready
     Test-Fixture untested connections connection
+    $row.auto=$true
+    $row.warning=0
+    foreach($interval in '1','100000','2147483647','0','2147483648','9999999999','1.5',''){
+        $row.save=$row.restart=$interval
+        $result=Invoke-DesktopVerification $profile $row settings
+        $issues=@($result.findings|Where-Object action -eq automation)
+        $expected=if($interval -in '1','100000','2147483647'){0}else{2}
+        if($issues.Count -ne $expected){throw "Unexpected interval findings for '$interval': $($issues.message)"}
+    }
+    Write-Output 'PASS save and restart verification at and beyond whole minute limits'
 } finally {
     [AppDomain]::CurrentDomain.SetData('Ecc.WorkerTiming',$previousWork)
     [AppDomain]::CurrentDomain.SetData('Ecc.ModuleTiming',$previousModule)

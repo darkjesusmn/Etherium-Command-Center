@@ -10,6 +10,7 @@ internal sealed class PerformanceFeed
     private readonly DesktopRecording recorder;
     internal PerformanceHistory History { get; }
     internal object RecordingStatus=>recorder.Status();
+    internal DesktopRecording.Summary RecordingSummary=>recorder.OwnerStatus();
     internal bool RecordingIdle=>recorder.Idle;
     private readonly object sampleGate=new();
     internal async Task<bool> StopRecordingForUpdateAsync(CancellationToken token)

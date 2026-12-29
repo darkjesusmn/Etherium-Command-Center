@@ -224,6 +224,61 @@ window.eccPerformance=(()=>{
     return colors.get(token)
   }
   const valid=Number.isFinite
+  const hardwareLimit=20000
+  const positive=n=>valid(n)&&n>0?n:null
+  const nonnegative=n=>valid(n)&&n>=0?n:null
+  // Native hardware probes have a longer lifetime than the host feed. Keep
+  // Windows CPU, physical memory, network and volume counters independent.
+  function hardwareState(h,elapsed=0){
+    if(h.hardwareStatus==='Stale'||valid(h.hardwareAgeMs)&&h.hardwareAgeMs+elapsed>hardwareLimit)return 'Stale'
+    if(h.hardwareStatus==='Unavailable'||h.hardwareAgeMs!==undefined&&nonnegative(h.hardwareAgeMs)===null)return 'Unavailable'
+    return 'Fresh'
+  }
+  const cpuExpired=(h,elapsed=0)=>h.cpuTempStatus==='Stale'||valid(h.cpuTempAgeMs)&&h.cpuTempAgeMs+elapsed>hardwareLimit
+  function diskReading(d,fresh){
+    if(!d)return null
+    const total=positive(d.total)
+    return {...d,busType:fresh?d.busType:null,mediaType:fresh?d.mediaType:null,total,
+      free:total&&d.free>total?null:nonnegative(d.free),busy:nonnegative(d.busy),read:nonnegative(d.read),write:nonnegative(d.write)}
+  }
+  function hardwareReading(h={},elapsed=0){
+    const state=hardwareState(h,elapsed),fresh=state==='Fresh'
+    const staleCpu=state==='Stale'||cpuExpired(h,elapsed)
+    const cpuOk=fresh&&!staleCpu&&(!h.cpuTempStatus||h.cpuTempStatus==='Ready')&&
+      (h.cpuTempAgeMs===undefined||nonnegative(h.cpuTempAgeMs)!==null)
+    const vramTotal=fresh?positive(h.vramTotal):null
+    const cpuTemp=cpuOk&&h.cpuTemp<150?positive(h.cpuTemp):null
+    return {...h,hardwareStatus:state,cpuTempStatus:staleCpu?'Stale':!cpuTemp&&h.cpuTempStatus==='Ready'?'Unavailable':h.cpuTempStatus,
+      cpuTemp,cpuName:fresh?h.cpuName:null,
+      ramType:fresh?h.ramType:null,ramSpeedMts:fresh&&h.ramSpeedMts<65535?positive(h.ramSpeedMts):null,
+      ramSpeedSource:fresh?h.ramSpeedSource:null,ramTimings:fresh?sensorName(h.ramTimings)||null:null,
+      ramTotal:positive(h.ramTotal),gpu:fresh&&h.gpu<=100?nonnegative(h.gpu):null,gpuTemp:fresh&&h.gpuTemp<150?positive(h.gpuTemp):null,
+      gpuName:fresh?h.gpuName:null,gpuClockMhz:fresh?positive(h.gpuClockMhz):null,
+      vram:fresh&&(h.vramTotal==null||vramTotal&&h.vram<=vramTotal)?nonnegative(h.vram):null,vramTotal,
+      vramClockMhz:fresh?positive(h.vramClockMhz):null}
+  }
+  // The header hands its immutable host and selected disk to this board.
+  // Reuse those objects until a sensor expires, even with new server rows.
+  const normalizedHosts=new WeakSet()
+  function normalizeSample(point,elapsed=0){
+    const original=point.host||{}
+    const reuse=normalizedHosts.has(original)&&original.hardwareStatus===hardwareState(original,elapsed)&&
+      (!valid(original.cpuTemp)||!cpuExpired(original,elapsed))
+    const host=reuse?original:hardwareReading(original,elapsed)
+    const fresh=host.hardwareStatus==='Fresh'
+    if(!reuse){
+      host.disks=(host.disks||[]).filter(Boolean).map(d=>diskReading(d,fresh))
+      normalizedHosts.add(host)
+    }
+    const disk=reuse&&host.disks.includes(point.disk)?point.disk:diskReading(point.disk,fresh)
+    const servers=point.servers?.map(s=>s.diskAccessDenied===true?{...s,read:null,write:null}:s)
+    return {...point,host,disk,servers}
+  }
+  function elapsedHardware(point,elapsed){
+    const h=point.host
+    if(h.hardwareStatus===hardwareState(h,elapsed)&&(!valid(h.cpuTemp)||!cpuExpired(h,elapsed)))return point
+    return normalizeSample(point,elapsed)
+  }
   const fmt=(n,unit='')=>valid(n)?String(+n.toFixed(n<1?2:1))+unit:'—'
   const text=(node,value)=>{if(node.textContent!==value)node.textContent=value}
   const log=(level,msg,ms)=>window.eccDiagnostic?.(level,'Performance',msg,ms)
@@ -241,7 +296,7 @@ window.eccPerformance=(()=>{
     return b
   }
   const latest=()=>history[history.length-1]
-  let lastCapture,lastTiming=0
+  let lastCapture,lastTiming=0,lastInput
   let root,tab,prefix,range=10,curves=[],frame=0,timer,live,choice,details,strip,footer,observer,signature
   let resizeTimer,hostPaint,resizePending=false
   let paused=null
@@ -252,7 +307,8 @@ window.eccPerformance=(()=>{
   function diskLabel(r){
     const bus=sensorName(r.busType),media=sensorName(r.mediaType)
     return [r.drive||'Disk',!bus&&!media?'Interface and media unavailable':
-      (bus||'Interface unavailable')+' '+(media||'media unavailable'),fmt(r.busy,'% busy'),fmt(r.free,' GiB free'),
+      (bus||'Interface unavailable')+' '+(media||'media unavailable'),valid(r.busy)?fmt(r.busy,'% busy'):'Activity unavailable',
+      valid(r.free)?fmt(r.free,' GiB free'):'Free space unavailable',
       hardware(r.total,' GiB total','Capacity')].join(' · ')
   }
   const primary=new Map()
@@ -263,11 +319,14 @@ window.eccPerformance=(()=>{
     },110)
   }
   const host=[
-    ['CPU','cpu',cyan,'cpu','%',100,r=>sensorName(r.cpuName)||'CPU model unavailable'],
+    ['CPU','cpu',cyan,'cpu','%',100,r=>[sensorName(r.cpuName)||'CPU model unavailable',
+      r.cpuTempStatus==='Stale'?'Temperature stale':valid(r.cpuTemp)?'Temperature fresh':'Temperature unavailable'].join(' · ')],
     ['RAM','ram',violet,'ram',' GiB','ramTotal',r=>[sensorName(r.ramType)||'Type unavailable',
       r.ramSpeedSource==='Mixed'?'Mixed speeds':hardware(r.ramSpeedMts,' MT/s','Data rate')+(r.ramSpeedSource==='Rated'?' rated':''),
-      r.ramTimings?'CL '+r.ramTimings:'Timings unavailable',hardware(r.ramTotal,' GiB usable','Capacity')].join(' · ')],
-    ['GPU','gpu',blue,'gpu','%',100,r=>[sensorName(r.gpuName)||'GPU model unavailable',hardware(r.gpuClockMhz,' MHz core','Core clock'),'VRAM '+hardware(r.vramClockMhz,' MHz','Clock')].join(' · ')],
+      sensorName(r.ramTimings)?'CL '+r.ramTimings:'Timings unavailable',hardware(r.ramTotal,' GiB usable','Capacity')].join(' · ')],
+    ['GPU','gpu',blue,'gpu','%',100,r=>r.hardwareStatus==='Stale'?'Sensor data stale · VRAM unavailable':
+      [sensorName(r.gpuName)||'GPU model unavailable',hardware(r.gpuClockMhz,' MHz core','Core clock'),
+        'VRAM '+hardware(r.vramClockMhz,' MHz','Clock'),valid(r.gpuTemp)?'':'Temperature unavailable'].filter(Boolean).join(' · ')],
     ['Network','net',cyan,'networkIn',' MiB/s',null,null,['networkOut',violet,'↓ In','↑ Out']],
     ['Disk','disk',cyan,'read',' MiB/s',null,diskLabel,['write',violet,'R','W']]
   ]
@@ -299,8 +358,10 @@ window.eccPerformance=(()=>{
       window.chrome.webview.postMessage('performance.sensors')
     })
     sensorPanel=()=>{
-      const p=latest(),fresh=p&&Date.now()-p.time<gap,h=fresh?p.host:null
-      text(summary,[fmt(h?.cpuTemp,' °C'),h?.cpuTempSource||'No temperature source',h?.cpuTempStatus||'Unavailable',fmt(h?.hardwareAgeMs,' ms old'),h?.cpuDetail].filter(Boolean).join(' · '))
+      const p=latest(),elapsed=p&&Date.now()-p.time,fresh=p&&elapsed<gap,h=fresh?elapsedHardware(p,elapsed).host:null
+      const age=h?.cpuTempAgeMs??h?.hardwareAgeMs
+      text(summary,[fmt(h?.cpuTemp,' °C'),h?.cpuTempSource||'No temperature source',h?.cpuTempStatus||'Unavailable',
+        valid(age)?fmt(age+elapsed,' ms old'):'Age unavailable',h?.cpuDetail].filter(Boolean).join(' · '))
       text(status,fresh?p.sensorStatus||'Setup unavailable':'Waiting for current sensor status')
       install.disabled=!fresh||!p.sensorEnabled||p.sensorBusy
     }
@@ -399,7 +460,7 @@ window.eccPerformance=(()=>{
     const memory=gpu&&make(legend,'span','pf-vram')
     if(gpu)memory.style.color=pink
     const hasReading=r=>valid(r[key])||second&&valid(r[second[0]])||thermal&&valid(r[key+'Temp'])||gpu&&valid(r.vram)&&valid(r.vramTotal)&&r.vramTotal>0
-    const vramLabel=r=>'VRAM '+fmt(r.vram)+' / '+fmt(r.vramTotal,' GiB')
+    const vramLabel=r=>valid(r.vram)||valid(r.vramTotal)?'VRAM '+fmt(r.vram)+' / '+fmt(r.vramTotal,' GiB'):'VRAM unavailable'
     const other=second&&make(legend,'span')
     if(other)other.style.color=second[1]
     const box=make(card,'div','pf-chart'),track=make(box,'div','pf-track')
@@ -518,7 +579,9 @@ window.eccPerformance=(()=>{
       text(value,second?second[2]+' '+current:current)
       if(other)text(other,second[3]+' '+label(last,second[0]))
       canvas.setAttribute('aria-label',title+' '+value.textContent+(other?', '+other.textContent:'')+
-        (thermal?', temperature '+temperature.textContent:'')+(gpu?', '+memory.textContent+' plotted as percentage of capacity':''))
+        (thermal?', temperature '+(valid(last[key+'Temp'])?temperature.textContent:
+          last.hardwareStatus==='Stale'||key==='cpu'&&last.cpuTempStatus==='Stale'?'stale':'unavailable'):'')+
+        (gpu?', '+memory.textContent+(valid(last.vram)&&valid(last.vramTotal)?' plotted as percentage of capacity':''):''))
       let peak=0,count=0
       if(primaryValues.length<rows.length){
         const capacity=Math.max(rows.length,primaryValues.length*2)
@@ -729,7 +792,8 @@ window.eccPerformance=(()=>{
             eventList.replaceChildren()
             for(const label of changes.reverse())make(eventList,'li','',label)
           }
-          text(note,[current?.health,current?.quality,'History collected while ECC is open. Gaps indicate unavailable readings.'].filter(Boolean).join(' · '))
+          text(note,[online&&current.diskAccessDenied?'Disk tracing denied. Drive rates unavailable.':online&&current?.health,
+            online&&current?.quality,'History collected while ECC is open. Gaps indicate unavailable readings.'].filter(Boolean).join(' · '))
           charts.forEach((c,j)=>c.draw(rows,begin,end,sizes[j]))
           if(end-lastPerf>30000){log('PERF','Rendered profile history',performance.now()-start);lastPerf=end}
         }catch{log('ERROR','Profile history could not render. Check the latest server sample.')}
@@ -772,7 +836,7 @@ window.eccPerformance=(()=>{
         else if(tab==='AI Metrics')row={...point.ai,time:point.time}
         else{
           const disk=point.disk?.drive===drive?point.disk:point.host?.disks?.find(d=>d.drive===drive)
-          row={...point.host,...disk,time:point.time,players:valid(point.players)?point.players:null}
+          row={...point.host,drive,...disk,time:point.time,players:valid(point.players)?point.players:null}
         }
         projected.set(point,row)
       }
@@ -829,7 +893,10 @@ window.eccPerformance=(()=>{
       const rows=servers.map(p=>[p.name+' ['+p.prefix+']',status(p),fmt(p.cpu,'%'),fmt(p.ram,' GiB'),fmt(p.players)])
       table(['Server','Status','CPU','RAM','Players'],rows,'No profiles are available.',row=>selectServer(servers[rows.indexOf(row)].prefix))
       const active=prefix?selected:servers.find(p=>p.online)
-      text(footer,window.eccLan?'Account-visible server readings. Missing counters are unavailable over LAN.':active?.online?[active.health||'Waiting for process tree and disk capture',active.quality,
+      const denied=prefix?selected?.online&&selected.diskAccessDenied:servers.some(p=>p.online&&p.diskAccessDenied)
+      text(footer,window.eccLan?'Account-visible server readings. Missing counters are unavailable over LAN.':
+        denied?'Disk tracing denied (ETW). '+(prefix?'Drive rates':'Combined drive rates')+' unavailable. Check tracing permissions on the server PC.':
+        active?.online?[active.health||'Waiting for process tree and disk capture',active.quality,
         prefix&&valid(active.owned)?active.owned+' owned processes':null].filter(Boolean).join(' · '):'No active capture for this selection.')
     }else{
       text(playersButton,'Players '+fmt(s?.players))
@@ -900,9 +967,20 @@ window.eccPerformance=(()=>{
       while(i>0&&source[i-1].time>begin)i--
       const drive=(window.eccPerformanceDrive?.get()??localDrive)||window.eccPerformanceDrive?.automatic?.()||s?.disk?.drive
       const rows=visibleRows(source,i,drive)
+      let expires=current?gap-(now-s.time):0
       if(!current)rows.push({time:end})
+      else if(tab==='Host'){
+        const elapsed=now-s.time,livePoint=elapsedHardware(s,elapsed)
+        if(livePoint!==s)rows[rows.length-1]=visibleRows([livePoint],0,drive)[0]
+        const h=livePoint.host
+        if(h.hardwareStatus==='Fresh'){
+          for(const age of [h.hardwareAgeMs,valid(h.cpuTemp)?h.cpuTempAgeMs:null]){
+            if(valid(age))expires=Math.min(expires,hardwareLimit-age-elapsed+1)
+          }
+        }
+      }
       clearTimeout(timer)
-      if(!paused&&current)timer=setTimeout(queue,Math.max(1,gap-(now-s.time)+50))
+      if(!paused&&current)timer=setTimeout(queue,Math.max(1,expires+50))
       if(!canPaint()){
         if(detail)detail.curve.draw(rows,begin,end,[0,0])
         else{
@@ -1134,23 +1212,26 @@ window.eccPerformance=(()=>{
   document.addEventListener('visibilitychange',()=>document.hidden?suspend():refreshAppearance())
   function sharedDisk(d){
     if(!d)return null
-    const {drive,busType,mediaType,free,busy,read,write}=d
-    return {drive,busType,mediaType,free,busy,read,write}
+    const {drive,busType,mediaType,free,total,busy,read,write}=d
+    return {drive,busType,mediaType,free,total,busy,read,write}
   }
   // Keep the browser feed independent of server identities, AI state,
   // temperature driver diagnostics and other desktop-only fields.
   function sharedSample({time,players,host,disk,ai}){
     const {cpu,cpuTemp,cpuName,ram,ramTotal,ramSpeedMts,ramType,ramSpeedSource,ramTimings,gpu,gpuTemp,gpuName,gpuClockMhz,
       vram,vramTotal,vramClockMhz,networkIn,networkOut,disks}=host||{}
+    const age=key=>host?.[key]===undefined?undefined:nonnegative(host[key])
     const summary=ai?{configured:ai.configured,ollama:ai.ollama,patch:ai.patch,hermes:ai.hermes,
       runnerCount:ai.runnerCount,runnerGiB:ai.runnerGiB,requestMs:ai.requestMs,firstTextMs:ai.firstTextMs,
       promptTokens:ai.promptTokens,outputTokens:ai.outputTokens,cacheReadTokens:ai.cacheReadTokens,
       cacheWriteTokens:ai.cacheWriteTokens,apiCalls:ai.apiCalls}:undefined
     return {time,ai:summary,players:valid(players)?players:null,disk:sharedDisk(disk),host:{
+      hardwareStatus:hardwareState(host||{}),hardwareAgeMs:age('hardwareAgeMs'),cpuTempAgeMs:age('cpuTempAgeMs'),
       cpu,cpuTemp,cpuName,ram,ramTotal,ramSpeedMts,ramType,ramSpeedSource,ramTimings,gpu,gpuTemp,gpuName,gpuClockMhz,
       vram,vramTotal,vramClockMhz,networkIn,networkOut,disks:(disks||[]).map(sharedDisk)}}
   }
   return {
+    normalizeSample,
     sensors,
     openProfile,
     leave,
@@ -1159,6 +1240,7 @@ window.eccPerformance=(()=>{
       observer?.disconnect()
       root?.replaceChildren()
       history.length=0
+      lastInput=undefined
       sessions.clear()
       primary.clear()
       localDrive=''
@@ -1168,10 +1250,12 @@ window.eccPerformance=(()=>{
       curves=[]
     },
     hostSummary(){
-      const point=latest(),h=point&&Date.now()-point.time<gap?point.host:null
+      const point=latest(),age=point&&Date.now()-point.time
+      const current=point&&age<gap?elapsedHardware(point,age):null
+      const h=current?.host
       return {cpu:h?.cpu??null,gpu:h?.gpu??null,ram:h?.ramTotal>0&&valid(h.ram)?100*h.ram/h.ramTotal:null,
         bot:h?point.bot:null,localAi:h?point.localAi:null,
-        samples:h?history.slice(-10).map(sharedSample):[]}
+        samples:h?history.slice(-10).map(s=>sharedSample(s===point?current:s)):[]}
     },
     closeDetail,
     // Prepare just the host controls. The first visible render still takes
@@ -1227,6 +1311,11 @@ window.eccPerformance=(()=>{
     },
     sample(point){
       if(!valid(point?.time)){log('ERROR','Missing performance sample time. Skipped this reading and kept the previous history. Check the sampler if the graph stops updating.');return}
+      // Compare payloads only for equal timestamps. A corrected record still
+      // replaces its predecessor, including corrections to per-server fields.
+      if(point.time===lastInput?.time&&(point===lastInput||JSON.stringify(point)===JSON.stringify(lastInput)))return
+      lastInput=point
+      point=normalizeSample(point)
       const active=point.servers?.find(p=>p.online&&p.health)
       const health=active?.health||''
       const phase=health.split(' / ')[0]

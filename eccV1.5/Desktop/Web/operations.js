@@ -62,6 +62,13 @@ window.eccOperations=(()=>{
   // Only bounded stage counters may cross into Operations. A completed write
   // does not establish loader recognition or Steam acquisition.
   const modActions=new Map([
+    ['LocalMods',new Map([
+      ['Adopt','Existing entries recorded. Review them in Existing files.'],
+      ['Disable','Selection disabled. Verify loading on the next start.'],
+      ['Enable','Selection enabled. Verify loading on the next start.'],
+      ['Remove','Selection removed. Check Existing files for recovery.'],
+      ['Restore','Selection restored. Check its enabled state before starting.']
+    ])],
     ['Mod',new Map([
       ['Plan','Preview ready. Check dependencies and any blockers before confirmation.'],
       ['Apply','Changes applied. Review Downloads before starting the affected game or pack.'],
@@ -87,7 +94,7 @@ window.eccOperations=(()=>{
     const success=modActions.get(operation)?.get(action)
     if(!success||!/^[A-Z0-9_-]{1,32}$/i.test(prefix))return send()
     const id='mod-'+(++sequence),start=performance.now()
-    const kind=({SptMod:'SPT Mods',PzMod:'Zomboid Mods',Mod:'Mods'})[operation]+' · '+action
+    const kind=({SptMod:'SPT Mods',PzMod:'Zomboid Mods',Mod:'Mods',LocalMods:'Existing mods'})[operation]+' · '+action
     const repaint=()=>{if(visible()&&tab!==1)paint()}
     let frame=0,lastPaint=-Infinity
     const item={id,prefix,kind,due:Date.now(),enabled:true,repeat:'Once',manager:true,

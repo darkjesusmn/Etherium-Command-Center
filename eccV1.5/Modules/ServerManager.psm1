@@ -1,4 +1,4 @@
-$script:eccModuleProbe=[AppDomain]::CurrentDomain.GetData('Ecc.ModuleTiming')
+﻿$script:eccModuleProbe=[AppDomain]::CurrentDomain.GetData('Ecc.ModuleTiming')
 if($script:eccModuleProbe){$script:eccImportClock=[Diagnostics.Stopwatch]::StartNew()}
 # =============================================================================
 # ServerManager.psm1  -  Start / stop / monitor game server processes
@@ -401,17 +401,22 @@ function _GetProfileListeningPorts {
             if (Test-Path -LiteralPath $serverProps) {
                 try {
                     foreach ($line in @(Get-Content -LiteralPath $serverProps -ErrorAction Stop)) {
-                        if ($line -match '^\s*(server-port|query.port|rcon.port|enable-query|enable-rcon)\s*=\s*(.*?)\s*$') {
+                        if ($line -match '^\s*(server-port|server-portv6|query\.port|rcon\.port|enable-query|enable-rcon)\s*=\s*(.*?)\s*$') {
                             $properties[$Matches[1]]=$Matches[2]
                         }
                     }
                 } catch { _DiscoveryCount config_failed -Uncertain }
             }
         }
+        $bedrock=$Profile.EditionId -eq 'bed' -or $Profile.Executable -match '(^|[\\/])bedrock_server\.exe$'
         if ($properties.ContainsKey('server-port')) { _AddPort $properties['server-port'] }
-        elseif (-not $hasConfiguredGamePort) { _AddPort 25565 }
-        if ($properties['enable-query'] -ieq 'true') { _AddPort $properties['query.port'] }
-        if ($properties['enable-rcon'] -ieq 'true') { _AddPort $properties['rcon.port'] }
+        elseif (-not $hasConfiguredGamePort) { if($bedrock){_AddPort 19132}else{_AddPort 25565} }
+        if($bedrock){
+            if($properties.ContainsKey('server-portv6')){_AddPort $properties['server-portv6']}else{_AddPort 19133}
+        }else{
+            if ($properties['enable-query'] -ieq 'true') { _AddPort $properties['query.port'] }
+            if ($properties['enable-rcon'] -ieq 'true') { _AddPort $properties['rcon.port'] }
+        }
     }
     if (-not $hasConfiguredGamePort -and (_TestProfileGame -Profile $Profile -KnownGame 'Hytale')) {
         $configuredPort = $null
@@ -8080,7 +8085,7 @@ function Get-EccOwnedGameView {
     if($Entry.DesktopRoleView -and $Entry.DesktopRoleView.Stamp -ceq $stamp){return $Entry.DesktopRoleView}
     $timer=[Diagnostics.Stopwatch]::StartNew()
     $expected=switch([string]$Profile.KnownGame){
-        'Minecraft' {'java';'javaw';'minecraft_server';'bedrock_server'}
+        'Minecraft' {if($Profile.EditionId -eq 'bed' -or $Profile.Executable -match '(^|[\\/])bedrock_server\.exe$'){'bedrock_server'}else{'java';'javaw';'minecraft_server'}}
         'Hytale' {'java';'javaw';'HytaleServer'}
         'ProjectZomboid' {'java';'javaw';'ProjectZomboid64';'ProjectZomboid32';'ZuluPlatformx64Architecture'}
         'Palworld' {'PalServer-Win64-Shipping';'PalServer-Win64-Shipping-Cmd'}
@@ -8090,7 +8095,7 @@ function Get-EccOwnedGameView {
         'Valheim' {'valheim_server'}
         'Terraria' {'TerrariaServer';'tModLoaderServer'}
         'Rust' {'RustDedicated'}
-        'Ark' {'ShooterGameServer';'ArkAscendedServer'}
+        'Ark' {if($Profile.Executable -match '(^|[\\/])ArkAscendedServer\.exe$'){'ArkAscendedServer'}elseif($Profile.Executable -match '(^|[\\/])ShooterGameServer\.exe$'){'ShooterGameServer'}}
     }
     # A direct JVM is the process ECC launched with the selected arguments.
     # Never treat a second Java helper as the selected JAR. A BAT controls its
@@ -8593,6 +8598,24 @@ function _GetSatisfactoryLogLaunchArgs {
     return ($LaunchArgs + ' -abslog="' + $logPath + '"')
 }
 
+function Assert-EccEditionPortsFree($Plan,$Local){
+    if(!$Plan){return}
+    # A local snapshot only. Do not bind, connect, or stop an existing owner.
+    try{
+        if(!$Local){$Local=[Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()}
+        $udp=if($Plan.udp.Count){$local.GetActiveUdpListeners()}
+        $tcp=if($Plan.tcp.Count){$local.GetActiveTcpListeners()}
+    }catch{throw [IO.InvalidDataException]::new('Could not inspect local ports. Check Windows networking and retry before starting.')}
+    foreach($protocol in 'udp','tcp'){
+        $listeners=if($protocol -eq 'udp'){$udp}else{$tcp}
+        foreach($port in $Plan[$protocol]){
+            if($port -in $listeners.Port){
+                throw [IO.InvalidDataException]::new("Local $($protocol.ToUpperInvariant()) port $port is in use. Check the running server and its port settings.")
+            }
+        }
+    }
+}
+
 function Start-GameServer {
     param([string]$Prefix, [switch]$IsAutoRestart, [switch]$FromEccButton, $OperationContext,
         [ValidateSet('online','restarted','scheduled_restart_done')][string]$LaunchNoticeEvent='online',
@@ -8647,6 +8670,10 @@ function Start-GameServer {
     # Classic automatic restarts also receive imported profiles. Check before
     # building the command or attaching the output recorder.
     Assert-EccDesktopServerFiles $profile.FolderPath $profile.Executable $profile.KnownGame {param($path) [IO.Path]::GetFullPath($path)}
+    $editionPlan=Assert-EccEditionIdentity -Profile $profile -Launch -PassThru
+    if($profile.StopMethod -eq 'manual' -and ($IsAutoRestart -or $LaunchNoticeEvent -ne 'online')){
+        throw [IO.InvalidDataException]::new('Manual shutdown requires a fresh operator start. Verify the previous server has exited first.')
+    }
     $exe    = $profile.Executable
     $folder = $profile.FolderPath
     $launchArgs = [string]$profile.LaunchArgs
@@ -8748,6 +8775,7 @@ function Start-GameServer {
             $workingDirectory = Join-Path $folder $workingDirectorySetting
         }
         if (-not (Test-Path -LiteralPath $workingDirectory -PathType Container)) {
+            if($editionPlan){throw [IO.InvalidDataException]::new('The verified working directory disappeared. Check the installation before starting.')}
             _Log "[$($profile.GameName)] Working directory not found: $workingDirectory. Falling back to profile folder '$folder'." -Level WARN
             $workingDirectory = $folder
         }
@@ -8838,14 +8866,18 @@ function Start-GameServer {
 
         # --- NORMAL EXE ---
         else {
-            $fullExe = Join-Path $folder $exe
-            if (-not (Test-Path $fullExe)) {
+            $fullExe = if($editionPlan){[IO.Path]::GetFullPath([IO.Path]::Combine($folder,$exe))}else{Join-Path $folder $exe}
+            if (-not (Test-Path -LiteralPath $fullExe -PathType Leaf)) {
                 _Log "[$($profile.GameName)] Executable not found: $fullExe" -Level ERROR
                 Set-ServerRuntimeState -Prefix $prefix -State 'failed' -Detail 'Start failed: executable not found.'
                 _Webhook (New-DiscordGameMessage -Profile $profile -Prefix $prefix -Event 'error_start' -Values @{ Reason = 'Server executable not found. Check the profile executable.' })
                 return $( $__eccDiagResult8 = $false; [Ecc.Diagnostics]::ResultObject($__eccDiagSpan8, $__eccDiagResult8); $__eccDiagResult8 )
             }
 
+            if($editionPlan){
+                Assert-EccEditionPortsFree $editionPlan
+                _Log "[$prefix] Checked edition $($editionPlan.edition) launch settings, working directory and local listener conflicts." -Level DEBUG
+            }
             if ($captureOut -and $logPath -and $captureMode -ieq 'ShellRedirect') {
                 try { [System.IO.File]::WriteAllText($logPath, '') } catch {
                     _Log "[$($profile.GameName)] Could not initialize shell redirect log file '$logPath': $($_.Exception.Message)" -Level WARN
@@ -8909,6 +8941,9 @@ function Start-GameServer {
         # Register immediately so a later output/setup failure cannot orphan a launched server.
         if($script:State.PzHeapLaunchers[$prefix]){$script:State.PzHeapLaunchers[$prefix].Pid=$proc.Id}
         $script:State.RunningServers[$prefix]=@{Pid=$proc.Id;StartTime=$proc.StartTime;Process=$proc;ServerLogPath=''}
+        if($editionPlan){
+            $script:State.RunningServers[$prefix].DesktopEdition=@{id=$editionPlan.edition;port=$editionPlan.gamePort}
+        }
         if($script:State.PzHeapLaunchers[$prefix]){
             $script:State.PzHeapLaunchers[$prefix].Pid=$proc.Id
             $script:State.PzHeapLaunchers[$prefix].StartedUtc=$proc.StartTime.ToUniversalTime().Ticks
@@ -9190,6 +9225,15 @@ function Invoke-SafeShutdown {
     }
 
     $stopEntry=$script:State.RunningServers[$prefix]
+    if($profile.StopMethod -eq 'manual'){
+        throw [IO.InvalidDataException]::new('Manual shutdown required. Save and exit through the game, then verify it is offline. No automatic stop was attempted.')
+    }
+    if($profile.KnownGame -in 'Ark','Rust','Terraria' -or $profile.EditionId -eq 'bed' -or $profile.Executable -match '(^|[\\/])bedrock_server\.exe$'){
+        if(!$script:State.PriorityLaunchJobs -or !$script:State.PriorityLaunchJobs[$prefix+':Server'].Owner -or
+            $profile.StopMethod -ne 'stdin' -or [string]::IsNullOrWhiteSpace($profile.StdinStopCommand)){
+            throw [IO.InvalidDataException]::new('An owned console and graceful stop command are required. No save or shutdown command was sent.')
+        }
+    }
     $ownedHytale=$script:State.DesktopTrackLaunch -and $profile.KnownGame -eq 'Hytale'
     if($ownedHytale -and (!$script:State.PriorityLaunchJobs -or !$script:State.PriorityLaunchJobs[$prefix+':Server'].Owner)){
         throw [IO.InvalidDataException]::new('Hytale console ownership was lost. No backup or stop command was sent.')
@@ -9350,6 +9394,10 @@ function Restart-GameServer {
         $prefix  = $Prefix.ToUpper()
     $profile = _GetProfile $prefix
 
+    if($profile.StopMethod -eq 'manual'){throw [IO.InvalidDataException]::new('Restart unavailable with manual shutdown. Save and exit through the game first.')}
+    if($profile.EditionId -or $profile.KnownGame -in 'Ark','Rust','Terraria' -or $profile.Executable -match '(^|[\\/])bedrock_server\.exe$'){
+        Assert-EccEditionIdentity -Profile $profile -Launch
+    }
     $isolateRestart=$ExpectedPzBinding -or (_GetIsolatedGame $profile)
     if($isolateRestart){
         $expectedRestartProfile=ConvertTo-Json -InputObject $profile -Depth 20 -Compress
@@ -9758,7 +9806,8 @@ function _ExecuteSave {
                 if($ExpectedPzBinding -and $saveCmd -cne 'save'){throw 'Expected-instance PZ save requires the authored save command.'}
                 _Log "[$($Profile.GameName)] Sending the configured save command via stdin."
                 if($ExpectedPzBinding){return _SendExpectedPzCommand $Prefix $ExpectedPzBinding $saveCmd}
-                if($Maintenance -or ($script:State.DesktopTrackLaunch -and $Profile.KnownGame -eq 'Hytale')){
+                if($Maintenance -or ($script:State.DesktopTrackLaunch -and $Profile.KnownGame -eq 'Hytale') -or
+                    $Profile.KnownGame -in 'Ark','Rust','Terraria' -or $Profile.EditionId -eq 'bed' -or $Profile.Executable -match '(^|[\\/])bedrock_server\.exe$'){
                     return Send-ServerStdin -Prefix $Prefix -Command $saveCmd -OwnedOnly
                 }
                 return Send-ServerStdin -Prefix $Prefix -Command $saveCmd
@@ -10376,6 +10425,10 @@ function _ExecuteStop {
     $stopMethod = _CoalesceStr $Profile.StopMethod 'processKill'
     if($stopMethod -eq 'ctrlc'){$nativeStopOutcome=New-EccNativeOutcome console_signal;$nativeStopOutcome.Stop='not_attempted'}
     $nativeBinding=if($script:State.PriorityLaunchJobs){$script:State.PriorityLaunchJobs[$prefix+':Server']}else{$null}
+    $ownedEdition=$Profile.KnownGame -in 'Ark','Rust','Terraria' -or $Profile.EditionId -eq 'bed' -or $Profile.Executable -match '(^|[\\/])bedrock_server\.exe$'
+    if($stopMethod -eq 'manual' -or ($ownedEdition -and (!$nativeBinding.Owner -or $stopMethod -ne 'stdin' -or [string]::IsNullOrWhiteSpace($Profile.StdinStopCommand)))){
+        throw [IO.InvalidDataException]::new('No verified console stop is available. Save and exit through the game. No process termination attempted.')
+    }
     $ownedHytale=$script:State.DesktopTrackLaunch -and $Profile.KnownGame -eq 'Hytale'
     if($ownedHytale -and (!$nativeBinding.Owner -or $stopMethod -ne 'stdin' -or [string]::IsNullOrWhiteSpace($Profile.StdinStopCommand))){
         throw [IO.InvalidDataException]::new('Hytale requires an owned console stop. No process termination attempted.')
@@ -10488,7 +10541,7 @@ function _ExecuteStop {
             }
             try {
                 if($ExpectedPzBinding){$stdinSent=[bool](_SendExpectedPzCommand $prefix $ExpectedPzBinding $Profile.StdinStopCommand)}
-                elseif($Maintenance -or $ownedHytale){$stdinSent=[bool](Send-ServerStdin -Prefix $prefix -Command $Profile.StdinStopCommand -OwnedOnly)}
+                elseif($Maintenance -or $ownedHytale -or $ownedEdition){$stdinSent=[bool](Send-ServerStdin -Prefix $prefix -Command $Profile.StdinStopCommand -OwnedOnly)}
                 else{$stdinSent = [bool](Send-ServerStdin -Prefix $prefix -Command $Profile.StdinStopCommand)}
             } catch {
                 if($ExpectedPzBinding){throw}

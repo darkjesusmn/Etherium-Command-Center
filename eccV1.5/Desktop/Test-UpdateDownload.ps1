@@ -43,11 +43,12 @@ using System.Net;
 var fixture = new Fixture(args[0]);
 using var client = new HttpClient(fixture);
 var progress = new Reporter();
-Task<string> Stage(string name, string version = "2.0.0") =>
-    EccUpdateDownload.StageAsync(Directory.CreateDirectory(Path.Combine(args[0],name)).FullName,version,"Stable",progress,fixture.Stop.Token,client);
+Task<string> Stage(string name, string version = "2.0.0", Func<string,long>? available = null) =>
+    EccUpdateDownload.StageAsync(Directory.CreateDirectory(Path.Combine(args[0],name)).FullName,version,"Stable",progress,fixture.Stop.Token,client,available);
 var path = await Stage("valid");
 if(EccUpdateDownload.VerifyOffline(path,"Stable",CancellationToken.None)!="2.0.0")throw new Exception("Offline check");
 var length = new FileInfo(path).Length;
+if(progress.Measured!=(length,176L))throw new Exception("Verified sizes were not reported");
 // Completion includes the public release filename. Intermediate samples may
 // include a rate and ETA, but the final sample must never report time left.
 var complete = $"Downloading ECC update (100%, {length} of {length} bytes) · ECC-2.0.0-win-x64.zip";
@@ -57,7 +58,8 @@ if (!progress.Messages.Contains("Downloading ECC update") ||
     progress.Messages.IndexOf(complete) >= progress.Messages.IndexOf("Verifying ECC update"))
     throw new Exception("Expected one complete byte count and release filename before verification.");
 Console.WriteLine("PASS download completion includes the exact byte count and public filename before verification");
-if (fixture.Requests != 6 || await Stage("valid") != path || fixture.Requests != 6)
+progress.Measured=default;
+if (fixture.Requests != 6 || await Stage("valid",available:_=>throw new Exception("Cache probed")) != path || fixture.Requests != 6 || progress.Measured!=(length,176L))
     throw new Exception("Cache miss");
 File.WriteAllBytes(path,new byte[checked((int)new FileInfo(path).Length)]);
 try { EccUpdateDownload.VerifyOffline(path,"Stable",CancellationToken.None); throw new Exception("Offline tamper accepted"); }
@@ -66,29 +68,97 @@ Console.WriteLine("PASS offline selection and tamper rejection");
 await Stage("valid");
 if (fixture.Requests != 12 || !File.ReadAllBytes(path).SequenceEqual(File.ReadAllBytes(Path.Combine(args[0],"test.zip"))))
     throw new Exception("Cache corruption");
-foreach (var mode in new[]{"version","host","port","http","user","loop","missing","signature","long","short","hash","cancel"})
+var local=Directory.CreateDirectory(Path.Combine(args[0],"offline","Requirements","Updates","2.0.0")).FullName;
+var target=Path.Combine(local,Path.GetFileName(path));
+string[] suffixes={".json",".json.sig",".zip"};
+long needed=suffixes.Sum(ext=>new FileInfo(Path.ChangeExtension(path,ext)).Length);
+foreach(var ext in suffixes)File.WriteAllText(Path.ChangeExtension(target,ext),"previous"+ext);
+void Original(){
+    if(Directory.GetFileSystemEntries(local).Length!=3||
+       suffixes.Any(ext=>File.ReadAllText(Path.ChangeExtension(target,ext))!="previous"+ext))
+        throw new Exception("Offline refusal left a partial cache or scratch file");
+}
+foreach(long free in new[]{-1,0,needed-1}){
+    try{
+        EccUpdateDownload.ImportOffline(path,target,"Stable",CancellationToken.None,
+            dir=>dir==local?free:throw new Exception("Wrong staging volume"));
+        throw new Exception("Offline import admitted without enough space");
+    }catch(IOException e) when(e.Message=="Insufficient backup space."){}
+    Original();
+}
+using(var stop=new CancellationTokenSource()){
+    try{
+        EccUpdateDownload.ImportOffline(path,target,"Stable",stop.Token,_=>{stop.Cancel();return needed;});
+        throw new Exception("Cancelled offline import published files");
+    }catch(OperationCanceledException){}
+    Original();
+}
+foreach(var ext in suffixes){
+    using(var blocked=File.Open(Path.ChangeExtension(target,ext),FileMode.Open,FileAccess.Read,FileShare.Read)){
+        try{
+            EccUpdateDownload.ImportOffline(path,target,"Stable",CancellationToken.None,_=>needed);
+            throw new Exception("Locked offline destination was replaced");
+        }catch(IOException e) when((e.HResult&65535)==32){}
+    }
+    Original();
+}
+var archiveBytes=File.ReadAllBytes(path);
+try{
+    File.WriteAllBytes(path,new byte[archiveBytes.Length]);
+    try{
+        EccUpdateDownload.ImportOffline(path,target,"Stable",CancellationToken.None,_=>needed);
+        throw new Exception("Invalid offline archive displaced the cache");
+    }catch(InvalidDataException){}
+    Original();
+}finally{File.WriteAllBytes(path,archiveBytes);}
+using(var blocked=File.Open(target,FileMode.Open,FileAccess.Read,FileShare.Read)){
+    try{await Stage("offline");throw new Exception("Online repair replaced the locked ZIP");}
+    catch(IOException e) when((e.HResult&65535)==32){}
+}
+Original();
+if(fixture.Requests!=18)throw new Exception("Unexpected intercepted requests in cache repair");
+var beforeImport=fixture.Requests;
+EccUpdateDownload.ImportOffline(path,target,"Stable",CancellationToken.None,_=>needed);
+if(Directory.GetFileSystemEntries(local).Length!=3||
+   EccUpdateDownload.VerifyOffline(target,"Stable",CancellationToken.None)!="2.0.0"||fixture.Requests!=beforeImport)
+    throw new Exception("Offline retry, scratch cleanup or isolation failed");
+Console.WriteLine("PASS offline signed triplet space threshold, cancellation, locked manifest/signature/ZIP rollback, tamper refusal and exact-capacity retry");
+Console.WriteLine("PASS intercepted download repair preserved prior cache when final ZIP was locked");
+foreach (var mode in new[]{"version","host","port","http","user","loop","missing","signature","long","short","hash","low","unknown","cancel"})
 {
     fixture.Mode = mode;
     int before = fixture.Requests;
     try {
-        await Stage(mode,mode=="version"?"../2.0.0":"2.0.0");
+        await Stage(mode,mode=="version"?"../2.0.0":"2.0.0", dir => {
+            if (mode=="signature" || fixture.Requests-before!=4 ||
+                dir!=Path.Combine(args[0],mode,"Requirements","Updates","2.0.0"))
+                throw new Exception("Wrong capacity check location or order");
+            return mode switch { "low"=>length-1, "unknown"=>-1, _=>length };
+        });
         throw new Exception("Unexpected success " + mode);
     }
     catch (OperationCanceledException) when (mode=="cancel") {}
+    catch (EccUpdateDownload.CapacityException e) when (mode=="low" &&
+        progress.Messages.Last()==$"ECC download needs {length} bytes. {length-1} bytes available." &&
+        e.Message.Contains("Free space on the ECC drive and retry")) {}
+    catch (EccUpdateDownload.CapacityException e) when (mode=="unknown" && e.Message.Contains("Check drive access")) {}
     catch (HttpRequestException) when (mode=="missing") {}
-    catch (InvalidDataException) when (mode!="cancel" && mode!="missing") {}
+    catch (InvalidDataException) when (mode is not ("cancel" or "missing" or "low" or "unknown")) {}
     var directory = Path.Combine(args[0],mode);
     if (Directory.Exists(directory) && Directory.EnumerateFiles(directory,"*",SearchOption.AllDirectories).Any())
         throw new Exception("Leftovers " + mode);
     int expected = mode switch {
-        "version"=>0, "host" or "port" or "http" or "user"=>1, "loop" or "signature"=>4, _=>6
+        "version"=>0, "host" or "port" or "http" or "user"=>1, "loop" or "signature" or "low" or "unknown"=>4, _=>6
     };
     if (fixture.Requests-before != expected) throw new Exception("Unexpected requests " + mode);
 }
 Console.WriteLine("PASS signed ECC download, cache reuse and repair, redirects, metadata, size, hash, cancellation and cleanup");
+Console.WriteLine("PASS signed size checked before archive request, insufficient and unknown capacity blocked");
 
-sealed class Reporter : IProgress<string>
+sealed class Reporter : EccUpdateDownload.IStagingProgress
 {
+    public (long,long) Measured;
+    public void Verified(long archive,long expanded)=>Measured=(archive,expanded);
     public List<string> Messages = new();
     public void Report(string text) => Messages.Add(text);
 }
