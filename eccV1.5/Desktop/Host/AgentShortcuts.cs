@@ -16,6 +16,8 @@ internal sealed partial class DesktopWindow
     private static string ShortcutFile(string settings,string id)
     {
         if(!AgentIds.Contains(id))throw new InvalidDataException("Choose an existing provider.");
+        if(!Directory.Exists(Path.GetDirectoryName(settings)))
+            StorageInventory.CheckOwnership(Path.GetDirectoryName(Path.GetDirectoryName(settings))??throw new InvalidDataException());
         var dir=Directory.CreateDirectory(Path.GetDirectoryName(settings)!);
         var path=Path.Combine(dir.FullName,"DesktopApp-"+id+".dat");
         if(dir.Attributes.HasFlag(FileAttributes.ReparsePoint)||new FileInfo(path).LinkTarget!=null)
@@ -48,12 +50,15 @@ internal sealed partial class DesktopWindow
 
     private static void SaveShortcut(string settings,string id,AgentApp? app)
     {
+        var root=Path.GetDirectoryName(Path.GetDirectoryName(settings))??throw new InvalidDataException();
+        StorageInventory.CheckOwnership(root);
         var path=ShortcutFile(settings,id);
         if(app==null){File.Delete(path);return;}
         var temp=path+"."+Guid.NewGuid().ToString("N");
         var plain=JsonSerializer.SerializeToUtf8Bytes(app);
         try{
             File.WriteAllBytes(temp,ProtectedData.Protect(plain,System.Text.Encoding.UTF8.GetBytes(id),DataProtectionScope.CurrentUser));
+            StorageInventory.CheckOwnership(root);
             File.Move(temp,path,true);
         }finally{
             CryptographicOperations.ZeroMemory(plain);

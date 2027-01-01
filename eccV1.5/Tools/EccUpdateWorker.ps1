@@ -30,8 +30,9 @@ if ($Token -cnotmatch '\A[a-f0-9]{32}\z' -or $Version.Length -gt 64 -or $Previou
     ($Action -eq 'Apply' -and ($PreviousVersion -cnotmatch $pattern -or !$Channel -or
       ($Version.Contains('-') -ne ($Channel -eq 'Beta'))))){throw 'Invalid update request.'}
 $Root=$Root.TrimEnd('\')
-if ($Root -notmatch '^[a-z]:\\.' -or [IO.Path]::GetFullPath($Root) -ne $Root -or
-    ($PSScriptRoot -ne "$Root\Tools" -and $PSScriptRoot -ne "$Root\Requirements\Updates\worker-$Token") -or
+if ($Root -notmatch '^[a-z]:\\.' -or ![string]::Equals([IO.Path]::GetFullPath($Root),$Root,[StringComparison]::OrdinalIgnoreCase) -or
+    (![string]::Equals($PSScriptRoot,"$Root\Tools",[StringComparison]::OrdinalIgnoreCase) -and
+     ![string]::Equals($PSScriptRoot,"$Root\Requirements\Updates\worker-$Token",[StringComparison]::OrdinalIgnoreCase)) -or
     [IO.DriveInfo]::new($Root.Substring(0,3)).DriveType -ne 'Fixed'){
     throw 'Run only from the local packaged installation.'
 }
@@ -47,6 +48,7 @@ foreach($name in '.git','ECC-Signing','ECC-Git','Desktop\Host\Ecc.Desktop.csproj
     if(Test-Path -LiteralPath "$Root\$name"){throw 'Developer installations cannot be updated.'}
 }
 if (![IO.File]::Exists($launcher) -or (Test-Path -LiteralPath $session)){throw 'Invalid installation or reused session.'}
+Initialize-EccUpdateTemp $Root
 [void][IO.Directory]::CreateDirectory($store)
 $handoff=[IO.File]::Open("$store\Handoff.lock",'OpenOrCreate','ReadWrite','None')
 }catch{
@@ -138,11 +140,17 @@ function Send-EccProgress([string]$Stage,[int]$Percent,[string]$Message,[string]
         $data=[ordered]@{stage=$Stage;percent=$Percent;message=$Message;file=$FileName;detail=$Detail
             workerPid=$PID;request=$request;done=[bool]$Done;error=[bool]$Failed}
         $bytes=[Text.Encoding]::UTF8.GetBytes(($data|ConvertTo-Json -Compress))
+        # The observer may outlive the original session check. Check both
+        # endpoints before staging and again for every publication attempt.
+        Assert-EccBackupPath $statusPath
+        Assert-EccBackupPath $tmp
         $stream=[IO.File]::Open($tmp,'CreateNew','Write','None')
         try{
             try{$stream.Write($bytes,0,$bytes.Length)}finally{$stream.Dispose()}
             for($retry=0;;$retry++){
                 try{
+                    Assert-EccBackupPath $tmp
+                    Assert-EccBackupPath $statusPath
                     if([IO.File]::Exists($statusPath)){[IO.File]::Replace($tmp,$statusPath,[NullString]::Value)}
                     else{[IO.File]::Move($tmp,$statusPath)}
                     $tmp=$null
@@ -248,7 +256,7 @@ function Test-WorkerHealth([string]$Snapshot){
             $script:healthReason='invalid-host-pid'
             return $false
         }
-        Assert-EccUserData $Root $Snapshot
+        Assert-EccUserData $Root
         Assert-EccBackupPath $hostLock
         try{
             [IO.File]::Open($hostLock,'Open','ReadWrite','None').Dispose()
@@ -299,8 +307,8 @@ try{
     }finally{$script:workerWaitMs=$timer.ElapsedMilliseconds-$waitStart}
     $script:lastConfirmed='desktop-closed'
     Send-EccProgress 'Checking installation' 5 'Checking the portable folder before making changes.'
-    # Only bootstrap dependencies are opened before the full capacity walk.
-    # That walk checks the entire installation again before any replacement.
+    # Validate profile boundaries and bootstrap dependencies first. The capacity
+    # walk rechecks all ECC snapshot paths before any replacement.
     Get-EccBackupTree $Root -Installed -CheckOnly -RuntimeOnly:($Action -eq 'Apply') | Out-Null
     Write-WorkerEvent CONTEXT Offline 'Desktop closed and portable installation checked.'
     if($Action -eq 'Apply'){
@@ -325,18 +333,26 @@ try{
         $payload=@(Get-EccBackupTree $files -WorkPhase payload | Where-Object {!$_.StartsWith('D ')})
         # Require an exact match to the installed verifier's pipe, not a
         # self-consistent inventory derived solely from mutable staging files.
+        # Even case-sensitive culture comparisons ignore some file-name
+        # characters. The verifier must identify the exact rows on disk.
+        $verified=[Collections.Generic.HashSet[string]]::new([string[]]$signedRows,[StringComparer]::Ordinal)
         if(!$signedRows.Count -or $signedRows.Count -ne $payload.Count -or
-           (Compare-Object $signedRows $payload -CaseSensitive)){
+           $verified.Count -ne $payload.Count -or !$verified.SetEquals([string[]]$payload)){
             throw 'Extracted files differ from signed payload.'
         }
-        if (!$payload.Count -or (Compare-Object $inventory @($payload | ForEach-Object {$_.Substring(65)}) -CaseSensitive)){
+        $byName=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+        foreach($row in $payload){$byName.Add($row.Substring(65),$row)}
+        if (!$payload.Count -or $inventory.Count -ne $byName.Count -or
+            @($inventory | Where-Object {!$byName.ContainsKey($_)}).Count){
             throw 'Unexpected extracted application inventory.'
         }
         # Apply rows correspond to the managed inventory, independent of
         # archive order and directory enumeration order.
-        $byName=@{}
-        foreach($row in $payload){$byName[$row.Substring(65)]=$row}
         $payload=@(foreach($item in $inventory){$byName[$item]})
+        $addition=@{}
+        if($byName.ContainsKey('Modules\PerformanceCounterReader.cs')){
+            $addition.VerifiedReaderDigest=$byName['Modules\PerformanceCounterReader.cs'].Substring(0,64)
+        }
         [long]$bytes=0
         foreach($row in $payload){
             $relative=$row.Substring(65)
@@ -367,7 +383,7 @@ try{
         }
         try{
             Send-EccProgress 'Checking write access' 14 'Checking storage and permissions before backing up ECC.'
-            Invoke-EccOfflineTransaction -Root $Root -ParentRequest $request -RequiredBytes $bytes -PreviousVersion $PreviousVersion -VerifiedTargets $inventory -ApplyVerified {
+            Invoke-EccOfflineTransaction @addition -Root $Root -ParentRequest $request -RequiredBytes $bytes -PreviousVersion $PreviousVersion -VerifiedTargets $inventory -ApplyVerified {
                 $script:lastConfirmed='restore-verified'
                 Send-EccProgress 'Installing update' 70 'Backup restored and verified in temporary storage. Installing application files.'
                 Copy-EccBackupTree $payload $files $Root -Restore -ApplyPayload -TotalBytes $bytes
@@ -428,6 +444,9 @@ try{
         elseif($outcome -eq 'Committed' -and $script:lastConfirmed -eq 'update-accepted'){"The update was committed and accepted. Desktop readiness could not be confirmed ($script:healthReason). Check whether ECC is running before reopening it and verify the installed version."}
         elseif($outcome -eq 'Committed'){'The update was committed but ECC did not receive the startup confirmation. Wait for the desktop to exit, then reopen ECC and verify the version.'}
         elseif($failure -eq 'Recovery scope is unclear.'){'Recovery scope is unclear. Keep Pending.txt and the backup intact. Verify the intended recovery before restoring files.'}
+        elseif($failure -eq 'Cannot separate ECC and game data. Check saved server and backup folders before updating.'){
+            if($hasPending){"$failure $recovery"}else{$failure}
+        }
         elseif($failure -eq 'Invalid recovery record.'){'Pending.txt has invalid metadata. Keep ECC closed and compare the record with a known good backup.'}
         elseif($failure -eq 'Backup inventory changed.' -or $failure -like 'Portable backup * reason=inventory-mismatch'){'Snapshot verification failed. Keep ECC closed and compare Manifest.txt with a known good backup.'}
         elseif($failure -in 'Previous ECC host is still running.','ECC is still running. Recovery must wait for shutdown.','Rejected ECC launcher is still running.'){
@@ -444,6 +463,10 @@ try{
         }
         elseif($hasPending -and ($backupReason -eq 'access-denied' -or $cause -is [UnauthorizedAccessException])){
             "Recovery access denied. Check read-only attributes and Modify permission on the portable folder. $recovery"
+        }
+        elseif($failure -eq 'Insufficient space for application recovery.'){
+            if($hasPending){"Free space on the ECC drive before recovery. $recovery"}
+            else{'Free space on the ECC drive and retry Rollback. No application files were replaced.'}
         }
         elseif($hasPending){"Update interrupted. $recovery"}
         elseif($backupReason -eq 'file-in-use'){'Rollback stopped before changing files. Close programs using the backup and retry Rollback.'}

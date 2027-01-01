@@ -170,7 +170,7 @@ window.eccPlanning=(()=>{
         const legend=add(load,'p','p12-row')
         add(legend,'strong','','■ Current usage')
         add(legend,'b','accent','■ Estimated addition')
-        add(load,'small','','Warnings appear below 10% or 1 GiB free memory, or at 90% CPU demand.')
+        add(load,'small','','Warnings appear below 10% or 1 GiB free memory, at 90% CPU demand, or when a selected game drive is full.')
       }else{
         if(data.host)add(load,'p','','Current host · '+amount(data.host.cpu,'% CPU')+' · '+amount(data.host.ram,' GiB RAM in use')+' of '+amount(data.host.ramTotal,' GiB'))
         add(load,'p','','Missing readings stay unknown. No combined estimate is available.')

@@ -1,6 +1,7 @@
 # PowerShell 7. Loopback only. Capture the handshake without trusting a test CA.
 $ErrorActionPreference='Stop'
 $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot ../Modules/ServerManager.psm1),[ref]$null,[ref]$null)
+. ([scriptblock]::Create($ast.Find({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-EccBackupEndpoint'},$true).Extent.Text))
 . ([scriptblock]::Create($ast.Find({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-PalworldRestRequest'},$true).Extent.Text))
 Import-Module (Join-Path $PSScriptRoot ../Modules/ApiOutcome.psm1) -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot ../Modules/HttpResources.psm1) -DisableNameChecking
@@ -49,3 +50,5 @@ foreach($scheme in 'http','https'){
         "PASS $scheme offline blocked, wrong owner blocked, first byte $byte, success $($result.Success)"
     }finally{$listener.Stop();if($job){Remove-Job $job -Force}}
 }
+
+

@@ -57,7 +57,7 @@ try{
     New-TestZip 5 @('Test/test.dll','Test/TEST.dll')
     foreach($id in 2..5){Assert-Rejected Install $id}
     if((Invoke-TestMod List).installed.Count -ne 1){throw 'Partial install'}
-    $cache="$fixture\Requirements\Downloads\SPT\SPT"
+    $cache="$fixture\Requirements\GameWork\SPT\SPT"
     $game="$fixture\Games\Second"
     $saved="$fixture\Profiles\SPT.json"
     foreach($dir in $cache,"$game\SPT_Runtime","$fixture\Profiles"){[void][IO.Directory]::CreateDirectory($dir)}

@@ -4,7 +4,7 @@ $script:crashWatches=@{}
 function Register-DesktopCrashWatch($key,$revision){
     $p=$state.Profiles[$key]
     $script:crashWatches.Remove($key)
-    if(!$revision -or !$p -or ($null -ne $p.EnableAutoRestart -and $p.EnableAutoRestart -ne $true)){return}
+    if(!$revision -or !$p -or ($null -ne $p.EnableAutoRestart -and ($p.EnableAutoRestart -isnot [bool] -or !$p.EnableAutoRestart))){return}
     $script:crashWatches[$key]=@{Revision=$revision;Profile=$p;Pending=$null}
 }
 function Suspend-DesktopCrashWatch($key){
@@ -83,6 +83,12 @@ function Invoke-DesktopCrashTick {
     foreach($key in @($script:crashWatches.Keys)){
         $watch=$script:crashWatches[$key]
         if(!$watch.Pending -or $watch.Pending.DueAt -gt $now){continue}
+        if(![object]::ReferenceEquals($state.Profiles[$key],$watch.Profile) -or
+            ($null -ne $watch.Profile.EnableAutoRestart -and ($watch.Profile.EnableAutoRestart -isnot [bool] -or !$watch.Profile.EnableAutoRestart))){
+            Suspend-DesktopCrashWatch $key
+            Write-DesktopCrashNotice $key 'WARN' 'Automatic restart cancelled because the profile or restart policy changed.'
+            continue
+        }
         if($state.ShutdownFlags[$key] -or $state.PriorityLaunchJobs[$key+':Fika']){continue}
         if($state.RunningServers[$key] -or $state.PriorityLaunchJobs[$key+':Server']){
             Suspend-DesktopCrashWatch $key

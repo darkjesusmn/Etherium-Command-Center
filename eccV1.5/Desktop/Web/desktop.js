@@ -8,6 +8,7 @@ window.chrome?.webview?.addEventListener('message',({data})=>{
   if(![width,height].every(n=>Number.isFinite(n)&&n>0&&n<=100))return
   document.body.style.width=width===100?'':width+'vw'
   document.body.style.height=height===100?'':height+'dvh'
+  document.body.classList.toggle('ecc-resizing',width!==100||height!==100)
   window.dispatchEvent(new Event('ecc-viewport'))
 })
 {
@@ -277,29 +278,45 @@ function desktopScene(id){
     // A decoded SVG is still vector work on every attach. Share one
     // raster per bundled game across profiles, never one per window.
     if(!window.requestIdleCallback)return
-    let waits=0
+    let waits=0,canvas,top=0,paintMs=0
     const prepare=deadline=>{
       if(desktopScenes.get(id)!==image)return
-      if(deadline.timeRemaining()<4){
-        if(++waits<12)requestIdleCallback(prepare)
+      if(deadline.timeRemaining()<2){
+        if(++waits<24)requestAnimationFrame(()=>requestIdleCallback(prepare))
         return
       }
       const begin=performance.now()
       try{
-        const canvas=document.createElement('canvas')
-        canvas.width=1400
-        canvas.height=600
-        canvas.setAttribute('aria-hidden','true')
+        if(!canvas){
+          canvas=document.createElement('canvas')
+          canvas.width=1400
+          canvas.height=600
+          canvas.setAttribute('aria-hidden','true')
+        }
         const ctx=canvas.getContext('2d',{willReadFrequently:true})
         if(!ctx)throw Error()
+        // Clip the same full-size transform to avoid seams. Publish only
+        // after every band is complete, keeping the SVG usable throughout.
+        ctx.save()
+        ctx.beginPath()
+        ctx.rect(0,top,1400,200)
+        ctx.clip()
         ctx.drawImage(image,0,0,1400,600)
+        ctx.restore()
+        top+=200
+        if(top<600){
+          waits=0
+          requestAnimationFrame(()=>requestIdleCallback(prepare))
+          return
+        }
         desktopScenes.set(id,canvas)
         if(image.isConnected)image.replaceWith(canvas)
         window.eccDiagnostic?.('CONTEXT','Desktop','Prepared the shared game background for future visits.')
       }catch{
         window.eccDiagnostic?.('CONTEXT','Desktop','The desktop will keep the original vector background because its cached copy is unavailable.');window.eccDiagnostic?.('ERROR','Desktop','Could not cache the wallpaper. Keeping the vector image. Reopen the profile and verify the background.')
       }finally{
-        window.eccDiagnostic?.('PERF','Desktop','Rendered the shared background.',performance.now()-begin)
+        paintMs+=performance.now()-begin
+        if(top===600)window.eccDiagnostic?.('PERF','Desktop','Rendered the shared background.',paintMs)
       }
     }
     requestIdleCallback(prepare)
@@ -352,7 +369,8 @@ function updateProfileIndicator(p,now){
   const count=nativeProfiles&&headerStatusFresh(p,serverStatusError,now)?confirmedPlayerCount(p,now):null
   const value=count==null?'—':String(count)
   const roster=p.tools?.roster
-  if(roster?.players&&(performance.now()>=roster.until||count!=null&&p.playersObserved>=roster.received&&count!==roster.players.length)){
+  if(roster?.players&&(!headerStatusFresh(p,serverStatusError,now)||performance.now()>=roster.until||
+      count!=null&&p.playersObserved>=roster.received&&count!==roster.players.length)){
     delete p.tools.roster
     if(p.tools.playerPanel)p.tools.playerPanel.rosterChanged=true
   }
@@ -583,7 +601,7 @@ function switchDesktop(next){
     $('#shortcuts').replaceChildren(...Object.values(shortcuts))
   }
   updateDisplayText($('#identity h3'),sim.gameName??sim.name)
-  refreshJoinInfo(sim,control)
+  refreshJoinInfo(sim,control,fromDashboard)
   window.eccLayout.applyDesktop(sim)
   if(bindings)window.eccCustomize.mount(reuse,!reuse)
   else buildShortcuts()
@@ -663,7 +681,7 @@ function shutdownFeedback(p,stage){
   return {state,title:stage.label,reason,started:prior?.started??performance.now()-1000*Math.max(0,Number(p.shutdown.elapsed)||0),
     journal:prior?.journal}
 }
-async function refreshJoinInfo(p,panel){
+async function refreshJoinInfo(p,panel,opening=false){
   const box=panel.querySelector('.joinInfo')
   if(!box)return
   const output=box.querySelector('div'),button=box.querySelector('button')
@@ -682,7 +700,7 @@ async function refreshJoinInfo(p,panel){
   button.setAttribute('aria-label','Refresh player connection details')
   output.textContent='Reading game settings…'
   const prefix=p.prefix,revision=p.setup?.revision
-  const identity=()=>[p.online,p.pid,p.started,p.login?.state,p.login?.joinable,p.readyExpired,p.launcherPending].join('|')
+  const identity=()=>[p.online,p.pid,p.started,p.gameIdentity,p.login?.state,p.login?.joinable,p.readyExpired,p.starting,p.launcherPending].join('|')
   const session=identity()
   const sameProfile=()=>box.visit===visit&&!window.eccLan&&prefix===p.prefix&&revision===p.setup?.revision
   const current=()=>sameProfile()&&session===identity()
@@ -699,6 +717,10 @@ async function refreshJoinInfo(p,panel){
       source:'Preview example',joinPassword:'Example only',portVerified:true,valheimMode:'steam'}
   try{
     const info=await read()
+    // Start the lookup immediately, but let the workspace size itself before
+    // laying out the invitation. Recheck the visit after yielding.
+    // Leave the second paint to the shortcuts and readings. No old details remain.
+    if(opening&&!document.hidden)await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
     if(!current())return stale()
     panel.checkInvitation=()=>{if(!current())stale()}
     output.replaceChildren()
@@ -728,9 +750,9 @@ async function refreshJoinInfo(p,panel){
     const reviewed=JSON.stringify(view)
     if(mode)line('Connection',mode)
     if(info.localOnly)line('Access','Host PC only')
-    const active=()=>!!(p.online&&!p.shutdown&&!p.pending&&!p.unknown&&!p.launcherPending&&!p.readyExpired&&
+    const active=()=>!!(p.online&&!p.shutdown&&!p.pending&&!p.unknown&&!p.launcherPending&&!p.readyExpired&&!p.starting&&
       (!nativeProfiles||headerStatusFresh(p,serverStatusError,Date.now()))&&
-      (p.id!=='hy'||p.login?.joinable&&!['Pending','Expired','Cancelled','Failed'].includes(p.login.state)))
+      (p.id!=='hy'||p.login?.joinable&&p.login.state==='Succeeded'))
     let copying=false
     async function copy(node,value,invite=false){
       if(copying||panel.isConnected===false)return
@@ -985,7 +1007,7 @@ function displayControl(stage,now){
     else stopButton.textContent=stopLabel
   }
   $('#automatic').setAttribute('aria-checked',sim.auto==null?'mixed':String(sim.auto))
-  const players=measurement(sim.players,Number.isSafeInteger(sim.capacity)&&sim.capacity>0?' / '+sim.capacity:' / —')
+  const players=playerReading(sim,now)
   const readings=nativeProfiles?[players,sim.started?uptime:'—',sim.pid,measurement(sim.cpu,'%'),measurement(sim.ram,' GiB'),null,sim.nextSave?duration((sim.nextSave-now)/1000):'—',sim.restartWaiting?'Waiting for players':sim.nextRestart?duration((sim.nextRestart-now)/1000):'—']:[players,uptime,sim.pid,sim.cpu+'%',sim.ram+' GiB',null,duration((sim.save-now)/1000).slice(3),sim.auto?duration((sim.restart-now)/1000):'Off']
   readings.forEach((v,i)=>{if(i!==5)updateDisplayText(values[i],on&&!serverStatusError?v??'—':'—')})
 }
@@ -1030,7 +1052,7 @@ const discordPicker=$('#discordChannel'),discordHistory=$('#discordHistory'),dis
 const sendMode=$('#sendMode'),delivery=$('#delivery')
 const draftKey=t=>t.id+':'+(t.mode||'chat')
 const draftSessions=new Map()
-const deliverySession=p=>JSON.stringify([p.prefix,p.setup?.revision,p.pid,p.started])
+const deliverySession=p=>JSON.stringify([p.prefix,p.setup?.revision,p.pid,p.started,p.gameIdentity])
 function canDeliver(target){
   const p=target.p
   return destinations.get(p.name)===target&&profiles.includes(p)&&p.online&&!serverLocked(p)&&
@@ -1152,7 +1174,7 @@ async function sendToServer(target,text){
     // A delayed send must never roll back newer process observations.
     if(!sameTarget())throw Error(stale)
     const row=reply?.servers?.find(s=>s.prefix===p.prefix)
-    if(row&&(!row.online||row.pid!==p.pid||row.started!==p.started))throw Error(stale)
+    if(row&&(!row.online||row.unknown||row.pid!==p.pid||row.started!==p.started||row.gameIdentity!==p.gameIdentity))throw Error(stale)
     if(reply?.result?.outcome!=='adapter_returned'||!window.eccLan&&!reply.result.route)
       throw Error('Delivery uncertain. Check server output before retrying.')
     // A successful write acknowledges transport only. Never echo raw command text.
@@ -1766,6 +1788,12 @@ $('#clear').onclick=()=>{
 function measurement(value,suffix){
   return Number.isFinite(value)?Number(value.toFixed(2))+suffix:'—'
 }
+function playerReading(p,now){
+  if(nativeProfiles&&!headerStatusFresh(p,serverStatusError,now))return '—'
+  if(p.connectionSample!=null&&now<p.playersUntil&&now-p.playersObserved<30000)
+    return p.connectionSample+' unverified'
+  return measurement(p.players,Number.isSafeInteger(p.capacity)&&p.capacity>0?' / '+p.capacity:' / —')
+}
 function totalPlayers(){
   if(nativeProfiles)return headerPlayerSummary(profiles,serverStatusError,Date.now()).total
   if(serverStatusError||profiles.some(p=>p.online&&!Number.isFinite(p.players)))return '—'
@@ -1774,6 +1802,7 @@ function totalPlayers(){
 function serverState(p){
   if(p.shutdown)return headerStatusFresh(p,serverStatusError,Date.now())?shutdownStage(p).label:'Unknown'
   if(p.pending)return p.pending
+  if(!serverStatusError&&p.launcherStarting&&p.unknown&&Date.now()-p.observedAt<6000)return 'Starting'
   if(serverStatusError||p.unknown)return 'Unknown'
   if(!p.checked)return 'Checking…'
   const now=Date.now()
@@ -1783,24 +1812,28 @@ function serverState(p){
   if(!p.online)return p.recoveryDue?'Retry · '+duration((p.recoveryDue-Date.now())/1000):'Stopped'
   const count=confirmedPlayerCount(p,now)
   const label=remote?remote==='Joinable'?'Joinable':'Running':readinessLabel(p)
-  if(count===null)return p.id==='pw'?'Running':label
+  if(count===null)return p.id==='pw'&&label==='Joinable'?'Running':label
   if(!['Running','Joinable'].includes(label))return label
   if(!count&&p.idleDue)return 'Idle · '+duration(Math.max(0,(p.idleDue-now)/1000))
   return label+(count?' · Active':' · Idle')
 }
 function serverLocked(p){
-  if(window.eccLan&&!headerStatusFresh(p,serverStatusError,Date.now()))return true
+  if((window.eccLan||p.observedAt!=null)&&!headerStatusFresh(p,serverStatusError,Date.now()))return true
   return !!p.unknown||!!p.pending||!!p.shutdown||!!p.stopTicket||!p.checked||!!serverStatusError||!!p.editor?.saving
+}
+// The original preference uses an ECC-owned launch file for PZ overrides.
+function pzHeapSupported(executable,launch){
+  return (launch==='Managed copy'||launch==='Original')&&/^(?:StartServer64(?:_nosteam)?|ProjectZomboidServer)\.bat$/i.test(executable)
 }
 function readinessLabel(p){
   if(p.id==='hy'){
     if(p.login?.state==='Pending')return 'Awaiting approval'
     if(['Expired','Cancelled','Failed'].includes(p.login?.state))return 'Login required'
-    if(p.login?.joinable&&!p.readyExpired)return 'Joinable'
+    if(p.login?.state==='Succeeded'&&p.login.joinable===true&&!p.readyExpired)return 'Joinable'
     if(p.login?.state==='Succeeded')return 'Authenticated'
     if(p.login)return 'Starting · Verifying login'
-  }else if(p.joinable&&!p.readyExpired)return 'Joinable'
-  return 'Running'
+  }else if(p.joinable&&!p.readyExpired&&(p.id!=='pw'||confirmedPlayerCount(p,Date.now())!==null))return 'Joinable'
+  return p.starting&&!p.readyExpired?'Starting':'Running'
 }
 // Only the trusted desktop WebView receives this channel. A remote client
 // gets a narrow snapshot and one-use process/profile references, never IPC.
@@ -1957,7 +1990,8 @@ function attachLanControls(host){
     })
     return {ok:true,message:action+' queued. Check the server status for completion.'}
   }
-  async function gameTask(op,prefix,args={}){
+  const gameRosters=new WeakMap()
+  async function gameTask(op,prefix,args={},device,stillAuthorized,lanTicket){
     const p=profiles.find(item=>item.prefix===prefix)
     const reject=()=>{throw Error('Game action unavailable. Refresh the server and check desktop output before retrying.')}
     if(!p?.setup?.revision||!args||typeof args!=='object'||Array.isArray(args))reject()
@@ -1968,7 +2002,7 @@ function attachLanControls(host){
     const active=()=>fresh(p)&&!!p.online&&!serverBatch&&!serverLocked(p)
     const inspect=['pz','hy','spt','vh','sf'].includes(p.id)
     if(op==='overview')return {version:id,online:active(),tools,protocols,tabs,inspect,enabled:route!=='Disabled'}
-    const valid=()=>profiles.includes(p)&&args.version===id&&version(p)===id
+    const valid=()=>profiles.includes(p)&&prefix===p.prefix&&args.version===id&&version(p)===id
     if(!valid())reject()
     const line=(x,max)=>typeof x==='string'&&x.length<=max&&!/[\p{Cc}\u2028\u2029]/u.test(x)
     const safe=x=>line(x,512)&&!/(?:[a-z]:[\\/]|\\\\|https?:\/\/|password|secret|token|api.?key|\/auth\b)/i.test(x)
@@ -2053,19 +2087,29 @@ function attachLanControls(host){
         hytale:r.hytale?{server:!!r.hytale.server,assets:!!r.hytale.assets,downloader:!!r.hytale.downloader}:undefined}
     }
     if(op==='players'){
-      const r=await request(()=>window.serverRequest('players',p))
+      const ticket={device,id,until:performance.now()+30000}
+      gameRosters.set(p,ticket)
+      const r=await request(()=>window.serverRequest('players',p,{lanTicket}))
+      if(gameRosters.get(p)!==ticket||performance.now()>=ticket.until)reject()
       if(r.pending)return {pending:true,players:[]}
-      return {players:r.players.filter(x=>safe(x)&&x.trim()&&x.length<=96&&!/[\\/]/.test(x)).slice(0,256)}
+      const players=r.players.filter(x=>safe(x)&&x.trim()&&x.length<=96&&!/[\\/]/.test(x)).slice(0,256)
+      // The browser can reference this review without receiving real account IDs.
+      ticket.ref=crypto.randomUUID()
+      return {players,rosterRef:ticket.ref}
     }
     if(op==='check'&&protocols.includes(args.protocol)){
       const protocol=args.protocol
-      const r=await request(()=>window.serverRequest('Transport',p,{protocol,verbose:false}))
+      const r=await request(()=>window.serverRequest('Transport',p,{protocol,verbose:false,lanTicket}))
       if(r.protocol!==protocol||!r.message)reject()
       return {protocol,elapsedMs:Math.round(Number(r.elapsedMs)||0)}
     }
     if((op==='command'||op==='chat')&&args.confirmed===true&&route!=='Disabled'&&line(args.text,2048)&&args.text.trim()){
-      const r=await request(()=>window.serverRequest('send',p,{mode:op,text:args.text.trim(),route:'Auto',verbose:false}))
-      if(r.outcome!=='adapter_returned'||!r.route)reject()
+      const ticket=gameRosters.get(p)
+      const current=()=>!Object.hasOwn(args,'rosterRef')||!!ticket?.ref&&ticket===gameRosters.get(p)&&
+        args.rosterRef===ticket.ref&&device===ticket.device&&id===ticket.id&&performance.now()<ticket.until
+      if(!current())reject()
+      const r=await request(()=>window.serverRequest('send',p,{mode:op,text:args.text.trim(),route:'Auto',verbose:false,lanTicket}))
+      if(r.outcome!=='adapter_returned'||!r.route||!current())reject()
       event(p,op==='chat'?'Game chat adapter returned.':'Game command adapter returned.')
       return {outcome:'adapter_returned'}
     }
@@ -2122,7 +2166,7 @@ function attachLanControls(host){
     }catch(error){throw Object.assign(Error('Chat request could not be confirmed.'),{reported:error?.reported===true})}
   }
 
-  async function manageTask(op,prefix,args){
+  async function manageTask(op,prefix,args,device,stillAuthorized,lanWorkspace){
     const requireValid=ok=>{if(!ok)throw Error('Refresh and review the saved settings.')}
     const recordValue=v=>v&&typeof v==='object'&&Object.getPrototypeOf(v)===Object.prototype
     const fields=(...keys)=>requireValid(recordValue(args)&&Object.keys(args).length===keys.length&&keys.every(k=>Object.hasOwn(args,k)))
@@ -2169,7 +2213,12 @@ function attachLanControls(host){
         ['Start','Stop','Restart'].includes(args.kind)&&['Once','Daily','Weekly','Interval'].includes(args.repeat)&&
         integer(args.due,Date.now()+1,32503680000000)&&(args.repeat==='Interval'?integer(args.minutes,1,525600):args.minutes===0))
     }else fields('id','version')
-    const data=await window.operationRequest(op==='schedules'?'List':op[0].toUpperCase()+op.slice(1),op==='save'?{...args,enabled:true}:args)
+    const payload=op==='save'?{...args,enabled:true}:{...args}
+    if(stillAuthorized){
+      requireValid(typeof lanWorkspace==='string'&&lanWorkspace.length>0)
+      payload.lanWorkspace=lanWorkspace
+    }
+    const data=await window.operationRequest(op==='schedules'?'List':op[0].toUpperCase()+op.slice(1),payload)
     return {profiles:profiles.filter(saved).map(p=>({prefix:p.prefix,revision:p.setup.revision})),
       schedules:data.schedules.map(({id,version,prefix,kind,due,repeat,minutes,enabled})=>({id,version,prefix,kind,due,repeat,minutes,enabled}))}
   }
@@ -2610,12 +2659,15 @@ function attachLanControls(host){
       BlockStartIfFreeRamBelowGB:[0,2147483647],SaveWaitSeconds:[0,600],GracefulStopSeconds:[10,480]}
     const flags=['monitor','backup','drain','CaptureOutput','DisableFileTail','RestPollOnlyWhenRunning']
     const batch=()=>/\.bat$/i.test(p.setup.executable)
+    const pzClearOnly=()=>p.id==='pz'&&!pzHeapSupported(p.setup.executable,p.setup.launch)
+    const heapValue=v=>v===''||Number.isInteger(v)&&v>=1&&v<=512
     function allowed(key,v){
       if(key==='priority')return priorities.includes(v)
       if(flags.includes(key))return typeof v==='boolean'
       if(key==='ram'||key==='minRam'){
+        if(p.id==='pz')return pzClearOnly()?v===''&&!!p.setup[key]:heapValue(v)
         const heap=(batch()&&p.setup.launch==='Managed copy')||(/\.jar$/i.test(p.setup.executable)&&p.setup.launch!=='Original')
-        return heap&&(p.id==='mc'||p.id==='hy'&&key==='ram')&&(v===''||Number.isInteger(v)&&v>=1&&v<=512)
+        return heap&&(p.id==='mc'||p.id==='hy'&&key==='ram')&&heapValue(v)
       }
       if(!Object.hasOwn(ranges,key))return false
       const [min,max]=ranges[key]
@@ -2673,11 +2725,14 @@ function attachLanControls(host){
     const settings={}
     for(const key of ['priority','minRam','ram',...Object.keys(ranges),...flags]){
       const value=p.setup[key]
-      if(allowed(key,value)||key==='priority'&&value==='Realtime')settings[key]=value
+      if(pzClearOnly()&&(key==='minRam'||key==='ram')){
+        if(value&&heapValue(value))settings[key]=value
+      }else if(allowed(key,value)||key==='priority'&&value==='Realtime')settings[key]=value
       else if(Object.hasOwn(ranges,key))settings[key]=null
       else if(flags.includes(key)&&value==null)settings[key]=false
     }
     return {revision:p.setup.revision,settings,editable:editable(),startupMinimum:ranges.StartupTimeoutSeconds[0],
+      ...(pzClearOnly()&&('ram' in settings||'minRam' in settings)?{heapClearOnly:true}:{}),
       state:['Original','Direct','Pending','Changed','Ready','Unsupported'].includes(detail.state)?detail.state:'Unknown',
       forwarding:['direct','all','partial','none'].includes(detail.argumentForwarding)?detail.argumentForwarding:'unknown',
       canApply:batch()&&detail.canApply===true,canRestore:batch()&&detail.canRestore===true}
@@ -2902,7 +2957,8 @@ function attachLanControls(host){
     // Consume before any asynchronous refresh. Disable, expiry, or a replacement
     // launch during that refresh must stop the final write, even after approval.
     const current=()=>active()&&Date.now()<expires&&profiles.includes(p)&&!serverLocked(p)&&p.setup?.revision===revision&&
-      (pid===0?started===0&&modStopped(p):p.online&&p.pid===pid&&p.started===started)
+      (pid===0?started===0&&modStopped(p):p.online&&p.pid===pid&&p.started===started&&
+        typeof receipt.gameIdentity==='string'&&receipt.gameIdentity.length>0&&p.gameIdentity===receipt.gameIdentity)
     const now=Date.now()
     for(const [key,until] of spentApprovals)if(until<=now)spentApprovals.delete(key)
     if(receipt.status!=='authorized'||!p||!Number.isSafeInteger(expires)||!Number.isSafeInteger(pid)||!Number.isSafeInteger(started)||
@@ -2925,7 +2981,7 @@ function attachLanControls(host){
         if(!current()||d.revision!==file.hash||reviewedBoolean(d.text,key)!==(!enabled))throw Error()
         const text=d.text.replace(new RegExp('^'+key+'=(true|false)','m'),key+'='+enabled)
         const {document:saved}=await window.configRequest('save',p,{fileId,revision:d.revision,text,changes:[]})
-        if(!saved.backup||reviewedBoolean(saved.text,key)!==enabled)throw Error()
+        if(!saved.revision||saved.revision===d.revision||reviewedBoolean(saved.text,key)!==enabled)throw Error()
       }
       return
     }
@@ -2986,7 +3042,7 @@ function attachLanControls(host){
         return reply?.allowed===true&&Date.now()<until
       }
       if(!await stillAuthorized()||data.expires<=Date.now())throw Error()
-      const view=await run(op,data.prefix,args,device,stillAuthorized)
+      const view=await run(op,data.prefix,args,device,stillAuthorized,data.id)
       result={ok:true,view:view??{}}
     }catch(error){
       result.reported=error?.reported===true
@@ -3122,6 +3178,7 @@ function acceptServers(servers){
   // A late snapshot cannot restore ownership after losing the server worker.
   if(serverLost)return
   if(!Array.isArray(servers))throw Error('No server status received.')
+  acceptServers.sequence=(acceptServers.sequence||0)+1
   const live=new Map(servers.map(s=>[s.prefix,s]))
   if(serverStatusError)record('Server status updates have resumed.','INFO','Program')
   serverStatusError=''
@@ -3129,9 +3186,12 @@ function acceptServers(servers){
   for(const p of profiles){
     const s=live.get(p.prefix)
     const wasRunning=p.online,oldPid=p.pid,hadLauncher=p.launcherPending
+    const sameLaunch=wasRunning&&!!s&&oldPid===s.pid&&p.started===s.started&&p.gameIdentity===s.gameIdentity
+    const wasJoinable=sameLaunch&&p.joinable
     p.checked=true
     p.observedAt=Date.now()
     p.unknown=!!s?.unknown
+    p.launcherStarting=!!s?.launcherStarting
     p.launcherPending=!!s?.launcherPending
     p.launcherPids=s?.launcherPids||[]
     p.gamePids=s?.gamePids||[]
@@ -3140,25 +3200,31 @@ function acceptServers(servers){
     p.shutdown=p.launcherPending?{phase:'launcher',message:s.launcherMessage||'Game exited. Check the remaining launcher before starting again.'}:s?.shutdown||null
     p.logAvailable=s?.logAvailable
     p.device=s?.device
-    const joinable=p.login?.joinable&&oldPid===s?.pid
-    p.login=s?.login
-    p.joinable=p.online&&s?.joinable===true
+    p.started=p.online?s.started:0
+    p.players=s?.players??null
+    p.playersObserved=s?.playersObserved
+    p.playersUntil=s?.playersUntil
+    // Valheim reports connections without a confirmed roster. Keep the
+    // sample out of totals, LAN counts and every empty-server decision.
+    p.connectionSample=s?.rosterComplete===false&&p.id==='vh'?confirmedPlayerCount(p,p.observedAt):null
+    if(s?.rosterComplete===false)p.players=null
+    p.starting=p.online&&s?.starting===true
     p.readyExpired=!!s?.readyExpired
-    if(!p.pending&&p.login?.joinable&&!joinable)logServer(p,'Joinable confirmed · PID '+s.pid)
+    const eligible=p.online&&!p.shutdown&&!p.unknown&&!p.readyExpired&&!p.starting
+    p.login=s?.login&&{...s.login,joinable:eligible&&s.login.state==='Succeeded'&&s.login.joinable===true}
+    p.joinable=eligible&&(p.id==='hy'?p.login?.joinable===true:
+      s.joinable===true&&(p.id!=='pw'||confirmedPlayerCount(p,p.observedAt)!==null))
+    if(!p.pending&&p.joinable&&!wasJoinable)logServer(p,'Joinable confirmed · PID '+s.pid)
     p.pid=p.online?s.pid:0
     if(!p.unknown){
-      if(p.online&&(!wasRunning||oldPid!==p.pid))globalThis.eccLanState?.(p.prefix,'Server process running.')
+      if(p.online&&!sameLaunch)globalThis.eccLanState?.(p.prefix,'Server process running.')
       else if(wasRunning&&!p.online)globalThis.eccLanState?.(p.prefix,p.launcherPending?'Game exited. Launcher open.':'Server offline.')
-      if(p.online&&p.login?.joinable&&!joinable)globalThis.eccLanState?.(p.prefix,'Joinable confirmed.')
+      if(p.joinable&&!wasJoinable)globalThis.eccLanState?.(p.prefix,'Joinable confirmed.')
     }
-    p.started=p.online?s.started:0
     if(p.id==='hy')syncServerLogin(p)
     p.cpu=s?.cpu??null
     p.ram=s?.ram??null
     p.tree=s?.tree??null
-    p.players=s?.players??null
-    p.playersObserved=s?.playersObserved
-    p.playersUntil=s?.playersUntil
     p.nextSave=s?.nextSave
     p.nextRestart=s?.nextRestart
     p.restartWaiting=s?.restartWaiting
@@ -3166,11 +3232,11 @@ function acceptServers(servers){
     p.idleState=s?.idleState
     const history=p===sim?series.slice(6):(p.history??=[[],[]])
     for(const [i,value] of [p.cpu,p.ram].entries()){
-      if(oldPid!==p.pid)history[i].length=0
+      if(oldPid!==p.pid||p.online&&!sameLaunch)history[i].length=0
       if(p.online)window.eccGraphs.push(history[i],value,p.observedAt)
     }
     const released=hadLauncher&&!p.launcherPending&&!p.online&&!p.unknown&&!p.shutdown
-    if(wasRunning!==p.online||oldPid!==p.pid||released){
+    if(wasRunning!==p.online||oldPid!==p.pid||p.online&&!sameLaunch||released){
       if(!p.pending)p.stopFeedback=null
       if(released){
         p.serverError=''
@@ -3207,8 +3273,16 @@ function pollServers(){
   if(!nativeProfiles||!profiles.length||!window.serverRequest||serverLost)return
   if(serverPoll)return serverPoll
   if(performance.now()<statusRetryAt)return
-  serverPoll=window.serverRequest('status').then(reply=>acceptServers(reply.servers))
-    .catch(statusFailed).finally(()=>{serverPoll=null;display()})
+  const sequence=acceptServers.sequence,start=performance.now()
+  serverPoll=window.serverRequest('status').then(reply=>{
+    // The monitor or a lifecycle action may have supplied newer ownership
+    // while this read was outstanding. A stale read cannot renew freshness.
+    if(sequence!==acceptServers.sequence)return
+    if(performance.now()-start>=6000)throw Error('Server status expired in transit.')
+    acceptServers(reply.servers)
+  }).catch(error=>{
+    if(error.serverLost||sequence===acceptServers.sequence)statusFailed(error)
+  }).finally(()=>{serverPoll=null;display()})
   return serverPoll
 }
 function serverExclusion(action,p){
@@ -3287,6 +3361,7 @@ async function runServers(action,selected,skipped=[],bulk=false){
       const feedback=p.stopFeedback
       let dispatched=false
       const changed=()=>serverStatusError||p.unknown||p.shutdown||p.launcherPending||!p.checked||!profiles.includes(p)||pid!==p.pid||started!==p.started||
+        p.observedAt!=null&&!headerStatusFresh(p,serverStatusError,Date.now())||
         (action!=='Start'&&item.gameIdentity!==p.gameIdentity)||revision!==p.setup.revision||p.editor?.saving||(action==='Start')===p.online
       try{
         // Classic batches pace dispatch, not completion. Long stops have already
@@ -3301,6 +3376,8 @@ async function runServers(action,selected,skipped=[],bulk=false){
           job.stage('Checking')
           display()
           const check=await window.serverRequest('Preflight',p,{lanTicket:item.lanTicket})
+          if(job.cancelled)continue
+          if(changed())throw Error('Launch target changed during checks. Review before retrying.')
           acceptServers(check.servers)
           if(job.cancelled)continue
           if(!check.result?.eligible||changed())throw Error('Launch checks changed. Review before retrying.')
@@ -3321,7 +3398,22 @@ async function runServers(action,selected,skipped=[],bulk=false){
           logServer(p,action+' queued by ECC. Waiting for the server result.','QUEUE')
           continue
         }
+        const sequence=acceptServers.sequence
         const reply=await window.serverRequest(action,p,{lanTicket:item.lanTicket,gameIdentity:item.gameIdentity})
+        // An intervening monitor update may already have observed a replacement.
+        // Keep its ownership when the command's snapshot describes a different job.
+        if(sequence!==acceptServers.sequence&&changed()){
+          const row=Array.isArray(reply?.servers)&&reply.servers.find(s=>s.prefix===p.prefix)
+          if(!Array.isArray(reply?.servers)||serverStatusError||p.unknown||p.shutdown||p.launcherPending||
+             row?.unknown||row?.shutdown||row?.launcherPending||!!row?.online!==p.online||
+             p.online&&(row.pid!==p.pid||row.started!==p.started||row.gameIdentity!==p.gameIdentity)){
+            counts.unconfirmed=(counts.unconfirmed||0)+1
+            p.serverError=action+' returned after the target changed. Check the current process before sending another command.'
+            if(feedback)Object.assign(feedback,{state:'stale',reason:p.serverError})
+            logServer(p,p.serverError,'WARN')
+            continue
+          }
+        }
         // The worker may already have changed the process. A broken refresh
         // must never tell the operator to send that same command again.
         try{acceptServers(reply.servers)}
@@ -3358,9 +3450,9 @@ async function runServers(action,selected,skipped=[],bulk=false){
         if(feedback)Object.assign(feedback,{state:'complete',reason:action==='Stop'?
           'ECC confirmed the server stopped.':'ECC confirmed the replacement process. Check readiness before joining.'})
         logServer(p,action==='Stop'?'Process stopped.':'Process started · PID '+p.pid+
-          (p.login?.joinable?' · Joinable confirmed.':' · Joinability unverified.'))
+          (p.joinable?' · Joinable confirmed.':' · Joinability unverified.'))
       }catch(err){
-        if(Array.isArray(err?.servers))try{acceptServers(err.servers)}catch{
+        if(!changed()&&Array.isArray(err?.servers))try{acceptServers(err.servers)}catch{
           p.unknown=true
           window.eccDiagnostic?.('ERROR','Server Control',p.prefix+' · The failure response could not refresh process status. Wait for the next status check before retrying.')
         }
@@ -3541,7 +3633,7 @@ function serverLogin(p){
       return
     }
     const d=device()
-    const confirmed=p.login?.joinable||p.login?.state==='Succeeded'
+    const confirmed=valid()&&p.login?.state==='Succeeded'
     if(confirmed&&dialog.open&&dialog.dataset.pending){
       delete p.updateLogin
       dialog.close()
@@ -3726,7 +3818,7 @@ function logExplorer(body,p){
   clear.onclick=()=>{cutoff=(paused||logs).at(-1)?.serial||0;paint(true)}
   const text=()=>rows.map(l=>l.text).join('\n')
   copy.onclick=async()=>{try{await navigator.clipboard.writeText(text());count.textContent='Copied'}catch{count.textContent='Clipboard unavailable'}}
-  save.onclick=()=>{const link=document.createElement('a');link.download=p.prefix+'-activity.txt';link.href=URL.createObjectURL(new Blob([text()],{type:'text/plain'}));link.click();setTimeout(()=>URL.revokeObjectURL(link.href),30000)}
+  save.onclick=()=>{count.textContent='Browser downloads are disabled. Use Copy for the visible activity.'}
   search.oninput=()=>paint(true)
   search.refresh=()=>{if(!paused)paint()}
   paint(true)
@@ -3866,7 +3958,7 @@ openLocation()
 window.addEventListener('hashchange',openLocation)
 setInterval(()=>{
   if(document.hidden)return
-  if(nativeProfiles){if(!pollServers())display();return}
+  if(nativeProfiles){if(serverPoll||!pollServers())display();return}
   const now=Date.now()
   for(const p of profiles){
     if(p.online&&p.auto&&now>=p.restart)lifecycle('Restart',p)

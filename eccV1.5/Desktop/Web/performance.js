@@ -142,7 +142,7 @@ window.eccGraphs=(()=>{
     for(let i=0;i<samples.length;i++){
       const v=value(i),a=age(i)
       if(!Number.isFinite(v)||a>windowMs){close();continue}
-      if(last!=null&&age(last)-a>stale)close()
+      if(last!=null&&age(last)-a>=stale)close()
       const column=Math.min(158,Math.floor(159*(1-ageFraction(a,span))))
       if(column!==bucket){
         flush()
@@ -301,6 +301,7 @@ window.eccPerformance=(()=>{
   let resizeTimer,hostPaint,resizePending=false
   let paused=null
   let proposedCurve=false,drivePicker,localDrive='',playersButton,activeBoard=false
+  let driveChangePending=false
   const hostOnly=()=>root?.dataset.hostOnly==='true'
   const hardware=(value,unit,missing)=>valid(value)&&value>0?fmt(value,unit):missing+' unavailable'
   const sensorName=value=>typeof value==='string'&&!/^(?:unknown|unspecified|n\/a|unavailable|—)?$/i.test(value.trim())?value.trim():''
@@ -320,7 +321,7 @@ window.eccPerformance=(()=>{
   }
   const host=[
     ['CPU','cpu',cyan,'cpu','%',100,r=>[sensorName(r.cpuName)||'CPU model unavailable',
-      r.cpuTempStatus==='Stale'?'Temperature stale':valid(r.cpuTemp)?'Temperature fresh':'Temperature unavailable'].join(' · ')],
+      r.cpuTempStatus==='Stale'?'Temp stale':valid(r.cpuTemp)?'Temp fresh':'Temp unavailable'].join(' · ')],
     ['RAM','ram',violet,'ram',' GiB','ramTotal',r=>[sensorName(r.ramType)||'Type unavailable',
       r.ramSpeedSource==='Mixed'?'Mixed speeds':hardware(r.ramSpeedMts,' MT/s','Data rate')+(r.ramSpeedSource==='Rated'?' rated':''),
       sensorName(r.ramTimings)?'CL '+r.ramTimings:'Timings unavailable',hardware(r.ramTotal,' GiB usable','Capacity')].join(' · ')],
@@ -680,10 +681,10 @@ window.eccPerformance=(()=>{
         for(let i=0;i<rows.length;i++){
           const r=rows[i]
           if(!valid(values[i])){flush();close();continue}
-          if(i>0&&(r.time-rows[i-1].time>gap||r.identity!==rows[i-1].identity)){flush();close()}
+          if(i>0&&(r.time-rows[i-1].time>=gap||r.identity!==rows[i-1].identity)){flush();close()}
           if(i>0&&i+1<rows.length&&values[i]===values[i-1]&&values[i]===values[i+1]&&
              r.identity===rows[i-1].identity&&r.identity===rows[i+1].identity&&
-             r.time-rows[i-1].time<=gap&&rows[i+1].time-r.time<=gap)continue
+             r.time-rows[i-1].time<gap&&rows[i+1].time-r.time<gap)continue
           if(compact){
             const col=Math.floor(bw*(1-fractions[i]))
             if(tail<0||col!==bucket){flush();head=low=high=i;bucket=col}
@@ -772,7 +773,7 @@ window.eccPerformance=(()=>{
           let i=list.length
           while(i>0&&list[i-1].time>=begin)i--
           const rows=list.slice(i)
-          if(!rows.length||end-rows.at(-1).time>gap)rows.push({time:end})
+          if(!rows.length||end-rows.at(-1).time>=gap)rows.push({time:end})
           const sizes=charts.map(c=>[c.box.clientWidth,c.box.clientHeight])
           buttons.forEach((b,j)=>b.setAttribute('aria-pressed',String(ranges[j]===minutes)))
           const current=latest()?.servers?.find(s=>s.prefix===p.prefix)
@@ -822,10 +823,18 @@ window.eccPerformance=(()=>{
   }
   // Project each immutable sample once per view. A tab, server or drive
   // change invalidates its projection. A rolling window keeps no old keys alive.
-  let viewKey,projected
+  let viewKey,projected,previousHost,projectedTab
   function visibleRows(source,index,drive){
     const key=JSON.stringify([tab,prefix,drive])
-    if(key!==viewKey){projected=new WeakMap();viewKey=key}
+    if(key!==viewKey){
+      // A drive comparison alternates between two projections of the same
+      // history. Keep just the previous host view and let expired points go.
+      const reuse=previousHost?.key===key?previousHost.rows:null
+      previousHost=tab==='Host'&&projectedTab==='Host'?{key:viewKey,rows:projected}:null
+      projectedTab=tab
+      projected=reuse||new WeakMap()
+      viewKey=key
+    }
     const rows=[]
     for(let i=index;i<source.length;i++){
       const point=source[i]
@@ -1000,7 +1009,9 @@ window.eccPerformance=(()=>{
       clearTimeout(resizeTimer)
       resizePending=false
       const batch=curves
-      const order=tab==='Host'?[0,3,1,4,2]:null
+      // Show the selected drive in the first pair, then resume normal sampling order.
+      const order=tab==='Host'?(driveChangePending?[4,0,3,1,2]:[0,3,1,4,2]):null
+      driveChangePending=false
       let index=0,cost=performance.now()-before
       function paint(){
         pendingPaint=0
@@ -1041,6 +1052,7 @@ window.eccPerformance=(()=>{
     queue()
   }
   function build(preparing=false){
+    driveChangePending=false
     stopBatch()
     closeDetail()
     for(const c of curves)c.stop()
@@ -1089,6 +1101,7 @@ window.eccPerformance=(()=>{
       drivePicker.setAttribute('aria-label','Performance disk')
       drivePicker.onchange=()=>{
         localDrive=drivePicker.value
+        driveChangePending=true
         window.eccPerformanceDrive?.set(localDrive)
         log('CONTEXT','Changed performance drive selection')
         queue()
@@ -1244,7 +1257,7 @@ window.eccPerformance=(()=>{
       sessions.clear()
       primary.clear()
       localDrive=''
-      root=observer=projected=viewKey=paused=live=drivePicker=playersButton=details=strip=choice=footer=null
+      root=observer=projected=viewKey=previousHost=projectedTab=paused=live=drivePicker=playersButton=details=strip=choice=footer=null
       range=10
       proposedCurve=false
       curves=[]

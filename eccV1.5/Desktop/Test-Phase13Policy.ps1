@@ -26,7 +26,9 @@ foreach($case in 'fresh','occupied','old','expired','future','wrong launch','cha
 'PASS 10 worker roster gate cases'
 $base=[IO.Directory]::CreateDirectory("$PSScriptRoot/Host/obj/phaseH/grant").FullName
 $folder=[IO.Directory]::CreateDirectory((Join-Path $base ('ECC-F02-'+[guid]::NewGuid().ToString('N')))).FullName
+$previousToolsPath=$env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH
 try {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH='false'
     # Exercise the actual worker's read-only Status branch without starting its pipe or a game.
     & {
         $Root=$folder
@@ -90,6 +92,7 @@ try {
     dotnet run --disable-build-servers --project "$folder/Policy.csproj" -- $folder
     if($LASTEXITCODE){ throw 'F02 policy failed.' }
 } finally {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=$previousToolsPath
     $resolved=(Resolve-Path -LiteralPath $folder).Path
     if($resolved -eq $folder -and [IO.Path]::GetFileName($resolved) -like 'ECC-F02-*' -and
        [IO.Path]::GetDirectoryName($resolved) -eq $base){

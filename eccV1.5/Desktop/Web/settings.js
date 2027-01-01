@@ -1,6 +1,8 @@
 'use strict'
 ;globalThis.eccScriptTrace?.('start','settings.js');
 window.eccFieldHelp?.register('global',{
+  DesktopDownloadFolder:{purpose:'Use one local folder for new mod and game server downloads managed by ECC.',rule:'Choose an existing writable folder on this PC.',blank:'Use defaults restores ECC’s portable folders.',default:'ECC portable folders',example:'D:\\ECC Downloads',effect:'Save changes to apply. Existing files stay in place.',source:'Desktop/SettingsBridge.ps1 · Invoke-SettingsRequest, Desktop/LocalGuards.ps1'},
+  DesktopDisabledFolder:{purpose:'Choose where to move disabled mods when the game is on another drive.',rule:'Choose an empty folder on the game drive outside games, ECC and Downloads.',blank:'Use defaults restores ECC’s portable folders for same-drive moves.',default:'ECC portable folders',example:'G:\\Disabled mods',effect:'Save changes to apply. Disable moves the original mod here. Enable returns it.',source:'Desktop/SettingsBridge.ps1 · Invoke-SettingsRequest, Desktop/ModHistory.ps1'},
   DesktopStartup:{purpose:'Choose the first page after file verification.',rule:'Required page from the list.',blank:'Choose Dashboard to return home.',default:'Dashboard',example:'Profiles',effect:'Applies on the next normal launch.',source:'Desktop/SettingsBridge.ps1 · Test-SettingValue, Desktop/Web/settings-runtime.js · eccSettingsReady'},
   DesktopMaximized:{purpose:'Use the full window when opening ECC.',rule:'On/off switch.',blank:'Off opens a normal window.',default:'On',example:'On',effect:'Applies on the next launch.',source:'Desktop/Host/DesktopPreferences.cs · ApplyPreferences'},
   DesktopLogsCollapsed:{purpose:'Hide the Live Logs drawer at startup to make room.',rule:'On/off switch.',blank:'Off leaves the drawer open.',default:'Off',example:'On',effect:'Applies on the next normal launch. Logging continues.',source:'Desktop/Web/settings-runtime.js · eccSettingsReady'},
@@ -22,7 +24,7 @@ window.eccFieldHelp?.register('global',{
   DesktopMultiDayBudget:{purpose:'Allow 4 GiB for a longer recording when disk space permits.',rule:'On/off switch.',blank:'Off uses 1 GiB.',default:'Off',example:'On for a longer session',effect:'After saving, applies at the next recording start. Existing files stay on disk.',source:'Desktop/Host/DesktopPreferences.cs · ApplyPreferences'},
   LanAddress:{purpose:'Choose the server PC’s private IPv4 address on the trusted LAN.',rule:'Required address from the list.',blank:'If missing, reconnect the adapter and refresh.',default:'No saved address',example:'192.168.1.20',effect:'Used when browser access next starts.',depends:'Requires an Owner and a private network adapter.',source:'Desktop/Host/LanEndpoint.cs · IsAvailable, Desktop/Host/LanBridge.cs · AttachLan'},
   LanPort:{purpose:'Choose a free TCP port for HTTPS. Include it in the browser address.',rule:'Required whole number from 1024 to 65535.',blank:'Enter a port before checking or saving.',default:'58443',example:'58443',effect:'Used when browser access next starts.',source:'Desktop/Host/LanEndpoint.cs · Validate'},
-  LanAliases:{purpose:'Give the server memorable names and point each local DNS record to the selected address.',rule:'Optional. Up to six comma-separated names, 110 characters each before .home.arpa and 63 per label.',blank:'Blank uses only the IP address.',default:'No names',example:'Game Room',effect:'Used when browser access next starts. Verify the certificate again.',source:'Desktop/Web/settings.js · eccLanNames, Desktop/Host/LanEndpoint.cs · Validate'},
+  LanAliases:{purpose:'Type ecc.local for automatic discovery on compatible devices or ecc.home.arpa for router DNS.',rule:'Optional. Up to six comma-separated names, 110 characters each before .home.arpa and 63 per label.',blank:'Blank uses only the IP address.',default:'No names',example:'Game Room',effect:'Used when browser access next starts. Verify the certificate again.',source:'Desktop/Web/settings.js · eccLanNames, Desktop/Host/LanEndpoint.cs · Validate'},
   LanAutoStart:{purpose:'Start browser access when ECC opens on the configured LAN.',rule:'On/off switch.',blank:'Off requires manual startup.',default:'Off',example:'Off',effect:'Applies on the next ECC launch. Stop also turns this off.',depends:'Requires the saved address and adapter.',source:'Desktop/Host/LanBridge.cs · AttachLan'},
   OwnerPassword:{purpose:'Confirm this host action with your ECC Owner sign-in password.',rule:'Required for this confirmation.',blank:'Cancel to leave the host unchanged.',default:'Empty',example:'Your current ECC password',effect:'Used for this request and cleared when the dialog closes.',source:'Desktop/Web/settings.js · confirmHost, Desktop/Host/LanConsole.cs'},
   ReleaseChannel:{purpose:'Choose Stable for normal use or Beta to try prereleases.',rule:'Required choice of Stable or Beta.',blank:'Select Stable if unsure.',default:'Stable',example:'Stable',effect:'Saves separately on change. The next check uses this channel.',source:'Desktop/Host/EccUpdates.cs · SaveAsync'},
@@ -38,10 +40,12 @@ function eccLanNames(value){
     const raw=input.replace(/^https?:\/\//i,'').split(/[/?#]/)[0].replace(/:\d+$/,'').replace(/\.+$/,'')
     if(/[@:\\]/.test(raw))throw Error('Enter just a name without credentials, for example My Game Room.')
     if(/^\d+(?:\.\d+){3}$/.test(raw))throw Error('Choose the numeric address under Server LAN address. Leave Browser name blank to use only that address.')
+    const automatic=/\.local$/i.test(raw)
+    if(automatic&&!/^(?!localhost\.local$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.local$/i.test(raw))throw Error('Use one label such as ecc.local.')
     const name=raw.toLowerCase().replace(/(?:\.home\.arpa|\.local|\.lan)$/,'')
       .normalize('NFKD').replace(/[\u0300-\u036f]/g,'').split('.').map(part=>part.replace(/[^a-z0-9-]+/g,'-').replace(/^-+|-+$/g,'')).filter(Boolean).join('.')
     if(!name||name==='home.arpa'||name.length>110||name.split('.').some(part=>part.length>63))throw Error('Use a shorter name with letters or numbers, for example Game Room.')
-    names.push(name+'.home.arpa')
+    names.push(name+(automatic?'.local':'.home.arpa'))
   }
   const unique=[...new Set(names)]
   if(unique.length>6)throw Error('Choose up to six different names.')
@@ -54,6 +58,7 @@ window.eccSettings=(()=>{
   const pages={
     general:['General & startup','settings'],
     appearance:['Appearance & desktop','Dashboard'],
+    ...(!lan&&nativeProfiles?{downloads:['Downloads','folder'],disabledMods:['Disabled mods','folder']}:{}),
     curseforge:['CurseForge','mods'],
     images:['Game images','wrench'],
     servers:['Server defaults','Profiles'],
@@ -388,7 +393,7 @@ window.eccSettings=(()=>{
     const history=node(past,'p','gs-hint')
     const location=node(records,'details')
     node(location,'summary','','Package and backup locations')
-    node(location,'p','gs-hint','Verified packages stay in Requirements/Updates. Keep Backups/EccUpdates for recovery. If a restart is interrupted, check update history and follow the recovery instructions on the server PC.')
+    node(location,'p','gs-hint','Verified packages stay in Requirements/Updates. Keep Backups/EccUpdates for ECC recovery. Game downloads and staging use Requirements/GameWork. ECC does not back up game servers. If a restart is interrupted, check update history and follow the recovery instructions on the server PC.')
     const offlineGuide=node(records,'p','gs-hint',lan?'Offline packages and rollback require the server PC. Sign back in after restart and verify the installed version.':
       'Verify an offline ZIP with its matching manifest and signature. Installation and rollback both require separate confirmation and restart ECC.')
     const secondary=node(records,'div','gs-actions')
@@ -471,7 +476,7 @@ window.eccSettings=(()=>{
           bar.setAttribute('aria-label','ECC drive space used')
         }
         metric('Download',size(r.staged?0:r.downloadBytes),r.staged?'Already staged':r.archiveKnown?'Package and verification files':'Maximum ZIP and verification files')
-        metric('Estimated extra space at peak',size(r.peakBytes),r.staged?'Verified package expansion, full backup and temporary restore.':'Before download, allowing for maximum expansion, full backup and temporary restore.')
+        metric('Estimated extra space at peak',size(r.peakBytes),r.staged?'Verified package expansion, ECC backup and temporary restore.':'Before download, allowing for maximum expansion, ECC backup and temporary restore.')
         node(results,'p','gs-hint','Reviewed at '+new Date().toLocaleTimeString()+'. Review again after downloads or changes to files or update preferences.')
         const games=r.games
         if(games?.available){
@@ -643,7 +648,7 @@ window.eccSettings=(()=>{
           title:button.textContent,
           message:(source==='download'?'Keep servers stopped. ':'Keep servers stopped and browser access off. ')+
             (rollback?'ECC will check the rollback selection and ask for final approval. After approval ECC will finish REC, restore application files and restart. ':
-              'ECC will verify the package and ask for final approval. After approval ECC will finish REC, disconnect browsers, back up your files and restart. ')+
+              'ECC will verify the package and ask for final approval. After approval ECC will finish REC, disconnect browsers, back up ECC files and restart. Game server files are excluded. ')+
             'Windows may ask someone at the server PC to approve hardware monitoring after restart. Without approval, CPU temperature and per-server disk tracing may be unavailable.',
           choices:[{label:'Cancel',value:'cancel'},{label:'Review and verify',value:'yes'}]
         })
@@ -793,10 +798,12 @@ window.eccSettings=(()=>{
         if(lan)node(preview,'div','',url)
         else addressLine(preview,url,name===picker.value?'Numeric fallback · Next start':'Browser name · Next start')
       }
+      const router=ready.filter(n=>n.endsWith('.home.arpa'))
       hint.textContent=aliases.validationMessage||port.validationMessage||(!valid?'Select an available private IPv4 address from the list.':
         'ECC uses the selected HTTPS port even when you paste a different port. '+(ready.length?
-        'ECC adds .home.arpa. In local DNS on your router, point '+ready.join(', ')+' to '+picker.value+'. From another device on this LAN, open the name above. If the name is unknown (NXDOMAIN), use the numeric link, check that mapping and retry.':
-        'Try My Game Room → my-game-room.home.arpa. Leave blank to connect by IP without setting up a name.'))
+        (ready.length>router.length?'ECC announces .local names automatically on the selected network while Browser access runs. Compatible devices only. Use the IP if unavailable. ':'')+
+        (router.length?'ECC adds .home.arpa. Saving a name here does not register it on your router. Create a local DNS A record for each name. '+router.map(n=>n+' → '+picker.value).join(' · ')+'. Keep the HTTPS port in the browser URL only. If the name is unknown (NXDOMAIN), use the numeric link and retry after DNS is set up.':''):
+        'Try ecc.local for automatic discovery or My Game Room → my-game-room.home.arpa. Leave blank to connect by IP without setting up a name.'))
     }
     for(const control of [picker,port,aliases])control.oninput=update
     update()
@@ -830,7 +837,7 @@ window.eccSettings=(()=>{
       index===0?'Connected by IP'+(urls.length>1?' · Name untested here. Keep this tab open and try the browser name in a new tab.':' · No active browser name.'):
       'Connected by name · '+location.hostname+' reached the current ECC listener. Other devices may use different DNS settings.'
     node(parent,'strong',index<0?'gs-dns-warning':'',text)
-    node(parent,'p','gs-hint','Compare the certificate fingerprint with the server PC before signing in. If it differs, close the page. If the name is unknown, use the numeric fallback on this LAN and check the router’s local DNS entry. Never forward this port.')
+    node(parent,'p','gs-hint','Compare the certificate fingerprint with the server PC before signing in. If it differs, close the page. If the name is unknown, use the numeric fallback on this LAN and check automatic discovery for .local or router DNS for .home.arpa. Never forward this port.')
   }
   function accessGuides(ip,port,aliases,auto,disabled=''){
     for(const [control,key] of [[ip,'LanAddress'],[port,'LanPort'],[aliases,'LanAliases'],[auto,'LanAutoStart']])
@@ -932,17 +939,21 @@ window.eccSettings=(()=>{
         return
       }
       check.hidden=false
-      state.dataset.kind=d.state==='ok'?'ok':'error'
+      state.dataset.kind=d.state==='ok'?'ok':['advertised','inactive','pending'].includes(d.state)?'info':'error'
       node(check,'strong','','Server PC check · '+new Date(d.checkedMs).toLocaleTimeString())
-      const labels={ok:'Resolves to the selected IP on this PC',missing:'Name not found on the server PC (NXDOMAIN or no record)',
+      const labels={inactive:'Save and start Browser access to announce this name',advertised:'Announced by Windows. Check on another device',pending:'Waiting for Windows',conflict:'Already in use. Choose a different name',unavailable:'Automatic discovery unavailable. Use the numeric link',ok:'Resolves to the selected IP on this PC',missing:'Name not found on the server PC (NXDOMAIN or no record)',
         wrong:'Name points to a different address',ambiguous:'Name points to more than one address',
         timeout:'DNS lookup timed out',failed:'DNS lookup failed'}
-      for(const row of d.aliases)node(check,'div',row.state==='ok'?'':'gs-dns-warning',row.name+' · '+(labels[row.state]||'Unconfirmed'))
+      for(const row of d.aliases)node(check,'div',['ok','advertised','pending','inactive'].includes(row.state)?'':'gs-dns-warning',row.name+' · '+(labels[row.state]||'Unconfirmed'))
       if(d.aliases.some(a=>a.state==='wrong'||a.state==='ambiguous'))
         node(check,'strong','gs-dns-warning','Do not sign in with the affected name until the mapping is corrected.')
-      if(d.aliases.some(a=>a.state!=='ok'))node(check,'p','gs-hint',
-        'Reserve '+ip+' on your router. Set each local DNS entry above to that IP only. Reconnect the other device to the same LAN and retry.')
-      if(d.bound)node(check,'p','gs-hint','Try the address in a new tab on the other device. Keep the numeric fallback open. Compare the certificate with this PC before signing in.')
+      const unresolved=d.aliases.filter(a=>a.state!=='ok'&&!a.name.endsWith('.local'))
+      if(unresolved.length)node(check,'p','gs-hint',
+        'Reserve '+ip+' on your router. Check these local DNS A records. '+unresolved.map(a=>a.name+' → '+ip).join(' · ')+
+        '. Leave the port out of DNS. On the other Windows PC, run Resolve-DnsName '+unresolved[0].name+' and check that the only address is '+ip+'.')
+      if(d.bound)node(check,'p','gs-hint',d.aliases.some(a=>!['ok','advertised'].includes(a.state))?
+        'Use https://'+ip+':'+d.port+'/ on the other device while you fix the name. Check the certificate before signing in.':
+        'Try the address in a new tab on the other device. Keep the numeric fallback open. Compare the certificate with this PC before signing in.')
       else if(d.aliases.length||d.state==='ok')node(check,'p','gs-hint','This check did not start browser access. After starting it, test from another device and compare the certificate with this PC.')
       action(check,'Retry check','refresh',()=>change('CheckAddress',ip,extra))
     }
@@ -950,7 +961,7 @@ window.eccSettings=(()=>{
     const list=node(accounts,'div','gs-lan')
     const help=card('Connect from another PC','Dashboard')
     const steps=node(help,'ol','gs-steps')
-    node(steps,'li','','Reserve the server IP on your router. For each optional name, point a local DNS record to that IP. Check the name on another PC and keep the numeric HTTPS address for recovery.')
+    node(steps,'li','','Reserve the server IP on your router. Use ecc.local for automatic discovery on compatible devices. For .home.arpa names, point a router DNS record to that IP. Check the name on another PC and keep the numeric HTTPS address for recovery.')
     node(steps,'li','','Open the exact HTTPS address shown here. Compare the certificate SHA-256 fingerprint with this PC before trusting a self-signed certificate. If it differs, close the page. Check again after changing addresses or names.')
     node(steps,'li','','Sign in separately on each new hostname. Remember only personal devices. Sign out on shared PCs.')
     node(help,'p','gs-hint','If needed, allow the selected TCP port for ECC on the Windows Private network profile, scoped to the local subnet. Do not forward the port on your router.')
@@ -965,7 +976,9 @@ window.eccSettings=(()=>{
         const picker=input(tools,'Server LAN address','select')
         picker.required=true
         for(const address of result.addresses)picker.add(new Option(address,address))
-        if(result.ip&&result.addresses.includes(result.ip))picker.value=result.ip
+        // A saved address can disappear when adapters change. Never offer a
+        // different adapter's URL until the Owner explicitly chooses it.
+        if(result.ip)picker.value=result.ip
         const port=input(tools,'HTTPS port','number',result.port||58443)
         Object.assign(port,{min:1024,max:65535,required:true})
         const aliases=input(tools,'Browser name (optional, up to six separated by commas)','text',(result.aliases||[]).join(', '))
@@ -1048,7 +1061,7 @@ window.eccSettings=(()=>{
       note.push(checks[key][1](value)?'Saved target · '+seconds(value)+' per channel.'+(draft[key]!==value?' Unsaved edit.':''):'Saved target unavailable.')
     }else if(typeof value==='boolean'||Number.isFinite(value)||checks[key]?.[1](value))
       note.push('Last loaded · '+(typeof value==='boolean'?(value?'On':'Off'):value)+(draft[key]!==value?' · Unsaved edit':'')+'.')
-    if(key==='Theme'&&!lan)note.push(nativeProfiles?'Your Windows account uses the shared theme until you save a personal theme. Legacy palettes are preview only.':'Preview preferences stay in this browser.')
+    if(key==='Theme'&&!lan)note.push(nativeProfiles?'Your Windows account uses the shared theme until you save a personal theme. Legacy palettes are preview only.':'Preview preferences last until you reload or close this page.')
     if(key==='AutoSaveIntervalMinutes'&&!draft.AutoSaveEnabled)note.push('Automatic saves are off. You can still edit the interval.')
     if(key==='ScheduledRestartHours'&&!draft.ScheduledRestartEnabled)note.push('Scheduled restarts are off. You can still edit the interval.')
     if(key==='DesktopMultiDayBudget'&&!draft.DesktopRecording)note.push('Recording is off. You can still choose the next budget.')
@@ -1213,7 +1226,7 @@ window.eccSettings=(()=>{
     if(nativeProfiles&&!lan){
       const details=node(panel,'details','gs-rec-details')
       node(details,'summary','','Paths, retention and technical details')
-      node(details,'p','gs-hint','Logs/Desktop/Recordings holds active segments. Full budgets move to Logs/Desktop/RecordingArchive outside the limit. Review history lets you archive inactive files. Keep private files in Exports secure. Classic REC archives are separate.')
+      node(details,'p','gs-hint','Logs/Desktop/Recordings holds active segments. Full budgets move to Logs/Desktop/RecordingArchive outside the limit. Review history lets you archive or permanently delete inactive logs, transcripts and recordings. Keep private files in Exports secure. Classic REC archives are separate.')
       view.technical=node(details,'p','gs-hint')
       view.journal=node(details,'p','gs-hint')
       view.journal.id='journal-health'
@@ -1245,7 +1258,7 @@ window.eccSettings=(()=>{
       v.bar.removeAttribute('value')
     }
     const savedLabel=typeof preference==='boolean'?(preference?'On':'Off'):'Unknown'
-    recText(v.preference,preview?'Browser preview only. These preferences stay in this browser and do not write recordings.':
+    recText(v.preference,preview?'Browser preview only. Preferences expire on reload. Recording stays off.':
       'Saved preference · '+savedLabel+(r?.nextBudgetBytes?' · Next recording limit '+recSize(r.nextBudgetBytes):'')+
       (recording?' · '+(r.categories||[]).join(' / '):''))
     const warnings=[]
@@ -1490,19 +1503,6 @@ window.eccSettings=(()=>{
       prev.disabled=page===0
       next.disabled=start+batch.length>=matches.length
     }
-    function download(){
-      const tally=(key,values)=>Object.fromEntries(values.map(v=>[v,incidents.filter(r=>r[key]===v).length]))
-      const summary={schema:1,createdUtc:new Date().toISOString(),groups:incidents.length,
-        occurrences:incidents.reduce((n,r)=>n+Number(r.count),0),unread:incidents.filter(r=>r.unread).length,
-        open:incidents.filter(r=>!r.resolved).length,
-        firstTime:incidents.length?Math.min(...incidents.map(r=>r.firstTime)):null,
-        lastTime:incidents.length?Math.max(...incidents.map(r=>r.time)):null,
-        categories:tally('kind',Object.keys(kinds)),levels:tally('level',['ERROR','WARN','CONTEXT'])}
-      const link=document.createElement('a')
-      link.href=URL.createObjectURL(new Blob([JSON.stringify(summary)],{type:'application/json'}))
-      link.download='ECC-Journal-'+Date.now()+'.json'
-      try{link.click()}finally{setTimeout(()=>URL.revokeObjectURL(link.href),30000)}
-    }
     async function read(change,exporting=false){
       if(!active()||reload.disabled||stale&&(change||exporting))return
       if(!lan&&!window.diagnosticsRequest){
@@ -1514,6 +1514,10 @@ window.eccSettings=(()=>{
       status.textContent=exporting?'Preparing summary…':change?'Updating notification…':'Reading Journal…'
       const nativeExport=exporting&&!lan&&window.chrome?.webview
       try{
+        if(exporting&&!nativeExport){
+          status.textContent='Use ECC Desktop to save a Journal summary in ECC Exports.'
+          return
+        }
         if(nativeExport){
           const result=await window.diagnosticsRequest('JournalExport')
           if(active())status.textContent=result.message
@@ -1547,7 +1551,7 @@ window.eccSettings=(()=>{
         status.textContent=data.unread+' unread for you · Incident changes are shared with Owners.'+
           (writer?' '+writer.message+' · '+writer.pending+' pending · '+writer.dropped+' dropped.':'')+
           (['Retrying','Unavailable','Stopped'].includes(writer?.notificationState||data.notificationState)?' Journal changes may only last this session. Check Logs/Desktop.':'')
-        if(exporting){download();status.textContent+=' Summary sent to your browser.'}
+
       }catch{
         if(!active())return
         stale=true
@@ -1636,17 +1640,75 @@ window.eccSettings=(()=>{
     const groups=node(section,'div','gs-rec-groups')
     const history=node(groups,'div','diag-actions')
     const exports=node(groups,'div','diag-actions')
+    node(section,'p','gs-hint','Close Classic and stop Desktop recording before reviewing Classic files. Review history still covers Desktop files only.')
+    const removalNote=node(section,'p','gs-hint')
     const hint=node(section,'p','gs-hint gs-rec-result')
     const replay=node(section,'div','')
     const cancel=action(section,'Cancel export',null,async()=>{
+      const current=job
+      if(!current||cancel.disabled)return
       cancel.disabled=true
-      hint.textContent='Cancelling export…'
-      try{await window.diagnosticsRequest('CancelJob',{job})}
-      catch(e){hint.textContent=e.message;cancel.disabled=false}
+      hint.textContent='Cancelling '+current.action+'…'
+      try{
+        const response=await window.diagnosticsRequest('CancelJob',{job:current.id})
+        if(job===current&&response.ok===false)hint.textContent='The job may have finished. Waiting for the final result…'
+      }catch(e){
+        if(job===current){hint.textContent=e.message;cancel.disabled=false}
+      }
     },'gs-rec-cancel')
     cancel.hidden=true
     let job
     hint.setAttribute('role','status')
+    async function request(op,payload={}){
+      const reviewing=op==='HistoryPreview'||op==='HistoryClassicPreview',removing=op==='HistoryDelete'
+      const archiving=op==='HistoryArchive'||op==='HistoryArchiveCopy'
+      const isHistory=reviewing||removing||archiving
+      if(!isHistory&&op!=='Private'&&op!=='Sanitized')return window.diagnosticsRequest(op,payload)
+      const current=job={id:crypto.randomUUID(),action:reviewing?'review':removing?'removal':archiving?'archive':'export'}
+      cancel.textContent='Cancel '+current.action
+      cancel.hidden=cancel.disabled=false
+      hint.textContent='Working in the background…'
+      try{
+        return await window.diagnosticsRequest(op,{...payload,job:current.id},({stage,done,total,bytes})=>{
+          if(job!==current||cancel.disabled)return
+          if(!isHistory){
+            hint.textContent=done+' of '+total+' segments processed · '+mib(bytes)+' read'+(done===total?' · Finishing…':'')
+            return
+          }
+          if(stage==='Removing originals'){
+            current.action='removal'
+            cancel.textContent='Cancel removal'
+          }
+          hint.replaceChildren()
+          node(hint,'strong','',stage)
+          hint.append(' · '+done+(total?' of '+total:'')+((total||done)===1?' file':' files')+' checked · '+mib(bytes)+' read')
+        })
+      }finally{
+        if(job===current){job=null;cancel.hidden=true}
+      }
+    }
+    function historySkipped(result,classic){
+      const lines=[]
+      for(const item of result.skippedItems||[]){
+        // Mirror the reviewed scope's history formats. Unrelated files count
+        // toward the skipped total but their names stay out of the review.
+        if(typeof item.entry!=='string')continue
+        const owned=classic?(
+          /^Classic\/(?:program|bot)_\d{8}(?:_\d{6})?\.log$/.test(item.entry)||
+          /^Classic\/(?:console|crash-breadcrumbs)\.log$/.test(item.entry)||
+          /^Classic\/console_\d{8}_\d{6}_(?:startup(?:_\d{3})?|[a-f0-9]{32})\.log$/.test(item.entry)||
+          /^Classic\/Diagnostics\/ecc-diagnostics-\d{8}-\d{6}-[1-9]\d*-[a-f0-9]{6}-\d{3}\.jsonl$/.test(item.entry)
+        ):(
+          /^Desktop-\d{8}-\d{9}-\d+-\d{3,}\.log$/.test(item.entry)||
+          /^(?:Recordings|RecordingArchive)\/Performance-\d{8}-\d{9}-[a-f0-9]{32}\.jsonl$/.test(item.entry)||
+          /^Transcripts\/console_\d{8}_\d{6}_[a-fA-F0-9]{32}\.log$/.test(item.entry)
+        )
+        if(!owned)continue
+        const reason=typeof item.reason==='string'&&!/[\\/\r\n]/.test(item.reason)?item.reason:'Retained'
+        lines.push(item.entry+' · '+reason)
+      }
+      return lines
+    }
     async function run(op){
       if(diagnosticBusy)return
       diagnosticBusy=true
@@ -1660,13 +1722,7 @@ window.eccSettings=(()=>{
           if(choice!=='yes')return
         }
         hint.textContent='Working in the background…'
-        if(op==='Private'||op==='Sanitized'){
-          job=crypto.randomUUID()
-          cancel.hidden=cancel.disabled=false
-        }
-        let result=await window.diagnosticsRequest(op,job?{job}:{},({done,total,bytes})=>{
-          if(!cancel.disabled)hint.textContent=done+' of '+total+' segments processed · '+mib(bytes)+' read'+(done===total?' · Finishing…':'')
-        })
+        let result=await request(op)
         if(op==='Replay'){
           replay.replaceChildren()
           if(result.ok&&result.frames?.length){
@@ -1691,12 +1747,32 @@ window.eccSettings=(()=>{
             show()
           }
         }
-        if(op==='HistoryPreview'&&result.ok&&result.files>0){
-          const choice=await window.eccPatch.ask({title:'Archive and remove reviewed history?',
-            message:result.files+' inactive files · '+mib(result.bytes)+'. ECC will verify a private ZIP in Exports before removing unchanged originals. Keep this archive private. Active files and reports stay in place.',
-            items:result.items,choices:[{label:'Cancel',value:'cancel'},{label:'Archive & remove',value:'yes',danger:true}]})
-          if(choice!=='yes'){hint.textContent='History unchanged.';return}
-          result=await window.diagnosticsRequest('HistoryArchive',{ticket:result.ticket})
+        const classic=op==='HistoryClassicPreview',review=classic||op==='HistoryPreview'
+        if(review&&result.ok&&result.files>0){
+          if(typeof result.ticket!=='string'||!result.ticket){hint.textContent='The history review is incomplete. Preview again.';return}
+          const count=(n,label)=>n+' '+label+(n===1?'':'s')
+          const size=count(result.files,classic?'inactive Classic file':'inactive file')+' · '+mib(result.bytes)
+          const lines=historySkipped(result,classic)
+          const skipped=result.skipped?' Skipped '+count(result.skipped,'file')+'.':''
+          const more=result.more?' Review again after this batch for '+count(result.more,'additional candidate')+'.':''
+          const protectedFiles=classic?'Active files, reports, Classic REC archives and existing exports stay in place.':'Active files, reports and existing exports stay in place.'
+          const location=classic?'Classic/ means Logs/ in this ECC folder. Classic/Diagnostics/ means Logs/Diagnostics/.':'Files are listed relative to Logs/Desktop/ in this ECC folder.'
+          const choice=await window.eccPatch.ask({title:classic?'Review Classic history':'Review inactive history',
+            message:size+'. '+location+skipped+more+' Archive saves a private ZIP in Exports and keeps the originals. Archive & remove verifies the ZIP before removing originals. Delete permanently creates no archive. '+protectedFiles,
+            items:lines.length?[...result.items,'','Skipped ECC files',...lines]:result.items,choices:[{label:'Cancel',value:'cancel'},{label:'Archive',value:'copy'},
+              {label:'Archive & remove',value:'move',danger:true},{label:'Delete permanently',value:'delete',danger:true}]})
+          let operation
+          if(choice==='copy')operation='HistoryArchiveCopy'
+          if(choice==='move')operation='HistoryArchive'
+          if(choice==='delete'&&await window.eccPatch.ask({title:'Delete without an archive?',
+            message:'Delete '+size+'? ECC will not make a ZIP. This cannot be undone.',
+            choices:[{label:'Cancel',value:'cancel'},{label:'Delete permanently',value:'confirm-delete',danger:true}]})==='confirm-delete')
+            operation='HistoryDelete'
+          if(operation==='HistoryDelete'||operation==='HistoryArchive'){
+            removalNote.textContent=(classic?'Classic · Logs/ · ':'Logs/Desktop/ · ')+size+'. Existing exports and game files stay in place. Cancelling removal stops the remaining work. Files already deleted cannot be restored by cancelling.'
+          }
+          result=await request(operation||'HistoryCancel',{ticket:result.ticket})
+          if(!operation&&result.ok){hint.textContent='History unchanged.';return}
         }
         if(op==='Preview'&&result.ok&&result.files>0){
           const choice=await window.eccPatch.ask({title:'Clean up incomplete exports?',message:result.files+' abandoned staging files · '+mib(result.bytes)+'. Completed exports, logs and recordings will be retained.',
@@ -1705,11 +1781,19 @@ window.eccSettings=(()=>{
           result=await window.diagnosticsRequest('Cleanup',{ticket:result.ticket})
         }
         hint.textContent=result.message+(result.path?' · '+result.path:'')
+        if(review){
+          const lines=historySkipped(result,classic)
+          if(lines.length){
+            const detail=node(hint,'span','',lines.join('\n'))
+            detail.style.cssText='display:block;white-space:pre-wrap;max-height:10rem;overflow:auto;user-select:text'
+            detail.tabIndex=0
+          }
+        }
       }catch(e){hint.textContent=e.message}
-      finally{job=null;cancel.hidden=true;diagnosticBusy=false;paintHealth()}
+      finally{removalNote.textContent='';diagnosticBusy=false;paintHealth()}
     }
     view.controls=[]
-    for(const [group,op,label] of [[view.panel,'RetryRecording','Retry recording'],[history,'HistoryPreview','Review history'],[history,'Replay','Replay recent samples'],
+    for(const [group,op,label] of [[view.panel,'RetryRecording','Retry recording'],[history,'HistoryPreview','Review history'],[history,'HistoryClassicPreview','Review Classic history'],[history,'Replay','Replay recent samples'],
       [exports,'Sanitized','Sanitized report'],[exports,'Private','Private ZIP'],[exports,'Preview','Clean failed exports']]){
       const button=action(group,label,null,()=>run(op))
       button.dataset.diag=op
@@ -1818,7 +1902,7 @@ window.eccSettings=(()=>{
         break
       case 'appearance':{
         section=card('Interface','Dashboard')
-        field(section,'Theme','Color theme',lan?'Save for this account.':nativeProfiles?'Preview instantly. Save for this Windows account.':'Preview instantly. Save for this browser profile.',{options:palettes})
+        field(section,'Theme','Color theme',lan?'Save for this account.':nativeProfiles?'Preview instantly. Save for this Windows account.':'Preview instantly. Save until you reload or close this page.',{options:palettes})
         if(lan)field(section,'Compact','Compact server rows','Save the layout preference for your account.')
         else field(section,'DesktopReduceMotion','Reduce motion','Limit animations and transitions.')
         const motion=node(section,'div','gs-row')
@@ -1833,6 +1917,48 @@ window.eccSettings=(()=>{
         const panel=node(body,'div')
         panel.id='personalize'
         window.eccLayout.personalize(panel)
+        break
+      }
+      case 'downloads':
+      case 'disabledMods': {
+        const mods=page==='disabledMods'
+        const key=mods?'DesktopDisabledFolder':'DesktopDownloadFolder'
+        const pick=mods?'PickDisabledMods':'PickDownloads',open=mods?'OpenDisabledMods':'OpenDownloads'
+        section=card(mods?'Disabled mods on another drive':'Mod and game server downloads','folder')
+        if(mods)node(section,'p','gs-hint','Choose an empty folder on the game drive outside games, ECC and Downloads. Disable moves the original mod here. Enable returns it.')
+        const path=node(section,'output','gs-download-path')
+        path.setAttribute('aria-label',mods?'Disabled mod location':'Download location')
+        path.textContent=draft[key]||'Default · ECC portable folders'
+        const actions=node(section,'div','gs-actions')
+        async function request(op){
+          const picking=op===pick,before=draft
+          actions.inert=true
+          try{
+            const result=await window.settingsRequest(op)
+            if(!actions.isConnected||before!==draft||busy)return
+            if(!picking){
+              if(!result?.opened)throw Error()
+              return notice(mods?'Opened the saved disabled mods folder.':'Opened the saved download folder.','ok')
+            }
+            if(result?.cancelled)return notice('Folder selection cancelled.')
+            if(typeof result?.path!=='string'||!result.path.trim())throw Error()
+            change(result.path)
+          }catch{
+            if(actions.isConnected&&before===draft&&!busy)notice(picking?'Could not choose a local folder. Try again.':mods?'Could not open the saved folder. Reconnect the original drive and check the folder.':'Could not open the saved folder. Check the drive or choose another location.','error')
+          }finally{actions.inert=false}
+        }
+        function change(value){
+          draft[key]=value
+          render(current)
+          refresh()
+          notice(value===saved[key]?'Using the saved location.':mods?'Save changes to apply the disabled mods location.':'Save changes to use this location for new downloads.')
+        }
+        const choose=action(actions,'Choose folder','folder',()=>request(pick),'primary')
+        action(actions,'Open folder',null,()=>request(open)).disabled=!saved[key]||saved[key]!==draft[key]
+        action(actions,'Use defaults','refresh',()=>change('')).disabled=!draft[key]
+        window.eccFieldHelp?.(choose,key,{host:section})
+        node(section,'p','gs-hint',mods?'Only original mods and their organizing folders go here. Tracking stays in ECC. No backups. Enable all stored mods before changing this folder.':'Steam and publisher installers keep their own paths. Logs and temporary staging files stay in ECC.')
+        card('If the folder becomes unavailable','disk',mods?'Reconnect the original drive and check the folder. ECC stops on conflicts without overwriting mods.':'ECC stops the download. Reconnect the drive or choose another folder before retrying. ECC won’t switch locations automatically.')
         break
       }
       case 'curseforge': {
@@ -1969,7 +2095,7 @@ window.eccSettings=(()=>{
       action(buttons,'Restore defaults','refresh',reset,'gs-reset')
       action(buttons,'Discard',null,discard,'gs-discard')
       action(buttons,'Save changes','save',save,'gs-save primary')
-      notice(lan?'Save changes applies to your account preferences only.':nativeProfiles?'Global changes apply after saving.':'Preview only. Changes stay in this browser.')
+      notice(lan?'Save changes applies to your account preferences only.':nativeProfiles?'Global changes apply after saving.':'Preview changes last until you reload or close this page.')
       refresh()
       render(page)
     }catch(error){

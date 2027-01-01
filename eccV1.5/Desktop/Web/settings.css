@@ -48,6 +48,8 @@
 .gs-bottom{border-top:1px solid var(--line);border-bottom:none;padding:.62rem 1rem}
 .gs-actions{flex-wrap:wrap;justify-content:flex-end;gap:.5rem}
 .gs-actions button{font-size:.92rem}
+.gs-download-path{display:block;margin:1rem 0;padding:.75rem;background:#050d20;border:1px solid var(--line);border-radius:.5rem;color:var(--cyan);overflow-wrap:anywhere;user-select:text}
+.gs-download-path+.gs-actions{justify-content:flex-start}
 .gs-status{overflow-wrap:anywhere;max-height:4.2rem;overflow:auto;user-select:text}
 .gs-status[data-kind=error]{color:#ff91a3}
 .gs-status[data-kind=ok]{color:var(--green)}
@@ -160,6 +162,12 @@
 .gs-release details p{white-space:pre-wrap;user-select:text}
 /* Reuse the large card gradient across small changes in width and height. */
 .gs-release:has(.gs-storage[open]){background-size:round(up,100%,256px) round(up,100%,256px)}
+/* While the host clips its backing surface, reuse gradient tiles across nearby sizes.
+   The 100% viewport message restores the exact gradients when the drag ends. */
+body.ecc-resizing:has(#globalSettings:not([hidden]) .gs-release),
+body.ecc-resizing #globalSettings:not([hidden]):has(.gs-release),
+body.ecc-resizing #globalSettings .gs-release{background-size:round(up,100%,256px) round(up,100%,256px)}
+body.ecc-resizing #globalSettings:has(.gs-release) :is(.gs-title,.gs-bottom){background-size:round(up,100%,256px) 100%}
 .gs-up-versions{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,11rem),1fr));gap:.65rem;margin:.9rem 0}
 .gs-up-versions>div,.gs-up-ready{min-width:0;padding:.72rem .88rem;background:var(--panel);border:1px solid var(--line);border-radius:.6rem;overflow-wrap:anywhere}
 .gs-up-versions strong{display:block;font-size:1.15rem;font-variant-numeric:tabular-nums;margin-top:.2rem}

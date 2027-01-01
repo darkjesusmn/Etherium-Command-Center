@@ -21,16 +21,23 @@ Copy-Item "$root/Modules/PerformanceCounterReader.cs","$root/Modules/BoundedLogR
 $manifest=Get-Content "$root/Requirements/Windows-x64.json" -Raw | ConvertFrom-Json
 $runtime=@($manifest.Groups.Folder | Where-Object { $_ -match '^WebView2/Runtime/[0-9.]+$' })
 if($runtime.Count -ne 1){throw 'Expected one portable WebView2 runtime'}
-dotnet build "$dir/Ecc.Desktop.csproj" "-p:WebViewSdk=$root/Requirements/WebView2/SDK/1.0.4402.50" -p:StartupObject=Ecc.Desktop.ServerChannel -p:OutputType=Exe -c Release -clp:ErrorsOnly
-if($LASTEXITCODE){throw 'Native recording probe build failed'}
-$mode=if($Resize){'resize'}else{'navigation'}
-dotnet "$dir/bin/Release/net10.0-windows/Ecc.Desktop.dll" "$test/Fixture" (Join-Path "$root/Requirements" $runtime[0]) $mode "$TraceFrames"
+$previousToolsPath=$env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH
+try {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH='false'
+    dotnet build "$dir/Ecc.Desktop.csproj" "-p:WebViewSdk=$root/Requirements/WebView2/SDK/1.0.4402.50" -p:StartupObject=Ecc.Desktop.ServerChannel -p:OutputType=Exe -c Release -clp:ErrorsOnly
+    if($LASTEXITCODE){throw 'Native recording probe build failed'}
+    $mode=if($Resize){'resize'}else{'navigation'}
+    dotnet "$dir/bin/Release/net10.0-windows/Ecc.Desktop.dll" "$test/Fixture" (Join-Path "$root/Requirements" $runtime[0]) $mode "$TraceFrames"
 
-if($LASTEXITCODE){throw 'Native recording probe failed'}
-if($TraceFrames){Write-Output "$test/Fixture/frame-costs.json"}
-if($CompareRecording){
-    $second="$test/NoRecording"
-    Copy-Item "$PSScriptRoot/Web" $second -Recurse
-    dotnet "$dir/bin/Release/net10.0-windows/Ecc.Desktop.dll" $second (Join-Path "$root/Requirements" $runtime[0]) $mode "$TraceFrames" rec-off
-    if($LASTEXITCODE){throw 'Native recording-off probe failed'}
+    if($LASTEXITCODE){throw 'Native recording probe failed'}
+    if($TraceFrames){Write-Output "$test/Fixture/frame-costs.json"}
+    if($CompareRecording){
+        $second="$test/NoRecording"
+        Copy-Item "$PSScriptRoot/Web" $second -Recurse
+        dotnet "$dir/bin/Release/net10.0-windows/Ecc.Desktop.dll" $second (Join-Path "$root/Requirements" $runtime[0]) $mode "$TraceFrames" rec-off
+        if($LASTEXITCODE){throw 'Native recording-off probe failed'}
+    }
+} finally {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=$previousToolsPath
 }
+

@@ -8,6 +8,7 @@ Import-Module (Join-Path $PSScriptRoot DiagnosticPolicy.psm1)
 function Remove-EccSettingsTemporary {
     param([string]$Temporary,[string]$Path,$Operation=$null)
     if(-not $Temporary){return}
+    Assert-EccPortableWrite $Temporary
     if([IO.Path]::GetFileName($Temporary) -notmatch '^\.ecc-settings-[a-f0-9]{32}\.tmp$' -or [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Temporary)) -ine [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path))){throw 'Settings temporary-file ownership could not be verified.'}
     if([IO.File]::Exists($Temporary)){[IO.File]::Delete($Temporary);Write-EccOperationDebugDecision $Operation 'settings-temporary-released'}
 }
@@ -49,6 +50,7 @@ function Write-EccSettingsFile {
         $at=[Diagnostics.Stopwatch]::GetTimestamp()
         try{
             if(-not [IO.Path]::IsPathRooted($Path)){throw 'Settings path must be absolute.'}
+            Assert-EccPortableWrite $Path
             $Path=[IO.Path]::GetFullPath($Path);$directory=[IO.Path]::GetDirectoryName($Path)
             $temporary=Join-Path $directory ('.ecc-settings-'+[guid]::NewGuid().ToString('N')+'.tmp')
             Write-EccOperationDebugDecision $Operation 'settings-write-start'

@@ -134,7 +134,6 @@ $script:KnownGames = @{
     #  - Pre-release / private beta server. Launcher is a JAR file.
     #  - No RCON protocol; all control is via stdin.
     #  - Requires AOT cache and asset zip passed via launch args.
-    #  - Requires --backup-dir for the backup command to work.
     # -------------------------------------------------------------------------
     'Hytale' = @{
         Prefix          = 'HY'
@@ -143,9 +142,9 @@ $script:KnownGames = @{
 
         # stdin control
         StdinStop       = 'stop'
-        SaveMethod      = 'stdin'
-        StdinSave       = 'backup'
-        SaveWaitSeconds = 60
+        SaveMethod      = 'none'
+        StdinSave       = ''
+        SaveWaitSeconds = 0
 
         # No RCON
         RconPort        = 0
@@ -165,11 +164,9 @@ $script:KnownGames = @{
         # NEW REQUIRED FIELDS
         AOTCache        = 'HytaleServer.aot'
         AssetFile       = 'Assets.zip'
-        BackupDir       = 'backup'
 
         # Extra commands
         ExtraCommands   = @{
-            save    = @{ Type = 'SendCommand'; Command = 'backup' }
             players = @{ Type = 'SendCommand'; Command = 'who'    }
         }
     }
@@ -549,7 +546,7 @@ $script:KnownGames = @{
     #
     #  Because the API handles a clean shutdown (including a final save),
     #  StopMethod is 'SatisfactoryApi' which calls Shutdown before any kill.
-    #  SaveMethod is 'SatisfactoryApi' which calls SaveGame.
+    #  Named saves require an explicit console request. Leave automatic saves to the game.
     #
     #  Log path:    <InstallFolder>\FactoryGame\Saved\Logs\FactoryGame.log
     #               Relative to the install folder - works on any machine.
@@ -584,7 +581,7 @@ $script:KnownGames = @{
         # --- STOP / SAVE ---
         StopMethod       = 'SatisfactoryApi'
         StdinStopCommand = ''
-        SaveMethod       = 'SatisfactoryApi'
+        SaveMethod       = 'none'
         StdinSaveCommand = ''
         SaveWaitSeconds  = 20
 
@@ -632,7 +629,6 @@ $script:KnownGames = @{
 
         # --- EXTRA COMMANDS ---
         ExtraCommands   = @{
-            save    = @{ Type = 'SatisfactoryApi'; Function = 'SaveGame'         }
             players = @{ Type = 'SatisfactoryApi'; Function = 'QueryServerState' }
             status  = @{ Type = 'SatisfactoryApi'; Function = 'QueryServerState' }
         }
@@ -941,7 +937,7 @@ function Find-ServerExecutable {
         if ($null -eq $File) { return }
         $relativePath = _GetRelativeExecutablePath -BaseFolder $FolderPath -TargetPath $File.FullName
         if ([string]::IsNullOrWhiteSpace($relativePath)) { return }
-        if ($relativePath -match '(?:^|[\\/])(?:backups?|archives?|archived|old|\.bak)(?:[ _.-][^\\/]*)?[\\/]') { return }
+        if ($relativePath -match '(?:^|[\\/])(?:old(?:[ _.-][^\\/]*)?|\.ecc-(?:server-update-|[^\\/]*staging)[^\\/]*|(?:[^\\/]*[ _.-])?(?:backups?|archives?|archived|bak|rollback)(?:[ _.-][^\\/]*)?)[\\/]') { return }
         if (-not $seenPaths.Add($relativePath)) { return }
 
         $score = _GetExecutableCandidateScore -File $File -BaseFolder $FolderPath -Hint $HintValue -HintOrder $HintIndex
@@ -1266,6 +1262,9 @@ function _NormalizeProfileSchema {
     # appear to own port 7777 when Satisfactory was running.
     $knownGame = ''
     try { $knownGame = _GetKnownGameFromProfile -Profile $Profile } catch { $knownGame = '' }
+    if ($knownGame -in 'Hytale','Satisfactory' -or $Profile.SaveMethod -eq 'SatisfactoryApi') {
+        Initialize-EccDesktopShutdown -Profile $Profile
+    }
     if ($knownGame -eq 'SPT' -and -not ($Profile.Keys -contains 'EnableFikaHeadlessManager')) {
         $Profile.EnableFikaHeadlessManager=$false
     }
@@ -1305,7 +1304,7 @@ function Assert-EccDesktopServerFiles {
         @{Name='7 Days to Die';Folder='7 Days To Die';Clients='7DaysToDie.exe','7DaysToDie_EAC.exe','7dLauncher.exe';Servers='7DaysToDieServer.exe','startdedicated.bat'}
         @{Name='Palworld';Folder='Palworld';Clients='Palworld.exe','Palworld-Win64-Shipping.exe';Servers='PalServer.exe','PalServer-Win64-Shipping.exe'}
         @{Name='Satisfactory';Folder='Satisfactory';Clients='FactoryGame.exe','FactoryGame-Win64-Shipping.exe','FactoryGameSteam.exe';Servers='FactoryServer.exe','FactoryServer-Win64-Shipping.exe'}
-        @{Name='Project Zomboid';Folder='ProjectZomboid';Clients='ProjectZomboid64.exe','ProjectZomboid32.exe','ProjectZomboid.exe';Servers='StartServer64.bat','StartServer32.bat'}
+        @{Name='Project Zomboid';Folder='ProjectZomboid';Clients='ProjectZomboid64.exe','ProjectZomboid32.exe','ProjectZomboid.exe','ProjectZomboid64.bat','ProjectZomboid64ShowConsole.bat','ProjectZomboidOpenGLDebug64.bat';Servers='StartServer64.bat','StartServer64_nosteam.bat','StartServer32.bat'}
         @{Name='Minecraft';Clients='MinecraftLauncher.exe','Minecraft.exe','Minecraft.Windows.exe','MinecraftLauncherBeta.exe';Servers='server.jar','bedrock_server.exe','run.bat','start.bat'}
         @{Name='Hytale';Clients='HytaleClient.exe','HytaleLauncher.exe','Hytale-Launcher.exe';Servers='HytaleServer.jar','Server\HytaleServer.jar'}
         @{Name='SPT';Clients='SPT.Launcher.exe','Aki.Launcher.exe','EscapeFromTarkov.exe','BsgLauncher.exe';Servers='SPT.Server.exe','SPT_Runtime\SPT.Server.exe','Aki.Server.exe','SPT.Server.Core.dll'}
@@ -1316,11 +1315,12 @@ function Assert-EccDesktopServerFiles {
     $file=[IO.Path]::GetFileName($Executable.Trim().Trim('"').TrimEnd(' ','.'))
     $root=$Folder.TrimEnd('\','/')
     # Imported launch paths bypass the picker. Never accept a recovery copy as a server.
-    $inactive='(?:^|[\\/])(?:backups?|archives?|archived|old|\.bak)(?:[ _.-][^\\/]*)?(?:[\\/]|$)'
+    $inactive='(?:^|[\\/])(?:old(?:[ _.-][^\\/]*)?|\.ecc-(?:server-update-|[^\\/]*staging)[^\\/]*|(?:[^\\/]*[ _.-])?(?:backups?|archives?|archived|bak|rollback)(?:[ _.-][^\\/]*)?)(?:[\\/]|$)'
     if($root -match $inactive -or ($Executable -and [IO.Path]::GetDirectoryName($Executable) -match $inactive)){
         throw [IO.InvalidDataException]::new('Select the active server installation and launcher outside backup or archive folders.')
     }
     $batch=''
+    $clientServer=$false
     if($file -match '\.(bat|cmd)$' -and $root -and $LocalPath){
         $path=& $LocalPath ([IO.Path]::Combine($root,$Executable))
         if(!$path.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase)){throw [IO.InvalidDataException]::new('Choose a server launcher inside the selected server folder.')}
@@ -1329,10 +1329,21 @@ function Assert-EccDesktopServerFiles {
                 throw [IO.InvalidDataException]::new('Choose a local server BAT or CMD file under 1 MB without links.')
             }
             # Inspect literal launch commands only. Never run a script or echo its arguments.
-            $batch=([Ecc.ConfigFiles]::Read($path,$null).Text -split '\r?\n' | Where-Object {
+            if(-not ('Ecc.ConfigFiles' -as [type])){Add-Type -LiteralPath (Join-Path $PSScriptRoot 'ConfigFiles.cs') -ErrorAction Stop}
+            $text=[Ecc.ConfigFiles]::Read($path,$null).Text
+            if($Executable -ieq 'ProjectZomboidServer.bat'){
+                $clientServer=Test-EccPzGameServerLayout $text
+            }
+            $batch=($text -split '\r?\n' | Where-Object {
                 $_ -match '^\s*@?\s*(?:start\s|call\s|"?[^\s"]+\.exe\b|"[^"]+\.exe")' -and $_ -notmatch '^\s*@?\s*(?:rem\b|::|echo\b)'
             }) -join "`n"
         }
+    }
+    if($batch -match '(?<!\S)zombie\.gameStates\.MainScreenState(?=\s|$)'){
+        throw [IO.InvalidDataException]::new('This BAT starts the Project Zomboid player client. Choose a server launcher.')
+    }
+    if($file -eq 'ProjectZomboidServer.bat' -and !$clientServer){
+        throw [IO.InvalidDataException]::new('Select the original ProjectZomboidServer.bat containing the supported GameServer command.')
     }
     foreach($game in $games){
         $suggestion=if($game.Folder){"Open Steam Library > Tools, install $($game.Name) Dedicated Server and choose $($game.Servers[0]) from its server folder."}
@@ -1346,7 +1357,9 @@ function Assert-EccDesktopServerFiles {
         $clientFolder=$game.Folder -and [IO.Path]::GetFileName($root) -eq $game.Folder
         foreach($client in $game.Clients){if([IO.File]::Exists([IO.Path]::Combine($root,$client))){$clientFolder=$true;break}}
         if(!$clientFolder){continue}
-        $hasServer=$false
+        # The client distribution includes a server BAT. It is evidence only
+        # for that explicit choice, never a permit to launch other client files.
+        $hasServer=$clientServer -and $game.Name -eq 'Project Zomboid'
         foreach($server in $game.Servers){if([IO.File]::Exists([IO.Path]::Combine($root,$server))){$hasServer=$true;break}}
         if(!$hasServer -and $game.Name -eq 'Minecraft' -and [IO.Directory]::Exists($root) -and
             @([IO.Directory]::EnumerateFiles($root,'*.jar')|Where-Object {[IO.Path]::GetFileName($_) -match '^(minecraft[_-]server|paper|spigot|purpur|fabric-server-launch|forge-server)([._-][a-z0-9.+_-]+)?\.jar$'}|Select-Object -First 1).Count){$hasServer=$true}
@@ -1355,7 +1368,8 @@ function Assert-EccDesktopServerFiles {
 }
 
 function Assert-EccEditionIdentity {
-    param([System.Collections.IDictionary]$Profile,[switch]$Bind,[switch]$Launch,[switch]$PassThru)
+    param([System.Collections.IDictionary]$Profile,[switch]$Bind,[switch]$Launch,[switch]$PassThru,[switch]$EditorTarget)
+    if($EditorTarget -and ($Bind -or $Launch -or $PassThru)){throw 'Editor target selection cannot validate a launch.'}
     # Keep the existing family keys. Only an explicit create or launcher selection
     # can bind a new edition. Discovery, profile reads and restarts never migrate it.
     $names=@{'bedrock_server.exe'='bed';'TerrariaServer.exe'='terraria';'RustDedicated.exe'='rust'
@@ -1403,6 +1417,18 @@ function Assert-EccEditionIdentity {
     $bin=[IO.Path]::GetDirectoryName($target)
     $package=$bin
     if($id -in 'ase','asa'){$package=$bin -replace '\\ShooterGame\\Binaries\\Win64$',''}
+    # Repeat setup's local depot check on every use. Never treat a manifest
+    # filename as proof of installation or inspect a shared Steam library.
+    $depots=@{rust='258550';ase='376030';asa='2430930'}
+    foreach($dir in @($root,$package)|Select-Object -Unique){
+        foreach($other in $depots.Keys){
+            if($other -eq $id){continue}
+            $acf="appmanifest_$($depots[$other]).acf"
+            if((Test-EditionMarker "$dir\$acf") -or (Test-EditionMarker "$dir\steamapps\$acf")){
+                throw [IO.InvalidDataException]::new('The Steam server package and launcher disagree. Choose a separate installation and verify the app ID.')
+            }
+        }
+    }
     foreach($dir in @($root,$bin,$package,"$package\ShooterGame\Binaries\Win64")|Select-Object -Unique){
         foreach($other in $names.Keys){
             if($names[$other] -ne $id -and (Test-EditionMarker "$dir\$other")){
@@ -1446,10 +1472,11 @@ function Assert-EccEditionIdentity {
         ($Profile.StopMethod -eq 'stdin' -and ![string]::IsNullOrWhiteSpace($Profile.StdinStopCommand)))){
         throw [IO.InvalidDataException]::new('Review shutdown in Server Manager. Choose a graceful console command or manual shutdown for ARK. Forced shutdown is unavailable.')
     }
-    if($Launch -or $PassThru){
+    if($Launch -or $PassThru -or $EditorTarget){
         $timer=[Diagnostics.Stopwatch]::StartNew()
         try{
-            $plan=Get-EccEditionRuntime $Profile $id $root $package $bin
+            $plan=Get-EccEditionRuntime $Profile $id $root $package $bin -EditorTarget:$EditorTarget
+            if($EditorTarget){return $plan}
             if($Launch -and $Profile.EccDesktop.port -and [string]$Profile.EccDesktop.port -ne [string]$plan.gamePort){
                 throw [IO.InvalidDataException]::new('The profile game port differs from the launch settings. Match the game port before starting.')
             }
@@ -1466,7 +1493,7 @@ function Assert-EccEditionIdentity {
     if($Bind){$Profile.EditionId=$id;$Profile.ProcessName=$process;$Profile.ExeHints=[string[]]@($leaf)}
 }
 
-function Get-EccEditionRuntime($Profile,$Id,$Root,$Package,$Bin){
+function Get-EccEditionRuntime($Profile,$Id,$Root,$Package,$Bin,[switch]$EditorTarget){
     # Called inside Assert-EccEditionIdentity after checking the EXE and package.
     # Return the resolved ports and local config only. Never return command text,
     # credentials, world names or config contents to a caller.
@@ -1484,6 +1511,7 @@ function Get-EccEditionRuntime($Profile,$Id,$Root,$Package,$Bin){
             if($Optional -and ![IO.File]::Exists($Path) -and ![IO.Directory]::Exists($Path)){return $map}
             InvalidEdition 'The selected configuration is missing or empty. Check the active file before starting.'
         }
+        if(-not ('Ecc.ConfigFiles' -as [type])){Add-Type -LiteralPath (Join-Path $PSScriptRoot 'ConfigFiles.cs') -ErrorAction Stop}
         $text=[Ecc.ConfigFiles]::Read($Path,$null).Text
         if($text -match '\x00'){InvalidEdition 'Invalid server configuration. Check the text encoding.'}
         $pattern=if($Rust){'^\s*([a-z0-9_.-]+)\s+(.*?)\s*$'}else{'^\s*([a-z0-9_.-]+)\s*=\s*(.*?)\s*$'}
@@ -1526,10 +1554,37 @@ function Get-EccEditionRuntime($Profile,$Id,$Root,$Package,$Bin){
     if($line.Length -gt 8192 -or $line -match '[\x00-\x1f]' -or ($line.Length-$line.Replace('"','').Length)%2 -or
         $Profile.CaptureOutputMode -eq 'ShellRedirect'){InvalidEdition 'Use direct EXE launch with balanced quotes and native console capture.'}
     $tokens=@([Ecc.LaunchTokens]::Tokenize($line))
+    # Resolve one target for editing and launch. Invalid settings must remain
+    # repairable, but an editor result can never stand in for launch checks.
+    switch($Id){
+        bed {$config="$Bin\server.properties"}
+        terraria {
+            $selected=Get-EditionArgument '-config'
+            if(!$selected -or $tokens -match '^-(?:world|port|worldpath|autocreate)(?:=|$)'){
+                InvalidEdition 'Pass one Terraria -config file. Keep the existing world and port in that file without command-line overrides.'
+            }
+            $config=Resolve-EditionPath $selected $working
+            if($config -notmatch '\.txt$'){InvalidEdition 'Choose the active Terraria text configuration for -config.'}
+        }
+        rust {
+            $identity=Get-EditionArgument '+server.identity'
+            if('-batchmode' -notin $tokens -or $identity -notmatch '^[a-z0-9_-][a-z0-9._-]{0,63}$' -or !$identity -or $identity.EndsWith('.')){
+                InvalidEdition 'Add -batchmode and one stable +server.identity folder name for Rust.'
+            }
+            $config="$Bin\server\$identity\cfg\server.cfg"
+        }
+        default {$config="$Package\ShooterGame\Saved\Config\WindowsServer\GameUserSettings.ini"}
+    }
+    if($Profile.EccDesktop.config){
+        $chosen=Resolve-EditionPath $Profile.EccDesktop.config $Root
+        if($chosen -ne $config -and !($Id -in 'ase','asa' -and $chosen -eq "$Package\ShooterGame\Saved\Config\WindowsServer\Game.ini")){
+            InvalidEdition 'The saved config path differs from the active launch configuration. Select the matching file.'
+        }
+    }
+    if($EditorTarget){return @{edition=$Id;configPath=$config}}
     $udp=@();$tcp=@();$bindAddress='';$defaultPort=$false
     switch($Id){
         bed {
-            $config="$Bin\server.properties"
             $settings=Read-EditionSettings $config @('level-name','server-port','server-portv6','enable-rcon')
             if($settings['level-name'] -match '[\\/:*?"<>|\x00-\x1f]|[. ]$' -or ($settings.ContainsKey('level-name') -and !$settings['level-name'])){
                 InvalidEdition 'Use a single local world folder name for Bedrock level-name.'
@@ -1542,12 +1597,6 @@ function Get-EccEditionRuntime($Profile,$Id,$Root,$Package,$Bin){
             $udp=@($gamePort,(Read-EditionPort $settings['server-portv6'] 19133))
         }
         terraria {
-            $selected=Get-EditionArgument '-config'
-            if(!$selected -or $tokens -match '^-(?:world|port|worldpath|autocreate)(?:=|$)'){
-                InvalidEdition 'Pass one Terraria -config file. Keep the existing world and port in that file without command-line overrides.'
-            }
-            $config=Resolve-EditionPath $selected $working
-            if($config -notmatch '\.txt$'){InvalidEdition 'Choose the active Terraria text configuration for -config.'}
             $settings=Read-EditionSettings $config @('world','port','maxplayers')
             if(!$settings.world -or $settings.world -notmatch '\.wld$' -or !(Test-EditionMarker (Resolve-EditionPath $settings.world $working))){
                 InvalidEdition 'Set world to an existing local .wld file before unattended Terraria startup.'
@@ -1557,11 +1606,6 @@ function Get-EccEditionRuntime($Profile,$Id,$Root,$Package,$Bin){
             $tcp=@($gamePort)
         }
         rust {
-            $identity=Get-EditionArgument '+server.identity'
-            if('-batchmode' -notin $tokens -or $identity -notmatch '^[a-z0-9_-][a-z0-9._-]{0,63}$' -or !$identity -or $identity.EndsWith('.')){
-                InvalidEdition 'Add -batchmode and one stable +server.identity folder name for Rust.'
-            }
-            $config="$Bin\server\$identity\cfg\server.cfg"
             $settings=Read-EditionSettings $config @('server.identity','server.port','server.queryport','rcon.port','server.ip') -Optional -Rust
             if($settings.ContainsKey('server.identity') -and $settings['server.identity'] -ne $identity){InvalidEdition 'Rust identity differs between server.cfg and the command line.'}
             foreach($key in 'server.port','server.queryport','rcon.port'){
@@ -1572,7 +1616,11 @@ function Get-EccEditionRuntime($Profile,$Id,$Root,$Package,$Bin){
             }
             $gamePort=Read-EditionPort $settings['server.port'] 28015
             $defaultPort=!$settings.ContainsKey('server.port')
-            $bindAddress=if($settings.ContainsKey('server.ip')){$settings['server.ip']}else{Get-EditionArgument '+server.ip'}
+            $cliBind=Get-EditionArgument '+server.ip'
+            if($cliBind -and $settings.ContainsKey('server.ip') -and $cliBind -ne $settings['server.ip']){
+                InvalidEdition 'Rust server.ip differs between the active configuration and launch options.'
+            }
+            $bindAddress=if($settings.ContainsKey('server.ip')){$settings['server.ip']}else{$cliBind}
             if($bindAddress){
                 $address=$null
                 if($bindAddress -notmatch '^[a-f0-9:.]+$' -or ![Net.IPAddress]::TryParse($bindAddress,[ref]$address)){
@@ -1585,7 +1633,6 @@ function Get-EccEditionRuntime($Profile,$Id,$Root,$Package,$Bin){
             if($settings.ContainsKey('rcon.port')){$tcp=@(Read-EditionPort $settings['rcon.port'])}
         }
         default {
-            $config="$Package\ShooterGame\Saved\Config\WindowsServer\GameUserSettings.ini"
             $settings=Read-EditionSettings $config @('Port','QueryPort','RCONPort','RCONEnabled') -Optional -Ark
             $parts=([string]$tokens[0]).Trim('"').Split('?')
             if($parts[0] -notmatch '^[a-z0-9_][a-z0-9_./-]*$' -or $parts[0].Contains('..') -or
@@ -1617,12 +1664,6 @@ function Get-EccEditionRuntime($Profile,$Id,$Root,$Package,$Bin){
             elseif($settings.RCONEnabled -eq 'true'){$tcp=@(Read-EditionPort $settings.RCONPort 32330)}
         }
     }
-    if($Profile.EccDesktop.config){
-        $chosen=Resolve-EditionPath $Profile.EccDesktop.config $Root
-        if($chosen -ne $config -and !($Id -in 'ase','asa' -and $chosen -eq "$Package\ShooterGame\Saved\Config\WindowsServer\Game.ini")){
-            InvalidEdition 'The saved config path differs from the active launch configuration. Select the matching file.'
-        }
-    }
     $ports=@($udp)+@($tcp)
     if(@($ports|Select-Object -Unique).Count -ne $ports.Count){InvalidEdition 'Use separate ports for the game, query, peer, IPv6 and command listeners.'}
     return @{edition=$Id;gamePort=$gamePort;gamePortDefaulted=$defaultPort;udp=$udp;tcp=$tcp;configPath=$config;bindAddress=[string]$bindAddress}
@@ -1630,17 +1671,54 @@ function Get-EccEditionRuntime($Profile,$Id,$Root,$Package,$Bin){
 
 function Initialize-EccDesktopShutdown {
     param([System.Collections.IDictionary]$Profile)
-    # Older Hytale templates paired a console backup with a Java process kill.
-    # Preserve the operator's backup command, save delay and graceful wait.
-    if($Profile.KnownGame -ne 'Hytale'){return}
-    $Profile.StopMethod='stdin'
-    $Profile.SaveMethod='stdin'
-    if([string]::IsNullOrWhiteSpace($Profile.StdinSaveCommand)){
-        $Profile.StdinSaveCommand=if([string]::IsNullOrWhiteSpace($Profile.StdinSave)){'backup'}else{$Profile.StdinSave}
+    # Legacy stores may have only the prefix. An explicit game takes priority
+    # over a reused prefix. Keep invalid stop settings visible for preflight.
+    $game=([string]$Profile.KnownGame).Trim()
+    if(!$game){
+        $game=([string]$Profile.GameName).Trim()
+        if($Profile.Prefix -eq 'SF'){$game='Satisfactory'}
+        elseif($Profile.Prefix -eq 'HY'){$game='Hytale'}
     }
-    if([string]::IsNullOrWhiteSpace([string]$Profile.SaveWaitSeconds)){$Profile.SaveWaitSeconds=60}
+    if($game -eq 'Satisfactory' -or $Profile.SaveMethod -eq 'SatisfactoryApi'){
+        # Never synthesize a named save when loading an older profile.
+        $Profile.SaveMethod='none'
+        $Profile.StdinSaveCommand=''
+        $Profile.StdinSave=''
+        $save='(?:^|[;|\r\n])\s*/*\s*(?:api\s*[:\s]\s*)?(?:server\.)?save(?:game)?(?=[\s;|]|$)'
+        foreach($map in $Profile.Commands,$Profile.ExtraCommands){
+            if($map -isnot [System.Collections.IDictionary]){continue}
+            foreach($key in @($map.Keys)){
+                $entry=$map[$key]
+                if($key -match $save -or $entry.Function -match $save -or
+                   $entry.Command -match $save -or $entry.StdinCommand -match $save -or
+                   ($entry -is [string] -and $entry -match $save)){
+                    [void]$map.Remove($key)
+                }
+            }
+        }
+        if($game -ne 'Hytale'){return}
+    }
+    # Retire the old pre-stop backup and keep Hytale's graceful console stop.
+    if($game -ne 'Hytale'){return}
+    $Profile.StopMethod='stdin'
+    $Profile.SaveMethod='none'
+    $Profile.StdinSaveCommand=''
+    $Profile.StdinSave=''
+    # Mirror Send-ServerStdin for legacy aliases and chained console commands.
+    $backupPattern='(?:^|[;|\r\n])\s*/*\s*(?:api\s*[:\s]\s*)?(?:server\.)?backups?(?=[\s;|]|$)'
+    foreach($map in $Profile.Commands,$Profile.ExtraCommands){
+        if($map -isnot [System.Collections.IDictionary]){continue}
+        foreach($key in @($map.Keys)){
+            if($key -match $backupPattern -or $map[$key].Command -match $backupPattern -or
+               $map[$key].StdinCommand -match $backupPattern -or $map[$key] -match $backupPattern){
+                [void]$map.Remove($key)
+            }
+        }
+    }
+    if([string]::IsNullOrWhiteSpace([string]$Profile.SaveWaitSeconds)){$Profile.SaveWaitSeconds=0}
     $Profile.StdinPreferWindow=$false
-    if([string]::IsNullOrWhiteSpace($Profile.StdinStopCommand)){$Profile.StdinStopCommand='stop'}
+    $Profile.StdinStopCommand='stop'
+    $Profile.StdinStop='stop'
 }
 
 function Initialize-EccProfileSchema {
@@ -1814,7 +1892,7 @@ function Resolve-KnownGameFromFolderDetailed {
         'Hytale'         = @('HytaleServer.aot', 'Assets.zip')
         'Minecraft'      = @('server.properties', 'eula.txt')
         'Palworld'       = @('Pal\Saved\Config\WindowsServer\PalWorldSettings.ini', 'Saved\Config\WindowsServer\PalWorldSettings.ini', 'Pal\Binaries\Win64\PalServer-Win64-Shipping.exe', 'Binaries\Win64\PalServer-Win64-Shipping.exe')
-        '7DaysToDie'     = @('serverconfig.xml', '7DaysToDie_Data\boot.config')
+        '7DaysToDie'     = @('serverconfig.xml', '7DaysToDieServer_Data\boot.config', '7DaysToDie_Data\boot.config')
         # BepInEx is shared by many Unity games (including SPT), so it is not
         # sufficient to identify Valheim on its own.
         'Valheim'        = @('valheim_server_Data\boot.config')
@@ -1822,7 +1900,7 @@ function Resolve-KnownGameFromFolderDetailed {
         'Terraria'       = @('TerrariaServer.exe.config', 'tshock')
         'Rust'           = @('RustDedicated_Data', 'Bundles')
         'Ark'            = @('ShooterGame\Binaries\Win64', 'ShooterGame\Saved\Config')
-        'Satisfactory'   = @('FactoryGame\Binaries\Win64\FactoryServer-Win64-Shipping.exe', 'FactoryGame\Saved\Config\WindowsServer')
+        'Satisfactory'   = @('Engine\Binaries\Win64\FactoryServer-Win64-Shipping.exe', 'FactoryGame\Binaries\Win64\FactoryServer-Win64-Shipping.exe', 'FactoryGame\Saved\Config\WindowsServer')
     }
 
     $bestKey = $null
@@ -2112,7 +2190,9 @@ function New-GameProfile {
         }
     }
     $resolvedExecutable = $Executable
-    $preserveLaunchArgs = $PSBoundParameters.ContainsKey('LaunchArgs') -and -not [string]::IsNullOrWhiteSpace($LaunchArgs)
+    # Clearing the argument field is an explicit selection. Only an omitted
+    # argument parameter may inherit a launcher or template's switches.
+    $preserveLaunchArgs = $PSBoundParameters.ContainsKey('LaunchArgs')
     $explicitLaunchArgs = $LaunchArgs
 
     $minecraftLaunchProfile = $null
@@ -2263,7 +2343,7 @@ function New-GameProfile {
 
     # Inject launch args from template when none supplied by caller.
     # Check template.LaunchArgs first (direct), then DefaultLaunchArgs (legacy).
-    if ([string]::IsNullOrWhiteSpace($LaunchArgs) -and $template) {
+    if (!$preserveLaunchArgs -and [string]::IsNullOrWhiteSpace($LaunchArgs) -and $template) {
         if ($template.ContainsKey('LaunchArgs') -and -not [string]::IsNullOrWhiteSpace($template.LaunchArgs)) {
             $LaunchArgs = $template.LaunchArgs
         } elseif ($template.ContainsKey('DefaultLaunchArgs') -and -not [string]::IsNullOrWhiteSpace($template.DefaultLaunchArgs)) {
@@ -2407,7 +2487,7 @@ function New-GameProfile {
 
         # If defaults provide an explicit LaunchArgs string, keep that exact
         # string and only rebuild the editor state from it.
-        if ($preserveLaunchArgs -and -not [string]::IsNullOrWhiteSpace("$($profile.LaunchArgs)")) {
+        if ($preserveLaunchArgs) {
             try {
                 $profile.LaunchArgState = Build-LaunchArgState -GameName $templateGameName -LaunchArgs $profile.LaunchArgs
                 $launchModelPhase='defaults';$launchModelOutcome=if($null -eq $profile.LaunchArgState){'rebuild_failed'}elseif($profile.LaunchArgState.Args.Count -eq 0){'raw_preserved'}else{'model_ready'};$launchModelFailure=if($launchModelOutcome -eq 'rebuild_failed'){'other'}else{'none'}
@@ -2651,10 +2731,20 @@ function Save-GameProfile {
             }finally{$representation.Phases.validation=$representationPhase.Elapsed.TotalMilliseconds}
             $representation.Phase='directory';$representationPhase.Restart()
             try{
-                if (-not [System.IO.Path]::IsPathRooted($ProfilesDir)) {$ProfilesDir = Join-Path (Split-Path -Parent $PSScriptRoot) $ProfilesDir}
-                if (-not (Test-Path -LiteralPath $ProfilesDir)) {New-Item -ItemType Directory -Path $ProfilesDir -Force | Out-Null}
+                $appRoot=Split-Path -Parent $PSScriptRoot
+                if (-not [System.IO.Path]::IsPathRooted($ProfilesDir)) {$ProfilesDir = Join-Path $appRoot $ProfilesDir}
+                $ProfilesDir=[IO.Path]::GetFullPath($ProfilesDir)
+                [Ecc.Diagnostics]::AssertPortableWrite($appRoot,$ProfilesDir)
+                # Validate the prospective profile before staging or publishing it.
+                $ownedProfiles=Join-Path $appRoot 'Profiles'
+                if($ProfilesDir -eq $ownedProfiles -or $ProfilesDir.StartsWith($ownedProfiles+'\',[StringComparison]::OrdinalIgnoreCase)){
+                    . (Join-Path $appRoot 'Desktop\WorkerTiming.ps1') -StorageOnly
+                    Assert-EccGameSeparation $appRoot $Profile
+                }
                 $safeName = ($Profile.GameName -replace '[\\/:*?"<>|]', '_') -replace '\s+', '_'
                 $outPath = Join-Path $ProfilesDir "$safeName.json"
+                [Ecc.Diagnostics]::AssertPortableWrite($appRoot,$outPath)
+                [void][IO.Directory]::CreateDirectory($ProfilesDir)
             }finally{$representation.Phases.directory=$representationPhase.Elapsed.TotalMilliseconds}
             try{
                 $representation.Phase='serialization';$representationPhase.Restart()
@@ -2899,7 +2989,9 @@ function _RefreshGeneratedProfileDerivedFields {
     $hasServerLogRoot = ($Profile.Keys -contains 'ServerLogRoot')
 
     $gameName = if ($hasGameName) { "$($Profile.GameName)" } else { '' }
-    $gameKey = _NormalizeGameKey $gameName
+    # Display labels are editable. Derive installation-specific roots from
+    # the bound game so a custom label cannot drop or add a sibling path.
+    $gameKey = if($Profile.KnownGame){_NormalizeGameKey $Profile.KnownGame}else{_NormalizeGameKey $gameName}
     $folderPath = if ($hasFolderPath) { "$($Profile.FolderPath)" } else { '' }
 
     $configRoot = ''
@@ -3237,12 +3329,66 @@ function Build-LaunchArgsFromState {
 # =============================================================================
 #  Return the list of all known game keys (used by GUI to show template info)
 # =============================================================================
+function Get-EccSevenDaysLauncherPlan {
+    # The active-path resolver supplies exactly one verified config. Do not
+    # search siblings or fall back to serverconfig.xml on a failed read.
+    param([System.Collections.IDictionary]$Profile,[string]$Arguments,[string]$ConfigPath)
+    try{
+        if(!('Ecc.ConfigFiles' -as [type])){Add-Type -LiteralPath (Join-Path $PSScriptRoot 'ConfigFiles.cs') -ErrorAction Stop}
+        if([IO.Path]::GetExtension($ConfigPath) -ine '.xml'){throw 'extension'}
+        $data=[Ecc.ConfigFiles]::ReadExistingConfig($ConfigPath,$null)
+        if($data.Text -match '<!DOCTYPE'){throw 'doctype'}
+        $xml=[xml]::new()
+        $xml.XmlResolver=$null
+        $xml.LoadXml($data.Text)
+        if($xml.DocumentElement.Name -cne 'ServerSettings' -or $xml.DocumentElement.NamespaceURI){throw 'root'}
+    }catch{
+        throw [IO.InvalidDataException]::new('Check the selected 7 Days to Die configuration. Use an existing readable ServerSettings XML file without document type declarations.')
+    }
+    $limits=@{ServerPort=65535;ServerMaxPlayerCount=9999}
+    $values=@{}
+    foreach($node in $xml.SelectNodes('/ServerSettings/property')){
+        $key=$node.GetAttribute('name')
+        if(!$limits.ContainsKey($key)){continue}
+        $text=$node.GetAttribute('value')
+        if($values.ContainsKey($key) -or $text -notmatch '^[0-9]{1,5}\z' -or [int]$text -lt 1 -or [int]$text -gt $limits[$key]){
+            throw [IO.InvalidDataException]::new("Use one valid positive $key value in the selected 7 Days to Die XML.")
+        }
+        $values[$key]=[int]$text
+    }
+    $seen=@{}
+    $tokens=[Ecc.LaunchTokens]::Tokenize($Arguments)
+    for($i=0;$i -lt $tokens.Length;$i++){
+        $switch=$tokens[$i].Replace('"','')
+        if($switch -notmatch '^(--?(?:ServerPort|ServerMaxPlayerCount|port|server-port)|\+server\.port)(?:=(.*))?\z'){continue}
+        $key=if($Matches[1].TrimStart('-') -eq 'ServerMaxPlayerCount'){'ServerMaxPlayerCount'}else{'ServerPort'}
+        $value=if($switch.Contains('=')){$Matches[2]}elseif(++$i -lt $tokens.Length){$tokens[$i].Replace('"','')}
+        if($seen.ContainsKey($key) -or $value -notmatch '^[0-9]{1,5}\z' -or !$values.ContainsKey($key) -or [int]$value -ne $values[$key]){
+            throw [IO.InvalidDataException]::new("Check the $key launch switch. Keep one value matching the selected 7 Days to Die XML, or remove the switch.")
+        }
+        $seen[$key]=$true
+    }
+    $saved=@{ServerPort=@($Profile.ServerPort,$Profile.GamePort,$Profile.EccDesktop.port)
+        ServerMaxPlayerCount=@($Profile.ServerMaxPlayerCount,$Profile.MaxPlayers,$Profile.EccDesktop.capacity)}
+    foreach($key in $saved.Keys){
+        foreach($value in $saved[$key]){
+            if($null -eq $value -or $value -is [string] -and !$value.Length){continue}
+            if([string]$value -notmatch '^[0-9]{1,5}\z' -or !$values.ContainsKey($key) -or [int]$value -ne $values[$key]){
+                throw [IO.InvalidDataException]::new("Reconcile the saved $key and the selected 7 Days to Die XML before starting.")
+            }
+        }
+    }
+    return @{port=$values.ServerPort;capacity=$values.ServerMaxPlayerCount;hash=$data.Hash;contentHash=$data.ContentHash}
+}
 function Get-EccProfileMemoryPlan {
     param([hashtable]$Profile)
     $exe=[string]$Profile.Executable
-    $pzBatch=(_GetKnownGameFromProfile $Profile) -eq 'ProjectZomboid' -and $exe -match '^StartServer64(?:_nosteam)?\.bat$'
+    $pzBatch=(_GetKnownGameFromProfile $Profile) -eq 'ProjectZomboid' -and $exe -match '^(?:StartServer64(?:_nosteam)?|ProjectZomboidServer)\.bat\z'
     $supported=$exe -match '\.jar$' -or $exe -ieq 'java' -or $exe -ieq 'java.exe'
-    $plan=@{Supported=($supported -or $pzBatch);Mode=$(if($pzBatch){'PzBatch'}else{'DirectJava'});Enabled=(!$pzBatch -or ($Profile.PzHeapOverrideEnabled -is [bool] -and $Profile.PzHeapOverrideEnabled));Error='';JvmArguments='';MinimumGB=$null;MaximumGB=$null}
+    $plan=@{Supported=($supported -or $pzBatch);Mode=$(if($pzBatch){'PzBatch'}elseif($supported){'DirectJava'}else{'Unsupported'});Enabled=($supported -or ($pzBatch -and $Profile.PzHeapOverrideEnabled -is [bool] -and $Profile.PzHeapOverrideEnabled));Error='';JvmArguments='';MinimumGB=$null;MaximumGB=$null}
+    if($pzBatch -and $null -ne $Profile.PzHeapOverrideEnabled -and $Profile.PzHeapOverrideEnabled -isnot [bool]){
+        $plan.Error='Review the Project Zomboid heap override switch before launching.';return $plan
+    }
     if($pzBatch -and -not $plan.Enabled){return $plan}
     $supported=$plan.Supported
     if(-not $supported){return $plan}
@@ -3250,7 +3396,7 @@ function Get-EccProfileMemoryPlan {
         $text=([string]$Profile[$bound[0]]).Trim()
         if(-not $text){continue}
         $number=0
-        if($text -notmatch '^[0-9]+$' -or -not [int]::TryParse($text,[ref]$number) -or $number -le 0){$plan.Error='Initial and maximum Java heap must be positive whole GiB, or blank.';return $plan}
+        if($Profile[$bound[0]] -is [array] -or $text -notmatch '^[0-9]+$' -or -not [int]::TryParse($text,[ref]$number) -or $number -lt 1 -or $number -gt 512){$plan.Error='Initial and maximum Java heap must be whole GiB from 1 to 512, or blank.';return $plan}
         $plan[$bound[1]]=$number
         $plan.JvmArguments+=($bound[2]+$number+'G ')
     }
@@ -3271,11 +3417,29 @@ function Get-EccProfileMemoryPlan {
     }
     return $plan
 }
+function Test-EccPzGameServerLayout([string]$Text){
+    # The GameServer BAT shipped with the client has no initial heap bound.
+    # Allow its options and environment reset only with this vendor layout.
+    $lines=@($Text -split '\r?\n' | Where-Object {$_.Trim()})
+    if($lines.Count -ne 6 -or $lines[0].Trim() -ine '@setlocal enableextensions' -or
+       $lines[1].Trim() -ine '@cd /d "%~dp0"' -or $lines[2].Trim() -ine 'SET _JAVA_OPTIONS=' -or
+       $lines[3].Trim() -ine 'SET PZ_CLASSPATH=./;projectzomboid.jar' -or $lines[5].Trim() -ine 'PAUSE'){
+        return $false
+    }
+    $command=$lines[4].Trim() -creplace '\s+',' '
+    $vendor=$command -creplace ' (?:-Xms[0-9]+[kKmMgG]? )?-Xmx[0-9]+[kKmMgG]? ',' HEAP '
+    if($vendor -ceq $command -or $vendor -cne '".\jre64\bin\java.exe" --enable-native-access=ALL-UNNAMED --add-exports=java.base/jdk.internal.misc=ALL-UNNAMED -XX:+UseZGC -XX:-CreateCoredumpOnCrash -XX:-OmitStackTraceInFastThrow HEAP -XX:+UseZGC -Djava.library.path=./natives/;./natives/win64/;./ -cp %PZ_CLASSPATH% zombie.network.GameServer'){
+        return $false
+    }
+    return $true
+}
 function ConvertTo-EccPzHeapLauncher {
     param([hashtable]$Profile,[string]$Text)
     $plan=Get-EccProfileMemoryPlan $Profile
     if($plan.Mode -ne 'PzBatch' -or -not $plan.Enabled){throw 'PZ launcher heap override is not enabled.'}
     if($plan.Error){throw $plan.Error}
+    $clientServer=$Profile.Executable -ieq 'ProjectZomboidServer.bat'
+    if($clientServer -and !(Test-EccPzGameServerLayout $Text)){throw 'Unsupported PZ GameServer launcher layout.'}
     # Intentionally support the supplied single-line jre64 launcher contract.
     # Refuse wrappers/branching instead of guessing which JVM command is effective.
     $javaLine=$null;$javaCount=0;$classPathValue=$null
@@ -3285,6 +3449,8 @@ function ConvertTo-EccPzHeapLauncher {
             $javaCount++;$javaLine=$line
             $safe=$line.Replace('%PZ_CLASSPATH%','CLASSPATH').Replace('%1','ARG1').Replace('%2','ARG2')
             if($safe -match '[%&|<>^!]' -or $safe -match '\r|\n'){throw 'Unsupported PZ JVM command syntax.'}
+        }elseif($clientServer -and $line.Trim() -ieq 'SET _JAVA_OPTIONS='){
+            continue
         }elseif(-not $javaCount -and $line -match '^\s*@?SET PZ_CLASSPATH=([^%&|<>^!]+)$'){
             $classPathValue=$Matches[1].TrimEnd()
         }elseif($line -notmatch '^\s*@?(?:setlocal enableextensions|cd /d "%~dp0"|SET PZ_CLASSPATH=[^%&|<>^!]+|PAUSE|REM(?:\s.*)?|::.*)\s*$'){
@@ -3294,10 +3460,11 @@ function ConvertTo-EccPzHeapLauncher {
     if($javaCount -ne 1){throw 'PZ launcher must contain exactly one supported JVM server command.'}
     $initial=[regex]::Matches($javaLine,'(?i)(?<!\S)-Xms([0-9]+)([KMG]?)(?=\s|$)')
     $maximum=[regex]::Matches($javaLine,'(?i)(?<!\S)-Xmx([0-9]+)([KMG]?)(?=\s|$)')
-    if($initial.Count -ne 1 -or $maximum.Count -ne 1 -or $javaLine -match '(?i)-XX:(?:InitialHeapSize|MaxHeapSize|VMOptionsFile|Flags)=|(?:^|\s)@') {throw 'PZ launcher has missing, duplicate or conflicting heap options.'}
+    $hasInitial=$initial.Count -eq 1
+    if((!$hasInitial -and (!$clientServer -or $initial.Count)) -or $maximum.Count -ne 1 -or $javaLine -match '(?i)-XX:(?:InitialHeapSize|MaxHeapSize|VMOptionsFile|Flags)=|(?:^|\s)@') {throw 'PZ launcher has missing, duplicate or conflicting heap options.'}
     # After the main class, -Xms/-Xmx are game arguments and cannot set the heap.
     $mainClass=[regex]::Match($javaLine,'(?<!\S)zombie\.network\.GameServer(?=\s|$)')
-    if(-not $mainClass.Success -or $initial[0].Index -gt $mainClass.Index -or $maximum[0].Index -gt $mainClass.Index){
+    if(-not $mainClass.Success -or ($hasInitial -and $initial[0].Index -gt $mainClass.Index) -or $maximum[0].Index -gt $mainClass.Index){
         throw 'PZ launcher heap options must precede the GameServer main class.'
     }
     # A flag inside a quoted property or consumed by -cp is data. Accept only
@@ -3311,8 +3478,9 @@ function ConvertTo-EccPzHeapLauncher {
         throw 'Ambiguous PZ classpath expansion.'
     }
     $masked=$prefix -replace '"[^"]*"','QUOTED'
-    if($masked.Contains('"') -or [regex]::Matches($masked,'(?<!\S)-Xm[sx][0-9]+[KkMmGg]?(?=\s|$)').Count -ne 2){
-        throw 'PZ launcher requires two standalone JVM heap options.'
+    $expectedFlags=$initial.Count+1
+    if($masked.Contains('"') -or [regex]::Matches($masked,'(?<!\S)-Xm[sx][0-9]+[KkMmGg]?(?=\s|$)').Count -ne $expectedFlags){
+        throw 'PZ launcher requires standalone JVM heap options.'
     }
     $needsPath=$false
     foreach($token in ($masked.Trim() -split '\s+')){
@@ -3323,6 +3491,8 @@ function ConvertTo-EccPzHeapLauncher {
             $needsPath=$false
         }elseif($token -cin @('-cp','-classpath','--class-path')){
             $needsPath=$true
+        }elseif($clientServer -and $token -cin '--enable-native-access=ALL-UNNAMED','--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED'){
+            continue
         }elseif($token -cnotmatch '^-(?:D|X)' -or $token.Contains('%')){
             throw 'Unsupported PZ JVM option or alternate main class.'
         }
@@ -3331,12 +3501,13 @@ function ConvertTo-EccPzHeapLauncher {
     # Quoting a whole option or part of its name does not hide it from Java.
     # Only use the unquoted view to detect conflicts, never to rewrite offsets.
     $optionView=$javaLine.Replace('"','')
-    if([regex]::Matches($optionView,'(?i)(?<!\S)-Xm[sx]').Count -ne 2 -or
+    if([regex]::Matches($optionView,'(?i)(?<!\S)-Xm[sx]').Count -ne $expectedFlags -or
        $optionView -match '(?i)(?<!\S)(?:@|-XX:(?:InitialHeapSize|MaxHeapSize|VMOptionsFile|Flags)=)'){
         throw 'PZ launcher has ambiguous heap options.'
     }
     $values=@()
     foreach($match in @($initial[0],$maximum[0])){
+        if(!$match){$values+=$null;continue}
         $multiplier=switch($match.Groups[2].Value.ToUpperInvariant()){'K'{1024L} 'M'{1048576L} 'G'{1073741824L} default{1L}}
         $value=0L
         if(-not [long]::TryParse($match.Groups[1].Value,[ref]$value) -or $value -le 0 -or $value -gt ([long]::MaxValue/$multiplier)){throw 'Invalid PZ launcher heap size.'}
@@ -3346,7 +3517,11 @@ function ConvertTo-EccPzHeapLauncher {
     $effectiveMax=if($plan.MaximumGB){[long]$plan.MaximumGB*1073741824L}else{$values[1]}
     if($effectiveMin -gt $effectiveMax){throw 'PZ initial heap exceeds maximum heap, including bounds inherited from the launcher.'}
     $replacement=$javaLine
-    if($plan.MinimumGB){$replacement=$replacement.Remove($initial[0].Index,$initial[0].Length).Insert($initial[0].Index,('-Xms'+$plan.MinimumGB+'G'))}
+    if($plan.MinimumGB){
+        $flag='-Xms'+$plan.MinimumGB+'G'
+        if($hasInitial){$replacement=$replacement.Remove($initial[0].Index,$initial[0].Length).Insert($initial[0].Index,$flag)}
+        else{$replacement=$replacement.Insert($maximum[0].Index,$flag+' ')}
+    }
     # Locate maximum again because changing the initial flag may shift its offset.
     $maxMatch=[regex]::Match($replacement,'(?i)(?<!\S)-Xmx[0-9]+[KMG]?(?=\s|$)')
     if($plan.MaximumGB){$replacement=$replacement.Remove($maxMatch.Index,$maxMatch.Length).Insert($maxMatch.Index,('-Xmx'+$plan.MaximumGB+'G'))}
@@ -3360,7 +3535,8 @@ function Get-KnownGameKeys {
 
 Export-ModuleMember -Function `
     Get-EccFikaInstallation, Update-EccFikaAutoEnable, Set-EccFikaManualChoice, `
-    ConvertTo-EccPzHeapLauncher, Get-EccProfileMemoryPlan, New-GameProfile, Save-GameProfile, Get-AllProfiles, Initialize-EccProfileSchema, Initialize-EccDesktopShutdown, Assert-EccDesktopServerFiles, Assert-EccEditionIdentity, `
+    Get-EccSevenDaysLauncherPlan, ConvertTo-EccPzHeapLauncher, Get-EccProfileMemoryPlan, New-GameProfile, Save-GameProfile, Get-AllProfiles, Initialize-EccProfileSchema, Initialize-EccDesktopShutdown, Assert-EccDesktopServerFiles, `
+    Assert-EccEditionIdentity, `
     Test-ProfileSafety, Test-CommandSafety, `
     Get-AutoPrefix, Find-ServerExecutable, `
     Resolve-KnownGame, Resolve-KnownGameFromFolder, ConvertTo-Hashtable, Get-KnownGameKeys, `

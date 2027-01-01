@@ -13,5 +13,11 @@ Copy-Item "$PSScriptRoot/Test-LanEndpoint.cs" "$test/Program.cs"
  </PropertyGroup>
 </Project>
 "@ | Set-Content "$test/Probe.csproj"
-dotnet run --project "$test/Probe.csproj" -- "$test/data"
-if($LASTEXITCODE){throw "Endpoint fixture failed in $test"}
+$previousAddGlobalTools=$env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH
+try {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH='false'
+    dotnet run --project "$test/Probe.csproj" -- "$test/data"
+    if($LASTEXITCODE){throw "Endpoint fixture failed in $test"}
+} finally {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=$previousAddGlobalTools
+}

@@ -17,6 +17,9 @@ internal static class EccUpdateDownload
     [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
     private static extern bool GetDiskFreeSpaceEx(string directory, out long available, IntPtr total, IntPtr free);
 
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateDirectory(string path, IntPtr security);
+
     private static long AvailableBytes(string directory) =>
         GetDiskFreeSpaceEx(directory + Path.DirectorySeparatorChar, out var bytes, IntPtr.Zero, IntPtr.Zero)
             ? bytes : -1;
@@ -63,15 +66,21 @@ internal static class EccUpdateDownload
                !Path.GetFileName(target).Equals(Path.GetFileName(path),StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("Wrong staging target.");
             var directory=Path.GetDirectoryName(target)!;
+            var root=new DirectoryInfo(directory).Parent?.Parent?.Parent?.FullName??throw new InvalidDataException();
+            if(!string.Equals(Path.GetFullPath(directory),Path.Combine(root,"Requirements","Updates",version),StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Wrong staging directory.");
+            StorageInventory.CheckOwnership(root);
             var parents=new Stack<string>();
             for(var dir=new DirectoryInfo(directory);dir!=null;dir=dir.Parent)parents.Push(dir.FullName);
             while(parents.TryPop(out var parent))CheckPath(parent);
+            RetryCleanup(directory);
             var needed=checked(size+manifest.Length+signature.Length);
             if((availableBytes??AvailableBytes)(directory)<needed)throw new IOException("Insufficient backup space.");
             token.ThrowIfCancellationRequested();
             var temp=Path.Combine(directory,Guid.NewGuid().ToString("N"));
+            var scratch=new Scratch(root);
             try{
-                using(var output=File.Open(temp+".part",FileMode.CreateNew,FileAccess.Write,FileShare.None)){
+                using(var output=scratch.Create(temp+".part")){
                     var buffer=new byte[81920];
                     int read;
                     while((read=held.Read(buffer))>0){
@@ -80,11 +89,12 @@ internal static class EccUpdateDownload
                     }
                 }
                 EccUpdateVerifier.ValidatePackage(temp+".part",manifest);
-                using(var file=File.Open(temp+".json",FileMode.CreateNew))file.Write(manifest);
-                using(var file=File.Open(temp+".json.sig",FileMode.CreateNew))file.Write(signature);
+                using(var file=scratch.Create(temp+".json"))file.Write(manifest);
+                using(var file=scratch.Create(temp+".json.sig"))file.Write(signature);
                 token.ThrowIfCancellationRequested();
+                StorageInventory.CheckOwnership(root);
                 PublishVerified(temp,target);
-            }finally{ClearTemporary(temp);}
+            }finally{scratch.Clear();}
         }
         token.ThrowIfCancellationRequested();
         return version;
@@ -118,9 +128,73 @@ internal static class EccUpdateDownload
             if(entry.Backup!=null)File.Delete(entry.Backup);
     }
 
-    private static void ClearTemporary(string temp)
+    // Never sweep names that resemble abandoned downloads. Only the creating
+    // process can attribute a locked scratch file to one of its own attempts.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string,DiagnosticExports.Identity>
+        BlockedCleanup=new(StringComparer.OrdinalIgnoreCase);
+
+    private static void RetryCleanup(string directory)
     {
-        foreach(var suffix in new[]{".json",".json.sig",".part"})File.Delete(temp+suffix);
+        foreach(var item in BlockedCleanup){
+            if(!string.Equals(Path.GetDirectoryName(item.Key),directory,StringComparison.OrdinalIgnoreCase))continue;
+            if(!RemoveScratch(item.Key,item.Value,true))throw new IOException("Close the locked ECC download and retry.");
+            BlockedCleanup.TryRemove(item.Key,out _);
+        }
+    }
+
+    private static bool RemoveScratch(string path,DiagnosticExports.Identity owned,bool retry=false)
+    {
+        try{
+            DiagnosticExports.Check(path);
+            File.GetAttributes(path);
+            // Delete the opened file, never a replacement at the same name.
+            using var handle=DiagnosticExports.CreateFile(path,0x80010000,0,IntPtr.Zero,3,0x00200000,IntPtr.Zero);
+            if(handle.IsInvalid){
+                if(!retry){
+                    // A metadata-only open can identify a file held by a scanner
+                    // even if its sharing flags prevent a delete or a read.
+                    using var info=DiagnosticExports.CreateFile(path,0,7,IntPtr.Zero,3,0x00200000,IntPtr.Zero);
+                    if(!info.IsInvalid){
+                        var snapshot=DiagnosticExports.Verify(info,path);
+                        if((snapshot.Volume,snapshot.Index,snapshot.Created)==(owned.Volume,owned.Index,owned.Created))
+                            BlockedCleanup[path]=snapshot;
+                    }
+                }
+                return false;
+            }
+            var found=DiagnosticExports.Verify(handle,path);
+            if((found.Volume,found.Index,found.Created)!=(owned.Volume,owned.Index,owned.Created)||
+               (retry&&found!=owned))return true;
+            int remove=1;
+            return DiagnosticExports.SetFileInformationByHandle(handle,4,ref remove,4);
+        }catch(FileNotFoundException){return true;}
+        catch(DirectoryNotFoundException){return true;}
+        catch(Exception e) when(e is IOException or UnauthorizedAccessException){return false;}
+    }
+
+    private sealed class Scratch(string root)
+    {
+        private readonly Dictionary<string,DiagnosticExports.Identity> files=new();
+        internal void CheckOwner()=>StorageInventory.CheckOwnership(root);
+        internal FileStream Create(string path,bool asynchronous=false){
+            CheckOwner();
+            var stream=new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.None,8192,asynchronous);
+            try{
+                files.Add(path,DiagnosticExports.Verify(stream.SafeFileHandle,path));
+                return stream;
+            }catch{stream.Dispose();throw;}
+        }
+        internal void Clear(){
+            // A game may have claimed staging while a response was pending.
+            // Do not remove even our own prior scratch in a protected tree.
+            CheckOwner();
+            bool blocked=false;
+            foreach(var item in files){
+                if(RemoveScratch(item.Key,item.Value))continue;
+                blocked=true;
+            }
+            if(blocked)throw new IOException("ECC download cleanup is blocked. Close the locked file and retry.");
+        }
     }
     internal static Task<string> StageAsync(string root, string version, string channel,
         IProgress<string> progress, CancellationToken token) =>
@@ -142,17 +216,31 @@ internal static class EccUpdateDownload
         if (!Path.IsPathFullyQualified(root) || !char.IsAsciiLetter(root[0]) || root[1]!=':' ||
             new DriveInfo(root[..3]).DriveType!=DriveType.Fixed)
             throw new CapacityException("Download paused. Keep ECC on a local fixed drive so space and recovery can be checked.");
+        StorageInventory.CheckOwnership(root);
         var directory = Path.GetFullPath(root);
         var parents = new Stack<string>();
         for (var parent = new DirectoryInfo(directory); parent != null; parent = parent.Parent)
             parents.Push(parent.FullName);
         while (parents.TryPop(out var parentPath)) CheckPath(parentPath);
-        foreach (var part in new[] { "Requirements", "Updates", version })
+        foreach (var part in new[] { "Requirements", "Updates" })
         {
             directory = Path.Combine(directory, part);
+            DiagnosticExports.Check(directory);
             Directory.CreateDirectory(directory);
             CheckPath(directory);
         }
+        directory=Path.Combine(directory,version);
+        DiagnosticExports.Check(directory);
+        // Only retire a directory created by this attempt. Hold the directory
+        // open through the download to prevent a swap before cleanup.
+        bool created=CreateDirectory(@"\\?\"+directory,IntPtr.Zero);
+        if(!created&&System.Runtime.InteropServices.Marshal.GetLastWin32Error()!=183)
+            throw new IOException("Cannot create the ECC download directory.");
+        CheckPath(directory);
+        using var pin=DiagnosticExports.CreateFile(directory,created?0x10080u:0x80u,3,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
+        if(pin.IsInvalid)throw new IOException("Cannot hold the ECC download directory.");
+        DiagnosticExports.VerifyFinalPath(pin,directory);
+        RetryCleanup(directory);
         var name = $"ECC-{version}-win-x64";
         var target = Path.Combine(directory, name);
         var manifestPath = target + ".json";
@@ -188,11 +276,12 @@ internal static class EccUpdateDownload
         var ct = deadline.Token;
         var url = $"https://github.com/darkjesusmn/Etherium-Command-Center/releases/download/v{version}/{name}";
         var temp = Path.Combine(directory, Guid.NewGuid().ToString("N"));
+        var scratch=new Scratch(root);
         try
         {
             progress.Report("Downloading ECC release manifest and signature");
-            await FetchAsync(client, url + ".json", temp + ".json", ManifestLimit, null, ct);
-            await FetchAsync(client, url + ".json.sig", temp + ".json.sig", SignatureLimit, null, ct);
+            await FetchAsync(client, url + ".json", temp + ".json", ManifestLimit, null, ct,scratch);
+            await FetchAsync(client, url + ".json.sig", temp + ".json.sig", SignatureLimit, null, ct,scratch);
             var manifest = ReadBounded(temp + ".json", ManifestLimit);
             var length = EccUpdateVerifier.ValidateManifest(manifest, ReadBounded(temp + ".json.sig", SignatureLimit), version, channel);
             if (length <= 0 || length > (512L << 20))
@@ -210,10 +299,13 @@ internal static class EccUpdateDownload
                 throw new CapacityException($"{space} Free space on the ECC drive and retry.");
             ct.ThrowIfCancellationRequested();
             progress.Report("Downloading ECC update");
-            await FetchAsync(client, url + ".zip", temp + ".part", length, progress, ct);
+            await FetchAsync(client, url + ".zip", temp + ".part", length, progress, ct,scratch);
             progress.Report("Verifying ECC update");
             var expanded=EccUpdateVerifier.ValidatePackage(temp + ".part", manifest);
             ct.ThrowIfCancellationRequested();
+            StorageInventory.CheckOwnership(root);
+            // Windows rename opens the parent without sharing DELETE.
+            if(created)pin.Dispose();
             PublishVerified(temp,zip);
             (progress as IStagingProgress)?.Verified(length,expanded);
             return zip;
@@ -224,7 +316,12 @@ internal static class EccUpdateDownload
         }
         finally
         {
-            ClearTemporary(temp);
+            scratch.Clear();
+            if(created&&!pin.IsClosed&&!Directory.EnumerateFileSystemEntries(directory).Any()){
+                int remove=1;
+                if(!DiagnosticExports.SetFileInformationByHandle(pin,4,ref remove,4))
+                    throw new IOException("Cannot remove the empty ECC download directory.");
+            }
         }
     }
 
@@ -244,7 +341,7 @@ internal static class EccUpdateDownload
     }
 
     private static async Task FetchAsync(HttpClient client, string url, string path, long limit,
-        IProgress<string>? progress, CancellationToken token)
+        IProgress<string>? progress, CancellationToken token,Scratch scratch)
     {
         var uri = new Uri(url);
         for (int redirects = 0; ; redirects++)
@@ -268,7 +365,7 @@ internal static class EccUpdateDownload
                 throw new InvalidDataException("Unexpected ECC asset length.");
 
             await using var source = await response.Content.ReadAsStreamAsync(token);
-            await using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 8192, true);
+            await using var output = scratch.Create(path,true);
             var buffer = new byte[81920];
             long total = 0, last = 0;
             var timer = System.Diagnostics.Stopwatch.StartNew();
@@ -285,6 +382,7 @@ internal static class EccUpdateDownload
                     var estimate = timer.ElapsedMilliseconds < 500 || total == limit ? "" :
                         $" · {rate / 1048576:F2} MiB/s · about {Math.Ceiling((limit - total) / rate)} s left";
                     progress.Report($"Downloading ECC update ({last}%, {total} of {limit} bytes) · {Path.GetFileName(url)}{estimate}");
+                    scratch.CheckOwner();
                 }
             }
             if (total == 0 || progress != null && total != limit)

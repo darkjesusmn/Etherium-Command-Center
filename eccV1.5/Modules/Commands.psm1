@@ -360,7 +360,17 @@ function Get-EccPreparedCommands {
     }
     if(-not $entry -or -not $entry.Commands){$entry=_BuildProfileCommandCatalogFallback -Profile $Profile}
     if(-not $entry -or -not $entry.Commands){throw "No commands found for '$($Profile.GameName)' in the catalog or profile."}
-    $commands=@($entry.Commands | Where-Object {$null -ne $_} | Sort-Object Category,Label)
+    # A catalog or legacy save alias can still contain an explicit backup.
+    # Filter the view only. The transport also refuses these commands.
+    $sf=($GameName -eq 'Satisfactory' -or $Profile.KnownGame -eq 'Satisfactory' -or
+        (!$Profile.KnownGame -and $Profile.Prefix -eq 'SF'))
+    # Never populate the console with a preselected game slot or a template
+    # placeholder. Operators can still type a name themselves.
+    $commands=@($entry.Commands | Where-Object {
+        $null -ne $_ -and
+        [string]$_.Command -notmatch '(?:^|[;|\r\n])\s*/*\s*(?:api\s*[:\s]\s*)?(?:server\.)?backups?(?=[\s;|]|$)' -and
+        (!$sf -or [string]$_.Command -notmatch '(?:^|[;|\r\n])\s*/*\s*(?:api\s*[:\s]\s*)?(?:server\.)?save(?:game)?(?=[\s;|]|$)')
+    } | Sort-Object Category,Label)
     $rows=[Collections.Generic.List[object]]::new()
     for($i=0;$i -lt $commands.Count;$i++){
         $Operation.ThrowIfCancellationRequested()
@@ -499,6 +509,9 @@ function Start-EccCommandWork {
         if($SharedState.LogQueue){$SharedState.LogQueue.Enqueue('[WARN][Commands] '+$rejected.Reason)}
         return $rejected
     }
+    $pinProfile=if($SharedState.Profiles){$SharedState.Profiles[$Prefix]}
+    $pinEntry=if($SharedState.RunningServers){$SharedState.RunningServers[$Prefix]}
+    $pin=@{Profile=$pinProfile;Entry=$pinEntry;Started=$pinEntry.StartTime;ProcessId=$pinEntry.Pid}
     $worker={
         param($Operation,$Arguments)
         $commandClock=[Diagnostics.Stopwatch]::StartNew()
@@ -514,6 +527,14 @@ function Start-EccCommandWork {
         $Operation.TraceDecision(('command-action-'+$Arguments.Action.ToLowerInvariant()),1)
         $Operation.ThrowIfCancellationRequested()
         $Operation.Report("Waiting for $($Arguments.Action) response from $($Arguments.GameName)")
+        $shared=$Arguments.SharedState
+        $target=$Arguments.Pin
+        $entry=if($shared.RunningServers){$shared.RunningServers[$Arguments.Prefix]}
+        $currentProfile=if($shared.Profiles){$shared.Profiles[$Arguments.Prefix]}
+        if($shared.ProfileStoreBusy -or ![object]::ReferenceEquals($target.Profile,$currentProfile) -or
+           ![object]::ReferenceEquals($target.Entry,$entry) -or $target.Started -ne $entry.StartTime -or $target.ProcessId -ne $entry.Pid){
+            return @{Success=$false;Message='The selected server changed. No command sent.';Debug=@()}
+        }
         $resultData=switch($Arguments.Action){
             Send {Invoke-ServerCommandText -Prefix $Arguments.Prefix -Command $Arguments.CommandText -ForceRest:$Arguments.ForceRest -ForceSatisfactoryApi:$Arguments.ForceApi -VerboseDebug:$Arguments.VerboseDebug -SharedState $Arguments.SharedState -OperationContext $Operation}
             Telnet {Test-TelnetConnection -Prefix $Arguments.Prefix -VerboseDebug:$Arguments.VerboseDebug -SharedState $Arguments.SharedState -OperationContext $Operation}
@@ -532,22 +553,31 @@ function Start-EccCommandWork {
                 $request=@{Source='UI';RequestedAt=Get-Date;RequestId=$id;SessionStart=$session}
                 if($shared.PlayersRequests){$shared.PlayersRequests[$Arguments.Prefix]=$request}
                 try{
-                $result=Invoke-ProfileCommand -Prefix $Arguments.Prefix -CommandName 'players' -SharedState $shared -OperationContext $Operation
+                $result=Invoke-ProfileCommand -Prefix $Arguments.Prefix -CommandName 'players' -SharedState $shared -OperationContext $Operation -PlayerRequest $request
                 $ready=$false;$names=@()
                 if($result.Success -and $shared.LatestPlayers){
                     $Operation.TraceDecision('command-player-wait-start',1)
                     $Operation.Report('Waiting for online-player response')
                     for($i=0;$i -lt 25;$i++){
                         $Operation.ThrowIfCancellationRequested()
+                        # The log parser removes a completed request after publishing its receipt.
+                        # A different pending request still supersedes this one.
+                        $pending=$shared.PlayersRequests[$Arguments.Prefix]
+                        if(![object]::ReferenceEquals($entry,$shared.RunningServers[$Arguments.Prefix]) -or
+                           ($null -ne $pending -and ![object]::ReferenceEquals($request,$pending))){break}
                         $owner=$shared.PlayerObservationHealth[$Arguments.Prefix]
                         $receipt=$owner.Receipt
                         if($session -and $receipt.RequestId -eq $id -and $receipt.At -ge $request.RequestedAt -and
                            $shared.RunningServers[$Arguments.Prefix].StartTime -eq $session){
                             $names=@($shared.LatestPlayers[$Arguments.Prefix])
-                            $ready=$names.Count -eq $receipt.Count -and [object]::ReferenceEquals($owner.Receipt,$receipt)
+                            $pending=$shared.PlayersRequests[$Arguments.Prefix]
+                            $ready=$names.Count -eq $receipt.Count -and [object]::ReferenceEquals($owner.Receipt,$receipt) -and
+                                [object]::ReferenceEquals($entry,$shared.RunningServers[$Arguments.Prefix]) -and
+                                ($null -eq $pending -or [object]::ReferenceEquals($request,$pending))
                             if($ready){break}
                             $names=@()
                         }
+                        if($null -eq $pending){break}
                         Start-Sleep -Milliseconds 200
                     }
                 }
@@ -572,10 +602,16 @@ function Start-EccCommandWork {
     }
     $completion={param($snapshot,$data)
         $result=if($null -ne $data){$data}else{@{Success=$false;Message=$snapshot.Message;Debug=@()}}
+        $currentProfile=if($SharedState.Profiles){$SharedState.Profiles[$Prefix]}
+        $entry=if($SharedState.RunningServers){$SharedState.RunningServers[$Prefix]}
+        if(![object]::ReferenceEquals($pin.Profile,$currentProfile) -or ![object]::ReferenceEquals($pin.Entry,$entry) -or
+           $pin.Started -ne $entry.StartTime -or $pin.ProcessId -ne $entry.Pid){
+            $result=@{Success=$false;Message='The selected server changed. Result discarded. Check server output before retrying.';Debug=@()}
+        }
         & $OnComplete $result
     }.GetNewClosure()
     Start-EccOperation -Name "$Action command - $GameName" -ResourceKey ('server:'+$Prefix.ToUpperInvariant()) -Worker $worker -Arguments @{
-        ModulesDir=$ModulesDir;SharedState=$SharedState;Prefix=$Prefix;GameName=$GameName;Action=$Action;
+        ModulesDir=$ModulesDir;SharedState=$SharedState;Prefix=$Prefix;GameName=$GameName;Action=$Action;Pin=$pin;
         CommandText=$CommandText;ForceRest=$ForceRest;ForceApi=$ForceApi;VerboseDebug=$VerboseDebug;LogPaths=$LogPaths
     } -CanCancel:($Action -notin @('Send','StdIn')) -OnCompleted $completion -Owner $Owner
 }

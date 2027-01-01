@@ -5,11 +5,15 @@ namespace Ecc.Desktop;
 internal sealed class AgentDelegation(TimeProvider? time=null)
 {
     internal sealed record Scope(string User,string Agent,string Profile,string Role,bool CanRead,bool CanAct);
-    internal sealed record Pin(string Revision,int Pid,long Started);
+    internal sealed record Pin(string Revision,int Pid,long Started,string GameIdentity="");
     internal sealed record Decision(bool Allowed,string Status,string Id="");
     internal sealed record Roster(int Count,long Observed,long Until);
     private sealed record Proposal(Scope Owner,Pin Target,string Id,long Created,long? Approved=null,long? Began=null,
-        long? WatchFrom=null,long? LastPoll=null,long? Positive=null,long? Empty=null);
+        long? WatchFrom=null,long? LastPoll=null,long? Positive=null,long? Empty=null)
+    {
+        // This correlation value survives record copies but never authorizes a transition.
+        internal string AuditId {get;}=Guid.NewGuid().ToString("N");
+    }
     private readonly TimeProvider clock=time??TimeProvider.System;
     private static readonly TimeSpan GrantLifetime=TimeSpan.FromMinutes(15);
     private readonly object gate=new();
@@ -27,12 +31,12 @@ internal sealed class AgentDelegation(TimeProvider? time=null)
     private static bool Valid(Pin p)=>p.Pid>0 && p.Started>0 &&
         p.Revision is {Length:64} && p.Revision.All(char.IsAsciiHexDigitUpper);
 
-    // Only validated identifiers, fixed reasons and host-issued IDs are logged.
+    // Keep the actionable approval ticket out of every diagnostic sink.
     private Decision Audit(long start,Scope? actor,string operation,bool ok,string status,Proposal? item=null)
     {
         const string area="Agent delegation";
         var who=actor!=null&&Valid(actor)?$"{actor.User}/{actor.Agent}/{actor.Role} [{actor.Profile}]":"unassigned";
-        var detail=$"{who} {operation} {item?.Id} {(item?.WatchFrom!=null?"last-player-out ":"")}{status}";
+        var detail=$"{who} {operation} {item?.AuditId} {(item?.WatchFrom!=null?"last-player-out ":"")}{status}";
         DesktopTrace.Log("DEBUG",area,detail);
         DesktopTrace.Log(ok?"CONTEXT":"ERROR",area,detail);
         DesktopTrace.Log("PERF",area,detail,clock.GetElapsedTime(item?.Began??start).TotalMilliseconds);
@@ -83,7 +87,8 @@ internal sealed class AgentDelegation(TimeProvider? time=null)
             Clear(now,"revoked");
             return "revoked";
         }
-        if(action&&(!g.CanAct||g.Role=="Observer"))return "denied";
+        // An equivalent replacement grant must not reactivate work captured before disable.
+        if(!ReferenceEquals(current,g)||action&&(!g.CanAct||g.Role=="Observer"))return "denied";
         if(pending is {Began:null} p && (clock.GetElapsedTime(p.Created,now)>=TimeSpan.FromSeconds(p.WatchFrom!=null?300:60)||
             p.Approved is long approved&&clock.GetElapsedTime(approved,now)>=TimeSpan.FromSeconds(30))){
             pending=null;

@@ -3,12 +3,12 @@
 function Find-DesktopProfileResources($Profile){
     $clock=[Diagnostics.Stopwatch]::StartNew()
     $failed=$false
-    $result=@{java='';javaOnPath=$false;executable='';config='';ConfigRoot='';ServerLogRoot='';ServerLogPath=''}
+    $result=@{java='';javaSource='';javaIssue='';javaOnPath=$false;executable='';config='';ConfigRoot='';ServerLogRoot='';ServerLogPath=''}
     try{
         $game=[string]$Profile.KnownGame
         $base=LocalPath ([Environment]::ExpandEnvironmentVariables([string]$Profile.FolderPath))
         # Match the directory exclusions in Web/detect.js, including imported absolute roots.
-        $inactive='(?:^|[\\/])(?:backups?|archives?|archived|old|\.bak)(?:[ _.-][^\\/]*)?(?:[\\/]|$)'
+        $inactive='(?:^|[\\/])(?:old(?:[ _.-][^\\/]*)?|\.ecc-(?:server-update-|[^\\/]*staging)[^\\/]*|(?:[^\\/]*[ _.-])?(?:backups?|archives?|archived|bak|rollback)(?:[ _.-][^\\/]*)?)(?:[\\/]|$)'
         if($base.Length -le 3 -or $base -match $inactive -or ![IO.Directory]::Exists($base)){return $result}
         function Resolve-DiscoveryPath([string]$folder,[string]$leaf='', [switch]$Directory){
             if(!$folder -or $folder -notmatch '^[a-z]:[\\/]' -or $leaf -match '(^|[\\/])\.\.([\\/]|$)|[:*?"<>|]' -or [IO.Path]::IsPathRooted($leaf)){return}
@@ -25,44 +25,65 @@ function Find-DesktopProfileResources($Profile){
             & $manager {param($key) $script:KnownGames[$key]} $game
         }
         $hints=@($template.ExeHints)
-        $archives=$null
         # The profile worker normally supplies the game catalog. Tests and
         # imported profiles may only have the server directory and game key.
         $fallback=@{
             Minecraft='server.jar','run.bat','start.bat';Hytale='HytaleServer.jar','Server\HytaleServer.jar','start.bat'
-            Palworld='PalServer.exe';ProjectZomboid='StartServer64.bat';Valheim='valheim_server.exe','start_headless_server.bat'
+            Palworld='PalServer.exe';ProjectZomboid='StartServer64.bat','StartServer64_nosteam.bat','ProjectZomboidServer.bat';Valheim='valheim_server.exe','start_headless_server.bat'
             '7DaysToDie'='7DaysToDieServer.exe','startdedicated.bat';SPT='SPT_Runtime\SPT.Server.exe','SPT.Server.exe'
             Satisfactory='FactoryServer.exe'
         }
-        foreach($hint in (($hints+@($fallback[$game]))|Select-Object -First 32)){
-            if(!$hint -or $hint -eq 'java.exe' -or $hint -notmatch '\.(bat|exe|jar|lnk)$' -or $hint -match '^\.ecc-'){continue}
-            if($game -eq 'Minecraft' -and $hint.Contains('*')){
-                if($null -eq $archives){
-                    try{
-                        $archives=@([IO.Directory]::EnumerateFiles($base)|Select-Object -First 256|ForEach-Object {
-                            [IO.Path]::GetFileName($_)
-                        }|Where-Object {$_ -match '^[\w.+ -]+\.jar$' -and $_ -notmatch '-(installer|sources|javadoc)\.jar$'})
-                    }catch{$archives=@()}
+        $choices=@(($hints+@($fallback[$game]))|Select-Object -First 32)
+        # The Valheim BAT supplies world and network settings omitted by the bare EXE.
+        if($game -eq 'Valheim'){$choices=@('start_headless_server.bat')+$choices}
+        if($game -in 'Minecraft','Hytale'){
+            # Count all recognized server archives before suggesting a repair.
+            # A partial listing or two candidates does not identify the active one.
+            $choices=@()
+            try{
+                $jars=if($game -eq 'Hytale'){
+                    @('HytaleServer.jar','Server\HytaleServer.jar')|Where-Object {Resolve-DiscoveryPath $base $_}
+                }else{
+                    $entries=@([IO.Directory]::EnumerateFiles($base,'*.jar')|Select-Object -First 257)
+                    if($entries.Count -gt 256){throw 'Incomplete JAR listing'}
+                    foreach($entry in $entries){
+                        $name=[IO.Path]::GetFileName($entry)
+                        if($name -match '(?:^|[._ -])(?:installer|sources?|javadoc)(?:[._ -].*)?\.jar$'){continue}
+                        if($name -match '^(?:server|(?:minecraft[_-]server|paper|spigot|purpur|fabric-server(?:-launch)?|(?:neo)?forge(?:-server)?)(?:[._-][\w.+-]+)?)\.jar$'){$name}
+                    }
                 }
-                $matchesForHint=@($archives|Where-Object {$_ -like $hint})
-                if($matchesForHint.Count -ne 1){continue}
-                $hint=$matchesForHint[0]
+                $jars=@($jars|Where-Object {$_})
+                if($jars.Count -eq 1){$choices=$jars}
+                elseif(!$jars.Count){$choices=@($fallback[$game]|Where-Object {$_ -match '\.bat$'})}
+            }catch{} # An unreadable folder is not an automatic repair suggestion.
+        }
+        foreach($hint in $choices){
+            if(!$hint -or $hint -eq 'java.exe' -or $hint -notmatch '\.(bat|exe|jar|lnk)$' -or $hint -match '^\.ecc-'){continue}
+            if([IO.Path]::GetDirectoryName($hint) -match $inactive){continue}
+            $candidate=Resolve-DiscoveryPath $base $hint
+            if(!$candidate){continue}
+            if($hint -match '\.jar$'){
+                try{
+                    $inputFile=[IO.File]::Open($candidate,'Open','Read','ReadWrite')
+                    try{if(!$inputFile.Length){continue}}finally{$inputFile.Dispose()}
+                }catch{continue}
             }
-            if([IO.Path]::GetDirectoryName($hint) -notmatch $inactive -and (Resolve-DiscoveryPath $base $hint)){$result.executable=$hint;break}
+            $result.executable=$hint
+            break
         }
         if($game -in 'Minecraft','Hytale' -or $Profile.Executable -match '(^java(\.exe)?$|\.jar$)'){
-            foreach($entry in ([string]$env:PATH -split ';'|Select-Object -First 128)){
-                $candidate=Resolve-DiscoveryPath ([Environment]::ExpandEnvironmentVariables($entry.Trim().Trim('"'))) 'java.exe'
-                if($candidate){$result.java=$candidate;$result.javaOnPath=$true;break}
+            $java=Get-EccLaunchJava $Profile
+            if($java){
+                $result.java=[string]$java.path
+                $result.javaSource=$java.source
+                $result.javaIssue=[string]$java.issue
+                $result.javaOnPath=$java.source -eq 'PATH'
             }
-            if(!$result.java){
+            if(!$java){
+                # Review-only suggestions must not replace an explicit override.
                 foreach($leaf in 'jre\bin\java.exe','jdk\bin\java.exe','runtime\bin\java.exe','java\bin\java.exe','java.exe'){
                     $candidate=Resolve-DiscoveryPath $base $leaf
                     if($candidate){$result.java=$candidate;break}
-                }
-                if(!$result.java -and $env:JAVA_HOME){
-                    $candidate=Resolve-DiscoveryPath $env:JAVA_HOME.Trim('"') 'bin\java.exe'
-                    if($candidate){$result.java=$candidate}
                 }
                 if(!$result.java -and $env:ProgramFiles){
                     foreach($vendor in 'Java','Eclipse Adoptium','Microsoft','Zulu'){

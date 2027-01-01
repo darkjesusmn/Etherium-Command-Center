@@ -45,7 +45,7 @@ function Get-PzInventory {
             else{$warnings.Add('Select the active server INI in Profile Editor to see and edit enabled mods.')}
         }
         if($result.configPath){
-            $source=[Ecc.ConfigFiles]::Read($result.configPath,$null)
+            $source=[Ecc.ConfigFiles]::ReadExistingConfig($result.configPath,$null)
             $result.configHash=$source.Hash
             $settings=@{}
             foreach($line in $source.Text -split '[\r\n]+'){

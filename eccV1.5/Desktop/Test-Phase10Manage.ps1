@@ -21,7 +21,7 @@ function Assert-Blocked($Action,$Reason){
 function New-ManagedFixture([string]$Project,[string]$Name,[string[]]$Dependencies=@()){
     $inputPath="$fixture\input"
     [IO.File]::WriteAllText($inputPath,"fixture $Project")
-    $stage=Invoke-EccModStage -Source $inputPath -RelativePath $Name -EccRoot $fixture -StageRoot "$fixture\Requirements\Downloads\ModStaging\$([guid]::NewGuid().ToString('N'))"
+    $stage=Invoke-EccModStage -Source $inputPath -RelativePath $Name -EccRoot $fixture -StageRoot "$fixture\Requirements\GameWork\ModStaging\$([guid]::NewGuid().ToString('N'))"
     $stage|Add-Member -NotePropertyMembers @{ProjectId=$Project;FileId='101';Name="Fixture $Project";Required=$Dependencies}
     $stage
 }
@@ -103,23 +103,23 @@ try{
     $gone=Get-ManagedFixture 2 Removed
     Assert-Blocked {Invoke-ManagedFixture $gone Enable} 'no longer current'
     [IO.File]::WriteAllText("$mods\plugin.jar",'manual')
-    Assert-Blocked {Invoke-EccModTransaction @params -RestoreId $removed.Id -CanApply $ok} 'occupied'
+    Assert-Blocked {Invoke-EccModTransaction @params -RestoreId $removed.Id -CanApply $ok} 'No previous server files'
+    if([IO.File]::ReadAllText("$mods\plugin.jar") -ne 'manual'){throw 'Manual file overwritten.'}
     [IO.File]::Delete("$mods\plugin.jar")
-    Invoke-EccModTransaction @params -RestoreId $removed.Id -CanApply $ok
-    $null=Get-ManagedFixture 2 Disabled
-    Invoke-EccModTransaction @params -RestoreId $off.Id -CanApply $ok
+    Assert-Blocked {Invoke-EccModTransaction @params -RestoreId $removed.Id -CanApply $ok} 'No previous server files'
+    $null=Invoke-EccModTransaction @params -Stage $plugin -CanApply $ok
     $b=Get-ManagedFixture 2 Enabled
     $removed=Invoke-ManagedFixture $b Uninstall
     $null=Get-ManagedFixture 2 Removed
-    $backup="$fixture\Backups\Mods\MC\$($removed.Id)\files\plugin.jar"
-    if((Get-EccModHash $backup) -ne $b.Sha256 -or !$removed.RestartRequired){throw 'Uninstall backup or restart requirement missing.'}
-    Invoke-EccModTransaction @params -RestoreId $removed.Id -CanApply $ok
-    $null=Get-ManagedFixture 2 Enabled
+    $backup="$fixture\Requirements\GameWork\Mods\MC\$($removed.Id)\files\plugin.jar"
+    if([IO.File]::Exists($backup) -or !$removed.RestartRequired){throw 'Unexpected uninstall backup or missing restart requirement.'}
+    Assert-Blocked {Invoke-EccModTransaction @params -RestoreId $removed.Id -CanApply $ok} 'No previous server files'
+    $null=Get-ManagedFixture 2 Removed
     foreach($level in 'DEBUG','ERROR','PERF','CONTEXT'){
         if(!($script:events -match "^$level ")){throw 'Missing worker diagnostics.'}
     }
     if($script:events -match 'plugin.jar|library.jar|[A-Z]:\\'){throw 'Private data in trace.'}
-    "PASS managed Minecraft enable, disable, both uninstall states, backups, restore and cancellation. $script:blocked negative checks."
+    "PASS managed Minecraft enable, disable, both uninstall states, metadata-only history, rename restore and cancellation. $script:blocked negative checks."
 }finally{
     if([IO.Path]::GetDirectoryName($fixture) -eq $PSScriptRoot -and [IO.Path]::GetFileName($fixture) -match '^m10-[a-f0-9]{32}$' -and
        [IO.Directory]::Exists($fixture)){[IO.Directory]::Delete((LocalPath $fixture),$true)}

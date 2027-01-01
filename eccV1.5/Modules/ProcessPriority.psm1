@@ -46,16 +46,105 @@ function _PublishEccPriorityStatus {
         }
     }finally{[Threading.Monitor]::Exit($SharedState.SyncRoot)}
 }
+function Get-EccOwnedGameRoles {
+    param($Owner,$Entry,$Profile,[string]$Prefix,[object[]]$Members)
+    # Kernel job membership includes the launcher, helper consoles and game.
+    # Never infer that a game exited merely because its launcher is quiet.
+    $stamp=($Members|ForEach-Object {"$($_.Pid):$($_.StartedUtc)"}) -join ','
+    if($Entry.DesktopRoleView -and $Entry.DesktopRoleView.Generation -ceq $Owner.Generation -and $Entry.DesktopRoleView.Stamp -ceq $stamp){return $Entry.DesktopRoleView}
+    $expected=switch([string]$Profile.KnownGame){
+        'Minecraft' {if($Profile.EditionId -eq 'bed' -or $Profile.Executable -match '(^|[\\/])bedrock_server\.exe$'){'bedrock_server'}else{'java';'javaw';'minecraft_server'}}
+        'Hytale' {'java';'javaw';'HytaleServer'}
+        'ProjectZomboid' {'java';'javaw';'ProjectZomboid64';'ProjectZomboid32';'ZuluPlatformx64Architecture'}
+        'Palworld' {'PalServer-Win64-Shipping';'PalServer-Win64-Shipping-Cmd'}
+        'Satisfactory' {'FactoryServer-Win64-Shipping';'FactoryServer-Win64-Shipping-Cmd'}
+        '7DaysToDie' {'7DaysToDieServer'}
+        'SPT' {'SPT.Server';'Aki.Server'}
+        'Valheim' {'valheim_server'}
+        'Terraria' {'TerrariaServer';'tModLoaderServer'}
+        'Rust' {'RustDedicated'}
+        'Ark' {if($Profile.Executable -match '(^|[\\/])ArkAscendedServer\.exe$'){'ArkAscendedServer'}elseif($Profile.Executable -match '(^|[\\/])ShooterGameServer\.exe$'){'ShooterGameServer'}}
+    }
+    # A direct JVM is the process ECC launched with the selected arguments.
+    # Never treat a second Java helper as the selected JAR. A BAT controls its
+    # own runtime, so only its named, job-owned child can establish a target.
+    $exe=[string]$Profile.Executable
+    $native=[string]$Entry.DesktopNativeImage
+    $folder=[IO.Path]::GetFullPath($Profile.FolderPath).TrimEnd('\')+'\'
+    $directJava=$exe -in 'java','java.exe' -or $exe -match '\.jar$'
+    $target=if($directJava){
+        if($Profile.DesktopJavaPath){$Profile.DesktopJavaPath}else{$native}
+    }elseif($exe -match '\.exe$'){
+        [IO.Path]::GetFullPath([IO.Path]::Combine($folder,$exe))
+    }elseif($exe -match '\.lnk$'){$native}
+    $shells='cmd','powershell','pwsh','WindowsTerminal','OpenConsole','wscript','cscript','PalServer','FactoryServer'
+    $wrapper=$exe -match '\.(bat|cmd)$' -or ($target -and [IO.Path]::GetFileNameWithoutExtension($target) -in $shells)
+    $names=if($expected){$expected}else{[string]$Profile.ProcessName -replace '\.exe$',''}
+    $starting=$false
+    $games=@();$launchers=@();$unknown=@();$details=@()
+    foreach($m in $Members){
+        $proc=[Diagnostics.Process]::GetProcessById($m.Pid)
+        try{
+            [void]$proc.Handle
+            $birth=$proc.StartTime.ToUniversalTime().Ticks
+            if(($birth-($birth%10L)) -ne $m.StartedUtc -or !$Owner.VerifyMember($m.Pid,$m.StartedUtc)){throw 'Owned process changed during inspection.'}
+            $name=$proc.ProcessName
+            $root=$m.Pid -eq $Owner.RootProcess.Id -and $m.StartedUtc -eq $Owner.RootStartedUtc
+            if($name -eq 'conhost' -or $name -in $shells){
+                $role='launcher';$launchers+=$m
+                if($root -and $name -ne 'conhost'){$starting=$true}
+            }else{
+                $match=$false
+                if($name -ne 'FikaHeadlessManager'){
+                    if($wrapper -and $name -in $names){
+                        if($name -in 'java','javaw'){
+                            $match=$Owner.IsServerJvm($m.Pid,$m.StartedUtc,$Profile.KnownGame,$folder,$Entry.JavaArchive)
+                        }else{$match=$proc.MainModule.FileName.StartsWith($folder,[StringComparison]::OrdinalIgnoreCase)}
+                    }elseif(!$wrapper -and $target -and ($root -or [IO.Path]::GetFileName($native) -eq 'cmd.exe')){
+                        # ShellRedirect wraps the exact selected EXE in cmd.exe.
+                        $match=$proc.MainModule.FileName -eq $target -and (!$directJava -or ($root -and $name -eq 'java'))
+                    }
+                }
+                if($match){$role='game';$games+=$m}
+                else{$role='unclassified';$unknown+=$m}
+            }
+            $safe=($name -replace '[^a-zA-Z0-9_.-]','_')
+            $details+="$safe.exe PID $($m.Pid) [$role]"
+        }finally{$proc.Dispose()}
+    }
+    if($games.Count -gt 1){
+        $unknown+=$games
+        $games=@()
+        $details=$details -replace '\[game\]','[ambiguous]'
+    }
+    $starting=$starting -and !$Entry.DesktopObservedGame -and !$unknown.Count
+    # An unclassified member could be a replacement game. Do not grant offline
+    # status until an observed game exited and only identified wrappers remain.
+    $pending=$Entry.DesktopObservedGame -and !$games.Count -and !$unknown.Count -and $launchers.Count
+    $reason=if($games.Count){'Game process verified.'}elseif($pending){'Game exited. Launcher still owned. New starts blocked.'}elseif($starting){'Waiting for the launcher to start a verified game.'}elseif(!$Members.Count){'All owned processes exited.'}else{'Game identity not confirmed. Save and stop withheld.'}
+    return @{Generation=$Owner.Generation;Stamp=$stamp;Members=$Members;Games=$games;Launchers=$launchers;Pending=$pending;LauncherStarting=$starting;Reason=$reason;Details=($details -join '; ')}
+}
+function Get-EccPriorityServerMembers {
+    param($SharedState,$Prefix,$Binding,[object[]]$Members)
+    # The job proves ownership, not which member is the game. Keep standalone
+    # non-server jobs on their existing job membership contract.
+    if(!$SharedState.DesktopTrackLaunch -and !$Binding.RuntimeEntry){return $Members}
+    $entry=$SharedState.RunningServers[$Prefix]
+    if(!$Binding -or !$entry -or ![object]::ReferenceEquals($entry,$Binding.RuntimeEntry)){throw 'Server launch binding changed. Refresh before applying priority.'}
+    $view=Get-EccOwnedGameRoles $Binding.Owner $entry $SharedState.Profiles[$Prefix] $Prefix $Members
+    return $view.Games
+}
 function Set-EccLaunchedProcessPriority {
     param([Parameter(Mandatory=$true)]$Process,[Parameter(Mandatory=$true)][hashtable]$Profile,
         [Parameter(Mandatory=$true)][hashtable]$SharedState,[ValidateSet('Server','Fika','ServerChildren','FikaChildren')][string]$Source='Server',
-        [switch]$TrackDefaultLaunch)
+        [switch]$TrackDefaultLaunch,[string]$LaunchedImage)
     $requested=if($Profile.ProcessPriority){[string]$Profile.ProcessPriority}else{'Default'}
     $result=[ordered]@{Source=$Source;Requested=$requested;Actual=$null;Applied=$false;Skipped=$false;Pid=$null;StartedUtc=$null;Failure='';AtUtc=[datetime]::UtcNow.ToString('o');WriteAttempted=$false;WriteReturned=$false}
-    if($requested -eq 'Default'){
+    $launcher=$Source -eq 'Server' -and $LaunchedImage -and [IO.Path]::GetFileNameWithoutExtension($LaunchedImage) -in 'cmd','powershell','pwsh','WindowsTerminal','OpenConsole','wscript','cscript','PalServer','FactoryServer'
+    if($requested -eq 'Default' -or $launcher){
         # A suspended wrapper still needs birth-checked job ownership.
         # Default is excluded from descendant priority writes.
-        if($TrackDefaultLaunch){
+        if($TrackDefaultLaunch -or $launcher){
             $result.Pid=$Process.Id
             $result.StartedUtc=$Process.StartTime.ToUniversalTime().Ticks
         }
@@ -109,6 +198,13 @@ function New-EccPriorityApplyRequest {
             $root=if($SharedState.PriorityLaunchRoots){$SharedState.PriorityLaunchRoots[$key]}else{$null}
             $job=if($SharedState.PriorityLaunchJobs){$SharedState.PriorityLaunchJobs[$key]}else{$null}
             $pins[$source]=@{Pid=$(if($entry){[int]$entry.Pid}else{0});StartedUtc=$(if($entry){([datetime]$entry.StartTime).ToUniversalTime().Ticks}else{0L});RootGeneration=$(if($root){[string]$root.Generation}else{''});JobGeneration=$(if($job){[string]$job.Owner.Generation}else{''})}
+            if($source -eq 'Server' -and ($entry -or $job) -and ($SharedState.DesktopTrackLaunch -or $job.RuntimeEntry)){
+                if(!$job -or !$entry){throw 'Priority needs a verified server launch job.'}
+                $games=@(Get-EccPriorityServerMembers $SharedState $prefixKey $job @($job.Owner.Snapshot()))
+                if($games.Count -ne 1){throw 'Priority needs one verified game process. Wait for startup or review the launcher.'}
+                $pins[$source].GamePid=$games[0].Pid
+                $pins[$source].GameBirth=$games[0].StartedUtc
+            }
         }
     }finally{[Threading.Monitor]::Exit($SharedState.SyncRoot)}
     @{Prefix=$prefixKey;Requested=$Requested;Pins=$pins;RealTimeConfirmed=[bool]$RealTimeConfirmed;Id=[guid]::NewGuid().ToString('N')}
@@ -127,6 +223,11 @@ function _AssertEccPriorityRequest {
         $root=if($SharedState.PriorityLaunchRoots){$SharedState.PriorityLaunchRoots[$key]}else{$null}
         $job=if($SharedState.PriorityLaunchJobs){$SharedState.PriorityLaunchJobs[$key]}else{$null}
         if([string]$root.Generation -cne $pin.RootGeneration -or [string]$job.Owner.Generation -cne $pin.JobGeneration){throw 'Launch ownership changed; live apply refused.'}
+        if($source -eq 'Server' -and $entry -and ($SharedState.DesktopTrackLaunch -or $job.RuntimeEntry)){
+            if(!$job -or !$pin.GamePid){throw 'Server identity not pinned. Refresh before applying priority.'}
+            $games=@(Get-EccPriorityServerMembers $SharedState $Request.Prefix $job @($job.Owner.Snapshot()))
+            if($games.Count -ne 1 -or $games[0].Pid -ne $pin.GamePid -or $games[0].StartedUtc -ne $pin.GameBirth){throw 'The game changed under its launcher. Refresh before applying priority.'}
+        }
     }
 }
 function _GetEccPriorityTopology {
@@ -169,7 +270,14 @@ function Invoke-EccLiveProcessPriority {
         if($otherActive -and $bindings.Count){try{$topology=@(_GetEccPriorityTopology)}catch{$isolationUnavailable=$true;$issues.Add('Other-profile ancestry could not be checked; child targets are refused.')}}
         foreach($source in $bindings.Keys){
             $binding=$bindings[$source];$members=@()
-            if($binding.Job){$members=@($binding.Job.Owner.Snapshot())}
+            if($binding.Job){
+                $members=@($binding.Job.Owner.Snapshot())
+                $pin=$Request.Pins[$source]
+                if($source -eq 'Server' -and $pin.GamePid){
+                    $members=@($members|Where-Object {$_.Pid -eq $pin.GamePid -and $_.StartedUtc -eq $pin.GameBirth})
+                    if($members.Count -ne 1){throw 'Verified game exited before priority could be applied.'}
+                }
+            }
             else{
                 $birth=[long]$Request.Pins[$source].StartedUtc;$birth-=$birth%10L
                 $members=@([pscustomobject]@{Pid=$Request.Pins[$source].Pid;StartedUtc=$birth})
@@ -269,6 +377,6 @@ function Invoke-EccLiveProcessPriority {
     if($SharedState.LogQueue){$SharedState.LogQueue.Enqueue('[Priority]['+$prefix+'] '+$message);foreach($issue in $issues){$SharedState.LogQueue.Enqueue('[WARN][Priority]['+$prefix+'] '+$issue)};foreach($row in $rows){if($row.Failure){$SharedState.LogQueue.Enqueue('[WARN][Priority]['+$prefix+'] PID '+$row.Pid+': '+$row.Failure)}}}
     return $result
 }
-Export-ModuleMember -Function Set-EccLaunchedProcessPriority,New-EccPriorityApplyRequest,Invoke-EccLiveProcessPriority,Remove-EccPriorityProfileHistory
+Export-ModuleMember -Function Set-EccLaunchedProcessPriority,New-EccPriorityApplyRequest,Invoke-EccLiveProcessPriority,Remove-EccPriorityProfileHistory,Get-EccOwnedGameRoles,Get-EccPriorityServerMembers
 
 if($script:eccModuleProbe){& $script:eccModuleProbe 'Import.ProcessPriority' $script:eccImportClock $false}

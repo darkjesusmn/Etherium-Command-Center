@@ -6,7 +6,24 @@ function Get-EccModStore([string]$EccRoot,[string]$Prefix,[string]$Revision){
     $null=Resolve-EccModRelativePath $Prefix
     $base=(LocalPath $EccRoot).TrimEnd('\')
     if($base.Length -lt 4 -or ![IO.Directory]::Exists($base)){Refuse 'Invalid ECC data root.'}
-    LocalPath "$base\Backups\Mods\$Prefix"
+    LocalPath "$base\Requirements\GameWork\Mods\$Prefix"
+}
+
+# Existing recovery files stay where their owner put them. New authenticated
+# history imports only the old index rows. Never rewrite or move old payloads.
+function Get-EccLegacyModStore([string]$Store){
+    if($Store -match '\A(.+)\\Requirements\\GameWork\\Mods\\([A-Z0-9_-]{1,32})\z'){
+        return LocalPath "$($Matches[1])\Backups\Mods\$($Matches[2])"
+    }
+}
+function Get-EccModReceiptFolder([string]$Store,[string]$Id){
+    if($Id -cnotmatch '\A[0-9a-f]{32}\z'){Refuse 'Invalid mod history identifier.'}
+    $folder=LocalPath "$Store\$Id"
+    if(![IO.Directory]::Exists($folder)){
+        $old=Get-EccLegacyModStore $Store
+        if($old){return LocalPath "$old\$Id"}
+    }
+    return $folder
 }
 
 function Get-EccModScope([string]$EccRoot,[string]$GameRoot){
@@ -16,6 +33,13 @@ function Get-EccModScope([string]$EccRoot,[string]$GameRoot){
     $hash=[Security.Cryptography.SHA256]::Create()
     try{[BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($identity.ToUpperInvariant()))).Replace('-','')}
     finally{$hash.Dispose()}
+}
+
+function Get-EccLocalModVault([string]$EccRoot,[string]$GameRoot){
+    $scope=Get-EccModScope $EccRoot $GameRoot
+    # Use a short folder key for Win32 path limits. Each record is still
+    # checked against the full scope and prefix before it can be used.
+    LocalPath "$EccRoot\Requirements\GameWork\LocalMods\$($scope.Substring(0,16))"
 }
 
 function Read-EccModBytes([string]$Path,[int]$Limit){
@@ -41,9 +65,7 @@ function Write-EccModBytes([string]$Path,[byte[]]$Bytes,[switch]$Replace){
     try{
         try{$writer.Write($Bytes,0,$Bytes.Length);$writer.Flush($true)}finally{$writer.Dispose()}
         if($Replace){
-            [IO.File]::Replace($temp,$target,"$temp.old")
-            # The new file is committed even if the old copy cannot be removed.
-            try{[IO.File]::Delete((LocalPath "$temp.old"))}catch{}
+            [IO.File]::Replace($temp,$target,[System.Management.Automation.Language.NullString]::Value)
         }else{[IO.File]::Move($temp,$target)}
     }finally{if([IO.File]::Exists($temp)){[IO.File]::Delete((LocalPath $temp))}}
 }
@@ -52,7 +74,11 @@ function Read-EccModIndex([string]$Store){
     $path=LocalPath "$Store\history.dat"
     $key=LocalPath "$Store\history.key"
     $index=@{Path=$path;KeyPath=$key;Rows=[Collections.Generic.List[object]]::new();Key=$null}
-    if(![IO.File]::Exists($path) -and ![IO.File]::Exists($key)){return $index}
+    if(![IO.File]::Exists($path) -and ![IO.File]::Exists($key)){
+        $old=Get-EccLegacyModStore $Store
+        if($old -and [IO.Directory]::Exists($old)){$index.Rows=(Read-EccModIndex $old).Rows}
+        return $index
+    }
     if(![IO.File]::Exists($path) -or ![IO.File]::Exists($key)){Refuse 'Mod history is incomplete. Recover the history and key together.'}
     $index.Key=Read-EccModBytes $key 32
     $bytes=Read-EccModBytes $path 16MB
@@ -68,6 +94,65 @@ function Read-EccModIndex([string]$Store){
     return $index
 }
 
+# New detached packs and disabled units live in the portable installation.
+# A legacy pack is an existing server. Never create a fresh one at its old path.
+function Get-EccDetachedPack($EccRoot,$GameRoot,$PackId){
+    if($PackId -notmatch '\A[1-9][0-9]{0,18}\z'){Refuse 'Select a verified pack project.'}
+    if(((LocalPath $EccRoot).TrimEnd('\')+'\').StartsWith(((LocalPath $GameRoot).TrimEnd('\')+'\'),[StringComparison]::OrdinalIgnoreCase)){
+        Refuse 'ECC cannot be located inside the destination.'
+    }
+    $scope=(Get-EccModScope $EccRoot $GameRoot).Substring(0,16)
+    $portable=LocalPath "$EccRoot\Servers\$scope\ECC-ServerPacks\$PackId"
+    $legacy=LocalPath "$GameRoot\ECC-ServerPacks\$PackId"
+    if([IO.Directory]::Exists($legacy) -or [IO.File]::Exists($legacy)){
+        if([IO.Directory]::Exists($portable) -or [IO.File]::Exists($portable)){Refuse 'Two server pack folders exist. Resolve the duplicate before continuing.'}
+        return $legacy
+    }
+    return $portable
+}
+function Get-EccDisabledLibrary($EccRoot,$GameRoot){
+    if([IO.Path]::GetPathRoot($EccRoot) -eq [IO.Path]::GetPathRoot($GameRoot)){return}
+    $settings=[IO.Path]::GetFullPath("$EccRoot\Config\Settings.json")
+    # Hold the settings writer mutex through the worker's final rename and index update.
+    if(!$script:disabledSettingsMutex){
+        $hash=[Security.Cryptography.SHA256]::Create()
+        try{$name='Local\EccSettings'+[BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($settings.ToUpperInvariant())))}
+        finally{$hash.Dispose()}
+        $mutex=[Threading.Mutex]::new($false,$name)
+        try{$held=$mutex.WaitOne(5000)}catch [Threading.AbandonedMutexException]{$held=$true}
+        if(!$held){$mutex.Dispose();Refuse 'Settings are busy. Refresh the mod list and try again.'}
+        $script:disabledSettingsMutex=$mutex
+    }
+    try{
+        if(([IO.File]::GetAttributes("$EccRoot\Config") -band 1024) -or ([IO.File]::GetAttributes($settings) -band 1040)){throw 'Unsafe settings'}
+        $config=ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($settings)) -ErrorAction Stop
+        if($config -isnot [pscustomobject]){throw 'Invalid settings'}
+    }catch [IO.DirectoryNotFoundException]{return}
+    catch [IO.FileNotFoundException]{return}
+    catch{Refuse 'Check the saved Disabled mods settings.'}
+    if(!$config.PSObject.Properties['DesktopDisabledFolder']){return}
+    $path=$config.DesktopDisabledFolder
+    if($path -isnot [string]){Refuse 'Check the Disabled mods folder.'}
+    if(!$path -or [IO.Path]::GetPathRoot($path) -ne [IO.Path]::GetPathRoot($GameRoot)){return}
+    . "$PSScriptRoot\LocalGuards.ps1"
+    $library=Assert-EccDisabledFolder -Root $EccRoot -Path $path -Previous $path
+    foreach($protected in $GameRoot,$config.DesktopDownloadFolder){
+        if(!$protected){continue}
+        $other=[IO.Path]::GetFullPath($protected).TrimEnd('\')+'\'
+        if(($library+'\').StartsWith($other,[StringComparison]::OrdinalIgnoreCase) -or $other.StartsWith($library+'\',[StringComparison]::OrdinalIgnoreCase)){
+            Refuse 'Keep disabled mods outside game and download folders.'
+        }
+    }
+    LocalPath $library
+}
+function Get-EccSptDisabled($EccRoot,$GameRoot,$Kind){
+    if($Kind -notin 'SptServer','SptClient'){Refuse 'Unsupported SPT location.'}
+    $scope=(Get-EccModScope $EccRoot $GameRoot).Substring(0,16)
+    $library=Get-EccDisabledLibrary $EccRoot $GameRoot
+    if($library){return LocalPath "$library\SPT\$scope\$Kind"}
+    LocalPath "$EccRoot\Requirements\GameWork\DisabledMods\$scope\$Kind"
+}
+
 # Existing local mods keep their original destinations even when disabled or
 # removed files live in a recovery folder. Inspect every profile sharing the
 # installation. A different prefix must not appear to free the same filename.
@@ -76,7 +161,7 @@ function Get-EccLocalModClaims([string]$EccRoot,[string]$GameRoot,[string]$Kind,
     $roots=@($base)
     # A separate project folder can itself have a second saved profile.
     if($Kind -in 'HytalePack','MinecraftPack' -and $PackId -cmatch '\A[1-9][0-9]{0,18}\z'){
-        $roots+=LocalPath "$base\ECC-ServerPacks\$PackId"
+        $roots+=Get-EccDetachedPack $EccRoot $base $PackId
     }
     if($Kind -eq 'SptServer' -and [IO.Path]::GetFileName($base) -in 'SPT','SPT_Runtime'){
         $roots+=[IO.Path]::GetDirectoryName($base)
@@ -89,10 +174,13 @@ function Get-EccLocalModClaims([string]$EccRoot,[string]$GameRoot,[string]$Kind,
     $count=0
     $bytes=0L
     foreach($dir in $roots){
-        $vault=LocalPath "$dir\ECC-Local-Mods"
-        if(![IO.Directory]::Exists($vault)){continue}
         $scope=Get-EccModScope $EccRoot $dir
-        foreach($path in [IO.Directory]::EnumerateDirectories($vault)){
+        $localVault=Get-EccLocalModVault $EccRoot $dir
+        $legacy=LocalPath "$dir\ECC-Local-Mods"
+        $stores=foreach($vault in $localVault,$legacy){
+            if([IO.Directory]::Exists($vault)){[IO.Directory]::EnumerateDirectories($vault)}
+        }
+        foreach($path in $stores){
             $prefix=[IO.Path]::GetFileName($path)
             if($prefix -notmatch '\A[A-Z0-9_-]{1,32}\z'){continue}
             $store=LocalPath $path
@@ -125,7 +213,7 @@ function Assert-EccModDestination($Claims,[string]$Root,[string]$Relative){
 function Save-EccModIndex($Index){
     $json=ConvertTo-Json -InputObject @{Version=1;Rows=$Index.Rows.ToArray()} -Depth 8 -Compress
     $bytes=[Text.Encoding]::UTF8.GetBytes($json)
-    if($bytes.Length+32 -gt 16MB){Refuse 'Mod history is full. Preserve the backups before archiving history.'}
+    if($bytes.Length+32 -gt 16MB){Refuse 'Mod history is full. Review existing receipts before archiving history.'}
     $replace=$null -ne $Index.Key
     if(!$replace){
         $Index.Key=[byte[]]::new(32)
@@ -159,9 +247,10 @@ function Get-EccModHistory {
         Write-EccModEvent $Trace DEBUG 'Checking saved mod history and interrupted operations.'
         $store=Get-EccModStore $EccRoot $Prefix $Revision
         $scope=Get-EccModScope $EccRoot $GameRoot
-        if(![IO.Directory]::Exists($store)){$failed=$false;return}
-        $historyLock=[IO.File]::Open((LocalPath "$store\.lock"),'OpenOrCreate','ReadWrite','None')
-        [Ecc.ModStageIO]::EnsureRegular($historyLock)
+        if([IO.Directory]::Exists($store)){
+            $historyLock=[IO.File]::Open((LocalPath "$store\.lock"),'OpenOrCreate','ReadWrite','None')
+            [Ecc.ModStageIO]::EnsureRegular($historyLock)
+        }
         $index=Read-EccModIndex $store
         $blocked=$false
         foreach($item in $index.Rows){if($item.Status -eq 'Interrupted'){$blocked=$true;break}}
@@ -171,7 +260,8 @@ function Get-EccModHistory {
             [pscustomobject]@{
                 Id=$item.Id;ReceiptHash=$item.ReceiptHash;Kind=$item.Kind;PackId=$item.PackId
                 CreatedUtc=$item.CreatedUtc;Files=$item.Files;Packages=$item.Packages;Status=$item.Status
-                CanRestore=($item.Status -eq 'Interrupted' -or (!$blocked -and $item.Status -eq 'Installed'))
+                NoRestore=[bool]$item.NoRestore
+                CanRestore=(!$item.NoRestore -and ($item.Status -eq 'Interrupted' -or (!$blocked -and $item.Status -eq 'Installed')))
                 RestartRequired=($item.Status -in 'Installed','Interrupted')
             }
         }
@@ -199,7 +289,7 @@ function Get-EccHytalePackMods($Store,$Receipt,$PackId,$Scope){
        $Receipt.Packages.Count -ne 1 -or $Receipt.Packages[0].ProjectId -cne $projectId){
         Refuse 'No verified Hytale pack installation for this folder. Check Downloads before updating.'
     }
-    $bytes=Read-EccModBytes (LocalPath "$Store\$($Receipt.Id)\receipt.json") 16MB
+    $bytes=Read-EccModBytes "$(Get-EccModReceiptFolder $Store $Receipt.Id)\receipt.json" 16MB
     $hash=[Security.Cryptography.SHA256]::Create()
     try{$digest=[BitConverter]::ToString($hash.ComputeHash($bytes)).Replace('-','')}finally{$hash.Dispose()}
     if($digest -ne $Receipt.ReceiptHash){Refuse 'Hytale pack recovery record changed. Check Downloads before updating.'}
@@ -233,6 +323,10 @@ function Get-EccModPackageRecord($Package,[string]$Kind){
     }
     $result=@{ProjectId=[string]$Package.ProjectId;FileId=[string]$Package.FileId;Name=[string]$Package.Name
         Required=$required.ToArray();Path='';Sha256=''}
+    if($Kind -eq 'MinecraftPack' -and $Package.PackVersion){
+        if($Package.PackVersion -isnot [string] -or $Package.PackVersion.Length -gt 200 -or $Package.PackVersion -match '[\p{Cc}\p{Cf}]'){Refuse 'Invalid pack release label.'}
+        $result.PackVersion=$Package.PackVersion
+    }
     if($Kind -in 'Minecraft','Hytale'){
         if($Package.Files.Count -ne 1){Refuse 'Expected one file per managed mod.'}
         $result.Path=Assert-EccModFile $Kind $Package.Files[0].RelativePath

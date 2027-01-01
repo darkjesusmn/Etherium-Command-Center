@@ -5,15 +5,26 @@ param(
     [string]$OutputDirectory
 )
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot\EccUpdateBackup.ps1"
+$readerRoot=Split-Path -Parent $PSScriptRoot
+Assert-EccToolRoot $readerRoot
+if($OutputDirectory){
+    if($OutputDirectory -notmatch ('\A'+[regex]::Escape($readerRoot)+'\\(?:Logs|Exports)\\Diagnostics\\[^\\]+\z')){
+        throw 'Choose a report folder under ECC Logs\Diagnostics or Exports\Diagnostics.'
+    }
+    Assert-EccBackupPath $OutputDirectory
+}
 $operatorTraceFile=Join-Path $PSScriptRoot OperatorTrace.ps1
 $operatorAction='Prepare the diagnostic report'
 $operatorClock=$null
 $operatorFailure=$null
 $reportLease=$null
-# Publish a complete file in one rename. If the destination is locked, leave
-# the existing file intact and fail before touching any other report data.
 function Publish-EccReaderSummary([string]$Path,[string]$Content){
-    $temp=$Path+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
+    $stage=Join-Path (Split-Path -Parent $PSScriptRoot) 'Requirements\Temp'
+    Assert-EccBackupPath $Path
+    Assert-EccBackupPath $stage
+    [void][IO.Directory]::CreateDirectory($stage)
+    $temp=Join-Path $stage ('report-'+[guid]::NewGuid().ToString('N')+'.tmp')
     $stream=[IO.File]::Open($temp,'CreateNew','Write','None')
     try{
         try{
@@ -33,16 +44,31 @@ if(Test-Path -LiteralPath $operatorTraceFile){
     $operatorClock=Start-EccOperatorLog $operatorAction
 }
 try {
+if(!$LogDirectory.Equals("$readerRoot\Logs\Diagnostics",[StringComparison]::OrdinalIgnoreCase) -and
+    !$LogDirectory.StartsWith("$readerRoot\Logs\Diagnostics\",[StringComparison]::OrdinalIgnoreCase)){throw 'Select a recording inside ECC Logs\Diagnostics.'}
+Assert-EccBackupPath $LogDirectory
 $files=@(Get-ChildItem -LiteralPath $LogDirectory -File -Filter 'ecc-diagnostics-*.jsonl' | Sort-Object LastWriteTime -Descending)
 if (-not $files.Count) { throw "No diagnostic captures in $LogDirectory" }
 if (-not $Session) { $Session=$files[0].BaseName -replace '-\d{3}$','' }
 $files=@($files | Where-Object {($_.BaseName -replace '-\d{3}$','') -eq $Session} | Sort-Object Name)
 if (-not $files.Count) { throw "Session not found: $Session" }
-if (-not $OutputDirectory) { $OutputDirectory=Join-Path $LogDirectory ($Session+'-report') }
-New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
+foreach($capture in $files){Assert-EccBackupPath $capture.FullName}
+if($Session -match '[\\/:*?"<>|]'){throw 'Invalid diagnostic session name.'}
+if (-not $OutputDirectory) { $OutputDirectory=Join-Path (Split-Path -Parent $PSScriptRoot) ('Logs\Diagnostics\'+$Session+'-report') }
+Assert-EccBackupPath $OutputDirectory
+Assert-EccBackupPath "$readerRoot\Requirements\Temp"
+[void][IO.Directory]::CreateDirectory($OutputDirectory)
+$hasFiles=$false
+foreach($file in [IO.DirectoryInfo]::new($OutputDirectory).EnumerateFileSystemInfos()){
+    $hasFiles=$true
+    Assert-EccBackupPath $file.FullName
+    if($file.Attributes -band [IO.FileAttributes]::Directory){throw 'Choose a dedicated report directory.'}
+}
 # Label the directory before any CSV write, including interrupted reports.
 $privateNotice='PRIVATE diagnostic report. Original fields may contain sensitive text. Use Save sanitized summary in Settings for shareable counts.'
 $noticeFile=Join-Path $OutputDirectory 'PRIVATE-REPORT.txt'
+if($hasFiles -and (![IO.File]::Exists($noticeFile) -or ([IO.FileInfo]$noticeFile).Length -gt 1024 -or
+    [IO.File]::ReadAllText($noticeFile) -cne $privateNotice)){throw 'Choose an empty directory or a previous ECC report.'}
 if(![IO.File]::Exists($noticeFile)){
     $notice=[IO.File]::Open($noticeFile,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
     try{$noticeBytes=[Text.Encoding]::UTF8.GetBytes($privateNotice);$notice.Write($noticeBytes,0,$noticeBytes.Length)}finally{$notice.Dispose()}

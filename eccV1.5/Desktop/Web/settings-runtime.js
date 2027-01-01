@@ -63,6 +63,7 @@
     window.eccPreferences=values
   }
   window.settingsRequest=async(op,payload={})=>{
+    if(['PickDownloads','OpenDownloads','PickDisabledMods','OpenDisabledMods'].includes(op))return exchange(op)
     const started=performance.now()
     const log=(level,text,ms)=>window.eccDiagnostic?.(level,'Settings runtime',text,ms)
     log('DEBUG','Requesting global preferences for the current desktop.')

@@ -7,27 +7,33 @@ function Get-DesktopCommandCatalog($request){
 
     $tab=$request.tab
     $query=([string]$request.search).Trim()
-    if($tab -notin 'Commands','Items','Vehicles','Modded' -or $query.Length -gt 128 -or
-       $request.prefix -notmatch '^[a-z0-9_-]{1,32}$' -or [int]$request.offset -lt 0){Refuse 'Invalid catalog selection.'}
+    if($tab -isnot [string] -or $tab -notin 'Commands','Items','Vehicles','Modded' -or $query.Length -gt 128 -or
+       $request.prefix -isnot [string] -or $request.prefix -notmatch '^[a-z0-9_-]{1,32}\z' -or
+       $request.profileRevision -isnot [string] -or [int]$request.offset -lt 0){Refuse 'Invalid catalog selection.'}
     $dir=LocalPath (Join-Path $Root Profiles)
-    $p=$null
-    foreach($file in [IO.DirectoryInfo]::new($dir).EnumerateFiles('*.json')){
-        # Match ProfileBridge eligibility. Keep identity and revision failures outside this catch.
-        try{
-            if(($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.Length -gt 1MB){continue}
-            $read=[Ecc.ConfigFiles]::Read($file.FullName,$null)
-            if(!$read.Text.TrimStart().StartsWith('{')){continue}
-            $raw=ConvertFrom-Json -InputObject $read.Text
-        }catch{continue}
-        if($raw.Prefix -isnot [string] -or $raw.Prefix -ne $request.prefix){continue}
-        if($p -or $read.Hash -cne $request.profileRevision){Refuse 'The profile changed. Reload before opening its commands.'}
-        $p=ConvertTo-Hashtable $raw
-        # PreparedCommands inspects the command definition's PSObject properties.
-        foreach($field in 'Commands','ExtraCommands'){
-            if($raw.$field){foreach($prop in $raw.$field.PSObject.Properties){$p[$field][$prop.Name]=$prop.Value}}
+    function Read-CatalogProfile {
+        $selected=$null
+        foreach($file in [IO.DirectoryInfo]::new($dir).EnumerateFiles('*.json')){
+            # Match ProfileBridge eligibility. Keep identity and revision failures outside this catch.
+            try{
+                if(($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.Length -gt 1MB){continue}
+                $read=[Ecc.ConfigFiles]::Read($file.FullName,$null)
+                if(!$read.Text.TrimStart().StartsWith('{')){continue}
+                $raw=ConvertFrom-Json -InputObject $read.Text
+            }catch{continue}
+            if($raw.Prefix -isnot [string] -or $raw.Prefix -ne $request.prefix){continue}
+            if($selected -or $read.Hash -cne $request.profileRevision){Refuse 'The profile changed. Reload before opening its commands.'}
+            $selected=$raw
         }
+        if(!$selected){Refuse 'The selected profile was not found.'}
+        $selected
     }
-    if(!$p){Refuse 'The selected profile was not found.'}
+    $raw=Read-CatalogProfile
+    $p=ConvertTo-Hashtable $raw
+    # PreparedCommands inspects the command definition's PSObject properties.
+    foreach($field in 'Commands','ExtraCommands'){
+        if($raw.$field){foreach($prop in $raw.$field.PSObject.Properties){$p[$field][$prop.Name]=$prop.Value}}
+    }
     $game=& $manager {param($profile) _GetKnownGameFromProfile $profile} $p
     if($request.imageAction){return Invoke-DesktopImages $game $p $request}
     $app=Split-Path $PSScriptRoot
@@ -56,25 +62,16 @@ function Get-DesktopCommandCatalog($request){
         if($tab -eq 'Modded'){
             if($game -ne 'ProjectZomboid'){Refuse 'Mod discovery is available for Project Zomboid.'}
             $p.FolderPath=LocalPath ([Environment]::ExpandEnvironmentVariables($p.FolderPath))
-            $roots=@(foreach($rootDir in @($p.ConfigRoot)+@($p.ConfigRoots)){
-                if($rootDir){LocalPath ([Environment]::ExpandEnvironmentVariables($rootDir))}
-            })
-            if(!$roots.Count){$roots=@(LocalPath (Join-Path $env:USERPROFILE 'Zomboid\Server'))}
-            $p.ConfigRoot=$roots[0];$p.ConfigRoots=$roots
-            $ini=@(Get-EccPzServerIniCandidates -Profile $p)
+            # Reuse Verify's effective launcher, cache directory and server name.
+            # A remembered browser selection cannot override the saved profile.
+            function Fail([string]$message){Refuse $message}
+            . "$PSScriptRoot\Credentials.ps1"
+            $iniPath=Resolve-CredentialConfig $p $game -PortableRoot $Root
             $selected=([string]$request.ini).Trim()
-            if(!$selected -and $p.EccDesktop.config -match '\.ini$'){
-                $configured=LocalPath ([IO.Path]::Combine($p.FolderPath,$p.EccDesktop.config))
-                if([IO.File]::Exists($configured)){$selected=$configured}
-            }
-            $candidates=@($ini|Select-Object -Unique -First 100)
-            if(!$selected -and $candidates.Count -ne 1){
-                return @{entries=@();total=0;iniFiles=$candidates;note='Choose the active server INI and scan enabled mods.'}
-            }
-            if(!$selected){$selected=$candidates[0]}
-            if($selected -notmatch '\.ini$'){Refuse 'Select a local INI file.'}
-            $iniPath=LocalPath $selected
+            if($selected -and (LocalPath $selected) -ne $iniPath){Refuse 'Select the active INI for this server and scan again.'}
             if(![IO.File]::Exists($iniPath)){Refuse 'Server INI not found.'}
+            $candidates=@($iniPath)
+            $iniRevision=[Ecc.ConfigFiles]::ReadExistingConfig($iniPath,$null).Hash
             $build=([string]$request.build).Trim()
             if(!$build){$build='42.0'}
             if($build -notmatch '^[1-9]\d{0,3}(\.\d{1,4}){0,3}$'){Refuse 'Enter a server build such as 42 or 42.1.0.'}
@@ -115,8 +112,9 @@ function Get-DesktopCommandCatalog($request){
     foreach($item in $items){
         if($tab -eq 'Commands'){
             $command=[string]$item.Command
+            if($command -match '(?:^|[;\r\n])\s*/?\s*(?:server\.)?backups?(?=[\s;]|$)'){continue}
             if(!$command -or $item.Category -eq 'Lifecycle' -or $command -in 'start','stop','restart','status'){continue}
-            if($game -in 'Valheim','Satisfactory' -and ($command -match '^/?(?:server\.)?save' -or $item.Label -match '^save')){continue}
+            if($game -in 'Valheim','Satisfactory' -and ($command -match '(?:^|[;|\r\n])\s*/*\s*(?:api\s*[:\s]\s*)?(?:server\.)?save' -or $item.Label -match '^save')){continue}
             if($command -match '[\p{Cc}]|(?i)(password|secret|token|apikey)\W'){continue}
             $label=[string]$item.Label
             $id=$label
@@ -155,7 +153,13 @@ function Get-DesktopCommandCatalog($request){
     if(!$query -and !$total -and $tab -eq 'Commands'){
         $note='No console commands are defined for this profile. Use Server Control for process actions.'
     }
-    @{entries=$rows.ToArray();total=$total;note=$note;details=$details;iniFiles=$candidates}
+    if($tab -eq 'Modded' -and ((Resolve-CredentialConfig $p $game -PortableRoot $Root) -ne $iniPath -or
+       [Ecc.ConfigFiles]::ReadExistingConfig($iniPath,$null).Hash -cne $iniRevision)){
+        Refuse 'The active server INI changed during the scan. Refresh the mod list.'
+    }
+    $null=Read-CatalogProfile
+    @{prefix=$p.Prefix;profileRevision=$request.profileRevision;game=$game
+      entries=$rows.ToArray();total=$total;note=$note;details=$details;iniFiles=$candidates}
 
     }catch{$eccFailed=$_;throw}
     finally{
@@ -289,9 +293,35 @@ function Observe-DesktopPlayers($key,[string]$line,$source=$null){
     # Process only the current launch's tail. Never use an observed join as a
     # confirmed count or a command target. No disk scans or background polling.
     $eventLine=$line -match 'joined (?:the game|world)|left the game|fully connected|disconnect|Connection remove|Removing player|PlayerSpawnedInWorld|left with reason'
+    $game=$state.Profiles[$key].KnownGame
+    # A second world can arrive after the quiet interval. It invalidates an
+    # earlier count, but cannot supply a count for a subsequent request.
+    if($source -and !$source.History -and $source.ReadyEligible -and
+       ((!$probe -and $game -eq 'Minecraft' -and $line -match '\bThere are .+ of a max of ') -or
+        (!$probe -and $game -eq 'ProjectZomboid' -and $line -match '(?:^|>\s*)(?:Players connected\s*\(|-\s*\S)') -or
+        ($game -eq 'Hytale' -and (!$probe -or [object]::ReferenceEquals($source,$probe.source)) -and
+         $line -match '^\s*([\p{L}\p{N}_.-][\p{L}\p{N}_. -]{0,127}?)\s*\(\s*\d+'))){
+        $entry=$state.RunningServers[$key]
+        foreach($tail in $tails){
+            if($tail.Closed -or $tail.Key -ne $key -or ![object]::ReferenceEquals($tail.Launch,$entry) -or
+               !$tail.Readers.ContainsValue($source)){continue}
+            if($game -eq 'Hytale'){
+                # Preserve the world requirement even if this probe expires
+                # before its names arrive. The row budget bounds this set.
+                if(!$entry.DesktopWhoWorlds){$entry.DesktopWhoWorlds=@{}}
+                if($entry.DesktopWhoWorlds.get_Count() -le 512){$entry.DesktopWhoWorlds[$Matches[1].Trim()]=$true}
+                if($probe.who){break}
+            }
+            Reset-DesktopRosterSource $tail $source
+            return
+        }
+    }
     if(!$eventLine -and !$probe){return}
     if($line -match '(?i)(password|secret|token|authorization)\W' -or $line -match '<[^>]+>\s|[\r\n]|\[[^\]]*\bchat\b'){
-        if($probe.game -eq 'Hytale' -and $line -match '\(\s*\d+\s*\)\s*:'){$probe.invalid=$true}
+        if([object]::ReferenceEquals($source,$probe.source) -and
+           (($probe.game -eq 'Hytale' -and $line -match '\(\s*\d+\s*\)\s*:') -or
+            ($probe.game -eq 'ProjectZomboid' -and ($probe.direct -or $line -match 'Players connected|^\s*-')) -or
+            ($probe.game -eq 'Minecraft' -and ($probe.direct -or $line -match '\bThere are .+ of a max of ')))){$probe.invalid=$true}
         return
     }
     if($eventLine){
@@ -360,10 +390,10 @@ function Observe-DesktopPlayers($key,[string]$line,$source=$null){
     if($source -and $source.Reader.ResetReason -in 'Replaced','Truncated'){$probe.invalid=$true;return}
     if($probe.lines.Count -ge 512 -or $probe.length+$line.Length -gt 65536){$probe.invalid=$true;return}
     if($probe.game -in 'Minecraft','7DaysToDie'){
-        # The shared display parsers accept a final summary and deduplicate
-        # names. Require a single explicit total for a complete desktop reply.
+        # Require one explicit total. Isolate the Minecraft summary from
+        # unrelated status output for the same parser used by direct RCON.
         $summary=if($probe.game -eq 'Minecraft'){
-            $line -match '^(?:\[[\d:./ -]+\]\s*)?(?:\[(?:Server thread/)?INFO\]\s*:?\s*)?(?:\[minecraft/MinecraftServer\]:\s*)?There are (\d+) of a max of \d+ players? online:\s*(.*)$'
+            $line -match '\bThere are (\d+) of a max of '
         }else{
             $line -match '^(?:\[TELNET\]\s*)?(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\s+\S+\s+\w+\s+)?(?:Total of (\d+) in the game|Players? online:\s*(\d+))\.?\s*$'
         }
@@ -373,7 +403,9 @@ function Observe-DesktopPlayers($key,[string]$line,$source=$null){
             $total=0
             if(![int]::TryParse($value,[ref]$total)){$probe.invalid=$true;return}
             $probe.expected=$total
-            if(!$probe.expected -and $probe.game -eq 'Minecraft' -and $Matches[2]){$probe.invalid=$true;return}
+            if($probe.game -eq 'Minecraft'){$probe.listLine=$line}
+        }elseif($probe.game -eq 'Minecraft' -and $line -match '\bThere are .+ of a max of |\bno players\b|\bno one online\b'){
+            $probe.invalid=$true;return
         }
     }
     if($probe.game -eq 'Hytale'){
@@ -387,14 +419,25 @@ function Observe-DesktopPlayers($key,[string]$line,$source=$null){
         }
     }
     if($probe.game -eq 'ProjectZomboid'){
-        $line=$line -replace '^(?:\[[\d:./ -]+\]\s*)?LOG\s*:\s*General\b[^<>]*>\s*',''
-        if($line -match '^Players connected\s*\((\d{1,4})\):\s*$'){
+        $line=$line -replace '^(?:\[[\d:./ -]+\]\s*)?LOG\s*:\s*General\s+(?:f:\d+\s*)?(?:st:[\d,]+\s*)?>\s*',''
+        if([string]::IsNullOrWhiteSpace($line)){return}
+        # The optional period belongs to the count header. A period in a
+        # player name is part of its identity, never a delimiter to trim.
+        if($line -match '^Players connected\s*\((\d{1,4})\):\s*\.?\s*$'){
             if($null -ne $probe.expected){$probe.invalid=$true;return}
             $probe.expected=[int]$Matches[1]
+            $probe.users=@{}
             return
         }
-        if($null -eq $probe.expected -or $line -notmatch '^-\s*(.+)$'){return}
-        $line=$Matches[1].Trim().TrimEnd('.')
+        if($line -notmatch '^-\s*(.+)$'){
+            if($probe.direct -or $line -match 'Players connected|^\s*-'){$probe.invalid=$true}
+            return
+        }
+        $line=$Matches[1].Trim()
+        if($null -eq $probe.expected -or $probe.lines.Count -ge $probe.expected -or
+           $line -notmatch '^[\p{L}\p{N}_. -]{1,64}$' -or $line -notmatch '[\p{L}\p{N}]' -or
+           $probe.users.ContainsKey($line)){$probe.invalid=$true;return}
+        $probe.users[$line]=$true
     }
     $probe.lines.Add($line)
     $probe.length+=$line.Length
@@ -413,6 +456,7 @@ function Get-DesktopPlayers($key,$request){
         # A successful empty array would be cached as zero by the Players tab.
         Refuse 'Player count unknown. This edition has no verified roster reader. Check the game server directly before stopping it.'
     }
+    $gameIdentity=$entry.DesktopGameIdentity
     $observations=@()
     if($entry.DesktopObserved){
         $observations=@($entry.DesktopObserved.get_Values() | Where-Object {$_.until -gt $observed})
@@ -425,6 +469,10 @@ function Get-DesktopPlayers($key,$request){
     }
     if(!$profile -or $profile.EccDesktop.protocol -eq 'Disabled'){Refuse 'Enable the server command connection before refreshing players.'}
     $game=& $manager {param($p) _GetProfileKnownGame $p} $profile
+    if($game -eq 'ProjectZomboid' -and (!$entry -or $entry.Pid -ne $request.pid -or
+       ([datetimeoffset]$entry.StartTime).ToUnixTimeMilliseconds() -ne $request.started)){
+        Refuse 'The player request belongs to another server launch.'
+    }
     $probe=$script:desktopRosters[$key]
     if($probe -and ($probe.owner -ne $request.started -or $probe.process -ne $request.pid -or
         ![object]::ReferenceEquals($probe.launch,$entry))){
@@ -460,10 +508,17 @@ function Get-DesktopPlayers($key,$request){
                 }
             }
         }
-        if($body.Parsed.players -isnot [array]){Refuse 'The REST response did not contain a player list.'}
-        $names=@($body.Parsed.players|ForEach-Object {$_.name})
-        if($names.Count -ne $body.Parsed.players.Count -or @($names|Where-Object {$_ -isnot [string] -or !$_.Trim()}).Count){Refuse 'Invalid REST player record.'}
-        foreach($player in $body.Parsed.players){
+        if($body.Status -ne 200){Refuse 'The REST response did not contain a complete player list.'}
+        try{$roster=& $manager {param($data) _GetPalworldRoster $data} $body.Body}
+        catch{Refuse 'The REST response did not contain a complete player list.'}
+        if(!$roster){Refuse 'Invalid REST player record or incomplete player list.'}
+        if($observed -lt [datetime]::UtcNow.AddSeconds(-10) -or
+           ![object]::ReferenceEquals($state.PriorityLaunchJobs[$key+':Server'].Owner,$owner)){
+            Refuse 'The Palworld roster request expired or changed owner. Refresh players.'
+        }
+        Assert-DesktopListener $owner $profile Rest 8212
+        $names=@($roster.players|ForEach-Object {$_.name})
+        foreach($player in $roster.players){
             if($ids.ContainsKey($player.name)){$ids[$player.name]=''}
             else{$ids[$player.name]=[string]$player.userId}
         }
@@ -488,6 +543,8 @@ function Get-DesktopPlayers($key,$request){
         if($probe -and [datetime]::UtcNow -ge $probe.until){
             $script:desktopRosters.Remove($key)
             if($game -eq 'Hytale'){Refuse 'Hytale who expired. Check the console command marker and world counts in Live Logs.'}
+            if($game -eq 'Minecraft'){Refuse 'Minecraft list expired. Refresh after the server has caught up.'}
+            if($game -eq 'ProjectZomboid'){Refuse 'Player list expired. Refresh after the server has caught up.'}
             $probe=$null
         }
         if(!$probe){
@@ -515,6 +572,11 @@ function Get-DesktopPlayers($key,$request){
             $script:desktopRosters[$key]=$probe
             try{
                 $response=Send-DesktopServerMessage $key @{mode='command';text=$command}
+                # Observe-DesktopPlayers looks up the current request by key.
+                # Never feed an old direct reply into a replacement request.
+                if(![object]::ReferenceEquals($script:desktopRosters[$key],$probe)){
+                    Refuse 'The player request was superseded.'
+                }
                 if($response.route -eq 'STDIN'){
                     if(!$probe.source){Refuse 'Roster paused. Check that the active server log is readable and caught up.'}
                 }else{
@@ -523,10 +585,16 @@ function Get-DesktopPlayers($key,$request){
                     $text=$response.reply
                     if($text.Length -ge 4099 -and $text.EndsWith('...')){Refuse 'The roster response was truncated.'}
                     $label="[$($response.route)] $($profile.GameName): "
-                    if($text.StartsWith($label,[StringComparison]::OrdinalIgnoreCase)){$text=$text.Substring($label.Length)}
+                    if($text.StartsWith($label,[StringComparison]::OrdinalIgnoreCase)){
+                        $text=$text.Substring($label.Length)
+                        # Invoke-ServerCommandText appends this exact transport
+                        # notice. It is not part of the game's response.
+                        $text=$text -creplace '\r?\nResponse completeness and game acknowledgement unverified\.\z',''
+                    }
                     foreach($line in ($text -split '\r?\n')){Observe-DesktopPlayers $key $line}
                 }
             }catch{
+                if(![object]::ReferenceEquals($script:desktopRosters[$key],$probe)){throw}
                 $script:desktopRosters.Remove($key)
                 if($request.action -ne 'Players' -or !$observations.Count){throw}
                 $entry.DesktopRoster=$null
@@ -535,6 +603,13 @@ function Get-DesktopPlayers($key,$request){
         }
         # Freshness starts at command dispatch, not when a slow reader returns.
         $observed=$probe.sent
+        if($game -eq 'ProjectZomboid' -and ([datetime]::UtcNow -ge $probe.until -or
+           ![object]::ReferenceEquals($script:desktopRosters[$key],$probe) -or
+           ![object]::ReferenceEquals($state.Profiles[$key],$profile) -or
+           $entry.Pid -ne $probe.process -or ([datetimeoffset]$entry.StartTime).ToUnixTimeMilliseconds() -ne $probe.owner)){
+            if([object]::ReferenceEquals($script:desktopRosters[$key],$probe)){$script:desktopRosters.Remove($key)}
+            Refuse 'The player reply expired or belongs to another request.'
+        }
         if($probe.invalid -or ($probe.source -and ($probe.tail.Closed -or
            ![object]::ReferenceEquals($probe.source,$probe.tail.Readers[$probe.path]) -or
            $probe.source.Reader.ResetReason -in 'Replaced','Truncated'))){
@@ -546,12 +621,19 @@ function Get-DesktopPlayers($key,$request){
             param($probe)
             $text=$probe.lines -join [environment]::NewLine
             switch($probe.game){
-                Minecraft {_ParseMinecraftPlayersText $text}
+                Minecraft {
+                    if(!$probe.direct){$text=$probe.listLine}
+                    _ParseMinecraftPlayersText $text
+                }
                 Hytale {_ParseHytaleWhoText $text}
                 '7DaysToDie' {_Parse7DaysToDiePlayersResponse $text}
                 ProjectZomboid {@{Available=($null -ne $probe.expected -and $probe.lines.Count -eq $probe.expected);Count=$probe.expected;Names=$probe.lines.ToArray()}}
             }
         } $probe
+        if($game -eq 'Minecraft' -and $null -ne $probe.expected -and !$parsed.Available){
+            $script:desktopRosters.Remove($key)
+            Refuse 'Minecraft returned an invalid list. Refresh the roster.'
+        }
         if($game -in 'Minecraft','7DaysToDie' -and ($null -eq $probe.expected -or $probe.expected -ne $parsed.Count)){
             $parsed.Available=$false
         }
@@ -597,8 +679,6 @@ function Get-DesktopPlayers($key,$request){
                     if($ids.ContainsKey($name)){$ids[$name]=''}else{$ids[$name]=$Matches[1]}
                 }
             }
-        }elseif($game -eq 'ProjectZomboid'){
-            foreach($item in $observations){$ids[$item.name]=$item.id}
         }
     }
     # A display name shared by two accounts cannot safely identify either one.
@@ -609,10 +689,14 @@ function Get-DesktopPlayers($key,$request){
     }
     $players=@($unique.get_Values()|Where-Object {$_}|Sort-Object)
     if($game -ne 'Satisfactory'){$confirmedCount=$names.Count}
-    if($null -ne $confirmedCount -and $state.RunningServers[$key]){
-        if(![object]::ReferenceEquals($state.RunningServers[$key],$entry) -or $observed -lt $entry.StartTime -or
+    if($null -ne $confirmedCount){
+        if(!$entry -or ![object]::ReferenceEquals($state.RunningServers[$key],$entry) -or
+           $entry.DesktopGameIdentity -cne $gameIdentity -or
+           ($entry.DesktopActivityAt -and $entry.DesktopActivityAt -ge $observed) -or
+           ($entry.DesktopRoster -and $entry.DesktopRoster.Observed -gt $observed) -or
+           $observed -lt $entry.StartTime -or $observed -gt [datetime]::UtcNow -or
            $observed -lt [datetime]::UtcNow.AddSeconds(-15)){Refuse 'The roster belongs to an expired query or a previous launch.'}
-        $entry.DesktopRoster=@{Count=[int]$confirmedCount;Observed=$observed;Until=$observed.AddSeconds(30);source=$probe.source}
+        $entry.DesktopRoster=@{Count=[int]$confirmedCount;Observed=$observed;Until=$observed.AddSeconds(30);source=$probe.source;gameIdentity=$gameIdentity}
     }
     if($names.Count -gt $players.Count){$note='Some names could not be used safely as command targets.'}
     $idUses=@{}

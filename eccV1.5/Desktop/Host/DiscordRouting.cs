@@ -11,14 +11,14 @@ internal sealed partial class DiscordChannel
         AllowAutoRedirect=false,UseCookies=false,UseProxy=false,ConnectTimeout=TimeSpan.FromSeconds(2)
     }){BaseAddress=new Uri("http://127.0.0.1:11434/"),MaxResponseContentBufferSize=4*1024*1024};
     private sealed record NoticeGrant(string Prefix,string Revision,string WebhookId="",string Destination="",bool Fallback=false);
-    private sealed record Delivery(string channel,string text,Embed? embed,string[]? botChannels,NoticeGrant? grant);
+    private sealed record Delivery(string channel,string text,Embed? embed,string[]? botChannels,NoticeGrant? grant,string revision);
     private readonly Queue<Delivery> outbox=new();
     private int routeIndex,session;
     private long nextPoll;
     private CancellationTokenSource? aiStop;
 
     private bool QueueDelivery(string channel,string text,Embed? card=null,string[]? botChannels=null,NoticeGrant? grant=null)
-        =>QueueDelivery(new Delivery(channel,text,card,botChannels,grant));
+        =>QueueDelivery(new Delivery(channel,text,card,botChannels,grant,settingsRevision));
 
     private bool QueueDelivery(Delivery item){
         if(disposed||drainClosed||shutdown.IsCancellationRequested){
@@ -34,7 +34,9 @@ internal sealed partial class DiscordChannel
     }
 
     private bool NoticeAllowed(Delivery item){
-        if(item.grant is not {} grant)return true;
+        // A reply may have been authorized by a rule or a command permission
+        // that was removed during a rate limit. Retrying must keep its first revision.
+        if(item.grant is not {} grant)return item.revision==settingsRevision;
         if(!account.revisions.TryGetValue(grant.Prefix,out var revision)||revision!=grant.Revision)return false;
         bool Approved(Route route)=>route.notices&&Applies(route,grant.Prefix);
         var routes=Routes(account.settings);
@@ -91,6 +93,7 @@ internal sealed partial class DiscordChannel
     private async Task Generate(string channel,string prompt,string fallback,Embed? card,int owner,CancellationTokenSource stop){
         var watch=Stopwatch.StartNew();
         var settings=account.settings;
+        var revision=settingsRevision;
         string reply=fallback;
         DesktopTrace.Log("DEBUG","Discord AI","Checking local model availability before drafting a response.");
         try{
@@ -128,7 +131,7 @@ internal sealed partial class DiscordChannel
             stop.Dispose();
             DesktopTrace.Log("PERF","Discord AI","Local model reply processing",watch.Elapsed.TotalMilliseconds);
         }
-        if(!disposed&&connected&&!disconnectRequested&&owner==session&&!shutdown.IsCancellationRequested)
+        if(!disposed&&connected&&!disconnectRequested&&owner==session&&revision==settingsRevision&&!shutdown.IsCancellationRequested)
             QueueDelivery(channel,reply,card);
     }
 }

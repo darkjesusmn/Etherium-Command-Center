@@ -37,6 +37,10 @@ internal sealed class EccUpdates(string root, CancellationToken shutdown,
 
     private string Preferences(string name="EccUpdates.json")
     {
+        for(var directory=new DirectoryInfo(root);directory!=null;directory=directory.Parent)
+            if(directory.LinkTarget!=null || directory.Exists && directory.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                throw new IOException("ECC update settings require a non-redirected installation.");
+        if(!Directory.Exists(Path.Combine(root,"Config")))StorageInventory.CheckOwnership(root);
         var folder = Directory.CreateDirectory(Path.Combine(root,"Config"));
         var path = Path.Combine(folder.FullName,name);
         if(folder.Attributes.HasFlag(FileAttributes.ReparsePoint) || new FileInfo(path).LinkTarget != null)
@@ -46,10 +50,13 @@ internal sealed class EccUpdates(string root, CancellationToken shutdown,
 
     private static void WriteJson<T>(string path,T value)
     {
+        var root=Path.GetDirectoryName(Path.GetDirectoryName(path))??throw new InvalidDataException();
+        StorageInventory.CheckOwnership(root);
         var temp=path+"."+Guid.NewGuid().ToString("N");
         try
         {
             File.WriteAllBytes(temp,JsonSerializer.SerializeToUtf8Bytes(value));
+            StorageInventory.CheckOwnership(root);
             File.Move(temp,path,true);
         }
         finally { File.Delete(temp); }

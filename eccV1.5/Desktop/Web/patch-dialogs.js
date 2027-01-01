@@ -75,7 +75,7 @@
     if(items?.length){
       const files=document.createElement('textarea')
       files.readOnly=true
-      files.setAttribute('aria-label','Files selected for archiving')
+      files.setAttribute('aria-label','Files selected for review')
       files.rows=Math.min(items.length,8)
       files.style.cssText='width:100%;box-sizing:border-box;background:var(--palette-base,#080e22);color:var(--palette-text,#b9eaff);border:1px solid var(--palette-line,#38577a);border-radius:8px;padding:8px'
       files.value=items.join('\n')

@@ -103,7 +103,7 @@ $sdk=Join-Path $root 'Requirements\WebView2\SDK\1.0.4402.50'
 $runtime=(Get-ChildItem "$root\Requirements\WebView2\Runtime\*\msedgewebview2.exe" -File | Sort-Object FullName -Descending | Select-Object -First 1).DirectoryName
 $dotnet=(Get-ChildItem "$root\Requirements\DotNet\*\dotnet.exe" -File | Sort-Object FullName -Descending | Select-Object -First 1).FullName
 if(!$runtime -or !$dotnet){throw 'Missing portable desktop runtime'}
-$settings=@{DOTNET_CLI_HOME="$test\cli";TEMP="$test\tmp";TMP="$test\tmp";DOTNET_CLI_TELEMETRY_OPTOUT=1;DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1;DOTNET_NOLOGO=1;DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE='true';NUGET_PACKAGES="$test\packages";WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=$null;WEBVIEW2_BROWSER_EXECUTABLE_FOLDER=$runtime;WEBVIEW2_USER_DATA_FOLDER="$test\WebView"}
+$settings=@{DOTNET_CLI_HOME="$test\cli";TEMP="$test\tmp";TMP="$test\tmp";DOTNET_ADD_GLOBAL_TOOLS_TO_PATH='false';DOTNET_CLI_TELEMETRY_OPTOUT=1;DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1;DOTNET_NOLOGO=1;DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE='true';NUGET_PACKAGES="$test\packages";WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=$null;WEBVIEW2_BROWSER_EXECUTABLE_FOLDER=$runtime;WEBVIEW2_USER_DATA_FOLDER="$test\WebView"}
 $old=@{}
 try{
     foreach($key in $settings.Keys){$old[$key]=[Environment]::GetEnvironmentVariable($key);[Environment]::SetEnvironmentVariable($key,$settings[$key])}

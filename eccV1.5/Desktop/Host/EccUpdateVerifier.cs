@@ -1,7 +1,10 @@
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Microsoft.Win32.SafeHandles;
 
 namespace Ecc.Desktop;
 
@@ -57,11 +60,42 @@ internal static class EccUpdateVerifier
         return (length, hash);
     }
 
+    // Also compiled as a standalone verifier without the host's other I/O helpers.
+    [DllImport("kernel32.dll")]
+    private static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int kind, byte[] data, int size);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode)]
+    private static extern uint GetFinalPathNameByHandle(SafeFileHandle handle, StringBuilder text, uint capacity, uint flags);
+
+    internal static FileStream OpenPackageFile(string path)
+    {
+        var full=Path.GetFullPath(path);
+        if(full.Length<3 || !char.IsAsciiLetter(full[0]) || full[1]!=':' || full.AsSpan(2).Contains(':') ||
+            new DriveInfo(full[..3]).DriveType==DriveType.Network)
+            throw new InvalidDataException("Choose a local package file.");
+        var current=full[..3];
+        foreach(var part in full[3..].Split('\\')){
+            current=Path.Combine(current,part);
+            if(File.GetAttributes(current).HasFlag(FileAttributes.ReparsePoint))
+                throw new InvalidDataException("Update files cannot use links.");
+        }
+        var file=File.OpenRead(full);
+        try{
+            var info=new byte[24]; // FILE_STANDARD_INFO.NumberOfLinks
+            var expected=@"\\?\"+full;
+            var actual=new StringBuilder(expected.Length+1);
+            var count=GetFinalPathNameByHandle(file.SafeFileHandle,actual,(uint)actual.Capacity,0);
+            if(count==0 || count>=actual.Capacity || !expected.Equals(actual.ToString(),StringComparison.OrdinalIgnoreCase) ||
+                !GetFileInformationByHandleEx(file.SafeFileHandle,1,info,info.Length) || BitConverter.ToUInt32(info,16)!=1)
+                throw new InvalidDataException("Update files must be regular files with one local name.");
+            return file;
+        }catch{file.Dispose();throw;}
+    }
+
     // Caller must supply the same bytes authenticated by ValidateManifest.
     internal static long ValidatePackage(string zipPath, byte[] manifest)
     {
         var (length, hash) = ReadManifest(manifest, null, null);
-        using var file = File.OpenRead(zipPath);
+        using var file = OpenPackageFile(zipPath);
         if (file.Length != length || !Convert.ToHexString(SHA256.HashData(file)).Equals(hash, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Update package length or SHA-256 mismatch.");
         file.Position = 0;
@@ -117,3 +151,5 @@ internal static class EccUpdateVerifier
         };
     }
 }
+
+

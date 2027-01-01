@@ -35,14 +35,49 @@ function Initialize-EccPortableRequirements {
         throw 'This ECC distribution requires Windows x64.'
     }
     $base=Join-Path $rootPath 'Requirements'
+    # This installer runs before ECC's runtime or shared managed types exist.
+    function Assert-RequirementStorage([string]$path){
+        $canonical=[IO.Path]::GetFullPath($path)
+        if(!$canonical.StartsWith($base+'\',[StringComparison]::OrdinalIgnoreCase) -or $canonical.Substring($base.Length).Contains(':')){
+            throw 'Portable runtime storage must stay under Requirements.'
+        }
+        for($item=$canonical;$item;$item=[IO.Path]::GetDirectoryName($item)){
+            try{if([IO.File]::GetAttributes($item) -band [IO.FileAttributes]::ReparsePoint){throw 'Portable runtime storage cannot use redirected paths.'}}
+            catch [IO.DirectoryNotFoundException],[IO.FileNotFoundException]{}
+        }
+    }
+    function Assert-EccRuntimeRecoveryTree([string]$Existing,[string]$Payload){
+        # A repair moves the entire old tree. The freshly verified package,
+        # never a local index, defines which paths belong in that recovery.
+        $pending=[Collections.Generic.Stack[string]]::new()
+        $pending.Push($Existing)
+        while($pending.Count){
+            foreach($entry in [IO.Directory]::EnumerateFileSystemEntries($pending.Pop())){
+                $relative=$entry.Substring($Existing.Length+1)
+                $expected=[IO.Path]::Combine($Payload,$relative)
+                $attributes=[IO.File]::GetAttributes($entry)
+                if($attributes -band [IO.FileAttributes]::ReparsePoint){
+                    throw 'Runtime repair refused. A link was found in the existing runtime. Leave it in place and review the installation.'
+                }
+                if($attributes -band [IO.FileAttributes]::Directory){
+                    if(![IO.Directory]::Exists($expected)){throw 'Runtime repair refused. An unrelated folder would enter recovery.'}
+                    $pending.Push($entry)
+                }elseif(![IO.File]::Exists($expected) -or (Get-Item -LiteralPath $entry -Force -ErrorAction Stop).LinkType){
+                    throw 'Runtime repair refused. An unrelated or linked file would enter recovery.'
+                }
+            }
+        }
+    }
     $manifest=Join-Path $base 'Windows-x64.json'
+    Assert-RequirementStorage $manifest
     $spec=Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
     if ($spec.Architecture -ne 'win-x64' -or $spec.Groups.Count -ne 3 -or
         $spec.Groups[0].Folder -notlike 'DotNet/*' -or $spec.Groups[1].Folder -notlike 'WebView2/SDK/*' -or
         $spec.Groups[2].Folder -notlike 'WebView2/Runtime/*') { throw 'Invalid ECC requirements manifest.' }
     $downloads=Join-Path $base 'Downloads'
     $staging=Join-Path $base 'Staging'
-    foreach ($dir in $downloads,$staging) { [void][IO.Directory]::CreateDirectory($dir) }
+    foreach ($dir in $downloads,$staging) { Assert-RequirementStorage $dir; [void][IO.Directory]::CreateDirectory($dir) }
+    Assert-RequirementStorage (Join-Path $staging 'setup.lock')
     $lock=[IO.File]::Open((Join-Path $staging 'setup.lock'),'OpenOrCreate','ReadWrite','None')
     $work=Join-Path $staging ([guid]::NewGuid().ToString('N'))
     $installed=0
@@ -57,6 +92,7 @@ function Initialize-EccPortableRequirements {
                     $group.RequiredSha512.$required -notmatch '^[a-f0-9]{128}$') { throw 'Invalid ECC prerequisite file or digest.' }
             }
             $target=Join-Path $base $group.Folder
+            Assert-RequirementStorage $target
             $part=$paths.Count
             $label=@('.NET and ASP.NET Core','WebView2 components','WebView2 browser runtime')[$part]
             $start=@(11,33,43)[$part]
@@ -65,6 +101,7 @@ function Initialize-EccPortableRequirements {
             Report-SetupStage $start "Checking $label"
             if ($Progress) { & $Progress ($paths.Count+14) ("Checking " + $group.Folder) }
             $receipt=Join-Path $target '.ecc-files.json'
+            Assert-RequirementStorage $receipt
             $key=$group.Packages.Sha512 -join '/'
             $ready=$false
             if ([IO.File]::Exists($receipt)) {
@@ -72,6 +109,8 @@ function Initialize-EccPortableRequirements {
                     $index=[IO.File]::ReadAllText($receipt) | ConvertFrom-Json
                     $ready=($index.Key -eq $key -and $index.Files.Count -gt 0)
                     foreach ($item in $index.Files) {
+                        if($item.Path -isnot [string] -or [IO.Path]::IsPathRooted($item.Path) -or
+                           $item.Path -match '[:*?"<>|]|(?:^|[\\/])\.\.?(?:[\\/]|$)|[. ](?:[\\/]|$)'){$ready=$false;break}
                         $file=[IO.FileInfo]::new([IO.Path]::Combine($target,$item.Path))
                         if (!$file.Exists -or $file.Length -ne $item.Size) { $ready=$false; break }
                     }
@@ -82,6 +121,7 @@ function Initialize-EccPortableRequirements {
                 Report-SetupStage $end "$label verified"
                 continue
             }
+            Assert-RequirementStorage $work
             [void][IO.Directory]::CreateDirectory($work)
             $payload=Join-Path $work 'payload'
             $slot=0
@@ -90,6 +130,7 @@ function Initialize-EccPortableRequirements {
                 if ($uri.Scheme -ne 'https' -or $uri.Host -notin 'builds.dotnet.microsoft.com','api.nuget.org','msedge.sf.dl.delivery.mp.microsoft.com' -or $pkg.Sha512 -notmatch '^[0-9a-f]{128}$') { throw 'Invalid prerequisite source.' }
                 $name=[IO.Path]::GetFileName($uri.AbsolutePath)
                 $archive=Join-Path $downloads $name
+                Assert-RequirementStorage $archive
                 $package=if ($name -like 'windowsdesktop-*') { '.NET Desktop runtime' }
                     elseif ($name -like 'aspnetcore-*') { 'ASP.NET Core runtime' }
                     else { $label }
@@ -154,9 +195,13 @@ function Initialize-EccPortableRequirements {
             }
             $json=@{Key=$key;Files=@($files)} | ConvertTo-Json -Depth 4 -Compress
             [IO.File]::WriteAllText((Join-Path $payload '.ecc-files.json'),$json)
+            Assert-RequirementStorage $target
             [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
             $backup=Join-Path $staging ([guid]::NewGuid().ToString('N')+'.previous')
-            if ([IO.Directory]::Exists($target)) { [IO.Directory]::Move($target,$backup) }
+            if ([IO.Directory]::Exists($target)) {
+                Assert-EccRuntimeRecoveryTree $target $payload
+                [IO.Directory]::Move($target,$backup)
+            }
             try { [IO.Directory]::Move($payload,$target) }
             catch {
                 if ([IO.Directory]::Exists($backup)) { [IO.Directory]::Move($backup,$target) }
@@ -173,6 +218,7 @@ function Initialize-EccPortableRequirements {
     } finally {
         $lock.Dispose()
         if ([IO.Directory]::Exists($work) -and [IO.Path]::GetDirectoryName($work) -eq $staging) {
+            Assert-RequirementStorage $work
             Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
         }
     }

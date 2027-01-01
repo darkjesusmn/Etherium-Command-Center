@@ -11,8 +11,8 @@ window.eccFieldHelp?.register('editor',{
     },
     DesktopJavaPath:{
       purpose:'Choose the executable in the bin folder of a trusted local Java installation.',
-      rule:'Optional · absolute path to an existing java.exe on a fixed drive.',blank:'Blank uses Java on PATH.',
-      default:'PATH',example:'C:\\Java\\bin\\java.exe',effect:'Next Java or JAR launch.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+      rule:'Optional · absolute path to an existing java.exe on a fixed drive.',blank:'Blank uses PATH first, then JAVA_HOME. Restart ECC after changing either.',
+      default:'PATH, then JAVA_HOME',example:'C:\\Java\\bin\\java.exe',effect:'Next direct Java or JAR launch.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
     },
     RestProtocol:{
       purpose:'Match the scheme in the server’s REST configuration.',
@@ -40,9 +40,9 @@ window.eccFieldHelp?.register('editor',{
       default:'300 seconds, 600 for Project Zomboid',example:'600',effect:'Next launch.',source:'Modules/ServerManager.psm1 · _GetProfileStartupTimeoutSeconds'
     },
     BackupDir:{
-      purpose:'Choose the folder where Hytale should write game backups. Check the launcher settings.',
+      purpose:'Tell ECC where to check for backups created separately by Hytale.',
       rule:'Optional · local fixed-drive path or server subfolder without .. segments.',blank:'Blank leaves the folder unspecified and prevents ECC backup checks.',
-      default:'Game preset',example:'backup',effect:'Next supported launch.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+      default:'None',example:'backup',effect:'Used for maintenance checks only. ECC does not create game backups.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
     },
     LogStrategy:{
       purpose:'Check the game’s log names. Choose one file, the newest matching file or the matching game folder.',
@@ -87,9 +87,9 @@ window.eccFieldHelp?.register('editor',{
     },
     SaveMethod:{
       purpose:'Choose how to save before stopping. Match the game’s documented console or API support.',
-      rule:'Choice · none, rest, SatisfactoryApi or stdin.',blank:'An unset method falls back to none.',
+      rule:'Choice · none, rest or stdin.',blank:'An unset method falls back to none.',
       default:'Game preset',example:'stdin',effect:'Used by subsequent stops with this profile.',
-      depends:'Hytale always uses stdin. API methods need a configured route.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
+      depends:'Hytale and Satisfactory manage their own saves. REST needs a configured route.',source:'Desktop/ProfileBridge.ps1 · Set-AdvancedField'
     },
     SaveWaitSeconds:{
       purpose:'Give the game time to finish writing. Check save durations in Live Logs.',
@@ -273,7 +273,7 @@ window.eccFieldHelp?.register('editor',{
     const [executable,args,port,protocol,remote]=templates[p.id]??templates.custom
     return {profile:p.profile,capacity:p.capacity,executable,args,config:'',port,protocol,remote:remote||'',address:'127.0.0.1',directory:nativeProfiles?'':'Servers\\'+p.prefix,
       priority:'Normal',launch:'Managed copy',DesktopJavaPath:'',minRam:'',ram:['mc','hy'].includes(p.id)?8:'',auto:!!p.auto,boot:false,save:5,restart:360,warning:5,
-      poll:5,cpu:90,memory:90,monitor:true,backup:true,drain:true,idleFirst:0,idleEmpty:0,restartDelay:10,useIntervals:false,retries:3,credential:'',readback:true,waiting:false}
+      poll:5,cpu:90,memory:90,monitor:true,backup:false,drain:true,idleFirst:0,idleEmpty:0,restartDelay:10,useIntervals:false,retries:3,credential:'',readback:true,waiting:false}
   }
   window.previewProfileDefaults=(id,prefix,profile,capacity)=>defaults({id,prefix,profile,capacity,auto:true})
   // Extended settings are projected from the saved profile by ProfileBridge.
@@ -292,7 +292,7 @@ window.eccFieldHelp?.register('editor',{
       ['CaptureOutput','Capture output','check'],['DisableFileTail','Disable file tail','check']
     ],
     'Save & shutdown':[
-      ['SaveMethod','Save method',['none','rest','SatisfactoryApi','stdin']],
+      ['SaveMethod','Save method',['none','rest','stdin']],
       ['SaveWaitSeconds','Wait after save (sec)','number'],
       ['GracefulStopSeconds','Wait for stdin exit (10–480 sec, no forced stop)','number'],
       ['StopMethod','Stop method',['processKill','processName','SatisfactoryApi','stdin']],
@@ -734,11 +734,18 @@ window.eccFieldHelp?.register('editor',{
   // Only the approved key/value projection enters the LAN text editor. Raw
   // server files, paths and history never leave the desktop.
   window.renderLanConfig=(body,p,call)=>{
-    const files=new Map()
+    // The shared close review needs the same profile-owned workspace on LAN.
+    // Retain only approved projections, never the host's raw file or paths.
+    const state=p.editor??={docs:[],drafts:{},s:{}}
+    const files=state.workspace?.projections??new Map()
     async function projected(op,profile,payload={}){
       if(op==='list'){
         const result=await call('list')
-        for(const file of result.files)files.set(file.fileId,{...file,folder:''})
+        const listed=new Set(result.files.map(f=>f.fileId))
+        for(const id of files.keys())if(!listed.has(id))files.delete(id)
+        for(const file of result.files){
+          if(files.get(file.fileId)?.name!==file.name)files.set(file.fileId,{...file,folder:''})
+        }
         return {files:result.files.map(file=>files.get(file.fileId))}
       }
       const {fileId,revision}=payload,file=files.get(fileId)
@@ -776,7 +783,8 @@ window.eccFieldHelp?.register('editor',{
         pending:new Map(changes.map(c=>[c.id,c.value]))}}
     }
     body.classList.add('eccEditor')
-    nativeConfigEditor(body,p,{},message=>record(message,'INFO',p.name),projected)
+    nativeConfigEditor(body,p,state,message=>record(message,'INFO',p.name),projected)
+    state.workspace.projections=files
   }
   function nativeConfigEditor(body,p,state,log,request=window.configRequest){
     const scoped=!!window.eccLan
@@ -795,6 +803,22 @@ window.eccFieldHelp?.register('editor',{
     const dirty=doc=>doc.draft!==doc.text||!!doc.changes?.size
     const payload=doc=>({fileId:doc.fileId,revision:doc.revision,text:doc.draft,
       changes:Array.from(doc.changes||[],([id,value])=>({id,value}))})
+    // LAN status revisions also change with players and uptime. Only the
+    // saved configuration identity belongs to a file read or write.
+    const profileKey=()=>JSON.stringify([p.prefix,scoped?p.lan?.configRevision:p.setup?.revision])
+    const stale=()=>Object.assign(Error('Profile or file changed. Review your draft and reload the file.'),{stale:true})
+    async function checked(op,params,target){
+      const key=profileKey()
+      if(op!=='read'&&target&&target.profileKey!==key)throw stale()
+      const result=await request(op,p,params)
+      if(profileKey()!==key)throw stale()
+      if(op==='read'||op==='save'){
+        const d=result.document
+        if(!d?.revision||d.fileId!==target.fileId||d.name!==target.name||(d.folder||'')!==(target.folder||''))throw stale()
+        return {document:{...d,profileKey:key}}
+      }
+      return result
+    }
     let confirm=''
     const report=text=>{output.textContent=output.dataset.tip=text}
     function empty(parent,message){
@@ -930,7 +954,7 @@ window.eccFieldHelp?.register('editor',{
     }
     function scan(){
       return perform('Scan',async()=>{
-        const {files}=await request('list',p)
+        const {files}=await checked('list')
         workspace.files=files
         return files.length?files.length+' files found · Reload to reread an open file':'No editable files found'
       })
@@ -939,7 +963,7 @@ window.eccFieldHelp?.register('editor',{
       const fileId=file.fileId
       if(tabs.has(fileId)&&!reload){workspace.active=fileId;paint();return}
       return perform('Read',async()=>{
-        const {document:d}=await request('read',p,{fileId})
+        const {document:d}=await checked('read',{fileId},file)
         const text=d.text.replace(/\r\n?/g,'\n')
         tabs.set(fileId,{...d,file:d.name,text,draft:text,mode:scoped?'Generated':'Raw',changes:scoped?new Map():null})
         workspace.active=fileId
@@ -950,18 +974,15 @@ window.eccFieldHelp?.register('editor',{
       const doc=tabs.get(workspace.active)
       if(!doc||!dirty(doc)||workspace.busy)return
       return perform('Save',async()=>{
-        const revision=p.setup?.revision
-        const {document:d}=await request('save',p,payload(doc))
-        if(revision!==p.setup?.revision)throw Object.assign(Error('Profile changed. Check the saved file before retrying.'),{stale:true})
+        const {document:d}=await checked('save',payload(doc),doc)
         const saved=d.text.replace(/\r\n?/g,'\n')
         if(!scoped&&!doc.changes?.size&&saved!==doc.draft)throw Object.assign(Error('Stored text differs. Draft retained. Reload to check disk.'),{stale:true})
         Object.assign(doc,d,{text:saved,draft:saved,fields:scoped?d.fields:null,changes:scoped?new Map():null,mode:scoped?doc.mode:'Raw'})
         log('Configuration saved to disk')
-        return d.backup?'Saved to disk · Backup: '+d.backup:'Saved to disk · Changes may require a restart'
+        return 'Saved to disk · No server backup created · Changes may require a restart'
       })
     }
-    btn('history').onclick=()=>{
-      if(scoped)return
+    btn('history').onclick=async()=>{
       if(scoped)return
       const doc=tabs.get(workspace.active)
       if(!doc||workspace.busy)return
@@ -970,88 +991,49 @@ window.eccFieldHelp?.register('editor',{
       dialog.className='cfgHistory'
       dialog.setAttribute('aria-label','Configuration history')
       dialog.innerHTML='<header><strong>Configuration history</strong><span></span></header>'+
-        '<section class="cfgVersions" aria-label="Recovery copies"></section>'+
-        '<section class="cfgReview"><strong>Restore preview</strong><p role="status"></p>'+
-        '<small>Stop the server first. Restoring replaces the whole file, including any saved passwords. ECC keeps a recovery copy of the current file. Separate ECC credentials stay unchanged.</small></section>'+
-        '<footer><button type="button" autofocus>Close</button><button type="button" class="cfgRestore primary" disabled>Restore this version</button></footer>'
+        '<section class="cfgVersions" aria-label="Change records"></section>'+
+        '<section class="cfgReview"><strong>Change details only</strong><p role="status"></p>'+
+        '<small>ECC keeps no copies of your server files. Older entries are read-only. You cannot restore files here.</small></section>'+
+        '<footer><button type="button" autofocus>Close</button></footer>'
       dialog.querySelector('header span').textContent=p.prefix+' / '+doc.name
       const versions=dialog.querySelector('.cfgVersions'),result=dialog.querySelector('p')
-      const restore=dialog.querySelector('.cfgRestore'),close=dialog.querySelector('footer button')
-      const ref={fileId:doc.fileId,revision:doc.revision}
-      let selected=null,writing=false
       body.append(dialog)
-      close.onclick=()=>dialog.close()
-      dialog.oncancel=e=>{if(writing)e.preventDefault()}
+      dialog.querySelector('footer button').onclick=()=>dialog.close()
       dialog.onclose=()=>dialog.remove()
       dialog.showModal()
-      async function review(op,details,receive){
-        if(workspace.busy||!dialog.open)return
-        const trace=editorTrace('Config Editor',p,op)
-        restore.disabled=true
-        result.removeAttribute('data-error')
-        dialog.setAttribute('aria-busy','true')
-        close.disabled=writing=op==='revert'
-        versions.inert=true
-        workspace.setBusy(true)
-        result.textContent=writing?'Restoring the selected version…':'Checking recovery copies…'
-        try{
-          const {document:data}=await window.configRequest(op,p,{...ref,...details})
-          if(writing||dialog.open)receive(data)
-          trace.context(writing?'Restored the selected version and preserved the previous file.':'Checked configuration history without changing the file.')
-        }catch(err){
-          trace.fail()
-          trace.context('Retained the editor view. Check the file before retrying.')
+      const trace=editorTrace('Config Editor',p,'history')
+      dialog.setAttribute('aria-busy','true')
+      workspace.setBusy(true)
+      result.textContent='Checking change records…'
+      try{
+        const {document:data}=await checked('history',{fileId:doc.fileId,revision:doc.revision},doc)
+        trace.context('Checked configuration history without changing the file.')
+        if(!dialog.open)return
+        const dates=new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'medium'})
+        for(const item of data.items){
+          const record=document.createElement('article')
+          record.className='cfgRevision'
+          const title=document.createElement('strong'),summary=document.createElement('small')
+          title.textContent=dates.format(new Date(item.utc))+' · '+item.reason+' · '+item.actor
+          summary.textContent=item.summary
+          record.append(title,summary)
+          versions.append(record)
+        }
+        result.textContent=(data.items.length?'ECC records who edited this file, when and what changed. Setting values stay hidden.':'No change records for this file.')+
+          (data.skipped?' Some records could not be read.':'')
+      }catch(err){
+        trace.fail()
+        trace.context('Retained the editor view. Check the file before retrying.')
+        if(dialog.open){
           result.dataset.error='true'
           result.textContent=err.message
           report(err.message)
-        }finally{
-          dialog.removeAttribute('aria-busy')
-          close.disabled=writing=versions.inert=false
-          workspace.setBusy(false)
-          trace.finish()
         }
+      }finally{
+        dialog.removeAttribute('aria-busy')
+        workspace.setBusy(false)
+        trace.finish()
       }
-      restore.onclick=()=>{
-        if(!selected||restore.disabled)return
-        review('revert',{...selected,confirm:true},d=>{
-          const text=d.text.replace(/\r\n?/g,'\n')
-          Object.assign(doc,d,{file:d.name,text,draft:text,fields:null,changes:null,mode:'Raw'})
-          dialog.close()
-          workspace.paint('Restored · Open History to undo this change.')
-          log('Configuration restored from a verified recovery copy.')
-        })
-      }
-      review('history',{},data=>{
-        const dates=new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'medium'})
-        const copies=document.createDocumentFragment()
-        for(const item of data.items){
-          const b=document.createElement('button')
-          b.className='cfgRevision'
-          const title=document.createElement('strong'),summary=document.createElement('small')
-          const stamp=dates.format(new Date(item.utc))
-          title.textContent=stamp+' · Before '+item.reason+' · '+item.actor
-          summary.textContent=item.summary
-          b.append(title,summary)
-          b.onclick=()=>{
-            if(workspace.busy)return
-            versions.querySelector('[aria-pressed=true]')?.setAttribute('aria-pressed','false')
-            b.setAttribute('aria-pressed','true')
-            dialog.querySelector('.cfgReview strong').textContent='Restore preview · '+stamp+' · '+item.actor
-            selected=null
-            review('preview',{historyId:item.id},d=>{
-              result.textContent=d.unchanged?'This version is already on disk.':d.summary+' '+d.validation
-              if(!d.unchanged&&d.target){
-                selected={historyId:item.id,target:d.target}
-                restore.disabled=false
-              }
-            })
-          }
-          copies.append(b)
-        }
-        versions.append(copies)
-        result.textContent=(data.items.length?'Select a version to compare it with the current file.':'No recovery copies yet. ECC adds one when you save a change.')+
-          (data.skipped?' Some recovery copies are unavailable.':'')
-      })
     }
     filter.oninput=drawFiles
     btn('scan').onclick=scan
@@ -1066,7 +1048,7 @@ window.eccFieldHelp?.register('editor',{
       if(doc.mode==='Raw')return
       perform('Switch to Raw',async()=>{
         if(doc.changes?.size){
-          const {document:d}=await request('parse',p,payload(doc))
+          const {document:d}=await checked('parse',payload(doc),doc)
           doc.draft=d.text.replace(/\r\n?/g,'\n')
         }
         Object.assign(doc,{fields:null,changes:null,mode:'Raw'})
@@ -1077,7 +1059,7 @@ window.eccFieldHelp?.register('editor',{
       if(doc.draft.length>65536)return report('Large file · Use Raw mode')
       if(doc.mode==='Generated')return
       if(scoped)return perform('Generate fields',async()=>{
-        const {document:d}=await request('parse',p,payload(doc))
+        const {document:d}=await checked('parse',payload(doc),doc)
         Object.assign(doc,{fields:d.fields,changes:d.pending,draft:doc.text,mode:'Generated'})
       })
       // Exact source edits use the same revision and validation path as Raw.
@@ -1091,11 +1073,17 @@ window.eccFieldHelp?.register('editor',{
         }
       }
       perform('Generate fields',async()=>{
-        const {document:d}=await window.configRequest('parse',p,payload(doc))
+        const {document:d}=await checked('parse',payload(doc),doc)
         Object.assign(doc,{fields:d.fields,changes:new Map(),mode:'Generated'})
       })
     }
     body.onkeydown=e=>{
+      if(e.key==='Escape'&&confirm){
+        e.preventDefault()
+        confirm=''
+        report('Cancelled. Unsaved changes kept.')
+        return
+      }
       if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='s'){e.preventDefault();save()}
     }
     body.addEventListener('settingsSaved',e=>{
@@ -1127,6 +1115,10 @@ window.eccFieldHelp?.register('editor',{
     const draft=state.drafts[name]??={}
     let tab=manager?lan&&!lan.owner?'Overview':'Launcher':'General'
     const val=k=>Object.hasOwn(draft,k)?draft[k]:s[k]
+    const pz=nativeProfiles&&p.id==='pz'
+    const pzHeap=()=>lan?!lan.launcher?.heapClearOnly:pzHeapSupported(val('executable'),val('launch'))
+    const pzHint='Use whole GiB. Leave a field blank to keep that launcher’s default. Clear both to restore its original heap settings. ECC keeps the launch file in its own folder.'
+    const pzLocked='Manual and unsupported launchers cannot apply heap overrides. Clear saved values or choose a supported Project Zomboid BAT on the desktop.'
     const automation=k=>Object.hasOwn(lan.profile?.settings||{},k)
     const dirty=()=>Object.keys(draft).length>0
     const editable=k=>automation(k)||!!lan.launcher?.editable
@@ -1193,6 +1185,8 @@ window.eccFieldHelp?.register('editor',{
     }
     function issues(){
       const problems=[]
+      if(draft.minRam===null||draft.ram===null)problems.push('Enter whole GiB from 1 to 512 in Launcher, or clear the RAM field to remove the override.')
+      if(pz&&!pzHeap()&&['minRam','ram'].some(k=>Object.hasOwn(draft,k)&&draft[k]!==''&&String(draft[k])!==String(s[k])))problems.push(pzLocked)
       if(!lan&&!String(val('profile')).trim())problems.push('Profile name is missing.')
       if(!lan&&nativeProfiles&&Object.hasOwn(draft,'profile')&&/[\[\]]|^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i.test(String(val('profile')).trim()))
         problems.push('Choose a profile name without square brackets or reserved Windows device names.')
@@ -1215,7 +1209,7 @@ window.eccFieldHelp?.register('editor',{
         if(draft[key].length>4096||/[\x00-\x1f]/.test(draft[key]))problems.push(label+' must be a single line up to 4096 characters.')
       }
       if(draft.DesktopJavaPath&&!/^[a-z]:[\\/](?:[^:*?"<>|]+[\\/])?java\.exe$/i.test(draft.DesktopJavaPath))
-        problems.push('In Launcher, enter the full local path to java.exe or clear the field to use PATH.')
+        problems.push('In Launcher, enter the full local path to java.exe or clear the field to use PATH first, then JAVA_HOME.')
       if(draft.BackupDir&&/(^|[\\/])\.\.([\\/]|$)/.test(draft.BackupDir))
         problems.push('In REST & startup, use a backup folder without parent (..) segments.')
       if(draft.ServerLogSubDir&&/(?:^[\\/]|(^|[\\/])\.\.([\\/]|$)|[:*?"<>|])/.test(draft.ServerLogSubDir))
@@ -1291,10 +1285,11 @@ window.eccFieldHelp?.register('editor',{
       const hint=text=>'<div class="edhint">'+esc(text)+'</div>'
       const extendedField=([key,label,type])=>{
         if(lan&&!Object.hasOwn(s,key))return ''
+        if(p.id==='sf'&&key==='SaveMethod')return hint('Satisfactory manages its own autosaves. ECC sends Shutdown without creating a named save.')
         if(p.id==='hy'){
           if(key==='StopMethod')return hint('Hytale shuts down through its owned console. ECC waits for exit without force-closing Java.')
-          if(key==='SaveMethod')return hint('Hytale saves through its owned console. ECC always uses stdin for this game.')
-          if(key==='StdinPreferWindow'||key==='StdinWindowProcessName')return ''
+          if(key==='SaveMethod')return hint('Hytale handles saving on graceful shutdown. ECC sends stop without requesting a backup.')
+          if(['StdinPreferWindow','StdinWindowProcessName','StdinSaveCommand','StdinStopCommand'].includes(key))return ''
         }
         if(p.setup?.protectedFields?.includes(key))return hint(label+' · Protected value retained on disk.')
         if(key==='StopMethod'&&p.id==='ark')type=['manual',...type]
@@ -1326,6 +1321,7 @@ window.eccFieldHelp?.register('editor',{
         html=view?hint('Launcher · '+view.state+' · '+(forwarding[view.forwarding]||'Argument forwarding unverified.'))+
           field('priority','Process priority',priorities)+field('boot','Start with ECC','check')+
           field('minRam','Minimum RAM (GiB)','number')+field('ram','Maximum RAM (GiB)','number')+
+          (pz&&('minRam' in s||'ram' in s)?hint(pzHeap()?pzHint:pzLocked):'')+
           hint('Edit paths, credentials and command text on the desktop. Settings apply on the next launch.')+
           (['Pending','Changed'].includes(view.state)?hint('Apply a managed copy or restore the original before starting.'):'')+
           (view.canApply?action('launcher:apply','Apply managed copy',true):'')+
@@ -1357,8 +1353,12 @@ window.eccFieldHelp?.register('editor',{
           break
         case 'Launcher':
           html=field('launch','Launcher preference',['Managed copy','Original','Manual'])+field('executable','Launch file')+
-            (nativeProfiles&&/^(?:java(?:\.exe)?|.+\.jar)$/i.test(val('executable'))?field('DesktopJavaPath','Trusted java.exe · blank uses PATH'):'')+
-            field('directory','Working folder')+(p.id==='mc'?field('minRam','Minimum RAM (GiB)','number'):'')+(['mc','hy'].includes(p.id)?field('ram','Maximum RAM (GiB)','number'):field('boot','Start with ECC','check'))+
+            (nativeProfiles&&/^(?:java(?:\.exe)?|.+\.jar)$/i.test(val('executable'))?field('DesktopJavaPath','Trusted java.exe · blank uses PATH, then JAVA_HOME'):'')+
+            field('directory','Working folder')+
+            (p.id==='mc'||pz?field('minRam','Minimum RAM (GiB)','number'):'')+
+            (['mc','hy'].includes(p.id)||pz?field('ram','Maximum RAM (GiB)','number'):'')+
+            (pz?'<div class="edhint" data-pz-heap></div>':'')+
+            (!['mc','hy'].includes(p.id)?field('boot','Start with ECC','check'):'')+
             '<div class="edwide">'+field('args',p.setup?.argsHidden?'Replace saved profile arguments':'Profile arguments')+'</div>'+
             (nativeProfiles&&val('launch')!=='Original'?action('insertPath','Insert path…'):'')+
             (p.setup?.argsHidden?hint('Stored arguments are hidden. Leave blank to keep them. Do not enter passwords or tokens.'):'')+
@@ -1391,7 +1391,7 @@ window.eccFieldHelp?.register('editor',{
         case 'Automation':
           html=field('boot','Start with ECC','check')+field('auto','Automatic restart','check')+field('restartDelay','Restart delay (sec)','number')+field('useIntervals','Override global intervals','check')+field('restart','Restart every (min)','number')+field('save','Save every (min)','number')+field('warning','Warn before restart (min)','number')+field('idleFirst','No joins after start (min)','number')+field('idleEmpty','Empty after last departure (min)','number')+hint('Zero disables each idle timer. Unknown occupancy prevents idle shutdown. Profile automation changes apply on next launch. Enable interval actions in Global Settings.');break
         case 'Safety':
-          html=field('backup','Back up before changes','check')+field('drain','Wait for players','check')+field('retries','Crash retry limit','number')+field('warning','Shutdown warning (min)','number');break
+          html=field('drain','Wait for players','check')+field('retries','Crash retry limit','number')+field('warning','Shutdown warning (min)','number');break
         case 'Verify':
           html=nativeProfiles?
             hint('Checks use the saved profile. Save or discard pending edits before testing.')+
@@ -1471,6 +1471,7 @@ window.eccFieldHelp?.register('editor',{
           else if(input.disabled){
             if(lan)options.disabled=!editable(key)?'Locked on the server PC. Check access and pending operations.':
               'Save or discard the current settings group before editing the other group.'
+            else if(pz&&['ram','minRam'].includes(key))options.disabled=pzLocked
             else if(val('launch')==='Original')options.disabled='Original uses the vendor launcher. Choose another launch mode to edit overrides.'
             else options.disabled='Choose a managed batch copy or a supported JAR launch to edit heap limits.'
           }
@@ -1487,13 +1488,17 @@ window.eccFieldHelp?.register('editor',{
           if(key==='RestPollOnlyWhenRunning'&&p.id==='pw')options.note='Turn this on before saving Palworld settings.'
           if(key==='ServerLogSubDir'&&val('ServerLogRoot'))options.note='An explicit log root takes precedence for NewestFile.'
           if(key==='CaptureOutput'&&p.id==='vh')options.note='While tailing ValheimUserFolder, ECC turns capture off to protect the game log.'
-          if(key==='StdinSaveCommand'&&p.id==='hy')options.note='Hytale uses the saved backup command or backup when none is set.'
-          if(key==='StdinStopCommand'&&p.id==='hy')options.note='Hytale uses stop when no command is set.'
           if(['save','restart','warning'].includes(key))options.note=intervalNote(key)
           // Leave the accessible name short. The helper adds the explanation as a description.
           const label=input.closest('label')?.firstChild
           if(label?.nodeType===Node.TEXT_NODE)input.setAttribute('aria-label',label.textContent.trim())
-          window.eccFieldHelp(input,key,options)
+          const heap=pz&&['ram','minRam'].includes(key)
+          if(heap)options.preset='Launcher default'
+          const help=window.eccFieldHelp(input,key,options)
+          // Replace generic Minecraft and original-script guidance for PZ.
+          const note=help?.querySelector('.efh-note')
+          if(note&&heap)note.textContent='The minimum cannot exceed the maximum, including inherited values.'
+          if(note&&pz&&key==='launch')note.textContent='Original and Managed copy support RAM overrides on compatible Project Zomboid launchers.'
         }
       }
       function preview(){
@@ -1506,20 +1511,28 @@ window.eccFieldHelp?.register('editor',{
         const managed=bat&&val('launch')==='Managed copy'
         const jar=/\.jar$/i.test(target)
         const [kind,label,detail]=window.eccLaunchSource({executable:target,launch:val('launch')})
-        const source=kind+'\n'+detail
+        const source=pz&&pzHeap()&&val('launch')==='Original'?
+          'Original batch · ECC applies RAM overrides from its own launch file on the next start.':kind+'\n'+detail
         const field=body.querySelector('[data-key="args"]')
         field.parentElement.firstChild.textContent=(p.setup?.argsHidden?'Replace · ':'')+label
         const args=p.setup?.argsHidden&&!val('args')?'Stored privately':String(val('args')||'').trim()?'Configured':'None'
         code.textContent=source+'\nProfile arguments · '+args
         for(const button of body.querySelectorAll('[data-action="launcher:apply"],[data-action="launcher:restore"],[data-action="managed"],[data-action="original"]'))button.hidden=!bat
-        for(const input of body.querySelectorAll('[data-key="ram"],[data-key="minRam"]'))input.disabled=(!managed&&!jar)||val('launch')==='Original'
+        if(pz)body.querySelector('[data-pz-heap]').textContent=pzHeap()?pzHint:pzLocked
+        for(const input of body.querySelectorAll('[data-key="ram"],[data-key="minRam"]')){
+          const key=input.dataset.key
+          input.disabled=pz?!pzHeap()&&!s[key]&&!val(key):(!managed&&!jar)||val('launch')==='Original'
+        }
       }
       preview()
       for(const input of body.querySelectorAll('[data-key]')){
         const k=input.dataset.key
-        if(tab==='Launcher'&&val('launch')==='Original'&&['executable','minRam','ram','args'].includes(k))input.disabled=true
+        if(tab==='Launcher'&&val('launch')==='Original'&&['executable','args'].includes(k))input.disabled=true
         input.oninput=()=>{
-          draft[k]=input.type==='checkbox'?input.checked:input.value
+          // Number inputs report an empty value for unfinished text such as
+          // "1e". Preserve that distinction across tabs until corrected.
+          const invalidHeap=(k==='minRam'||k==='ram')&&input.validity.badInput
+          draft[k]=invalidHeap?null:input.type==='checkbox'?input.checked:input.value
           if(lan&&String(draft[k])===String(s[k]??''))delete draft[k]
           verification={}
           maintenanceMessage=''
@@ -1612,7 +1625,7 @@ window.eccFieldHelp?.register('editor',{
                 const response=await window.eccPatch.ask({
                   title:'Review credential changes',tone:'warning',
                   message:p.profile+' ['+p.prefix+']\n\n'+plan.reviewFields.join('\n')+'\n\n'+
-                    (plan.fileReady?'ECC will back up the changed config and verify the saved fields.':'Only the ECC profile will change. Update the server separately.'),
+                    (plan.fileReady?'ECC will update the config without a backup and verify the saved fields.':'Only the ECC profile will change. Update the server separately.'),
                   choices:[{value:'cancel',label:'Cancel'},{value:'apply',label:'Apply credential'}]
                 })
                 if(response!=='apply')return status('Cancelled. No credential was changed.')
@@ -1644,7 +1657,9 @@ window.eccFieldHelp?.register('editor',{
           if(action==='verify'){paint(checks()[0]||'Checks passed');return}
           if(action==='save'||action==='applyPriority'){
             const apply=action==='applyPriority'&&nativeProfiles
-            const pin={pid:p.pid,started:p.started,revision:p.setup?.revision}
+            const pin={pid:p.pid,started:p.started,revision:p.setup?.revision,gameIdentity:p.gameIdentity}
+            const ownerChanged=()=>!p.online||p.pid!==pin.pid||p.started!==pin.started||p.gameIdentity!==pin.gameIdentity||
+              !!p.shutdown||!headerStatusFresh(p,serverStatusError,Date.now())
             if(apply&&(!p.online||serverLocked(p)))return status('Wait for a running server with verified ownership, or use Save profile.')
             let outcome='',saveResult
             const issue=issues()[0]
@@ -1658,7 +1673,7 @@ window.eccFieldHelp?.register('editor',{
                 choices:[{label:'Cancel',value:'cancel'},{label:apply?'Save and apply':'Save Realtime',value:'confirm',danger:realtime}]})
               if(decision!=='confirm')return
               if(!body.isConnected||state.saving||generation!==window.eccDraftGeneration?.()||pin.revision!==p.setup?.revision||
-                 apply&&(serverLocked(p)||!p.online||p.pid!==pin.pid||p.started!==pin.started))
+                 apply&&(serverLocked(p)||ownerChanged()))
                 return status('The draft or target changed. Review and confirm again.')
             }
             const touched=Object.keys(draft)
@@ -1711,8 +1726,9 @@ window.eccFieldHelp?.register('editor',{
                 if(apply){
                   feedback('waiting','Profile saved. Waiting for the priority change.')
                   try{
-                    if(pin.pid!==p.pid||pin.started!==p.started||!p.online)throw Error('The selected process changed.')
-                    const {result}=await window.serverRequest('priority',p,{mode:p.setup.priority.replaceAll(' ',''),op:realtime?'ConfirmRealtime':'Apply'})
+                    if(ownerChanged())throw Error('The selected process changed.')
+                    const {result}=await window.serverRequest('priority',p,{gameIdentity:pin.gameIdentity,mode:p.setup.priority.replaceAll(' ',''),op:realtime?'ConfirmRealtime':'Apply'})
+                    if(ownerChanged())throw Error('The selected process changed.')
                     outcome=result.message
                     if(!result.success){partial=true;trace.fail()}
                   }catch(error){

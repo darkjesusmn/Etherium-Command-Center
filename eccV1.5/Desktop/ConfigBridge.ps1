@@ -6,7 +6,7 @@ param(
 # Only the native host supplies Root. Each request resolves the profile and its
 # current file list afresh. Never treat a browser value as a filesystem path.
 $ErrorActionPreference='Stop'
-. "$PSScriptRoot\WorkerTiming.ps1"
+. "$PSScriptRoot\WorkerTiming.ps1" -PortableRoot $Root
 $eccWorkerClock=[Diagnostics.Stopwatch]::StartNew()
 $eccSetupMs=$null
 $WarningPreference='SilentlyContinue'
@@ -32,67 +32,26 @@ function LocalFolder([string]$candidate){
     }
     $folder.FullName.TrimEnd('\','/')
 }
-function ReadProfile {
-    $profileDir=LocalFolder ([IO.Path]::Combine($Root,'Profiles'))
-    if(!$profileDir){Reject 'Open a saved local profile first.'}
-    $found=$null
-    $pendingOwners=@{}
-    if($Action -eq 'Revert'){
-        foreach($owner in $request.activeOwners){$pendingOwners[$owner]=$true}
-    }
-    foreach($file in [IO.DirectoryInfo]::new($profileDir).EnumerateFiles('*.json')){
-        # Match ProfileBridge eligibility. Keep identity and revision failures outside this catch.
-        try{
-            if(($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.Length -gt 1MB){continue}
-            $source=[Ecc.ConfigFiles]::Read($file.FullName,$null)
-            if(!$source.Text.TrimStart().StartsWith('{')){continue}
-            $p=ConvertFrom-Json -InputObject $source.Text
-        }catch{continue}
-        if($p.Prefix -isnot [string]){continue}
-        if($pendingOwners.ContainsKey($p.Prefix)){
-            if(!$pendingOwners[$p.Prefix]){Reject 'Duplicate running profile. Resolve the profile conflict before restoring.'}
-            $pendingOwners[$p.Prefix]=$false
-            # Resolve the same config inventory the sibling's editor would use.
-            # File IDs are case-sensitive hashes. Compare the actual Windows paths.
-            $ownerProfile=@{KnownGame=$p.KnownGame;GameName=$p.GameName;ConfigRoot=$p.ConfigRoot;ConfigRoots=$p.ConfigRoots;FolderPath=$p.FolderPath}
-            foreach($other in (ConfigFilesFor $ownerProfile)){
-                $siblingPaths[[IO.Path]::Combine($other.folder,$other.name)]=$true
-            }
-        }
-        if($p.Prefix -ne $request.prefix){continue}
-        if($found -or $source.Hash -cne $request.profileRevision){Reject 'The profile changed. Reload ECC before editing its files.'}
-        $found=@{KnownGame=$p.KnownGame;GameName=$p.GameName;ConfigRoot=$p.ConfigRoot;ConfigRoots=$p.ConfigRoots;FolderPath=$p.FolderPath}
-    }
-    if($pendingOwners.Values -contains $true){Reject 'Cannot verify a running profile. Resolve recovery or stop it before restoring a shared config.'}
-    if(!$found){Reject 'The selected profile no longer exists. Reload ECC.'}
-    $found
+$inactiveFolder='(?:^|[\\/])(?:old(?:[ _.-][^\\/]*)?|\.ecc-(?:server-update-|[^\\/]*staging)[^\\/]*|(?:[^\\/]*[ _.-])?(?:backups?|archives?|archived|bak|rollback)(?:[ _.-][^\\/]*)?)(?:[\\/]|$)'
+function ReadProfile([string]$WritingFolder,[string]$WritingFile) {
+    Resolve-EccEditorProfile -Root $Root -Prefix $request.prefix -ProfileRevision $request.profileRevision -WritingFolder $WritingFolder -WritingFile $WritingFile
 }
 function ConfigFilesFor($profile){
     $eccSpan=[Diagnostics.Stopwatch]::StartNew()
     $eccFailed=$false
     try {
 
-    if(!$profile.ConfigRoot -and !$profile.ConfigRoots -and $profile.KnownGame -notmatch '^Project.?Zomboid$'){
-        $profile.ConfigRoot=$profile.FolderPath
-    }
-    foreach($path in @($profile.ConfigRoot)+@($profile.ConfigRoots)){
-        if($path -and [Environment]::ExpandEnvironmentVariables([string]$path) -notmatch '^(?:[a-z]:[\\/]|\\\\)'){
-            Reject 'Use full local paths for profile config folders.'
-        }
-    }
-    $roots=(Invoke-EccConfigAction Roots @{Profile=$profile}).Data.Roots
-    if($profile.KnownGame -eq 'Minecraft' -and $profile.FolderPath){
-        $roots=@($roots)+[Environment]::ExpandEnvironmentVariables($profile.FolderPath)
-    }
+    $roots=Get-EccEditorRoots -Profile $profile
     $seen=@{}
     foreach($candidate in $roots){
         $folder=LocalFolder $candidate
-        if(!$folder -or $seen[$folder] -or $folder -eq $Root){continue}
+        if(!$folder -or $seen[$folder] -or $folder -eq $Root -or $folder -match $inactiveFolder){continue}
         if($folder.StartsWith($Root+'\',[StringComparison]::OrdinalIgnoreCase) -and
            $folder.Substring($Root.Length+1) -match '^(Config|Desktop|Modules|Profiles|Requirements|Tools|Logs|Packaging|Docs)(\\|$)'){continue}
         $seen[$folder]=$true
         $names=(Invoke-EccConfigAction List @{Root=$folder}).Data.Files
         foreach($name in $names){
+            if(!(Test-EccActiveConfigFile $profile $name)){continue}
             $entry=[IO.FileInfo]::new([IO.Path]::Combine($folder,$name))
             if(!$entry.Exists -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)){continue}
             $id=[Ecc.ConfigFiles]::Hash($utf8.GetBytes($entry.FullName))
@@ -117,16 +76,38 @@ function NewLineLabel([string]$text,[string]$default){
 function RestoreNewLines([string]$text,$source){
     $flat=$text.Replace("`r`n","`n").Replace("`r","`n")
     if((NewLineLabel $source.Text $source.NewLine) -ne 'Mixed'){return $flat.Replace("`n",$source.NewLine)}
-    # Textarea input normalizes line endings. Preserve mixed separators by line.
+    # Textareas normalize every separator. Keep unchanged lines as anchors
+    # across insertions and deletions, including multiple separate edits.
+    if([string]::Equals($flat,($source.Text -replace '\r\n?',[char]10),[StringComparison]::Ordinal)){return $source.Text}
     $endings=[regex]::Matches($source.Text,'\r\n|\r|\n')
     $lines=$flat.Split([char]10)
+    $old=[regex]::Split($source.Text,'\r\n|\r|\n')
+    $positions=[Collections.Generic.Dictionary[string,int]]::new([StringComparer]::Ordinal)
+    for($i=0;$i -lt $old.Length;$i++){
+        $key=$old[$i]
+        if($positions.ContainsKey($key)){$positions[$key]=-1}else{$positions[$key]=$i}
+    }
+    $ambiguous='Cannot preserve mixed line endings for this edit. Keep the draft and split the changes into smaller edits.'
     $builder=[Text.StringBuilder]::new()
-    for($i=0;$i -lt $lines.Length;$i++){
-        if($i -gt 0){
-            $ending=if($i -le $endings.Count){$endings[$i-1].Value}else{$source.NewLine}
+    $start=$prior=0
+    for($i=0;$i -le $lines.Length;$i++){
+        $anchor=$old.Length
+        if($i -lt $lines.Length){
+            if(!$positions.TryGetValue($lines[$i],[ref]$anchor) -or $anchor -lt 0){continue}
+            if($anchor -lt $prior){Reject $ambiguous}
+        }
+        $sameSize=($i-$start) -eq ($anchor-$prior)
+        for($j=$start;$j -le $i -and $j -lt $lines.Length;$j++){
+            $index=if($j -eq $i){$anchor}elseif($sameSize){$prior+$j-$start}else{-1}
+            if($j -lt $i -and $positions.ContainsKey($lines[$j]) -and
+               ($index -lt 0 -or ![string]::Equals($old[$index],$lines[$j],[StringComparison]::Ordinal))){Reject $ambiguous}
+            [void]$builder.Append($lines[$j])
+            if($j -eq $lines.Length-1){break}
+            $ending=if($index -ge 0 -and $index -lt $endings.Count){$endings[$index].Value}else{$source.NewLine}
             [void]$builder.Append($ending)
         }
-        [void]$builder.Append($lines[$i])
+        $start=$i+1
+        $prior=$anchor+1
     }
     $builder.ToString()
 }
@@ -148,11 +129,6 @@ function GeneratedConfig($entry,[string]$text){
     foreach($field in $model.Editable){
         $id=$field.EntryId
         $value=[string]$field.Value
-        # Keep any trailing comment outside the input and restore it on serialization.
-        if($ext -in '.ini','.cfg','.conf' -and $value -match '^("(?:\\.|[^"\\])*"|''(?:\\.|[^''\\])*''|[^"'';#]*?)([ \t]+(?:[;#].*)?)$'){
-            $value=$Matches[1]
-            if($values.ContainsKey($id)){$values[$id]+=$Matches[2]}
-        }
         if($values.ContainsKey($id)){
             if($field.Kind -eq 'null'){Reject 'Use Raw to change a null value.'}
             $matched++
@@ -168,13 +144,13 @@ function GeneratedConfig($entry,[string]$text){
     catch{Reject 'Invalid generated value. Check types, quoting and Lua literals. Draft retained.'}
     @{text=$serialized;model=$model;values=$values}
 }
-# The private, byte-for-byte recovery copy already made by ConfigFiles stays
-# beside the game file. The portable index stores no content or absolute path.
+# Both current and legacy history expose redacted metadata only.
 function HistoryFolder($entry,[bool]$create){
     $folder=$Root
     $key=[Ecc.ConfigFiles]::Hash($utf8.GetBytes($entry.name.ToLowerInvariant()))
     foreach($part in 'Config','History',$key.Substring(0,24)){
         $folder=[IO.Path]::Combine($folder,$part)
+        Assert-EccStoragePath $folder
         if(![IO.Directory]::Exists($folder)){
             if(!$create){return}
             [void][IO.Directory]::CreateDirectory($folder)
@@ -209,16 +185,20 @@ function ConfigDifference([string]$before,[string]$after){
     if($a.Length -eq $b.Length -and ($limit-$i-$tail) -eq 1){return "Only line $($i+1) changed. Values hidden."}
     return "Changed region starting at line $($i+1). Lines before $($a.Length-$i-$tail), after $($b.Length-$i-$tail). Values hidden."
 }
-function ReadHistoryItem($entry,$folder,[string]$id){
-    if(!$folder -or $id -cnotmatch '^[a-f0-9]{32}\z'){Reject 'Select a valid recovery copy.'}
-    $meta=[Ecc.ConfigFiles]::PathFor($folder,"$id.history")
-    $backup=[Ecc.ConfigFiles]::PathFor($entry.folder,"$($entry.name).ecc-$id.bak")
-    if(![IO.File]::Exists($backup) -or [IO.FileInfo]::new($backup).Length -gt 1MB -or ![IO.File]::Exists($meta) -or [IO.FileInfo]::new($meta).Length -gt 4096){Reject 'Recovery copy missing or invalid.'}
+function AuditPrefix($entry){
+    $file=[IO.Path]::Combine($entry.folder,$entry.name).ToLowerInvariant()
+    return [Ecc.ConfigFiles]::Hash($utf8.GetBytes($file))
+}
+function ReadHistoryItem($entry,$folder,[string]$id,[switch]$Audit){
+    if(!$folder -or $id -cnotmatch '^[a-f0-9]{32}\z'){Reject 'Select a valid history record.'}
+    $leaf=if($Audit){"$(AuditPrefix $entry)-$id.audit"}else{"$id.history"}
+    $meta=[Ecc.ConfigFiles]::PathFor($folder,$leaf)
+    if(![IO.File]::Exists($meta) -or [IO.FileInfo]::new($meta).Length -gt 4096){Reject 'History details missing or invalid.'}
     $raw=[IO.File]::ReadAllText($meta,$utf8)
-    if(!$raw.TrimStart().StartsWith('{')){Reject 'Recovery details invalid.'}
+    if(!$raw.TrimStart().StartsWith('{')){Reject 'History details invalid.'}
     $item=$raw|ConvertFrom-Json
     foreach($field in 'original','after','reason','actor','utc','summary'){
-        if($item.$field -isnot [string]){Reject 'Recovery details invalid.'}
+        if($item.$field -isnot [string]){Reject 'History details invalid.'}
     }
     # Accept only summaries produced by this worker or its earlier size-only format.
     $pattern='^(?:No text changes|(?:Line endings changed|Only line [0-9]+ changed|Changed region starting at line [0-9]+\. Lines before [0-9]+, after [0-9]+|Large document \([0-9]+ to [0-9]+ (?:characters|lines)\)|First change at line [0-9]+\. Document [0-9]+ to [0-9]+ characters)\. Values hidden\.)\z'
@@ -228,8 +208,8 @@ function ReadHistoryItem($entry,$folder,[string]$id){
        $item.actor -cnotmatch '^(?:Desktop [\p{L}\p{N}_. -]{1,64}|LAN [a-zA-Z0-9_.-]{1,48})\z' -or
        (($item.reason -ceq 'LAN edit') -ne $item.actor.StartsWith('LAN ')) -or
        ![DateTime]::TryParseExact($item.utc,'yyyy-MM-ddTHH:mm:ssZ',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$date) -or
-       $item.summary.Length -gt 160 -or $item.summary -cnotmatch $pattern){Reject 'Recovery details invalid.'}
-    return @{item=$item;backup=$backup}
+       $item.summary.Length -gt 160 -or $item.summary -cnotmatch $pattern){Reject 'History details invalid.'}
+    return $item
 }
 function ReviewConfig($entry,$source){
     if($request.revision -isnot [string] -or $request.revision -cne $source.Hash){Reject 'The current file changed. Reload before reviewing history.'}
@@ -238,8 +218,8 @@ function ReviewConfig($entry,$source){
         $items=[Collections.Generic.List[object]]::new()
         $skipped=0
         if($folder){
-            # Several profiles can use the same filename. Only consider copies
-            # belonging to this game folder, even after moving a portable ECC.
+            # Match legacy metadata by filename only. Never open the copy.
+            # Profiles may share a filename without sharing a game folder.
             $copies=[IO.DirectoryInfo]::new($entry.folder).EnumerateFiles($entry.name+'.ecc-*.bak')
             $records=foreach($copy in $copies){
                 if($copy.Name -cnotmatch '\.ecc-([a-f0-9]{32})\.bak\z'){continue}
@@ -247,53 +227,28 @@ function ReviewConfig($entry,$source){
                 $record=[IO.FileInfo]::new([IO.Path]::Combine($folder,"$id.history"))
                 if($record.Exists){$record}
             }
-            foreach($record in ($records|Sort-Object LastWriteTimeUtc -Descending)){
+            $audits=[IO.DirectoryInfo]::new($folder).EnumerateFiles("$(AuditPrefix $entry)-*.audit")
+            foreach($record in ((@($records)+@($audits))|Where-Object {$_}|Sort-Object LastWriteTimeUtc -Descending)){
                 if($items.Count -ge 100){break}
-                $id=$record.BaseName
+                $audit=$record.Extension -eq '.audit'
+                $id=if($audit){$record.BaseName.Substring(65)}else{$record.BaseName}
                 try{
-                    $item=(ReadHistoryItem $entry $folder $id).item
-                    $items.Add(@{id=$id;utc=$item.utc;actor=$item.actor;reason=$item.reason;summary=$item.summary})
+                    $item=ReadHistoryItem $entry $folder $id -Audit:$audit
+                    $items.Add(@{id=$id;canRestore=$false;utc=$item.utc;actor=$item.actor;reason=$item.reason;summary=$item.summary})
                 }catch{$skipped++}
             }
         }
         return @{items=$items.ToArray();skipped=$skipped}
     }
-    if($request.historyId -isnot [string]){Reject 'Select a valid recovery copy.'}
-    $record=ReadHistoryItem $entry $folder $request.historyId
-    $target=[Ecc.ConfigFiles]::Read($record.backup,$null)
-    if($target.Hash -cne $record.item.original -or $target.Text.Contains([char]0)){Reject 'Recovery copy failed verification. Nothing was restored.'}
-    $validation='File integrity verified. This format needs a game-specific syntax check.'
-    try{
-        if($entry.name -match '\.json$'){
-            if([string]::IsNullOrWhiteSpace($target.Text)){throw 'Empty'}
-            Add-Type -AssemblyName System.Web.Extensions
-            $parser=[Web.Script.Serialization.JavaScriptSerializer]::new()
-            $parser.MaxJsonLength=1048576
-            $parser.RecursionLimit=256
-            $null=$parser.DeserializeObject($target.Text)
-            $validation='File integrity and JSON syntax verified.'
-        }elseif($entry.name -match '\.xml$'){
-            if($target.Text -match '<!DOCTYPE'){throw 'DTD'}
-            $xml=[Xml.XmlDocument]::new()
-            $xml.XmlResolver=$null
-            $xml.LoadXml($target.Text)
-            $validation='File integrity and XML syntax verified.'
-        }
-    }catch{Reject 'The recovery copy failed syntax validation. The current file has not changed.'}
-    if($Action -eq 'Preview'){
-        return @{target=$target.Hash;unchanged=($target.Hash -ceq $source.Hash);validation=$validation;
-            summary=(ConfigDifference $source.Text $target.Text)}
-    }
-    if($request.target -isnot [string] -or $request.target -cne $target.Hash -or $request.confirm -isnot [bool] -or !$request.confirm -or $request.PSObject.Properties['lanActor']){
-        Reject 'Review and confirm this recovery copy on the desktop first.'
-    }
-    return $target
 }
 function SaveWithHistory($entry,$source,$save){
+    # The editor can outlive a profile change in a different worker.
+    Assert-EccPortableStorage $Root
+    Assert-EccGameSeparation $Root @{FolderPath=$entry.folder}
     $folder=HistoryFolder $entry $true
     $user=[Environment]::UserName -replace '[^\p{L}\p{N}_. -]','_'
     $actor='Desktop '+$user.Substring(0,[Math]::Min(64,$user.Length))
-    $reason=if($Action -eq 'Revert'){'Restore'}elseif($save.Generated){'Generated edit'}else{'Raw edit'}
+    $reason=if($save.Generated){'Generated edit'}else{'Raw edit'}
     if($request.PSObject.Properties['lanActor']){
         if($request.lanActor -isnot [string] -or $request.lanActor -cnotmatch '^[a-zA-Z0-9_.-]{1,48}\z'){Reject 'Invalid browser identity.'}
         $actor='LAN '+$request.lanActor
@@ -310,11 +265,10 @@ function SaveWithHistory($entry,$source,$save){
         $bytes=$result
     }
     $expected=[Ecc.ConfigFiles]::Hash($bytes)
-    if($Action -eq 'Revert' -and $request.target -cne $expected){Reject 'Cannot reproduce the recovery copy in its original encoding.'}
     $item=@{actor=$actor;reason=$reason;utc=[DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ',[Globalization.CultureInfo]::InvariantCulture);
-        original=$source.Hash;after=$expected;summary=(ConfigDifference $source.Text $save.Text)}
+        original=$source.ContentHash;after=$expected;summary=(ConfigDifference $source.Text $save.Text)}
     # Reserve the index entry before permitting a write. Publish only after
-    # ECC has verified the game file and its original recovery copy.
+    # the saved bytes match the reviewed content. Only redacted metadata persists.
     $pending=[Ecc.ConfigFiles]::PathFor($folder,([guid]::NewGuid().ToString('N')+'.pending'))
     $stream=[IO.File]::Open($pending,'CreateNew','Write','None')
     try{
@@ -322,7 +276,7 @@ function SaveWithHistory($entry,$source,$save){
         $stream.Write($bytes,0,$bytes.Length)
         $stream.Flush($true)
         # Parsing or preparing a large document may have taken time.
-        $null=ReadProfile
+        $null=ReadProfile $entry.folder $entry.name
         try{$saved=(Invoke-EccConfigAction Save $save).Data}
         catch{
             if($_.Exception.Data['Ecc.ConfigSaveReceipt'].Conflict){
@@ -331,36 +285,32 @@ function SaveWithHistory($entry,$source,$save){
             throw
         }
         try{
-            if($saved.Hash -cne $expected){throw 'Unexpected serialization'}
-            if($saved.Backup -cnotmatch '\.ecc-([a-f0-9]{32})\.bak\z'){throw 'Invalid backup'}
-            $final=[Ecc.ConfigFiles]::PathFor($folder,($Matches[1]+'.history'))
+            if($saved.ContentHash -cne $expected){throw 'Unexpected serialization'}
+            $final=[Ecc.ConfigFiles]::PathFor($folder,"$(AuditPrefix $entry)-$([guid]::NewGuid().ToString('N')).audit")
             $stream.Dispose()
             [IO.File]::Move($pending,$final)
-        }catch{Reject 'The file was saved but its history entry could not be published. Keep the adjacent .bak copy and reload before continuing.'}
+        }catch{Reject 'The file was saved but its history entry could not be published. Reload and check the file before continuing.'}
         return $saved
     }finally{
         $stream.Dispose()
         if([IO.File]::Exists($pending)){[IO.File]::Delete($pending)}
     }
 }
+function Assert-ConfigAction($verb){
+    if($verb -in 'Preview','Revert'){Reject 'Configuration history contains change details only. Reload the editor to review them.'}
+}
 function OpenConfig($entry){
+    Assert-ConfigAction $Action
     $eccSpan=[Diagnostics.Stopwatch]::StartNew()
     $eccFailed=$false
     try {
 
     $path=[Ecc.ConfigFiles]::PathFor($entry.folder,$entry.name)
     if([IO.FileInfo]::new($path).Length -gt 1MB){Reject 'This file exceeds the ECC editor limit of 1 MB.'}
-    $source=[Ecc.ConfigFiles]::Read($path,$null)
+    $source=[Ecc.ConfigFiles]::ReadExistingConfig($path,$null)
     if($source.Text.Contains([char]0)){Reject 'This file is not a text config.'}
-    if($Action -in 'History','Preview','Revert'){
-        $review=ReviewConfig $entry $source
-        if($Action -ne 'Revert'){return $review}
-        if($review.Hash -ceq $source.Hash){Reject 'The selected version is already on disk.'}
-        $save=@{Root=$entry.folder;File=$entry.name;Hash=$source.Hash;CodePage=$review.CodePage;Bom=$review.Bom;Text=$review.Text;Generated=$false}
-        $saved=SaveWithHistory $entry $source $save
-        if($saved.Hash -cne $review.Hash){Reject 'Restore could not be confirmed. Reload the file and review the new recovery copy.'}
-        $source=$review
-        $entry.backup=$saved.Backup
+    if($Action -eq 'History'){
+        return ReviewConfig $entry $source
     }elseif($Action -in 'Save','Parse'){
         if($request.text -isnot [string] -or $request.text.Contains([char]0)){Reject 'Expected text configuration content.'}
         if($request.revision -isnot [string] -or $source.Hash -cne $request.revision){Reject 'This file changed on disk. Reload it before saving.'}
@@ -398,7 +348,7 @@ function OpenConfig($entry){
             }
             $source.Text=$saved.Text
             $source.Hash=$saved.Hash
-            $entry.backup=$saved.Backup
+            $entry.backup=$null
         }
     }
     $encoding=[Text.Encoding]::GetEncoding($source.CodePage).WebName.ToUpperInvariant()
@@ -416,22 +366,20 @@ function OpenConfig($entry){
 }
 function Invoke-ConfigRequest([string]$Action,[string]$payload){
 try{
+    Assert-ConfigAction $Action
     $Root=LocalFolder $Root
     if(!$Root){Reject 'A local desktop installation is required.'}
-    if($Action -notin 'List','Read','Parse','Save','History','Preview','Revert'){Reject 'Invalid editor action.'}
+    if($Action -notin 'List','Read','Parse','Save','History'){Reject 'Invalid editor action.'}
     $request=ConvertFrom-Json -InputObject $payload
     if($request.prefix -isnot [string] -or $request.prefix -notmatch '^[a-z0-9_-]{1,32}$' -or
        $request.profileRevision -isnot [string]){Reject 'Select a saved profile before opening configs.'}
     $eccSetupMs=$eccWorkerClock.Elapsed.TotalMilliseconds
-    $siblingPaths=@{}
     $files=@(ConfigFilesFor (ReadProfile))
     if($Action -eq 'List'){$reply=@{ok=$true;files=$files}}
     else{
         $selected=@($files | Where-Object {$_.fileId -ceq $request.fileId})
         if($selected.Count -ne 1){Reject 'File unavailable. Refresh the config list.'}
-        if($Action -eq 'Revert' -and $siblingPaths.ContainsKey([IO.Path]::Combine($selected[0].folder,$selected[0].name))){
-            Reject 'Another running or recovering server shares this file. Stop that server and finish recovery before restoring this config.'
-        }
+        if($Action -eq 'Save'){$null=ReadProfile $selected[0].folder $selected[0].name}
         $reply=@{ok=$true;document=(OpenConfig $selected[0])}
     }
 }catch{

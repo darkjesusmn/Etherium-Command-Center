@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Root)
 $ErrorActionPreference='Stop'
-. "$PSScriptRoot\WorkerTiming.ps1"
+. "$PSScriptRoot\WorkerTiming.ps1" -PortableRoot $Root
 $eccWorkerClock=[Diagnostics.Stopwatch]::StartNew()
 $eccSetupMs=$null
 $WarningPreference='SilentlyContinue'

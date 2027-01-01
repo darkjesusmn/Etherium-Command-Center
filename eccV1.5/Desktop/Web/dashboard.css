@@ -36,18 +36,20 @@
   .ecc-welcome p,.wc-action small{font-size:.96rem;line-height:1.23}
 }
 /* Lay out the initial Server Control alongside the first dashboard. Keep it
-   invisible and outside normal flow until the first profile is selected.
+   invisible in the shared cell until the first profile is selected.
    Later visits use display:none so parked tools do no layout work. */
 @media(min-width:971px){
-  /* Reuse Dashboard layout across profile switches. Park it outside grid
-     flow, input and accessibility traversal until Dashboard is selected. */
+  /* Reuse the same grid cell so hidden views are already sized. Keep them out of input
+     and accessibility traversal while parked. */
   main:has(>#desk:not([hidden]))>#dashboard[hidden]{
-    display:grid;position:absolute;inset:0;contain:strict;content-visibility:hidden;
+    display:grid;position:relative;contain:layout paint;content-visibility:hidden;
     visibility:hidden;pointer-events:none
   }
+  main>#dashboard,main>#desk{grid-area:1/2}
+  #readings>.row,#shortcuts button{contain:layout style}
   #dashboard,#desk{contain:layout paint}
   main:has(>#dashboard:not([hidden]))>#desk[hidden]:not([data-game]){
-    display:block;position:fixed;inset:0;visibility:hidden;pointer-events:none;contain:strict
+    display:block;position:relative;visibility:hidden;pointer-events:none;contain:layout paint
   }
 }
 #dashboard{display:grid;grid-template-columns:minmax(0,1fr) clamp(256px,22vw,430px);padding:.3rem .65rem .45rem;gap:.8rem;min-height:0;min-width:0}

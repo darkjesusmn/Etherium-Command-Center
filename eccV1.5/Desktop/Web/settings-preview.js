@@ -7,7 +7,7 @@
   const legacy=Object.freeze(['High Contrast','Midnight','Dark','Forest','Violet','Graphite','Ocean','Copper','Arctic','Rose'])
   window.eccThemeCatalog=Object.freeze({palettes,legacy})
   if(window.eccProfileStore===true)return
-  const key='ecc.preview.settings.v1'
+  let preview
   // Mirror only the public fields from SettingsBridge. Bot and provider secrets
   // never belong in browser storage, even when using simulated services.
   const defaults=Object.freeze({
@@ -40,26 +40,14 @@
       throw Error('Enter a restart interval above 0 and up to 35791394 hours when enabled.')
     return values
   }
-  function read(){
-    let raw
-    try{raw=localStorage.getItem(key)}
-    catch{throw Error('Allow browser storage to load preview settings.')}
-    if(raw===null)return {values:{...defaults},revision:'0'}
-    try{
-      const {values,revision}=JSON.parse(raw)
-      if(typeof revision==='string'&&revision)return {values:validate(values),revision}
-    }catch{ /* Keep a damaged local record intact. */ }
-    throw Error('Browser preview settings could not be read. Check this browser’s local storage.')
-  }
   function exchange(op,payload){
-    const current=read()
+    const current=preview?structuredClone(preview):{values:{...defaults},revision:'0'}
     if(op==='Get')return {...current,defaults:{...defaults}}
     if(op!=='Save')throw Error('Unknown preview settings operation.')
-    if(payload.revision!==current.revision)throw Error('Settings changed in another tab. Reload settings before saving.')
+    if(payload.revision!==current.revision)throw Error('Settings changed. Reload settings before saving.')
     const values=validate({...current.values,...payload.values})
     const revision=crypto.randomUUID()
-    try{localStorage.setItem(key,JSON.stringify({values,revision}))}
-    catch{throw Error('Could not save browser settings. Check storage permissions and available space.')}
+    preview={values:{...values},revision}
     return {values,revision,defaults:{...defaults}}
   }
   window.settingsRequest=async(op,payload={})=>{
@@ -67,17 +55,14 @@
     const trace=(level,message,duration)=>window.eccDiagnostic?.(level,'Global Settings',message,duration)
     trace('DEBUG','Checking browser preview settings.')
     try{
-      // Serialize concurrent tabs when Web Locks are available. This queue never
-      // waits for native workers or contacts the host.
-      const run=()=>exchange(op,payload)
-      const result=navigator.locks?await navigator.locks.request(key,run):run()
-      trace('CONTEXT',op==='Save'?'Saved settings in this browser only.':'Loaded browser preview settings.')
+      const result=exchange(op,payload)
+      trace('CONTEXT',op==='Save'?'Settings apply until this page closes or reloads.':'Loaded browser preview settings.')
       return result
     }catch(error){
-      trace('CONTEXT',op==='Save'?'The browser did not confirm saving the new preferences.':'ECC could not load the browser preview settings.');trace('ERROR','Preview settings request failed. Check values, revision and browser storage. Reopen Settings to verify the saved values.')
+      trace('CONTEXT',op==='Save'?'The browser did not confirm saving the new preferences.':'ECC could not load the browser preview settings.');trace('ERROR','Preview settings request failed. Check the values and revision. Reopen Settings to verify the saved values.')
       throw error
     }finally{
-      trace('PERF','Browser preview settings including queue time',performance.now()-start)
+      trace('PERF','Browser preview settings',performance.now()-start)
     }
   }
 })()

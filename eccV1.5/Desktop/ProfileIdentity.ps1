@@ -7,6 +7,7 @@ function Update-ProfileIdentity($Old,$New,[scriptblock]$Commit) {
     $eccFailed=$false
     try {
 
+    Assert-EccPortableStorage $Root
     $configDir=LocalPath (Join-Path $Root 'Config')
     [void][IO.Directory]::CreateDirectory($configDir)
     $lockFile=Join-Path $configDir 'DesktopOperations.json.lock'
@@ -39,15 +40,20 @@ function Update-ProfileIdentity($Old,$New,[scriptblock]$Commit) {
                 $doc.PSObject.Properties.Remove($oldKey)
             }
             $json=ConvertTo-Json -InputObject $doc -Depth 64 -Compress
-            $savedFile=[Ecc.ConfigFiles]::Save($configDir,$filename,$json,$original.Hash,65001,($filename -eq 'DesktopOperations.json'),$null)
+            Assert-EccPortableStorage $Root
+            $savedFile=[Ecc.ConfigFiles]::SaveOwned($configDir,$filename,$json,$original.Hash,65001,($filename -eq 'DesktopOperations.json'),$null)
             $undo.Push(@{name=$filename;before=$original;after=$savedFile.Hash})
         }
+        Assert-EccPortableStorage $Root
         return (& $Commit)
     }catch{
         $rollbackFailed=$false
         while($undo.Count){
             $change=$undo.Pop()
-            try{[void][Ecc.ConfigFiles]::Save($configDir,$change.name,$change.before.Text,$change.after,$change.before.CodePage,$change.before.Bom,$null)}
+            try{
+                Assert-EccPortableStorage $Root
+                [void][Ecc.ConfigFiles]::SaveOwned($configDir,$change.name,$change.before.Text,$change.after,$change.before.CodePage,$change.before.Bom,$null)
+            }
             catch{$rollbackFailed=$true}
         }
         if($rollbackFailed){Fail 'Could not roll back a profile dependency. Review Operations and desktop layout backups before continuing.'}

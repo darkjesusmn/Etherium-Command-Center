@@ -16,10 +16,11 @@ internal sealed partial class ServerChannel
     private Scope? recordingGrant;
     private AgentRecording.Cursor? recordingCursor;
     private bool analyzing;
+    // Bound provider calls even when a HOLD, timeout or exception creates no proposal.
+    private readonly Queue<long> stopReviews=new();
     private CancellationTokenSource? providerCall;
     internal Decision DisableTools(){
         if(delegated==null)return new(true,"revoked");
-        RevokeUpdate();
         taskReview=null;
         fileGrant=null;
         recordingGrant=null;
@@ -34,24 +35,21 @@ internal sealed partial class ServerChannel
     internal object GrantTools(string agent,string prefix,string role,bool allowStop,bool allowUpdate=false,bool allowFiles=false,bool allowRecording=false){
         if(allowRecording&&(role!="Observer"||allowStop||allowUpdate||allowFiles))
             throw new InvalidDataException("Choose Observer with no action permissions for host recording inspection.");
-        bool canUpdate=role=="Administrator"&&allowUpdate;
-        bool offline=allowUpdate||allowFiles;
+        if(allowUpdate)throw new InvalidDataException(HytaleManualUpdate);
         if(role is not ("Observer" or "Assistant" or "Operator" or "Autonomous" or "Administrator")||
-            updateCall!=null||allowStop&&role=="Observer"||
-            (offline ? role!="Administrator"||allowStop||allowUpdate&&allowFiles||InUse(prefix) : !running.Contains(prefix)))
-            throw new InvalidDataException("Choose a running server or grant Administrator one offline file or update permission.");
+            allowStop&&role=="Observer"||
+            (allowFiles ? role!="Administrator"||allowStop||InUse(prefix) : !running.Contains(prefix)))
+            throw new InvalidDataException("Choose a running server or grant Administrator offline file permission.");
         var scope=new Scope("DesktopOwner",agent,prefix,role,true,role!="Observer"&&allowStop);
         Require(delegation.Grant(scope));
         taskReview=null;
-        RevokeUpdate();
-        updateGrant=canUpdate?scope:null;
         fileGrant=allowFiles?scope:null;
         recordingGrant=allowRecording?scope:null;
         recordingCursor=null;
         if(allowRecording)DesktopTrace.Log("CONTEXT","Agent delegation",$"DesktopOwner/{agent}/Observer [{prefix}] allowed local host REC inspection.");
         providerCall?.Cancel();
         delegated=scope;
-        return new{status="granted",prefix,role,canPropose=scope.CanAct,canUpdate,canEditFiles=allowFiles,canReadRecording=allowRecording,minutes=15};
+        return new{status="granted",prefix,role,canPropose=scope.CanAct,canUpdate=false,canEditFiles=allowFiles,canReadRecording=allowRecording,minutes=15};
     }
     private static MaintenanceTarget AgentTarget(JsonElement rows,string prefix)
     {
@@ -59,14 +57,15 @@ internal sealed partial class ServerChannel
         if(matches.Length!=1||matches[0].TryGetProperty("unknown",out var unknown)&&unknown.ValueKind!=JsonValueKind.False||
            matches[0].TryGetProperty("launcherPending",out var launcher)&&launcher.ValueKind!=JsonValueKind.False)
             throw new InvalidDataException("Refresh the server and verify its running process before requesting an action.");
-        return MaintenanceIdentity(matches[0]);
+        try{return ExclusiveTarget(rows,matches[0]);}
+        catch(MaintenanceRefusal e){throw new InvalidDataException(e.Message);}
     }
 
     internal async Task<object> AgentTool(string agent,string prefix,string op,string id,
         Func<string,CancellationToken,Task<string>> ask,int page=1,string? requestArea=null,Action<MaintenanceTarget>? reviewed=null)
     {
         var scope=delegated;
-        if(scope==null||fileGrant!=null||updateGrant!=null||agent!=scope.Agent||prefix!=scope.Profile)
+        if(scope==null||fileGrant!=null||agent!=scope.Agent||prefix!=scope.Profile)
             throw new InvalidDataException("Grant access to this provider and profile on the desktop first.");
         if(op=="CancelStop"){
             var cancel=delegation.Cancel(scope,id);
@@ -109,16 +108,15 @@ internal sealed partial class ServerChannel
             var area=$"DesktopOwner/{scope.Agent}/{scope.Role} [{prefix}]";
             DesktopTrace.Log("DEBUG",area,"Inspecting local reservations and history.");
             // Snapshot profile reservations on the dispatcher before any disk I/O.
-            bool manual=manualTargets.Contains(prefix),editing=restoringConfig||updating.Contains(prefix),
-                staged=stagedUpdates.Values.Any(x=>x.Prefix==prefix);
+            bool manual=manualTargets.Contains(prefix),editing=restoringConfig||updating.Contains(prefix);
             var status=AgentRecordingStatus?.Invoke();
-            var activity=await Task.Run(()=>AgentObservation.Activity(dataRoot,prefix,page,status,manual,editing,staged),shutdown);
+            var activity=await Task.Run(()=>AgentObservation.Activity(dataRoot,prefix,page,status,manual,editing,false),shutdown);
             Check();
             DesktopTrace.Log("CONTEXT",area,$"Read local activity page {page}. No provider request.");
             return new{status="observed",activity};
         }
         bool stop=op is "ReviewStop" or "ApproveStop" or "StopWhenEmpty" or "CheckStop";
-        bool blocked()=>MaintenanceHeld||recoveryKeys.Length>0||stagedUpdates.Count>0;
+        bool blocked()=>MaintenanceHeld||recoveryKeys.Length>0;
         if(analyzing||!stop&&op is not ("Inspect" or "Analyze" or "RefreshPlayers")||
            stop&&!scope.CanAct||(stop||op=="RefreshPlayers")&&(blocked()||Working))
             throw new InvalidDataException("This session cannot perform the requested action now.");
@@ -129,14 +127,19 @@ internal sealed partial class ServerChannel
             var project=op is "Inspect" or "Analyze" or "ReviewStop";
             var recording=op=="Inspect"?AgentRecordingStatus?.Invoke():null;
             var rows=await MaintenanceRequest(new{action="Status"},shutdown,
-                observe:project?packet=>snapshot=op=="Inspect"?AgentObservation.Project(packet,prefix,dataRoot,recording):
-                    AgentObservation.Project(packet,prefix):null,beforeDispatch:Check);
+                observe:project?packet=>snapshot=op=="Inspect"?AgentObservation.Project(packet,prefix,dataRoot,recording,reportFailure:false):
+                    AgentObservation.Project(packet,prefix,reportFailure:false):null,beforeDispatch:Check);
             Check();
             if(op=="Inspect")return new{status="observed",snapshot};
             var target=AgentTarget(rows,prefix);
-            var pin=new Pin(target.Revision,target.Pid,target.Started);
+            var pin=new Pin(target.Revision,target.Pid,target.Started,target.GameIdentity);
             if(op is "Analyze" or "ReviewStop"){
-                if(op=="ReviewStop")Require(delegation.CanReview(scope,pin,id));
+                if(op=="ReviewStop"){
+                    Require(delegation.CanReview(scope,pin,id));
+                    while(stopReviews.TryPeek(out var at)&&updateClock.GetElapsedTime(at)>=TimeSpan.FromMinutes(1))stopReviews.Dequeue();
+                    if(stopReviews.Count>=5)throw new InvalidDataException("Wait a minute before requesting another stop review.");
+                    stopReviews.Enqueue(updateClock.GetTimestamp());
+                }
                 using var call=CancellationTokenSource.CreateLinkedTokenSource(shutdown);
                 providerCall=call;
                 call.CancelAfter(TimeSpan.FromSeconds(60));
@@ -164,7 +167,7 @@ internal sealed partial class ServerChannel
                 string? watchId=op=="CheckStop"?id:null;
                 bool complete=false;
                 var updated=await MaintenanceRequest(new{action="Players",prefix,profileRevision=pin.Revision,
-                    pid=pin.Pid,started=pin.Started},shutdown,observe:packet=>{
+                    pid=pin.Pid,started=pin.Started,gameIdentity=pin.GameIdentity},shutdown,observe:packet=>{
                         complete=packet.TryGetProperty("result",out var result)&&result.ValueKind==JsonValueKind.Object&&
                             result.TryGetProperty("pending",out var waiting)&&waiting.ValueKind==JsonValueKind.False;
                     },beforeDispatch:()=>{
@@ -188,7 +191,7 @@ internal sealed partial class ServerChannel
             // Reuse the strict maintenance stop path. It reopens the saved
             // revision and checks the owned process and graceful transport.
             await MaintenanceRequest(new{action="Stop",kind="Stop",prefix,profileRevision=pin.Revision,
-                pid=pin.Pid,started=pin.Started,maintenance=true,requireEmpty=op=="CheckStop",emptyObserved=roster?.Observed},shutdown,beforeDispatch:()=>{
+                pid=pin.Pid,started=pin.Started,gameIdentity=pin.GameIdentity,maintenance=true,requireEmpty=op=="CheckStop",emptyObserved=roster?.Observed},shutdown,beforeDispatch:()=>{
                 Check();
                 if(blocked()||pending!=1)
                     throw new InvalidDataException("Wait for recovery and pending operations.");

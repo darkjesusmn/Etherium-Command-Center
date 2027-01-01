@@ -65,11 +65,10 @@ function Set-DesktopNextOccurrence($item,[long]$now,[TimeZoneInfo]$zone=[TimeZon
 function Save-DesktopScheduleStore($store){
     $json=ConvertTo-Json -InputObject $store.data -Depth 5 -Compress
     try{
+        Assert-EccPortableStorage $Root
         if($store.hash){
+            # High-frequency ECC journal. Do not keep a revision for every write.
             $saved=[Ecc.ConfigFiles]::Save($store.dir,$store.name,$json,$store.hash,65001,$true,$null)
-            # This is a high-frequency journal. Remove only this write's verified
-            # scratch backup, never a user profile or a failed transaction backup.
-            if($saved.Backup){[IO.File]::Delete($saved.Backup)}
         }else{
             $saved=[Ecc.ConfigFiles]::Create($store.dir,$store.name,$json,$null)
         }
@@ -91,6 +90,20 @@ function Invoke-DesktopSchedule($request,[switch]$Manual,[switch]$Succeeded,[swi
     if($FinishRestart){$op='FinishRestart'}
     elseif($Manual){$op='Manual'}
     elseif($op -isnot [string] -or $op -cnotin 'List','Save','Pause','Resume','Delete','Run','Tick'){Refuse 'Unknown schedule request.'}
+    else{
+        # Reject unrecognized instructions rather than silently executing a
+        # partial request (for example, a restart with a backup or file copy).
+        $fields=if($request -is [Collections.IDictionary]){$request.Keys}else{$request.PSObject.Properties.Name}
+        foreach($field in $fields){
+            if($field -notin 'action','op','enqueued','id','version','prefix','profileRevision','kind','pid','started','gameIdentity','due','repeat','minutes','enabled'){
+                Refuse 'Unsupported schedule option. Review the schedule before trying again.'
+            }
+        }
+        if($null -ne $request.kind -and ($request.kind -isnot [string] -or $request.kind -cnotin 'Start','Stop','Restart')){
+            Refuse 'Choose an available server action and repeat option.'
+        }
+    }
+    Assert-EccPortableStorage $Root
     $dir=LocalPath ([IO.Path]::Combine($Root,'Config'))
     $null=[IO.Directory]::CreateDirectory($dir)
     $name='DesktopOperations.json'
@@ -121,6 +134,9 @@ function Invoke-DesktopSchedule($request,[switch]$Manual,[switch]$Succeeded,[swi
                 $seen=@{}
                 foreach($row in $data.schedules){
                     Assert-DesktopScheduleFields $row
+                    foreach($field in $row.PSObject.Properties.Name){
+                        if($field -notin 'id','version','prefix','profileRevision','kind','repeat','minutes','due','clockMs','enabled','offsetMinutes'){throw 'unknown schedule option'}
+                    }
                     if($row.id -cnotmatch '\A[a-f0-9]{32}\z' -or $seen[$row.id] -or
                        $row.version -lt 1 -or $row.enabled -isnot [bool] -or ($row.clockMs -isnot [int] -and $row.clockMs -isnot [long]) -or
                        $row.clockMs -lt 0 -or $row.clockMs -ge 86400000){throw 'invalid record'}

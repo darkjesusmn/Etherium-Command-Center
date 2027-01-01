@@ -12,6 +12,7 @@ function Invoke-DesktopAutomation($settings){
         AutoSaveIntervalMinutes=[int]$settings.minutes
         ScheduledRestartEnabled=($settings.restart -eq $true)
         ScheduledRestartHours=[double]$settings.hours
+        RestartVersion=$settings.restartVersion
     }
     $rows=@(Snapshot)
     foreach($row in $rows){
@@ -30,6 +31,8 @@ function Invoke-DesktopAutomation($settings){
                 $script:launcherChecks.Add(@{prefix=$key;level=$(if($idle.state -eq 'Unavailable'){'WARN'}else{'INFO'});text=$idle.reason})
             }
             $policyStep='schedule'
+            if(![object]::ReferenceEquals($entry,$state.RunningServers[$key]) -or
+               ($row.gameIdentity -and $row.gameIdentity -cne $entry.DesktopGameIdentity)){continue}
             $kind=if($idle.stop){'Stop'}else{Invoke-DesktopRoutine -Key $key}
             if($kind -notin 'Stop','Restart'){
                 # A clean poll ends this incident even when no action is due.
@@ -39,12 +42,17 @@ function Invoke-DesktopAutomation($settings){
             $policyStep='profile'
             # A slow profile read must not transfer an idle decision to a
             # replacement process or extend the lifetime of an empty roster.
-            $decision=@{pid=$row.pid;started=$row.started;requireEmpty=($idle.stop -or
+            $decision=@{pid=$row.pid;started=$row.started;gameIdentity=$row.gameIdentity;requireEmpty=($idle.stop -or
                 ($kind -eq 'Restart' -and $state.Profiles -and $state.Profiles[$key].EccDesktop.drain))}
-            if($decision.requireEmpty -and $entry.DesktopRoster.Observed){
+            if($entry.DesktopRoster.Observed){
                 $decision.observed=([datetimeoffset]$entry.DesktopRoster.Observed).ToUnixTimeMilliseconds()
             }
             Assert-DesktopScheduleProfile @{prefix=$key;profileRevision=$entry.DesktopRevision}
+            if(![object]::ReferenceEquals($entry,$state.RunningServers[$key])){throw 'Automatic server target changed.'}
+            if($kind -eq 'Restart' -and $state.Profiles -and $state.Profiles[$key].KnownGame -eq 'ProjectZomboid'){
+                $decision.pzWarnings=Test-DesktopRoutineWarnings $key $entry
+                if(!$decision.pzWarnings){$decision.requireEmpty=$true}
+            }
             $success=$false
             $policyStep='dispatch'
             try{

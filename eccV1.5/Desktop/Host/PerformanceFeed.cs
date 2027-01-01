@@ -185,8 +185,9 @@ internal sealed class PerformanceFeed
             }
         }
     }
-    internal async Task CloseAsync()
+    internal async Task<bool> CloseAsync()
     {
+        int priorFailures=recorder.FailedStops;
         await stop.CancelAsync();
         await setup;
         // Close admission after any in-flight sample. Hardware cleanup must
@@ -203,10 +204,15 @@ internal sealed class PerformanceFeed
             finally{stop.Dispose();}
         }
         var drain=Drain();
-        if(await Task.WhenAny(drain,Task.Delay(2000))!=drain){
-            if(!recording.IsCompletedSuccessfully)DesktopTrace.Log("ERROR","Performance","Recording did not finish before the shutdown deadline.");
+        bool timedOut=await Task.WhenAny(drain,Task.Delay(2000))!=drain;
+        // The recorder reports failed final writes through FailedStops even
+        // when its task completed normally. Neither case confirms the tail.
+        bool recorded=recording.IsCompletedSuccessfully && recorder.FailedStops==priorFailures;
+        if(timedOut){
+            if(!recorded)DesktopTrace.Log("ERROR","Performance","Recording did not finish before the shutdown deadline.");
             if(!hostLoop.IsCompleted||!aiLoop.IsCompleted)DesktopTrace.Log("WARN","Performance","A background sampler was still stopping when the desktop closed.");
         }
         DesktopTrace.Log("PERF","Performance","Recording and sampler shutdown wait",timer.Elapsed.TotalMilliseconds);
+        return recorded;
     }
 }

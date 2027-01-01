@@ -151,6 +151,7 @@ function Invoke-EccProfileStore {
         $set=Read-EccProfileSet $Arguments.ProfilesDir $Operation
         return @{Success=$true;Message='Commands and profiles read successfully.';Catalog=$catalog;LaunchCatalog=$launchCatalog;LaunchPreparedUtc=$prepared.PreparedUtc;Profiles=$set.Profiles;Sources=$set.Sources}
     }
+    Assert-EccPortableWrite $Arguments.ProfilesDir
     if($Action -eq 'Create'){
         $stage=$null;$staged=$null
         $stageContext=_NewEccProfileStage Create $Operation
@@ -260,7 +261,7 @@ function Invoke-EccProfileStore {
         $source=$set.Sources[$oldPrefix];$text=[IO.File]::ReadAllText($staged,[Text.Encoding]::UTF8)
         $Operation.Report('Writing profile: '+[IO.Path]::GetFileName($source.Path))
         $stageContext.Phases.preparation=$stageContext.Clock.Elapsed.TotalMilliseconds;$stageContext.Phase='native';$stageContext.NativeAttempted=$true;$nativeClock=[Diagnostics.Stopwatch]::StartNew()
-        try{$saved=[Ecc.ConfigFiles]::Save($Arguments.ProfilesDir,[IO.Path]::GetFileName($source.Path),$text,$source.Hash,65001,$true,$Operation,$stageContext.NativeReceipt)}finally{$stageContext.Phases.native=$nativeClock.Elapsed.TotalMilliseconds}
+        try{$saved=[Ecc.ConfigFiles]::SaveOwned($Arguments.ProfilesDir,[IO.Path]::GetFileName($source.Path),$text,$source.Hash,65001,$true,$Operation,$stageContext.NativeReceipt)}finally{$stageContext.Phases.native=$nativeClock.Elapsed.TotalMilliseconds}
         # ConfigFiles.Save has committed the file. Diagnostic comparison/admission is
         # independent: a broken sink must not report this write as uncommitted.
         $stageContext.Phase='publication';$publicationClock=[Diagnostics.Stopwatch]::StartNew()

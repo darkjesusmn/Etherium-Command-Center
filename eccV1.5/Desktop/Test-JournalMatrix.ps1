@@ -5,6 +5,7 @@ $source=foreach($file in $files){
     $body=(Get-Content -Raw -LiteralPath $file).Split('namespace Ecc.Desktop;')[1]
     $body.Split('internal sealed partial class DesktopWindow')[0]
 }
+$source += & "$PSScriptRoot/Test-StorageGuards.ps1"
 Add-Type -TypeDefinition (@'
 #nullable enable
 using System;
@@ -137,6 +138,13 @@ public static class JournalMatrix {
         var profile=DesktopTrace.Worker(JsonSerializer.SerializeToElement(new {
             ok=true,profileReason="profile_java_missing",workerMs=5
         }),"Profiles · Verify for [HY] · request 24","ProfileBridge.ps1");
+        foreach(var reason in new[]{"profile_java_auto_missing","profile_java_review_missing","profile_java_missing"}){
+            var note=DesktopTrace.Worker(JsonSerializer.SerializeToElement(new {
+                ok=true,profileReason=reason,workerMs=5
+            }),"Profiles · Verify for [HY] · request 25","ProfileBridge.ps1");
+            if(note?.Contains("JAVA_HOME")!=true||note.Contains("first launch")||
+               note.Contains("selected Java")!=(reason=="profile_java_missing"))throw new Exception(reason);
+        }
         if(downloader?.Contains("exit code 17")!=true||key?.Contains("Settings > CurseForge")!=true||
            profile?.Contains("Java executable")!=true)throw new Exception("Worker diagnosis missing");
         DesktopTrace.Spans(JsonSerializer.SerializeToElement(new {work=new {CANARY=new {ms=5}}}),"Test",false);

@@ -112,7 +112,7 @@ window.eccAgentTools=(()=>{
         result.kind===proposal.kind&&result.destination===proposal.destination&&Date.now()<proposal.until){
         proposal=null
         const began=performance.now()
-        const context='DesktopOwner · '+agent.provider+' · '+prefix+' · '+result.kind+' · '+result.id
+        const context='DesktopOwner · '+agent.provider+' · '+prefix+' · '+result.kind
         try{
           window.eccDiagnostic('DEBUG','Agent tools','Applying approved action · '+context)
           await window.applyAgentReceipt(result,()=>generation===token)
@@ -124,14 +124,6 @@ window.eccAgentTools=(()=>{
         if(token!==generation)return
         tab='Audit'
         record(tasks.get(result.kind)+' · Confirmed',prefix)
-      }else if(op==='PreviewUpdate'&&status==='pending'){
-        proposal={...result,update:true,until:start+result.expiresInSeconds*1000}
-        tab='Requests'
-        record('Hytale update ready for review',prefix)
-      }else if(['CancelUpdate','ApproveUpdate'].includes(op)&&['cancelled','confirmed','cancelling'].includes(status)){
-        proposal=null
-        tab='Audit'
-        record(status==='confirmed'?'Installation verified. Server remains offline.':status==='cancelling'?'Cancellation requested. Check the installation.':'Update cancelled',prefix)
       }else if(op==='InspectRecording'&&status==='observed'&&grant?.canReadRecording){
         replay=result
         tab='Observer'
@@ -178,12 +170,6 @@ window.eccAgentTools=(()=>{
         proposal=null
         tab='Audit'
         record('Action unconfirmed. Check the affected tool before requesting another review.',prefix)
-        return
-      }
-      if(op.endsWith('Update')){
-        proposal=null
-        tab='Audit'
-        record('Update unconfirmed. Check Hytale Manager, downloader login, files and backups before reviewing a retry.',prefix)
         return
       }
       if(op==='CheckStop'){
@@ -286,12 +272,7 @@ window.eccAgentTools=(()=>{
       check.id='at-allow'
       label.append(' Allow stop proposals and eligible last-player shutdowns')
       if(grant){role.value=grant.role;prefix.value=grant.prefix;check.checked=grant.canPropose}
-      const install=el(line('Offline Hytale'),'label')
-      const update=el(install,'input')
-      update.type='checkbox'
-      update.id='at-update'
-      update.checked=!!grant?.canUpdate
-      install.append(' Allow reviewed server updates')
+      const manual=note('Hytale server updates · Stop Hytale and use its official downloader on the server PC. Verify files in Hytale Manager before starting.')
       const editLabel=el(line('Offline changes'),'label')
       const edit=el(editLabel,'input')
       edit.type='checkbox'
@@ -304,22 +285,17 @@ window.eccAgentTools=(()=>{
       rec.id='at-recording'
       rec.checked=!!grant?.canReadRecording
       recLabel.append(' Observer only · Read recorded host CPU and RAM and selected profile disk rates locally')
-      const apply=button(actions,'grant','Apply permissions',()=>run('GrantTools',{prefix:prefix.value,role:role.value,allowStop:check.checked,allowUpdate:update.checked,allowFiles:edit.checked,allowRecording:rec.checked}),true,'at-go')
-      prefix.onchange=role.onchange=update.onchange=edit.onchange=event=>{
+      const apply=button(actions,'grant','Apply permissions',()=>run('GrantTools',{prefix:prefix.value,role:role.value,allowStop:check.checked,allowFiles:edit.checked,allowRecording:rec.checked}),true,'at-go')
+      prefix.onchange=role.onchange=edit.onchange=()=>{
         const p=profiles.find(p=>p.prefix===prefix.value)
+        manual.hidden=p?.id!=='hy'
         rec.disabled=locked||!p?.online||role.value!=='Observer'
         if(!locked)rec.checked=false
         check.disabled=locked||!p?.online||role.value==='Observer'
         if(!locked&&check.disabled)check.checked=false
-        update.disabled=locked||p?.id!=='hy'||p.online||role.value!=='Administrator'
-        if(!locked&&update.disabled)update.checked=false
         edit.disabled=locked||!offlineGames.includes(p?.id)||p.online||role.value!=='Administrator'
         if(!locked&&edit.disabled)edit.checked=false
-        if(!locked&&update.checked&&edit.checked){
-          if(event?.target===edit)update.checked=false
-          else edit.checked=false
-        }
-        apply.disabled=locked||!p||(!p.online&&!update.checked&&!edit.checked)
+        apply.disabled=locked||!p||(!p.online&&!edit.checked)
       }
       role.onchange()
       if(!prefix.value)note('No eligible profile. Reopen Permissions to refresh.')
@@ -333,14 +309,6 @@ window.eccAgentTools=(()=>{
         el(line('Approval'),'span',Math.max(0,Math.ceil((proposal.until-Date.now())/1000))+' seconds left').id='at-clock'
         button(actions,'deny','Cancel',()=>run('DismissTask',{id:proposal.id}))
         go('approve','Apply once',()=>run('ApproveTask',{id:proposal.id}))
-        return
-      }
-      if(proposal.update){
-        title('Update Hytale · '+grant.prefix+'?')
-        note('Install and verify the server package. The game remains offline. Check the backup and confirm nobody else is updating this profile.')
-        el(line('Approval'),'span',Math.max(0,Math.ceil((proposal.until-Date.now())/1000))+' seconds left').id='at-clock'
-        button(actions,'deny','Cancel',()=>run('CancelUpdate',{id:proposal.id}))
-        go('approve','Install once',()=>run('ApproveUpdate',{id:proposal.id}))
         return
       }
       if(proposal.watching){
@@ -387,12 +355,6 @@ window.eccAgentTools=(()=>{
           if(files.more)button(actions,'next','Next',()=>load(files.page+1))
         }
         go('scan','Read offline profile',()=>load(1),!!proposal)
-        return
-      }
-      if(grant.canUpdate){
-        const p=profiles.find(p=>p.prefix===grant.prefix)
-        note('Review the offline Hytale installation. Approval applies only to the current saved profile. No credentials or files are sent to a model.')
-        go('preview','Review update',()=>run('PreviewUpdate',{revision:p.setup.revision,id:crypto.randomUUID().replaceAll('-','')}),!!proposal||!p?.setup?.revision||p.online)
         return
       }
       if(grant.canReadRecording){

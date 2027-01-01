@@ -20,8 +20,11 @@ function Write-ViewerEvent($level,$message){
 }
 try{
 . "$PSScriptRoot\EccUpdateBackup.ps1"
-if($Root -notmatch '^[a-z]:\\.' -or [IO.Path]::GetFullPath($Root) -ne $Root -or [IO.DriveInfo]::new($Root.Substring(0,3)).DriveType -ne 'Fixed'){throw 'Expected a local installation.'}
-if($PSScriptRoot -ne "$Root\Tools" -and $PSScriptRoot -ne "$Root\Requirements\Updates\worker-$Token"){throw 'Expected the packaged progress viewer.'}
+if($Root -notmatch '^[a-z]:\\.' -or ![string]::Equals([IO.Path]::GetFullPath($Root),$Root,[StringComparison]::OrdinalIgnoreCase) -or
+   [IO.DriveInfo]::new($Root.Substring(0,3)).DriveType -ne 'Fixed'){throw 'Expected a local installation.'}
+if(![string]::Equals($PSScriptRoot,"$Root\Tools",[StringComparison]::OrdinalIgnoreCase) -and
+   ![string]::Equals($PSScriptRoot,"$Root\Requirements\Updates\worker-$Token",[StringComparison]::OrdinalIgnoreCase)){throw 'Expected the packaged progress viewer.'}
+Initialize-EccUpdateTemp $Root
 $viewer.allowed=$true
 Write-ViewerEvent DEBUG 'stage=observer attempt=1 target=Progress.json intervalMs=300'
 Write-ViewerEvent CONTEXT 'Opening update progress. Closing the window leaves the worker running independently.'

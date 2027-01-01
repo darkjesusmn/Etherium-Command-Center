@@ -8,7 +8,25 @@ function New-EccDesktopTranscript([string]$Root) {
         LastProgress=-1;Closed=$false;Parent=if($startupRequest -cmatch '\A[a-f0-9]{32}\z'){$startupRequest}else{'none'}
     }
 }
+function Assert-EccDesktopTranscriptStorage($Session) {
+    $app=[IO.Path]::GetDirectoryName($PSScriptRoot)
+    if(![string]::Equals($app,([string]$Session.Root).TrimEnd('\'),[StringComparison]::OrdinalIgnoreCase)){
+        throw 'Use the current portable ECC launcher folder.'
+    }
+    $folder=LocalPath ([IO.Path]::Combine($app,'Logs\Desktop\Transcripts'))
+    $console=[IO.Path]::Combine($folder,'console.log')
+    if($Session.Path -and ![string]::Equals($Session.Path,$console,[StringComparison]::OrdinalIgnoreCase)){
+        throw 'The launcher transcript path changed.'
+    }
+    # A startup check cannot cover later profile edits or hard links created
+    # while the stream is open. Recheck before the lease, writes and rotation.
+    $policy=LocalPath ([IO.Path]::Combine($app,'Modules\DiagnosticPolicy.psm1'))
+    Import-Module $policy -Scope Local -ErrorAction Stop -DisableNameChecking
+    DiagnosticPolicy\Assert-EccPortableWrite ([IO.Path]::Combine($folder,'.console.lock'))
+    DiagnosticPolicy\Assert-EccPortableWrite $console
+}
 function Move-EccDesktopTranscript($Session) {
+    Assert-EccDesktopTranscriptStorage $Session
     $path=$Session.Path
     if (![IO.File]::Exists($path)) { return }
     # Use Classic's same-folder rotation contract. Load its operations types
@@ -45,6 +63,7 @@ function Write-EccDesktopTranscript($Session,[string]$Event,[int]$Value=0) {
         default {return}
     }
     try {
+        Assert-EccDesktopTranscriptStorage $Session
         if (!$Session.Writer) {
             $folder=LocalPath ([IO.Path]::Combine($Session.Root,'Logs\Desktop\Transcripts'))
             [void][IO.Directory]::CreateDirectory($folder)
@@ -53,11 +72,13 @@ function Write-EccDesktopTranscript($Session,[string]$Event,[int]$Value=0) {
             $Session.Path=LocalPath ([IO.Path]::Combine($folder,'console.log'))
             $prior=[IO.File]::Exists($Session.Path)
             if ($prior) { Move-EccDesktopTranscript $Session }
+            Assert-EccDesktopTranscriptStorage $Session
             $stream=[IO.File]::Open($Session.Path,'CreateNew','Write','Read')
             try {
                 $Session.Writer=[IO.StreamWriter]::new($stream,[Text.UTF8Encoding]::new($false))
                 $Session.Writer.AutoFlush=$true
             } catch { $stream.Dispose();throw }
+            Assert-EccDesktopTranscriptStorage $Session
             $Session.Writer.WriteLine(('{0:o} [CONTEXT] Launcher session {1}.' -f [datetime]::UtcNow,$Session.Id))
             $Session.Writer.WriteLine("[DEBUG] Transcript.ps1 request=$($Session.Id) parent=$($Session.Parent) stage=acquire attempt=$($Session.Skipped+1) target=console.log")
             if ($prior) {$Session.Writer.WriteLine('[WARN] Archived a previous transcript without a confirmed close.')}
@@ -86,6 +107,7 @@ function Stop-EccDesktopTranscript($Session) {
     try {
         Write-EccDesktopTranscript $Session close
         if ($Session.Writer) {
+            Assert-EccDesktopTranscriptStorage $Session
             $Session.Writer.WriteLine("[PERF] Transcript.ps1 request=$($Session.Id) sessionMs=$($Session.Clock.ElapsedMilliseconds) drops=$($Session.Skipped) recovered=$($Session.Recovered)")
             $Session.Writer.Dispose()
             $Session.Writer=$null

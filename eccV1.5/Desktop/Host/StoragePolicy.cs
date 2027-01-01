@@ -23,7 +23,7 @@ internal static class StoragePolicy
         new("journal","Desktop logs and transcripts","Desktop diagnostics","Keep active logs and review inactive history","Original logs or verified private history export"),
         new("classic","Classic and other logs","Original logger","Preserve logs and Classic REC archives","Original files or protected backup"),
         new("backups","Backups and mod history","Server owner","Keep until recovery is independently verified","Preserve original backup sets and history"),
-        new("rollback","Update rollback copies","ECC updater","Keep complete pre-update copies","Use ECC recovery with the matching verified backup"),
+        new("rollback","Update rollback copies","ECC updater","Keep ECC recovery files until verified","Use ECC recovery with the matching verified backup"),
         new("staging","Update staging","ECC updater","Protect downloads and pending handoffs","Resume through ECC update or recovery"),
         new("exports","Private exports","ECC owner","Keep verified reports and history archives","Preserve originals and independent copies"),
         new("browser","WebView user data","Desktop client","Protect sessions and local preferences","Original user data or sign in again"),
@@ -59,7 +59,8 @@ internal static class StoragePolicy
         "behavior_packs" or "resource_packs" or "resourcepacks" or "ecc-serverpacks"=>"mods",
         "~mods" or "logicmods" when parent.Equals("Paks",StringComparison.OrdinalIgnoreCase)=>"mods",
         "content" when parent.Equals("Workshop",StringComparison.OrdinalIgnoreCase)=>"mods",
-        "ecc-local-mods"=>"backups",
+        "ecc-local-mods"=>"mods",
+        _ when name.StartsWith(".ecc-server-update-",StringComparison.OrdinalIgnoreCase)=>"transactions",
         _=>null
     };
 
@@ -74,7 +75,18 @@ internal static class StoragePolicy
         if(Under("Backups/EccUpdates/"))return ById["rollback"];
         if(Under("Backups/"))return ById["backups"];
         if(Under("Requirements/Updates/"))return ById["staging"];
-        if(Under("Requirements/Staging/")||Under("Requirements/Downloads/ModStaging/")||
+        if(Under("Requirements/Temp/"))return ById["transactions"];
+        if(Under("Requirements/Hytale/")){
+            if(Ends("/.hytale-downloader-credentials.json"))return ById["credentials"];
+            if(Ends("/hytale-downloader-windows-amd64.exe"))return ById["support"];
+            if(Ends("/mod_notes.json")||Ends("/cf_mod_metadata.json"))return ById["mods"];
+            return ById["settings"];
+        }
+        if(Under("Requirements/GameWork/Launchers/"))return ById["support"];
+        if(Under("Requirements/GameWork/DisabledMods/"))return ById["mods"];
+        if(Under("Requirements/GameWork/RemovedMods/")||
+           Under("Requirements/GameWork/LocalMods/")&&relative.Contains("/Disabled/",comparison))return ById["mods"];
+        if(Under("Requirements/GameWork/")||Under("Requirements/Staging/")||Under("Requirements/Downloads/ModStaging/")||
            Under("Requirements/Downloads/SPT/"))return ById["transactions"];
         if(Under("Requirements/"))return ById[Packages.Contains(relative)?"cache":"prerequisites"];
         // The portable sensor bundle includes its installer, dependencies
@@ -98,6 +110,8 @@ internal static class StoragePolicy
         if(Under("ECC-Signing/"))return ById["credentials"];
         if(Under("Servers/")||Under("Games/")){
             var parts=relative.Split('/');
+            // Older releases kept snapshots next to disabled originals.
+            if(parts.Length>6&&parts[2].Equals("ECC-Local-Mods",comparison)&&parts[5].Equals("snapshot",comparison))return ById["backups"];
             // Skip the container and installation name, which can be arbitrary.
             for(int i=2;i<parts.Length-1;i++)
                 if(GameFolder(parts[i],parts[i-1]) is {} kind)return ById[kind];

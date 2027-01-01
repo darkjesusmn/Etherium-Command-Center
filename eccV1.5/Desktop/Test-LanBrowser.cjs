@@ -773,23 +773,23 @@ async function integrated(){
     await java.locator('[data-tip=Close]').click()
     await nav(owner,'Dashboard').click()
     await owner.setViewportSize({width:390,height:844})
-    for(const [prefix,label] of [['PZ','Stop when empty'],['HY','Update Hytale offline']]){
+    for(const prefix of ['PZ','HY']){
       await game(owner,prefix)
       const control=owner.locator('#desk .window[data-name="Server Control"]')
       if(await control.isVisible())await control.locator('[data-tip=Minimize]').click()
       await tool(owner,'Server Manager')
       const win=owner.locator('#desk .window[data-name="Server Manager"]')
       await win.getByRole('button',{name:'Verify',exact:true}).click()
-      await win.getByText(label,{exact:true}).click()
-      await owner.waitForSelector('#toolImpact:has-text("Review fixture '+prefix+'")')
-      await owner.click('#toolConfirm')
-      await win.getByText('Pending fixture '+prefix,{exact:true}).waitFor()
       if(prefix==='PZ'){
+        await win.getByText('Stop when empty',{exact:true}).click()
+        await owner.waitForSelector('#toolImpact:has-text("Review fixture PZ")')
+        await owner.click('#toolConfirm')
+        await win.getByText('Pending fixture PZ',{exact:true}).waitFor()
         await win.getByText('Cancel pending request').click()
         await win.getByText('Cancelled fixture PZ').waitFor()
       }else{
-        await win.getByRole('button',{name:'Check request result'}).click()
-        await win.getByText('Confirmed fixture HY').waitFor()
+        await win.getByText('Stop Hytale and run the official downloader on the server PC. Verify files in Hytale Manager before starting.',{exact:true}).waitFor()
+        assert.equal(await win.getByRole('button',{name:/Update Hytale offline|Check request result|Cancel pending request/}).count(),0)
       }
       await win.locator('[data-tip=Close]').click()
       await nav(owner,'Dashboard').click()

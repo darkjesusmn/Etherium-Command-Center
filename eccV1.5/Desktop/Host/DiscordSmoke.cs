@@ -21,12 +21,13 @@ internal sealed partial class DesktopWindow
     }
     private void PrepareDiscordFixture(DirectoryInfo fixture){
         var tools=Path.Combine(root,"Tools","DiscordFixture.ps1");
-        if(!File.Exists(tools))return;
+        if(!File.Exists(tools)){
+            if(File.Exists(Path.Combine(root,"Tools","ServerControlFixture.cs")))throw new InvalidDataException("Offline Discord fixture is required.");
+            return;
+        }
         var modules=fixture.CreateSubdirectory("Modules").FullName;
         var desktop=fixture.CreateSubdirectory("Desktop").FullName;
-        foreach(var name in new[]{"DiscordRules.ps1","DiscordBridge.ps1","WorkerTiming.ps1"})
-            File.Copy(Path.Combine(root,"Desktop",name),Path.Combine(desktop,name));
-        File.Copy(Path.Combine(root,"Modules","HttpResources.psm1"),Path.Combine(modules,"HttpResources.psm1"));
+        File.Copy(Path.Combine(root,"Desktop","DiscordBridge.ps1"),Path.Combine(desktop,"DiscordBridge.ps1"));
         var source=File.ReadAllText(Path.Combine(root,"Modules","DiscordListener.psm1"));
         int first=source.IndexOf("function _DiscordRequest {",StringComparison.Ordinal);
         int last=source.IndexOf("function _SendBotMessage {",StringComparison.Ordinal);
@@ -83,32 +84,35 @@ internal sealed partial class DesktopWindow
         if(await core.ExecuteScriptAsync("discordState.connected")!="true")
             throw new InvalidOperationException("Discord fixture connection failed: "+await core.ExecuteScriptAsync("discordState.status"));
         await core.ExecuteScriptAsync("window.openDiscordLogs();message.value='desktop chat';message.oninput();composer.requestSubmit()");
-        await WaitForPage("discordState.messages.some(m=>m.own&&m.channelId==='200000000000000007')||discordState.status!=='Connected'",token);
+        await WaitForPage("(discordState.messages.some(m=>m.own&&m.channelId==='200000000000000007'&&m.text==='Local fixture response')&&discordState.messages.some(m=>m.own&&m.channelId==='200000000000000002'&&m.text.includes('[STOPPED]')))||discordState.status!=='Connected'",token);
         await core.ExecuteScriptAsync("""
             (()=>{
                 const pick=document.querySelector('#discordChannel')
                 pick.value='200000000000000007'
                 pick.dispatchEvent(new Event('change'))
-                message.value='second channel';message.oninput();composer.requestSubmit()
+
             })()
             """);
-        await WaitForPage("discordState.messages.some(m=>m.text==='second channel')||discordState.status!=='Connected'",token);
+        await WaitForPage("discordDestination()==='200000000000000007' && !destinations.get('Discord').sending",token);
+        await core.ExecuteScriptAsync("window.openDiscordLogs();message.value='second channel';message.oninput();composer.requestSubmit()");
+        await WaitForPage("discordState.messages.some(m=>m.text==='[BOT] second channel')||discordState.status!=='Connected'",token);
         if(await core.ExecuteScriptAsync("""
             (()=>{
               const sent=discordState.messages.filter(m=>m.own)
               const primary=sent.filter(m=>m.channelId==='200000000000000002')
               const second=sent.filter(m=>m.channelId==='200000000000000007')
-              return !eccErrors.length && primary.length===6 && second.length===2 &&
+              return !eccErrors.length && primary.length===6 && second.filter(m=>!m.text.includes('[JOINABLE]')&&m.text!=='Saved fallback').length===2 &&
                 primary.filter(m=>m.text.includes('[RECEIVED]')).length===2 &&
-                primary.some(m=>m.text==='desktop chat') &&
+                primary.some(m=>m.text==='[BOT] desktop chat') &&
                 primary.some(m=>m.text==='Hello Fixture'&&m.embed?.title==='Welcome Fixture'&&m.embed.fields[0].value===m.channelId) &&
                 primary.some(m=>m.text.includes('[STARTING]')) && primary.some(m=>m.text.includes('[STOPPED]')) &&
-                second.some(m=>m.text==='second channel') && second.some(m=>m.text==='Local fixture response')
+                second.some(m=>m.text==='[BOT] second channel') && second.some(m=>m.text==='Local fixture response')
             })()
             """)!="true" || Directory.GetFiles(folder,"*.events").Length!=4)
             throw new InvalidOperationException("Discord fixture mismatch: "+await core.ExecuteScriptAsync("[eccErrors,discordState.status,discordState.messages.filter(m=>m.own).map(m=>[m.channelId,m.text.slice(0,26),m.embed?.title])]"));
         await WaitForPage("discordState.messages.some(m=>m.own&&m.channelId==='200000000000000007'&&m.text==='Saved fallback')",token);
         foreach(var kind in new[]{"Start","Stop"}){
+            if(kind=="Stop")await VerifySmokeRoster(folder,token);
             await core.ExecuteScriptAsync("window.operationRequest('Save',{prefix:'FIX',kind:'"+kind+"',due:Date.now()+2000,repeat:'Once',profileRevision:profiles.find(p=>p.prefix==='FIX').setup.revision})");
             var tag=kind=="Start"?"[STARTING]":"[STOPPED]";
             await WaitForPage("discordState.messages.some(m=>m.own&&m.channelId==='200000000000000007'&&m.text.includes('"+tag+"'))",token);
@@ -131,5 +135,35 @@ internal sealed partial class DesktopWindow
         await TestRouteChange("FIX2","FIX",true);
         Console.WriteLine("Discord profile routes passed migration and rollback.");
         Console.WriteLine("Discord passed: two channels, Live Logs routing, Patch embed, AI reply and fallback, ECC acknowledgements, results, scheduled notices and disconnect.");
+    }
+
+    private async Task VerifySmokeRoster(string folder,CancellationToken token)
+    {
+        var core=view.CoreWebView2;
+        await WaitForPage("profiles.some(p=>p.prefix==='FIX'&&p.checked&&p.online&&p.gameIdentity&&p.joinable)",token);
+        var pid=int.Parse(await core.ExecuteScriptAsync("Number(profiles.find(p=>p.prefix==='FIX').pid)"));
+        var events=Path.Combine(folder,pid+".events");
+        var log=Path.Combine(folder,"logs","latest.log");
+        int Replies()=>File.ReadLines(log).Count(s=>s.Contains("There are 0 of a max of 20 players online:"));
+        var before=Replies();
+        await core.ExecuteScriptAsync("""
+            window.smokeRoster=''
+            void (async()=>{
+              const p=profiles.find(p=>p.prefix==='FIX')
+              for(let i=0;i<20;i++){
+                const {result}=await serverRequest('players',p)
+                if(!result.pending){
+                  window.smokeRoster=result.players.length===0&&!result.note?'ok':'unconfirmed'
+                  return
+                }
+                await new Promise(resolve=>setTimeout(resolve,250))
+              }
+              window.smokeRoster='timeout'
+            })().catch(e=>window.smokeRoster=e.message)
+            """);
+        await WaitForPage("!!window.smokeRoster",token);
+        if(await core.ExecuteScriptAsync("smokeRoster==='ok'")!="true" ||
+           File.ReadLines(events).Count(x=>x=="list")!=1 || Replies()!=before+1)
+            throw new InvalidOperationException("Scheduled stop requires a matched empty roster: "+await core.ExecuteScriptAsync("smokeRoster"));
     }
 }

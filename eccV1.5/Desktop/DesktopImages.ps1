@@ -141,18 +141,28 @@ function Invoke-DesktopImageAction($game,$profile,$request){
         if($game -eq 'Hytale' -and $profile.AssetFile){
             $profile.AssetFile=LocalPath ([IO.Path]::Combine($profile.FolderPath,[Environment]::ExpandEnvironmentVariables($profile.AssetFile)))
         }
+        $builder=Import-Module (Join-Path $modules GameImages.psm1) -PassThru -DisableNameChecking
         if($action -eq 'repair'){
             $source=LocalPath ([Environment]::ExpandEnvironmentVariables([string]$request.source))
             if($source.Length -le 3 -or $source.Contains('%') -or ![IO.Directory]::Exists($source)){Refuse 'Choose an existing local client folder.'}
             $cache=LocalPath (Join-Path $Root 'Config\AssetCache')
+            [Ecc.Diagnostics]::AssertPortableWrite($Root,$cache)
             [void][IO.Directory]::CreateDirectory($cache)
             foreach($sub in '_ImageBuild',$game,"$game\Items","$game\VehiclePreviews","$game\TexturePackItems"){
                 [void](LocalPath (Join-Path $cache $sub))
             }
-            try{$lease=[IO.FileStream]::new((LocalPath (Join-Path $cache '.desktop-images.lock')),'OpenOrCreate','ReadWrite','None',4096,'DeleteOnClose')}
+            try{
+                $lockPath=LocalPath (Join-Path $cache '.desktop-images.lock')
+                [Ecc.Diagnostics]::AssertPortableWrite($Root,$lockPath)
+                # Older workers left an empty lock. Never delete a shared file or user data.
+                if([IO.File]::Exists($lockPath)){
+                    if([IO.FileInfo]::new($lockPath).Length){throw 'Unexpected image lock contents.'}
+                    [void][Ecc.ConfigFiles]::Read($lockPath,$null)
+                }
+                $lease=[IO.FileStream]::new($lockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None,4096,[IO.FileOptions]::DeleteOnClose)
+            }
             catch{Refuse 'Another repair is active or the image cache is read-only.'}
         }
-        $builder=Import-Module (Join-Path $modules GameImages.psm1) -PassThru -DisableNameChecking
         if($action -eq 'detect'){
             $found=Find-EccGameImageSource -Profile $profile
             if($found.Path){$found.Path=LocalPath $found.Path}
@@ -186,7 +196,16 @@ function Invoke-DesktopImageAction($game,$profile,$request){
         if($game -eq 'ProjectZomboid' -and $profile.Prefix -match '^[a-z0-9_-]{1,32}$'){
             try{
                 $selected=LocalPath (Join-Path $cache ("ProjectZomboid\desktop-"+$profile.Prefix+".txt"))
-                [IO.File]::WriteAllText($selected,(ConvertTo-DesktopImageSource $source))
+                [Ecc.Diagnostics]::AssertPortableWrite($Root,$selected)
+                $dir=[IO.Path]::GetDirectoryName($selected)
+                $leaf=[IO.Path]::GetFileName($selected)
+                $value=ConvertTo-DesktopImageSource $source
+                if([IO.File]::Exists($selected)){
+                    $current=[Ecc.ConfigFiles]::Read($selected,$null)
+                    [void][Ecc.ConfigFiles]::Save($dir,$leaf,$value,$current.Hash,65001,$false,$null)
+                }else{
+                    [void][Ecc.ConfigFiles]::Create($dir,$leaf,$value,$null)
+                }
             }catch{$metadata=' Could not remember the script source.'}
         }
         if($game -eq 'Minecraft' -and $built.Source -match '\.jar$'){
@@ -195,6 +214,7 @@ function Invoke-DesktopImageAction($game,$profile,$request){
                 $entries=@(& $catalog {param($jar) _GetMinecraftSpawnerItemsFromJar $jar} (LocalPath $built.Source))
                 if($entries.Count){
                     $target=LocalPath (Join-Path $cache 'Minecraft\desktop-items.json')
+                    [Ecc.Diagnostics]::AssertPortableWrite($Root,$target)
                     $pending=$target+'.'+[guid]::NewGuid().ToString('N')
                     try{
                         [IO.File]::WriteAllText($pending,(ConvertTo-Json -InputObject $entries -Depth 4 -Compress))
@@ -319,3 +339,5 @@ function Read-DesktopThumbnail($game,$kind,$item,$row,$index){
             }finally{foreach($resource in $stream,$bitmap,$image){if($resource){$resource.Dispose()}}}
         }
 }
+
+

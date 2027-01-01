@@ -5,6 +5,7 @@ $source=foreach($file in $files){
     $body=(Get-Content -Raw -LiteralPath $file).Split('namespace Ecc.Desktop;')[1]
     $body.Split('internal sealed partial class DesktopWindow')[0]
 }
+$source += & "$PSScriptRoot/Test-StorageGuards.ps1"
 Add-Type -TypeDefinition (@'
 #nullable enable
 using System;

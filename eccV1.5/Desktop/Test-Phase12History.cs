@@ -166,6 +166,54 @@ string Confidence(int complete,int partial){
     return ResourcePlanning.Project([weekly with{points=bins}],current,now).confidence;
 }
 Check(Confidence(1,11)=="Low"&&Confidence(2,0)=="Moderate"&&Confidence(12,0)=="Higher","coverage confidence");
+HistoryView Week(string prefix,double cpu,double ram,int peakHour){
+    var bins=Enumerable.Range(0,168).Select(i=>{
+        long hour=now/3600000*3600000-i*3600000;
+        long last=Math.Min(now,hour+3599000);
+        int samples=(int)((last-hour)/1000)+1;
+        return anchor with {time=hour,firstMs=hour,lastMs=last,pairedLastMs=last,
+            cpu=i==peakHour?cpu:1,ram=i==peakHour?ram:1,samples=samples,pairedSamples=samples,
+            cpuTemp=null,gpuTemp=null,gap=false};
+    }).ToArray();
+    return new(prefix,"week",3600000,bins,null);
+}
+var pz=Week("PZ",35,8,167);
+var val=Week("VAL",25,4,12);
+var shared=new Dictionary<string,char>{{"PZ",'D'},{"VAL",'D'}};
+var machine=new HostReading(now,30,18,32){Volumes=new Dictionary<char,VolumeReading>{{'D',new(0,500)}}};
+Check(ResourcePlanning.Project([],machine,now).confidence=="Insufficient","empty targets");
+Check(ResourcePlanning.Project([pz with{points=new HistoryPoint?[168]}],machine,now)
+    is {confidence:"Insufficient",cpu:null,ram:null},"empty week");
+var both=ResourcePlanning.Project([pz,val],machine,now,shared);
+Check(both is {hours:168,confidence:"Higher",warning:true,cpu:60,ram:12}&&
+    both.detail.Contains("90% CPU")&&both.detail.Contains("2 GiB free")&&
+    both.profiles.All(x=>x.freeGiB==0&&x.totalGiB==500&&x.diskMs==now),"shared host and full volume");
+var quiet=machine with{cpu=29,ram=16};
+Check(ResourcePlanning.Project([val,pz],quiet,now,shared)
+    is {warning:true,headline:"A selected game drive is full"},"full drive masked by spare CPU and RAM");
+Check(ResourcePlanning.Project([val,pz],quiet with{Volumes=new Dictionary<char,VolumeReading>{{'D',new(40,500)}}},now,shared)
+    is {warning:false,cpu:60,ram:12},"below CPU and memory pressure thresholds");
+// Isolate the strict memory limits from CPU and disk warnings.
+bool MemoryWarning(double capacity,double used) =>
+    ResourcePlanning.Project([val],quiet with{ramTotal=capacity,ram=used},now).warning;
+Check(!MemoryWarning(32,24.8)&&MemoryWarning(32,24.800001),"10% free memory boundary");
+Check(!MemoryWarning(8,3)&&MemoryWarning(8,3.000001),"1 GiB free memory boundary");
+foreach(double invalid in new[]{double.NaN,double.NegativeInfinity,double.PositiveInfinity,double.MaxValue}){
+    Check(ResourcePlanning.Project([val],quiet with{ram=invalid},now).host==null&&
+        ResourcePlanning.Project([val],quiet with{ramTotal=invalid},now).host==null,
+        "invalid host memory reached projection");
+    Check(ResourcePlanning.Project([val with{
+        points=val.points.Select(p=>p! with{ram=invalid}).ToArray()}],quiet,now).ram==null,
+        "invalid profile memory reached projection");
+}
+Check(ResourcePlanning.Project(Enumerable.Range(0,32).Select(i=>Week($"P{i}",1,1e9,12)).ToList(),
+    quiet with{ramTotal=1e9,ram=1e9},now) is {warning:true,ram:32e9},"maximum valid memory projection");
+Console.WriteLine("PASS strict free memory boundaries at 10% and 1 GiB");
+Check(ResourcePlanning.Project([pz,val],machine with{time=now-5001},now,shared)
+    .profiles.All(x=>x.freeGiB==null&&x.diskMs==0),"stale shared capacity");
+Check(ResourcePlanning.Project([pz with{warning="Incomplete checkpoint"},val],machine,now)
+    .confidence=="Low","incomplete history promoted");
+Console.WriteLine("PASS empty and 168-hour histories, independent peaks, shared disk, stale capacity and confidence");
 now+=7L*86400000;
 Check(Estimate(one).ram==null,"old demand expired");
 Console.WriteLine("PASS H01 known launches, independent peaks, paired source time, group estimates, missing data and confidence");
@@ -196,6 +244,38 @@ Host(20,8,90);
 await history.Finish();
 Check(history.Query("","hour").warning!=null&&new FileInfo(store).Length==16*1024*1024+1,"oversized input replaced");
 Console.WriteLine("PASS H05 writer exclusion, blocked checkpoint, malformed paired time and oversized restore preservation");
+
+now=start;
+history=new PerformanceHistory(Directory.CreateDirectory(Path.Combine(args[0],"disk-quality")).FullName,()=>now);
+void Disks(params object[] disks)=>history.Sample(JsonSerializer.SerializeToElement(new{disks}),"C:");
+Host(1,1,90);
+now+=1000;
+Disks(new{drive="C:",free=201,total=200});
+now+=1000;
+Disks(new{drive="C:",free=80,total=200,read=500},new{drive="c:",free=70,total=200,read=800});
+await history.Finish();
+var ambiguous=history.Query("","hour").points[^1]!;
+Check(ambiguous.diskGrowthGiB==null&&ambiguous.read==4,"ambiguous disk published growth or throughput");
+Check(history.CurrentHost!.Volumes!['C']==new VolumeReading(null,null),"duplicate drive capacity");
+Console.WriteLine("PASS invalid and duplicate volume observations excluded from growth and throughput");
+
+history=new PerformanceHistory(Directory.CreateDirectory(Path.Combine(args[0],"cycles")).FullName,()=>now);
+for(int cycle=0;cycle<5;cycle++){
+    now=start+cycle*60000;
+    long launch=now;
+    for(int tick=0;tick<3;tick++){
+        now=launch+tick*1000;
+        Observe(new{prefix="PZ",profileRevision=rev,online=true,started=launch,pid=700,players=cycle,
+            playersObserved=now,playersUntil=now+1000,tree=new{time=now,cpu=10,ram=3}});
+    }
+    now+=1000;
+    Observe(new{prefix="PZ",profileRevision=rev,online=false,started=launch,pid=700,tree=new{time=now,cpu=99,ram=100}});
+}
+await history.Finish();
+var cycles=history.Query("PZ","hour").points.TakeLast(5).ToArray();
+for(int i=0;i<5;i++)Check(cycles[i] is {samples:3,pairedSamples:3,uptimeSec:2,crashes:0,ram:3,cpu:10} cyclePoint&&
+    cyclePoint.players==i&&cyclePoint.markers.Contains("Launch observed"),"cycle identity, uptime or stopped sample");
+Console.WriteLine("PASS five synthetic PZ cycles with reused PID, changing players and ignored stopped readings");
 
 namespace Ecc.Desktop {
     internal static class DesktopTrace {

@@ -14,6 +14,8 @@ internal sealed partial class DesktopWindow
     // NotifyIcon.Visible reflects the requested state even without a Windows shell.
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
     private static extern nint FindWindow(string className, string? windowName);
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(nint hwnd);
 
     private bool TrayAvailable => tray?.Visible == true && FindWindow("Shell_TrayWnd", null) != 0;
 
@@ -48,7 +50,8 @@ internal sealed partial class DesktopWindow
             }
             var cyan=Color.FromArgb(35,238,255);
             var red=Color.FromArgb(255,119,137);
-            Add("Restore ECC",RestoreFromTray,cyan);
+            // Wait until the notification menu releases focus before activating the form.
+            Add("Restore ECC",()=>BeginInvoke(new Action(RestoreFromTray)),cyan);
             var hide=Add("Hide to tray",HideToTray);
             Add("Recover window",()=>DispatchTray(home,"Recover window"));
             menu.Items.Add(new ToolStripSeparator());
@@ -88,9 +91,10 @@ internal sealed partial class DesktopWindow
     private static void TrayFailure(string action,Exception ex) =>
         DesktopTrace.Log("ERROR","Tray",$"{action} failed ({ex.GetType().Name}). Use the ECC window to retry.");
 
+    private bool restoringTray;
     private void TrayResize(object? sender,EventArgs e)
     {
-        if (shutdown.IsCancellationRequested) return;
+        if (restoringTray || shutdown.IsCancellationRequested) return;
         if (WindowState!=FormWindowState.Minimized) trayRestoreState=WindowState;
         else if (Visible) HideToTray();
     }
@@ -105,9 +109,32 @@ internal sealed partial class DesktopWindow
     private void RestoreFromTray()
     {
         if (shutdown.IsCancellationRequested || IsDisposed) return;
-        if (WindowState==FormWindowState.Minimized) WindowState=trayRestoreState;
-        if (!Visible) Show();
-        Activate();
+        if (restoringTray) return;
+        var target=WindowState==FormWindowState.Minimized || !Visible ? trayRestoreState : WindowState;
+        restoringTray=true;
+        try
+        {
+            // Show can synchronously raise Resize while WinForms still reports Minimized.
+            if (!Visible) Show();
+            if (WindowState==FormWindowState.Minimized || IsIconic(Handle))
+                ShowWindow(Handle,9); // SW_RESTORE, including the native restore placement
+            if (WindowState!=target) WindowState=target;
+            // A sliver of the window can remain on a connected display while
+            // the entire header is unreachable. Preserve usable spanning layouts.
+            if (target==FormWindowState.Normal && !Screen.AllScreens.Any(screen=>{
+                var header=Rectangle.Intersect(screen.WorkingArea,new Rectangle(Left,Top,Width,48));
+                return header.Width>=120 && header.Height>=24;
+            }))
+                CenterOnPointerDisplay();
+            trayRestoreState=WindowState;
+            BringToFront();
+            Activate();
+            // A hidden WebView host may be active within our UI thread while
+            // Explorer still owns the foreground. Respect Windows focus policy.
+            if(!SetForegroundWindow(Handle))
+                DesktopTrace.Log("DEBUG","Tray","Windows declined foreground activation.");
+        }
+        finally { restoringTray=false; }
         DesktopTrace.Log("CONTEXT","Tray","Restored the ECC window.");
     }
 
@@ -115,13 +142,18 @@ internal sealed partial class DesktopWindow
     {
         if (shutdown.IsCancellationRequested || IsDisposed) return;
         RestoreFromTray();
+        CenterOnPointerDisplay();
+        DesktopTrace.Log("CONTEXT","Tray","Recentered ECC on the display under the pointer.");
+    }
+
+    private void CenterOnPointerDisplay()
+    {
         var work=Screen.FromPoint(Cursor.Position).WorkingArea;
         WindowState=FormWindowState.Normal;
         var width=Math.Min(work.Width, Math.Max(Width,MinimumSize.Width));
         var height=Math.Min(work.Height, Math.Max(Height,MinimumSize.Height));
         Bounds=new Rectangle(work.Left+(work.Width-width)/2,work.Top+(work.Height-height)/2,width,height);
         if (Width>work.Width || Height>work.Height) WindowState=FormWindowState.Maximized;
-        DesktopTrace.Log("CONTEXT","Tray","Recentered ECC on the display under the pointer.");
     }
 
     private async void DispatchTray(Uri home,string action)

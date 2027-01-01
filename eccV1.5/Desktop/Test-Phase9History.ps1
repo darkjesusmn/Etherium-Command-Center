@@ -28,7 +28,7 @@ function Assert-Refused($Action,$Pattern){
 }
 function New-SourcePackage([string]$Path,[string]$Text,[string]$Project='111',[string]$Release='1'){
     [IO.File]::WriteAllText("$base\input",$Text)
-    $dir="$base\Requirements\Downloads\ModStaging\$([guid]::NewGuid().ToString('N'))"
+    $dir="$base\Requirements\GameWork\ModStaging\$([guid]::NewGuid().ToString('N'))"
     $package=Invoke-EccModStage -EccRoot $base -StageRoot $dir -Source "$base\input" -RelativePath $Path
     $package|Add-Member NoteProperty ProjectId $Project
     $package|Add-Member NoteProperty FileId $Release
@@ -77,7 +77,7 @@ try{
     $null=[IO.Directory]::CreateDirectory($other.GameRoot)
     if(@(Get-EccModHistory @other).Count){throw 'History attached to another game folder.'}
     Assert-Refused {Invoke-EccModTransaction @other -CanApply $ok -RestoreId $installed.Id} 'selection'
-    $store="$base\Backups\Mods\MC"
+    $store="$base\Requirements\GameWork\Mods\MC"
     $guard=[IO.File]::Open("$store\.lock",'Open','ReadWrite','None')
     try{Assert-Refused {Get-EccModHistory @params} 'busy'}finally{$guard.Dispose()}
     $ledger="$store\history.dat"
@@ -119,25 +119,27 @@ try{
     $changed=Invoke-EccModTransaction @params -CanApply $ok -Stage $rename -RemoveExpected $remove
     if([IO.File]::Exists("$mods\managed.jar") -or [IO.File]::ReadAllText("$mods\renamed.jar") -ne 'third'){throw 'Rename failed.'}
     [IO.File]::WriteAllText("$mods\managed.jar",'user data')
-    Assert-Refused {Invoke-EccModTransaction @params -CanApply $ok -RestoreId $changed.Id} 'changed after'
+    Assert-Refused {Invoke-EccModTransaction @params -CanApply $ok -RestoreId $changed.Id} 'No previous server files'
     if(![IO.File]::Exists("$mods\renamed.jar") -or [IO.File]::ReadAllText("$mods\managed.jar") -ne 'user data'){throw 'Rename restore overwrite.'}
     [IO.File]::Delete("$mods\managed.jar")
-    foreach($item in $changed,$upgrade,$installed){Invoke-EccModTransaction @params -CanApply $ok -RestoreId $item.Id}
-    if([IO.File]::Exists("$mods\managed.jar") -or [IO.File]::Exists("$mods\renamed.jar")){throw 'Update restore failed.'}
-    Assert-Refused {Invoke-EccModTransaction @params -CanApply $ok -RestoreId $installed.Id} 'selection'
+    foreach($item in $changed,$upgrade){
+        Assert-Refused {Invoke-EccModTransaction @params -CanApply $ok -RestoreId $item.Id} 'No previous server files'
+        if([IO.Directory]::Exists("$store\$($item.Id)\files")){throw 'Automatic backup detected.'}
+    }
     foreach($kind in 'MinecraftPack','HytalePack'){
         $packParams=$params.Clone()
         $packParams.Kind=$kind
         $pack=New-SourcePackage 'config/fixture.ini' 'pack defaults' '322'
-        $target="$game\ECC-ServerPacks\322"
+        $target=Get-EccDetachedPack $base $game 322
+        $parentFolder=[IO.Path]::GetDirectoryName($target)
         Assert-Refused {Invoke-EccModTransaction @packParams -CanApply $ok -PackId '../3' -Stage $pack} 'project'
         $script:cancelPack=$false
         Assert-Refused {
             Invoke-EccModTransaction @packParams -CanApply $ok -PackId 322 -Stage $pack -Progress {$script:cancelPack=$true} -Cancelled {$script:cancelPack}
         } 'cancel'
-        if([IO.Directory]::Exists($target) -or [IO.Directory]::GetDirectories("$game\ECC-ServerPacks",'.ecc-stage-*').Count){throw 'Cancelled pack published or retained partial files.'}
+        if([IO.Directory]::Exists($target) -or [IO.Directory]::GetDirectories($parentFolder,'.ecc-stage-*').Count){throw 'Cancelled pack published or retained partial files.'}
         $change=Invoke-EccModTransaction @packParams -CanApply $ok -PackId 322 -Stage $pack -Progress {
-            if([IO.Directory]::Exists($target)){throw 'Premature pack publication.'}
+            if([IO.Directory]::GetDirectories($parentFolder,'.ecc-stage-*').Count){throw 'Server-side staging detected.'}
         }
         if([IO.File]::ReadAllText("$target\config\fixture.ini") -ne 'pack defaults'){throw 'Pack file not published.'}
         Assert-Refused {Invoke-EccModTransaction @packParams -CanApply $ok -PackId 322 -Stage $pack} 'new project folder'

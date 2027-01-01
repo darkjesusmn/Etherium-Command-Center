@@ -11,6 +11,7 @@ using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using System.Management.Automation;
+using Microsoft.Win32.SafeHandles;
 
 namespace Ecc {
     public sealed class RecorderStorageException : IOException {
@@ -174,6 +175,135 @@ namespace Ecc {
 
     // Independent of PowerShell runspaces and ECC's operational log queues.
     public static class Diagnostics {
+        [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+        static extern SafeFileHandle CreateFile(string path,uint access,uint share,IntPtr security,uint creation,uint flags,IntPtr template);
+        [DllImport("kernel32.dll",SetLastError=true)]
+        static extern bool GetFileInformationByHandleEx(SafeFileHandle handle,int kind,[Out] byte[] data,uint length);
+        static void CheckPortableFile(SafeFileHandle handle) {
+            // FILE_STANDARD_INFO.NumberOfLinks and FILE_ATTRIBUTE_TAG_INFO.FileAttributes.
+            var info=new byte[24];
+            if(handle.IsInvalid || !GetFileInformationByHandleEx(handle,1,info,24) || BitConverter.ToUInt32(info,16)!=1 ||
+               !GetFileInformationByHandleEx(handle,9,info,8) || (BitConverter.ToUInt32(info,0)&0x400)!=0)
+                throw new IOException("ECC storage cannot use linked or unverified files.");
+        }
+        static FileStream OpenRecorderFile(string path,FileMode mode,FileAccess access,FileShare share) {
+            var file=new FileStream(path,mode,access,share);
+            try {CheckPortableFile(file.SafeFileHandle);return file;}
+            catch {file.Dispose();throw;}
+        }
+        // Startup validated a snapshot. Profiles can be edited while a recorder
+        // or worker is still active. Check this operation's inputs before IO.
+        static readonly string[] claimFields={"FolderPath","WorkingDirectory","Executable","BackupDir","ConfigRoot","ConfigRoots",
+            "ServerLogRoot","ServerLogPath","ServerLogFile","FikaLogPath","SavePath","WorldPath","SaveDirectory","WorldDirectory"};
+        static readonly HashSet<string> ownedRoots=new HashSet<string>(new[]{"Config","Profiles","Logs","Backups","Exports",
+            "Desktop","Requirements","Modules","Tools","Notices","Packaging","Artwork","Layouts"},StringComparer.OrdinalIgnoreCase);
+        // Repeated log batches still read the current bytes. Cache only the
+        // projection of path fields, never the entire profile or parsed secrets.
+        [ThreadStatic] static Dictionary<string,Dictionary<string,object>> parsedClaims;
+        static Dictionary<string,object> ReadClaimFields(string file) {
+            using(var input=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete)) {
+                CheckPortableFile(input.SafeFileHandle);
+                if(input.Length>8*1024*1024)throw new IOException("Oversized profile refused.");
+                if(parsedClaims==null)parsedClaims=new Dictionary<string,Dictionary<string,object>>();
+                string key;
+                using(var hash=System.Security.Cryptography.SHA256.Create())key=Convert.ToBase64String(hash.ComputeHash(input));
+                Dictionary<string,object> result;
+                if(parsedClaims.TryGetValue(key,out result))return result;
+                input.Position=0;
+                using(var reader=new StreamReader(input,new System.Text.UTF8Encoding(false,true))) {
+                    var json=new JavaScriptSerializer {MaxJsonLength=8*1024*1024};
+                    var fields=json.DeserializeObject(reader.ReadToEnd()) as IDictionary<string,object>;
+                    if(fields==null)throw new IOException("Cannot verify a saved profile.");
+                    result=new Dictionary<string,object>(StringComparer.OrdinalIgnoreCase);
+                    foreach(var pair in fields)
+                        if(Array.Exists(claimFields,delegate(string field){return field.Equals(pair.Key,StringComparison.OrdinalIgnoreCase);}))
+                            result.Add(pair.Key,pair.Value);
+                    if(parsedClaims.Count>=64)parsedClaims.Clear();
+                    parsedClaims.Add(key,result);
+                    return result;
+                }
+            }
+        }
+        static void CheckProfileClaims(string app,string output) {
+            string folder=Path.Combine(app,"Profiles");
+            FileAttributes attributes;
+            try {attributes=File.GetAttributes(folder);}
+            catch(FileNotFoundException){return;}
+            catch(DirectoryNotFoundException){return;}
+            if((attributes&(FileAttributes.Directory|FileAttributes.ReparsePoint))!=FileAttributes.Directory)
+                throw new IOException("ECC cannot verify profile storage.");
+            var checkedPaths=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach(string file in Directory.EnumerateFiles(folder,"*.json")) {
+                if((File.GetAttributes(file)&FileAttributes.ReparsePoint)!=0)throw new IOException("Linked profile refused.");
+                var profile=ReadClaimFields(file);
+                object entry;
+                if(!profile.TryGetValue("FolderPath",out entry)||String.IsNullOrWhiteSpace(entry as string))
+                    throw new IOException("Cannot verify a saved game folder.");
+                string home=null;
+                foreach(string key in claimFields) {
+                    if(!profile.TryGetValue(key,out entry)||entry==null)continue;
+                    var values=key=="ConfigRoots" && entry is object[] ? (object[])entry : new[]{entry};
+                    foreach(object value in values) {
+                        if(!(value is string))throw new IOException("Cannot verify a saved game path.");
+                        if(String.IsNullOrWhiteSpace((string)value))continue;
+                        string path=Environment.ExpandEnvironmentVariables((string)value);
+                        if(key=="ServerLogFile"||key=="ServerLogPath")path=Regex.Replace(path,@"[*?](?=[^\\/]*\z)","_");
+                        if(home!=null && !Path.IsPathRooted(path))path=Path.Combine(home,path);
+                        if(!Regex.IsMatch(path,@"^[A-Za-z]:[\\/]")||Regex.IsMatch(path.Substring(2),@"[:%*?""<>|\x00-\x1f]|~[0-9]"))
+                            throw new IOException("Use unambiguous local game paths.");
+                        foreach(string part in path.Split('\\','/'))
+                            if(part!="." && part!=".." && (part.EndsWith(".")||part.EndsWith(" ")))
+                                throw new IOException("Ambiguous game folder refused.");
+                        path=Path.GetFullPath(path).TrimEnd('\\');
+                        if(key=="Executable"||key=="ServerLogPath"||key=="ServerLogFile"||key=="FikaLogPath")path=Path.GetDirectoryName(path);
+                        if(String.IsNullOrEmpty(path)||path.Length<=3)throw new IOException("Use a dedicated game folder.");
+                        if(key=="FolderPath")home=path;
+                        if(!checkedPaths.Add(path))continue;
+                        string prefix=app+"\\", claim=path+"\\";
+                        if(prefix.StartsWith(claim,StringComparison.OrdinalIgnoreCase) ||
+                           (output+"\\").StartsWith(claim,StringComparison.OrdinalIgnoreCase) ||
+                           (claim.StartsWith(prefix,StringComparison.OrdinalIgnoreCase) && ownedRoots.Contains(claim.Substring(prefix.Length).Split('\\')[0])))
+                            throw new IOException("Separate game folders from ECC storage before continuing.");
+                        string current=path.Substring(0,3);
+                        if(new DriveInfo(current).DriveType!=DriveType.Fixed)throw new IOException("Use a fixed local game folder.");
+                        foreach(string part in path.Substring(3).Split('\\')) {
+                            current=Path.Combine(current,part);
+                            try {if((File.GetAttributes(current)&FileAttributes.ReparsePoint)!=0)throw new IOException("Redirected game path refused.");}
+                            catch(FileNotFoundException){break;}
+                            catch(DirectoryNotFoundException){break;}
+                        }
+                    }
+                }
+            }
+        }
+        // Check both the canonical destination and every existing parent before
+        // creating anything. A lexical prefix alone can cross a junction.
+        public static void AssertPortableWrite(string root,string path) {
+            if(String.IsNullOrWhiteSpace(root)||String.IsNullOrWhiteSpace(path)||
+               !Path.IsPathRooted(root)||!Path.IsPathRooted(path))
+                throw new IOException("ECC storage requires absolute paths.");
+            string app=Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
+            string output=Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar);
+            if(!output.Equals(app,StringComparison.OrdinalIgnoreCase) &&
+               !output.StartsWith(app+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase))
+                throw new IOException("ECC storage must remain inside this installation.");
+            if(output.IndexOf(':',Path.GetPathRoot(output).Length)>=0)
+                throw new IOException("ECC storage cannot use alternate streams.");
+            for(string current=output;!String.IsNullOrEmpty(current);current=Path.GetDirectoryName(current)){
+                try {
+                    FileAttributes attributes=File.GetAttributes(current);
+                    if((attributes&FileAttributes.ReparsePoint)!=0)
+                        throw new IOException("ECC storage cannot use redirected files or folders.");
+                    if((attributes&FileAttributes.Directory)==0) {
+                        // Metadata only, share existing appenders, open the link itself.
+                        using(var file=CreateFile(current,0,7,IntPtr.Zero,3,0x00200000,IntPtr.Zero))
+                            CheckPortableFile(file);
+                    }
+                } catch(FileNotFoundException) { }
+                  catch(DirectoryNotFoundException) { }
+            }
+            CheckProfileClaims(app,output);
+        }
         [ThreadStatic] static LogDeliveryTrace deliveryTrace;
         [ThreadStatic] static bool logDeliveryBlocked;
         [ThreadStatic] static int logDeliveryBlockedViews;
@@ -458,7 +588,7 @@ namespace Ecc {
                     if(!captureName.IsMatch(Path.GetFileName(path)) || (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)
                         throw new RecorderStorageException("Unrecognized or linked REC file. Check Logs/Diagnostics before retrying.");
                     // Preserve even truncated crash evidence without parsing it.
-                    held.Add(new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete));
+                    held.Add(OpenRecorderFile(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete));
                 }
                 CheckCaptureDirectory(archive);
                 Directory.CreateDirectory(archive);
@@ -496,7 +626,7 @@ namespace Ecc {
                 try {
                     string leasePath=Path.Combine(directory,"ecc-rec-storage.lock");
                     if(File.Exists(leasePath) && (File.GetAttributes(leasePath)&FileAttributes.ReparsePoint)!=0)throw new RecorderStorageException("REC storage lock is linked.");
-                    lease = new FileStream(leasePath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                    lease = OpenRecorderFile(leasePath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
                     CheckCaptureDirectory(directory);
                     // Restoration cannot replace a capture another owner wrote
                     // after the preliminary check. Recheck under the same
@@ -505,7 +635,7 @@ namespace Ecc {
                     // One fixed, empty staging file; never accumulates per-session leftovers.
                     string pending = Path.Combine(directory, "ecc-rec-start.pending");
                     if (File.Exists(pending) && ((File.GetAttributes(pending) & FileAttributes.ReparsePoint) != 0 || new FileInfo(pending).Length != 0)) throw new RecorderStorageException("Unexpected REC staging file; previous captures preserved.");
-                    candidate = new FileStream(pending, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read | FileShare.Delete);
+                    candidate = OpenRecorderFile(pending, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read | FileShare.Delete);
                     candidate.WriteByte(0);candidate.Flush(true);candidate.SetLength(0);candidate.Flush(true);
                     // Recheck after staging and under the same storage lease.
                     if(!requireEmpty)archivedFiles=ArchivePriorCaptures(directory);
@@ -567,7 +697,7 @@ namespace Ecc {
                 {
                     string path=Path.Combine(source,"ecc-rec-storage.lock");
                     if(File.Exists(path) && (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)throw new RecorderStorageException("REC storage lock is linked.");
-                    owner.Lease=new FileStream(path,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
+                    owner.Lease=OpenRecorderFile(path,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
                 }
                 return owner;
             }catch{EndStorageMaintenance(owner);throw;}
@@ -603,7 +733,11 @@ namespace Ecc {
 
         static void CheckCaptureDirectory(string directory) {
             var current = new DirectoryInfo(Path.GetFullPath(directory));
+            var storage=current;
             while(current!=null){if(current.Exists && (current.Attributes & FileAttributes.ReparsePoint)!=0)throw new RecorderStorageException("REC storage cannot use linked directories.");current=current.Parent;}
+            if(storage.Name.Equals("Diagnostics",StringComparison.OrdinalIgnoreCase) && storage.Parent!=null &&
+               storage.Parent.Name.Equals("Logs",StringComparison.OrdinalIgnoreCase) && storage.Parent.Parent!=null)
+                CheckProfileClaims(storage.Parent.Parent.FullName,storage.FullName);
         }
         static readonly Regex captureName = new Regex(@"^ecc-diagnostics-(\d{8}-\d{6}-[1-9]\d*-[0-9a-f]{6})-(\d{3})\.jsonl$", RegexOptions.CultureInvariant);
         // Exclusive against writers, with delete sharing for our own bounded cleanup.
@@ -625,7 +759,7 @@ namespace Ecc {
                     if(!group.Value.Contains(first))throw new RecorderStorageException("REC capture has no verifiable first segment.");
                     // Export/inspection opens every verified segment before use.
                     // Start no longer uses these handles for capture replacement.
-                    foreach(string path in group.Value) files.Add(new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Delete));
+                    foreach(string path in group.Value) files.Add(OpenRecorderFile(path,FileMode.Open,FileAccess.Read,FileShare.Delete));
                     FileStream head=files.Find(delegate(FileStream f){return String.Equals(f.Name,Path.GetFullPath(first),StringComparison.OrdinalIgnoreCase);});
                     var bytes=new List<byte>();int b;
                     while(bytes.Count<65536 && (b=head.ReadByte())>=0 && b!=10)bytes.Add((byte)b);
@@ -726,7 +860,18 @@ namespace Ecc {
                 if(enabled || (recorder!=null && recorder.IsAlive))throw new InvalidOperationException("Stop REC and let its recorder finish before exporting.");
                 string source=Path.GetFullPath(directory).TrimEnd(Path.DirectorySeparatorChar);
                 if(String.IsNullOrWhiteSpace(destination))throw new IOException("An export destination is required.");
-                string target=new DirectoryInfo(destination).FullName;
+                var storage=new DirectoryInfo(source);
+                if(!storage.Name.Equals("Diagnostics",StringComparison.OrdinalIgnoreCase)||storage.Parent==null||
+                   !storage.Parent.Name.Equals("Logs",StringComparison.OrdinalIgnoreCase)||storage.Parent.Parent==null)
+                    throw new IOException("Export requires the portable ECC Logs folder.");
+                string app=storage.Parent.Parent.FullName;
+                AssertPortableWrite(app,source);
+                AssertPortableWrite(app,destination);
+                string target=new DirectoryInfo(destination).FullName.TrimEnd(Path.DirectorySeparatorChar);
+                if(!target.Equals(app,StringComparison.OrdinalIgnoreCase)&&
+                   !target.Equals(Path.Combine(app,"Exports"),StringComparison.OrdinalIgnoreCase)&&
+                   !target.Equals(Path.Combine(app,"Exports","REC"),StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("Select the portable ECC folder, Exports, or Exports/REC.");
                 // Never mix a later private archive into a shareable folder,
                 // even when the operator chooses one of its subdirectories.
                 for(var parent=new DirectoryInfo(target);parent!=null;parent=parent.Parent){
@@ -740,7 +885,7 @@ namespace Ecc {
                 CheckCaptureDirectory(source);CheckCaptureDirectory(target);
                 string leasePath=Path.Combine(source,"ecc-rec-storage.lock");
                 if(File.Exists(leasePath) && (File.GetAttributes(leasePath)&FileAttributes.ReparsePoint)!=0)throw new IOException("REC storage lock is linked.");
-                using(var lease=new FileStream(leasePath,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None)) {
+                using(var lease=OpenRecorderFile(leasePath,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None)) {
                     var files=OpenVerifiedCaptures(source);
                     try {
                         if(files.Count==0)throw new IOException("No verified REC capture is available to export.");
@@ -748,7 +893,10 @@ namespace Ecc {
                         // contain private bytes, so never place it inside a summary.
                         string label=sanitized?"ECC-REC-summary-":"ECC-REC-export-";
                         string folder=Path.Combine(target,label+DateTime.Now.ToString("yyyyMMdd-HHmmss")+"-"+Guid.NewGuid().ToString("N").Substring(0,8));
-                        string staging=folder+".partial";
+                        // Only the requested final export belongs at the selected
+                        // destination. Failed and cancelled drafts stay with REC.
+                        string staging=Path.Combine(source,Path.GetFileName(folder)+".partial");
+                        AssertPortableWrite(source,staging);
                         if(Directory.Exists(staging))throw new IOException("Export staging already exists.");
                         Directory.CreateDirectory(staging);CheckCaptureDirectory(staging);
                         long total=0,completed=0;foreach(var file in files)total+=file.Length;
@@ -773,7 +921,26 @@ namespace Ecc {
                             byte[] text=System.Text.Encoding.UTF8.GetBytes(note+Environment.NewLine);
                             output.Write(text,0,text.Length);output.Flush(true);
                         }
-                        Directory.Move(staging,folder);
+                        AssertPortableWrite(app,target);
+                        CheckCaptureDirectory(target);
+                        Directory.CreateDirectory(target);
+                        CheckCaptureDirectory(target);
+                        if(String.Equals(Path.GetPathRoot(staging),Path.GetPathRoot(folder),StringComparison.OrdinalIgnoreCase)){
+                            Directory.Move(staging,folder);
+                        }else{
+                            // Directory.Move cannot span volumes. Move completed
+                            // files without overwrite and publish the index last.
+                            if(Directory.Exists(folder))throw new IOException("Export destination already exists.");
+                            Directory.CreateDirectory(folder);
+                            CheckCaptureDirectory(folder);
+                            if(!sanitized)foreach(var file in files){
+                                string leaf=Path.GetFileName(file.Name);
+                                File.Move(Path.Combine(staging,leaf),Path.Combine(folder,leaf));
+                            }
+                            string index=sanitized?"ECC-REC-summary.json":"ECC-REC-export.txt";
+                            File.Move(Path.Combine(staging,index),Path.Combine(folder,index));
+                            Directory.Delete(staging,false);
+                        }
                         return folder;
                     }finally{foreach(var file in files)file.Dispose();}
                 }
@@ -885,7 +1052,7 @@ namespace Ecc {
                 CheckCaptureDirectory(source);if(!Directory.Exists(source))return 0;
                 string path=Path.Combine(source,"ecc-rec-storage.lock");
                 if(File.Exists(path) && (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)throw new RecorderStorageException("REC storage lock is linked.");
-                using(var lease=new FileStream(path,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None)){
+                using(var lease=OpenRecorderFile(path,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None)){
                     var files=OpenVerifiedCaptures(source);
                     try{long bytes=0;foreach(var file in files)bytes+=file.Length;return bytes;}
                     finally{foreach(var file in files)file.Dispose();}
@@ -1480,7 +1647,13 @@ namespace Ecc {
                 if(role!="stdin"&&((string)row["payload"]!="not_called"||(string)row["enter"]!="not_called"||(string)row["focus"]!="not_called"||(string)row["stream"]!="not_called"))return;
                 if(role!="console_signal"&&((string)row["signal"]!="not_called"||(string)row["stop"]!="not_requested"||(string)row["ownership"]!="not_assessed"))return;
                 if(role!="borderless_resize"&&((string)row["release"]!="not_called"||(string)row["message"]!="not_called"))return;
-                if((string)row["identity"]=="creation_checked"&&(role!="console_signal"||(string)row["selection"]!="captured_identity"))return;
+                if((string)row["identity"]=="creation_checked"){
+                    string selection=(string)row["selection"];
+                    bool signalTarget=role=="console_signal"&&selection=="captured_identity";
+                    bool windowTarget=role=="stdin"&&(long)row["candidates"]>0&&(string)row["stream"]=="not_called"&&
+                        (selection=="captured_identity"||selection=="expected_instance_refused"||selection=="window_lost");
+                    if(!signalTarget&&!windowTarget)return;
+                }
                 if(enabled)try{Event("native_control_outcome",row);}catch{}
                 if(DebugLoggingEnabled)try{ActionLog("Native control: role="+role+", selection="+row["selection"]+", candidates="+row["candidates"]+", identity="+row["identity"]+", prior visibility="+row["visibility"]+", focus="+row["focus"]+", payload/enter calls="+row["payload"]+"/"+row["enter"]+", stream="+row["stream"]+", signal="+row["signal"]+", release/message="+row["release"]+"/"+row["message"]+", stop adapter="+row["stop"]+", published owner="+row["ownership"]+", outcome="+row["outcome"]+", phase="+row["phase"]+", failure phase="+failurePhase+", elapsedMs="+row["elapsedMs"]+". API return and adapter completion are separate evidence; foreground destination, game acknowledgement, save and GUI effect remain unverified. ShowWindow is previous visibility; SendMessage return is uninterpreted; no native last-error was captured.",false,true);}catch{}
             }catch{}
@@ -2213,11 +2386,11 @@ namespace Ecc {
                 object duration=elapsed is double?SafeCleanupDuration((double)elapsed):null;
                 var input=raw["Phases"] as IDictionary;var phases=new Dictionary<string,object>();
                 foreach(string key in new[]{"path_validation","lock_wait","validation","encoding","temp_write","temp_verify","conflict_check","backup","replace","verification","cleanup","preparation","model"}){object value=input==null?null:input[key];phases[key]=value is double?SafeCleanupDuration((double)value):null;}
-                if(finished && document && modelError!="none" && verified=="verified")ActionLog("ECC verified the config file write, but could not finish "+(phase=="model"?"rebuilding its editor model":"the later Save continuation")+". The write was not rolled back. Reload and compare the saved file before repeating Save; the original backup remains separate.",true);
+                if(finished && document && modelError!="none" && verified=="verified")ActionLog("ECC verified the config file write, but could not finish "+(phase=="model"?"rebuilding its editor model":"the later Save continuation")+". The write was not rolled back. Reload and compare the saved file before repeating Save.",true);
                 if(finished && !document && cleanup!="none")ActionLog("ECC could not confirm temporary config cleanup. The private save receipt retains the path and cleanup error alongside the original outcome; no automatic rewrite or cleanup retry was attempted.",true);
                 if(DebugLoggingEnabled){
                     var timing=new System.Text.StringBuilder();foreach(var pair in phases)if(pair.Value!=null)timing.Append(pair.Key).Append('=').Append(Convert.ToDouble(pair.Value).ToString("0.###",System.Globalization.CultureInfo.InvariantCulture)).Append("ms; ");
-                    ActionLog("Config save: ECC is "+(document?"preparing config text and rebuilding the editor model on this calling thread (normally the config worker)":"waiting for file ownership, verifying a temporary file, backing up and replacing the config on this calling thread")+"; boundary="+transition+", outcome="+outcome+", phase="+phase+", thread="+Thread.CurrentThread.ManagedThreadId+". Replacement="+commit+", disk verification="+verified+", backup="+backup+", temporary path="+temp+", model call="+model+". Original="+primary+", cleanup="+cleanup+", document="+modelError+". Started UTC="+startUtc+", ended UTC="+endUtc+", elapsed="+(duration==null?"unmeasured":Convert.ToDouble(duration).ToString("0.###",System.Globalization.CultureInfo.InvariantCulture)+"ms")+". Measured phases: "+timing+"File lock wait is a separate phase; native elapsed includes that wait. UI application, deferred rendering, later disk changes and physical release remain unverified. Owner="+owner+", operation="+operationId+".",false,true);
+                    ActionLog("Config save: ECC is "+(document?"preparing config text and rebuilding the editor model on this calling thread (normally the config worker)":"waiting for file ownership, verifying a temporary file and replacing the config on this calling thread")+"; boundary="+transition+", outcome="+outcome+", phase="+phase+", thread="+Thread.CurrentThread.ManagedThreadId+". Replacement="+commit+", disk verification="+verified+", backup="+backup+", temporary path="+temp+", model call="+model+". Original="+primary+", cleanup="+cleanup+", document="+modelError+". Started UTC="+startUtc+", ended UTC="+endUtc+", elapsed="+(duration==null?"unmeasured":Convert.ToDouble(duration).ToString("0.###",System.Globalization.CultureInfo.InvariantCulture)+"ms")+". Measured phases: "+timing+"File lock wait is a separate phase; native elapsed includes that wait. UI application, deferred rendering, later disk changes and physical release remain unverified. Owner="+owner+", operation="+operationId+".",false,true);
                 }
                 if(!enabled)return;
                 Event("config_save",new Dictionary<string,object>{{"ownerId",owner},{"operationId",operationId},{"transition",transition},{"outcome",outcome},{"phase",phase},{"commit",commit},{"diskVerification",verified},{"backup",backup},{"temporaryOwnership",temp},{"modelCall",model},{"primaryFailureType",primary},{"cleanupFailureType",cleanup},{"documentFailureType",modelError},{"startedAtUtc",startUtc},{"endedAtUtc",endUtc},{"elapsedMs",duration},{"phaseMs",phases},{"uiApplication","not_assessed"},{"deferredRendering","not_assessed"},{"physicalRelease","not_verified"},{"callingManagedThreadId",Thread.CurrentThread.ManagedThreadId},{"parentId",CurrentId}});
@@ -3895,6 +4068,10 @@ namespace Ecc {
                     Dictionary<string, object> entry;
                     int drained = 0;
                     while (drained++ < 256 && queue.TryDequeue(out entry)) {
+                        if(drained==1) {
+                            CheckCaptureDirectory(Path.GetDirectoryName(basePath));
+                            CheckPortableFile(((FileStream)writer.BaseStream).SafeFileHandle);
+                        }
                         serialized.Length=0;
                         try { json.Serialize(entry,serialized); }
                         catch(InvalidOperationException) {
@@ -3984,6 +4161,8 @@ namespace Ecc {
                 // Admission is closed. The last 1 KiB is reserved for the limit
                 // marker and receipt, neither of which needs a queue slot.
                 var stream=(FileStream)writer.BaseStream;
+                CheckCaptureDirectory(Path.GetDirectoryName(basePath));
+                CheckPortableFile(stream.SafeFileHandle);
                 writer.Flush();stream.Flush(true);
                 string receipt=json.Serialize(new Dictionary<string,object>{
                     {"event","session_terminal"},{"session",sessionId},{"atUtc",DateTime.UtcNow.ToString("o")},

@@ -25,7 +25,7 @@ internal sealed partial class StorageInventory
     internal static long InstallBudget(long installed,long entries,long expanded)=>
         checked(2*installed+8192*entries+2*expanded+(128L<<20));
 
-    private static HashSet<string> ReadManaged()
+    internal static HashSet<string> ReadManaged()
     {
         using var source=typeof(StorageInventory).Assembly.GetManifestResourceStream("Ecc.UpdateFiles.txt")
             ?? throw new InvalidDataException();
@@ -90,8 +90,10 @@ internal sealed partial class StorageInventory
                         skipped++;
                         continue;
                     }
+                    // The storage report still accounts for excluded game data.
+                    // Only the recovery-space forecast uses the updater's scope.
+                    bool include=snapshot&&UpdateHandoff.SnapshotEntry(path,item is DirectoryInfo);
                     if(item is DirectoryInfo child){
-                        bool include=snapshot&&!path.Equals("Backups/EccUpdates",ci)&&!path.Equals("Requirements/Updates",ci);
                         if(include)entries++;
                         Visit(child,path+"/",include,depth+1);
                         continue;
@@ -102,7 +104,7 @@ internal sealed partial class StorageInventory
                     counts[id]=(checked(current.Bytes+bytes),current.Files+1);
                     logical=checked(logical+bytes);
                     files++;
-                    if(snapshot){installed=checked(installed+bytes);entries++;}
+                    if(include){installed=checked(installed+bytes);entries++;}
                 }
                 catch(Exception ex) when(ex is IOException or UnauthorizedAccessException){skipped++;}
             }

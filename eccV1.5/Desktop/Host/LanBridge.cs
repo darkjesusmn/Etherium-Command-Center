@@ -6,6 +6,13 @@ using Microsoft.Web.WebView2.Core;
 
 namespace Ecc.Desktop;
 
+internal sealed partial class LanConsole
+{
+    // Read the restored links once, after DesktopTrace has loaded its snapshot.
+    private static readonly Lazy<HashSet<int>> retainedRequests=new(DesktopTrace.IncidentRequestIds);
+    static partial void CheckRetainedRequest(int id,ref bool used)=>used=retainedRequests.Value.Contains(id);
+}
+
 internal sealed partial class DesktopWindow
 {
     private volatile LanConsole? lan;
@@ -17,9 +24,8 @@ internal sealed partial class DesktopWindow
     private string browserUpdateNotice="";
     // Other browser settings use opaque tokens without an admission number.
     // Keep those tokens out of the journal and use one positive number per operation.
-    private static int browserTraceSequence;
     private static string BrowserTraceArea(string name)=>
-        DesktopTrace.Context(name,1+(Interlocked.Increment(ref browserTraceSequence)&0x3fff_ffff),default);
+        DesktopTrace.Context(name,LanConsole.NextBrowserRequest(),default);
     private Task<object> BrowserUpdateAsync(JsonElement input,Func<bool> active,CancellationToken cancel)=>
         InvokeAsync<object>(async ct=>{
             if(!active()||updates is not {} updater||!interfaceReady||updateClosing||shutdown.IsCancellationRequested)
@@ -119,7 +125,9 @@ internal sealed partial class DesktopWindow
                         }
                         if(action!="status"){
                             if(!valid()){result.TrySetCanceled();return;}
-                            if(action is not ("exit-review" or "workspace"))lanTickets.Issue(id,action,prefix,grant,()=>lan==sender&&valid());
+                            if(action=="workspace")lanTickets.IssueWorkspace(id,revision,prefix,grant,
+                                ()=>lan==sender&&lanPending.ContainsKey(id)&&!result.Task.IsCompleted&&valid());
+                            else if(action!="exit-review")lanTickets.Issue(id,action,prefix,grant,()=>lan==sender&&valid());
                         }
                         core.PostWebMessageAsJson(message);
                     }catch(Exception e){result.TrySetException(e);}
@@ -131,7 +139,10 @@ internal sealed partial class DesktopWindow
                 }
                 return response;
             }catch{lanTickets.Cancel(id);throw;}
-            finally{lanPending.TryRemove(id,out _);}
+            finally{
+                lanPending.TryRemove(id,out _);
+                if(action=="workspace")lanTickets.Cancel(id);
+            }
         }
         LanEndpoint? automatic=null, listening=null;
         async Task Start(LanEndpoint settings,bool persist=true){
@@ -168,7 +179,9 @@ internal sealed partial class DesktopWindow
                             if(adapters.Length!=1||string.IsNullOrEmpty(adapters[0]))throw new LanAccountException("Choose an available private address.");
                             endpoint=selected with {Adapter=adapters[0]};
                             var bound=candidate.Url==endpoint.Urls[0]&&candidate.Adapter==endpoint.Adapter;
-                            var check=await Task.Run(()=>endpoint.CheckAsync(ct,bound),ct);
+                            endpoint.Validate();
+                            var router=endpoint with {Aliases=endpoint.Aliases.Where(n=>!n.EndsWith(".local",StringComparison.Ordinal)).ToArray()};
+                            var check=await Task.Run(()=>router.CheckAsync(ct,bound),ct);
                             if(!check.StartsWith(bound?"ECC is using this port.":"The port was available.",StringComparison.Ordinal))
                                 throw new LanAccountException(check);
                             message="Saved for the next listener start. The current browser address is unchanged.";
@@ -304,7 +317,8 @@ internal sealed partial class DesktopWindow
                             selected.Validate();
                             bool bound=lan!=null&&lan.Url==selected.Urls.FirstOrDefault();
                             var probe=bound?selected with {Adapter=lan!.Adapter}:selected;
-                            var result=await Task.Run(()=>probe.DiagnoseAsync(token,bound),token);
+                            Func<string,string>? publication=lan==null?null:lan.Publication;
+                            var result=await Task.Run(()=>probe.DiagnoseAsync(token,bound,publication),token);
                             if(!token.IsCancellationRequested&&Local(core.Source))
                                 core.PostWebMessageAsJson(JsonSerializer.Serialize(new{type="lan.settings",id,result}));
                             return;

@@ -51,7 +51,7 @@ namespace Ecc {
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInformation info);
         private static readonly Regex Header = new Regex(
-            @"^\[(?<stamp>[^\]\r\n]+)\]\s+LOG\s*:\s*General\s+[^\r\n]*?>\s*Players connected\s*\((?<count>[0-9]+)\):\s*\.?\s*$",
+            @"^\[(?<stamp>[^\]\r\n]+)\]\s+LOG\s*:\s*General\s+(?:f:\d+\s*)?(?:st:[\d,]+\s*)?>\s*Players connected\s*\((?<count>[0-9]+)\):\s*\.?\s*$",
             RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
         private static readonly string[] Formats = { "dd-MM-yy HH:mm:ss.fff", "yyyy-MM-dd HH:mm:ss.fff" };
         private readonly object gate = new object();
@@ -196,8 +196,14 @@ namespace Ecc {
                     if (reader.ResetReason.Length != 0) { remaining = null; buffered = null; Fail("file_changed", "Live log was replaced or truncated; query must be retried against a new boundary."); return Copy(); }
                     if (bytes > 1048576) { Fail("byte_budget", "Player query exceeded its bounded log-read budget; player count remains unknown."); return Copy(); }
                     VerifyAnchor();
+                    long previousCandidates = candidates;
+                    bool conflictingRow = false;
+                    int accepted = -1;
                     foreach (string line in lines) {
                         linesExamined++;
+                        if (line.TrimStart().StartsWith("-", StringComparison.Ordinal) ||
+                            line.IndexOf("> -", StringComparison.Ordinal) >= 0 ||
+                            line.IndexOf("fully connected", StringComparison.OrdinalIgnoreCase) >= 0) conflictingRow = true;
                         if (line.IndexOf("Players connected", StringComparison.Ordinal) < 0) continue;
                         candidates++;
                         Match match = Header.Match(line);
@@ -216,11 +222,18 @@ namespace Ecc {
                         // An unread tail can contain a conflicting positive count.
                         // Require a new zero at the end of a drained visit.
                         if (observed == 0 && (remaining > 0 || buffered > 0)) continue;
-                        count = observed; stage = PzPlayerQueryStage.Observed; reason = "observed";
-                        detail = "Newly appended timestamped count header observed for the query's server instance.";
+                        accepted = observed;
                         // A second header can arrive in the same bounded visit.
                         // Never clear an occupied server on an earlier zero.
                         if (observed > 0) break;
+                    }
+                    // A zero paired with names or another possible reply is
+                    // ambiguous. Only a positive count can override it.
+                    if (accepted == 0 && (conflictingRow || candidates - previousCandidates != 1 || reader.LastReadRecoveredEncodingBytes != 0))
+                        accepted = -1;
+                    if (accepted >= 0 && Check(token, pid, created)) {
+                        count = accepted; stage = PzPlayerQueryStage.Observed; reason = "observed";
+                        detail = "Newly appended timestamped count header observed for the query's server instance.";
                     }
                 } catch (Exception error) {
                     if (!(error is System.IO.IOException) && !(error is InvalidDataException) && !(error is UnauthorizedAccessException) &&

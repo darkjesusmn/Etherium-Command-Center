@@ -15,6 +15,13 @@ function Get-ModText($Value,[int]$Limit=180){
     $plain=([string]$Value -replace '[\x00-\x1f]',' ').Trim()
     $plain.Substring(0,[Math]::Min($Limit,$plain.Length))
 }
+function Stop-ModProviderRequest([string]$Code,[string]$Message){
+    # Tie the reason to this failure. Optional metadata lookups can recover
+    # and must never leave a stale reason on an unrelated refusal.
+    $errorRecord=[IO.InvalidDataException]::new($Message)
+    $errorRecord.Data['Ecc.ModReason']=$Code
+    throw $errorRecord
+}
 function Read-ModApi($Context,[string]$Route,$Payload=$null){
     Assert-ModJob $Context.Policy
     if(!$Payload -and $Context.Cache.ContainsKey($Route)){return $Context.Cache[$Route]}
@@ -32,21 +39,29 @@ function Read-ModApi($Context,[string]$Route,$Payload=$null){
                 $options=@{Method='Post';Body=($Payload|ConvertTo-Json -Compress);ContentType='application/json';TimeoutSec=10}
             }
             $response=Invoke-WebRequest -Uri ("https://api.curseforge.com/v1/"+$Route) -Headers @{'x-api-key'=$key;Accept='application/json'} -UseBasicParsing -MaximumRedirection 0 @options -ErrorAction Stop
-            if($response.StatusCode -ne 200 -or $response.RawContentLength -gt 8MB){Refuse 'Unexpected catalog response. Try a narrower search.'}
+            if($response.StatusCode -ne 200 -or $response.RawContentLength -gt 8MB){Stop-ModProviderRequest tool.modUnavailable 'Unexpected catalog response. Try a narrower search.'}
             $value=$response.Content | ConvertFrom-Json -ErrorAction Stop
         }
-        if($null -eq $value.data){Refuse 'CurseForge did not return the requested data. Check distribution permissions.'}
+        if($null -eq $value.data){Stop-ModProviderRequest tool.modUnavailable 'CurseForge did not return the requested data. Check distribution permissions.'}
         if(!$Payload){$Context.Cache[$Route]=$value}
         $failed=$false
         return $value
-    }catch [IO.InvalidDataException]{throw}
-    catch [OperationCanceledException]{throw}
+    }catch [IO.InvalidDataException]{$failed=$_;throw}
+    catch [OperationCanceledException]{$failed=$_;throw}
     catch{
+        $failed=$_
+        $cause=$_.Exception.GetBaseException()
+        if($cause -is [TimeoutException] -or ($cause -is [Net.WebException] -and $cause.Status -eq [Net.WebExceptionStatus]::Timeout)){
+            Stop-ModProviderRequest tool.modTimeout 'CurseForge did not respond in time. Check connectivity before retrying.'
+        }
+        if($cause -is [UnauthorizedAccessException]){
+            Stop-ModProviderRequest tool.modDenied 'Windows denied access to the catalog request. Check account permissions before retrying.'
+        }
         switch([int]$_.Exception.Response.StatusCode){
-            401 {Refuse 'CurseForge rejected the API key.'}
-            403 {Refuse 'CurseForge denied access to this resource.'}
-            429 {Refuse 'CurseForge rate limit reached. Retry later.'}
-            default {Refuse 'CurseForge unavailable. Check network access and the project ID.'}
+            401 {Stop-ModProviderRequest tool.modAuth 'CurseForge rejected the API key.'}
+            403 {Stop-ModProviderRequest tool.modDenied 'CurseForge denied access to this resource.'}
+            429 {Stop-ModProviderRequest tool.modRate 'CurseForge rate limit reached. Retry later.'}
+            default {Stop-ModProviderRequest tool.modUnavailable 'CurseForge unavailable. Check network access and the project ID.'}
         }
     }finally{if($script:eccWork){Complete-EccSpan 'Read-ModApi' $timer $failed}}
 }
@@ -218,7 +233,7 @@ function Get-InstalledModMatches($Context){
     $folders=@('mods')
     if($Context.Game -eq 'Hytale'){$folders+='mods_disabled'}
     else{
-        $layout=Get-MinecraftLayout $Context.Folder
+        $layout=Get-MinecraftLayout $Context.Folder $Context.Policy
         if($layout.version){$Context.Version=$layout.version}
         if($layout.loader -ne 'Unknown'){$Context.Loader=$layout.loader}
     }
@@ -752,33 +767,22 @@ function Select-ActivePackFiles($Context,$Stage,$Change){
     $jars=0
     foreach($file in $Stage.Files){
         $rel=$file.RelativePath
-        if($rel -notmatch '^(mods\\[^\\]+\.jar\z|(?:config|defaultconfigs|kubejs|scripts|resourcepacks|global_packs|patchouli_books)\\)'){continue}
+        if($rel -notmatch '^mods\\[^\\]+\.jar\z'){continue}
         $null=Assert-EccModFile MinecraftPack $rel -ActivePack
         Assert-EccModDestination $Context.LocalClaims $Context.Folder $rel
-        if($rel -match '^mods\\'){
-            $jars++
-            $Context.Remove.Remove($rel)
-            if([IO.File]::Exists((LocalPath "$($Context.Folder)\$rel.disabled"))){Refuse 'A disabled JAR conflicts with the server pack.'}
-            if($Context.ActiveHashes.Contains($rel)){$Context.Expected[$rel]=$Context.ActiveHashes[$rel]}
-        }elseif($Context.ActiveHashes.Contains($rel) -or [IO.File]::Exists((LocalPath "$($Context.Folder)\$rel"))){
-            # The review authorizes JAR replacement only. Keep existing scripts,
-            # resources and settings out of both the write set and its undo record.
-            continue
-        }
+        $jars++
+        $Context.Remove.Remove($rel)
+        if([IO.File]::Exists((LocalPath "$($Context.Folder)\$rel.disabled"))){Refuse 'A disabled JAR conflicts with the server pack.'}
+        if($Context.ActiveHashes.Contains($rel)){$Context.Expected[$rel]=$Context.ActiveHashes[$rel]}
         $files.Add($file)
     }
     if(!$jars){Refuse 'Choose a ready-to-use server archive with JARs directly in mods. Installer-only archives cannot update this profile.'}
-    $marker=LocalPath "$($Stage.StageRoot)\ECC-Pack.json"
     $exclude=@($Context.Chosen[$Change.projectId].gameVersions)+@($Context.Layout.loaderVersion)
     $version=(Get-MinecraftPackLabel $Change.path -ExcludedVersions $exclude).version
     if(!$version){$version=(Get-MinecraftPackLabel $Change.version -ExcludedVersions $exclude).version}
     if(!$version){$version=$Change.version}
-    $json=ConvertTo-Json -Compress -InputObject ([ordered]@{projectId=$Change.projectId;fileId=$Change.fileId;name=$Change.name;version=$version})
-    $bytes=[Text.Encoding]::UTF8.GetBytes($json)
-    $stream=[IO.File]::Open($marker,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write)
-    try{$stream.Write($bytes,0,$bytes.Length)}finally{$stream.Dispose()}
-    if($Context.ActiveHashes.Contains('ECC-Pack.json')){$Context.Expected['ECC-Pack.json']=$Context.ActiveHashes['ECC-Pack.json']}
-    $files.Add([pscustomobject]@{RelativePath='ECC-Pack.json';Sha256=(Get-EccModHash $marker);Bytes=$bytes.Length;IsConfig=$false})
+    # The authenticated ECC transaction already tracks installation and undo.
+    $Stage|Add-Member -NotePropertyName PackVersion -NotePropertyValue ([string]$version)
     $Stage.Files=$files.ToArray()
 }
 function New-ModPlan($Context,$InputData){
@@ -807,7 +811,7 @@ function New-ModPlan($Context,$InputData){
     $Context.LocalClaims=Get-EccLocalModClaims $Context.Policy.EccRoot $Context.Folder $Context.Kind $Context.PackId
     $oldJarCount=0
     $destination=if($Context.UpdatePack){
-        $layout=Get-MinecraftLayout $Context.Folder
+        $layout=Get-MinecraftLayout $Context.Folder $Context.Policy
         if(!$layout.protectedPack -or $layout.packConflict -or ($layout.packProjectId -and $layout.packProjectId -ne $id)){
             Refuse 'Choose the matching CurseForge project for this existing Minecraft pack.'
         }
@@ -816,7 +820,11 @@ function New-ModPlan($Context,$InputData){
         $oldJarCount=@($Context.ActiveHashes.Keys -match '^mods\\').Count
         'Active Minecraft server folder'
     }elseif($Context.HytaleActive){'Active Hytale server folder'}
-    elseif($Context.Packs){"ECC-ServerPacks\$id"}else{'mods'}
+    elseif($Context.Packs){
+        $target=Get-EccModTarget $Context.Policy.EccRoot $Context.Folder $Context.Kind $Context.PackId
+        if($target -eq "$($Context.Folder)\ECC-ServerPacks\$id"){"ECC-ServerPacks\$id"}
+        else{$target.Substring($Context.Policy.EccRoot.TrimEnd('\').Length+1)}
+    }else{'mods'}
     $receipts=@(Get-EccModHistory -EccRoot $Context.Policy.EccRoot -GameRoot $Context.Folder -Prefix $Context.Policy.Prefix -Revision $Context.Policy.Revision)
     $seen=@{}
     foreach($receipt in $receipts){
@@ -869,6 +877,7 @@ function New-ModPlan($Context,$InputData){
     }
     $identity=[ordered]@{game=$Context.Kind;prefix=$Context.Policy.Prefix;revision=$Context.Policy.Revision
         version=$Context.Version;loader=$Context.Loader;changes=$Context.Changes.ToArray();history=@($receipts|ForEach-Object {"$($_.Id)/$($_.Status)"})}
+    if($Context.Packs){$identity.packDestination=$destination}
     if($Context.AdoptProject){
         $identity.adopt=@($Context.AdoptProject,$Context.AdoptedJar,$Context.Installed[$Context.AdoptProject].Sha256)
     }
@@ -898,7 +907,7 @@ function Resolve-ModDownloadUri([string]$Url){
     $uri=$null
     if(![uri]::TryCreate($Url,[UriKind]::Absolute,[ref]$uri) -or $uri.Scheme -ne 'https' -or !$uri.IsDefaultPort -or
        $uri.UserInfo -or $uri.Host -notmatch '\A(?:edge|mediafilez|media|mediafiles)\.forgecdn\.net\z'){
-        Refuse 'No approved CurseForge CDN location. Check the publisher download instructions.'
+        Stop-ModProviderRequest tool.modIntegrity 'No approved CurseForge CDN location. Check the publisher download instructions.'
     }
     $uri
 }
@@ -914,7 +923,11 @@ function Save-ModTransfer($Context,$Change,[string]$Target){
         $local=$Change.manual -or $Change.adoptLocal
         if($local){
             $source=if($Change.adoptLocal){"$($Context.Folder)\mods\$($Context.AdoptedJar)"}else{$Context.Policy.ManualJar}
-            $stream=[IO.File]::Open((LocalPath $source),'Open','Read','Read')
+            $source=LocalPath $source
+            if($Target -and $source.StartsWith("$($Context.Folder)\",[StringComparison]::OrdinalIgnoreCase)){
+                Refuse 'Select the publisher download outside the server folder. Installed mods can be identified without copying them.'
+            }
+            $stream=[IO.File]::Open($source,'Open','Read','Read')
             [Ecc.ModStageIO]::EnsureRegular($stream)
             if($stream.Length -ne $Change.bytes){Refuse 'The local JAR size differs from the selected release. Choose the exact publisher file.'}
         }else{
@@ -941,7 +954,7 @@ function Save-ModTransfer($Context,$Change,[string]$Target){
                 $response=$null
             }
             if([int]$response.StatusCode -ne 200 -or ($response.ContentLength -ge 0 -and $response.ContentLength -ne $Change.bytes)){
-                Refuse 'Unexpected download length or redirect. No installation attempted.'
+                Stop-ModProviderRequest tool.modIntegrity 'Unexpected download length or redirect. No installation attempted.'
             }
             $stream=$response.GetResponseStream()
         }
@@ -952,7 +965,10 @@ function Save-ModTransfer($Context,$Change,[string]$Target){
         while(($n=$stream.Read($buffer,0,$buffer.Length)) -gt 0){
             Assert-ModJob $Context.Policy
             $copied+=$n
-            if($copied -gt $Change.bytes){Refuse 'Oversized transfer. No installation attempted.'}
+            if($copied -gt $Change.bytes){
+                if(!$local){Stop-ModProviderRequest tool.modIntegrity 'Oversized transfer. No installation attempted.'}
+                Refuse 'Oversized transfer. No installation attempted.'
+            }
             $null=$sha1.TransformBlock($buffer,0,$n,$null,0)
             $null=$sha256.TransformBlock($buffer,0,$n,$null,0)
             if($output){$output.Write($buffer,0,$n)}
@@ -964,20 +980,24 @@ function Save-ModTransfer($Context,$Change,[string]$Target){
         $null=$sha1.TransformFinalBlock($buffer,0,0)
         $null=$sha256.TransformFinalBlock($buffer,0,0)
         if($copied -ne $Change.bytes -or [BitConverter]::ToString($sha1.Hash).Replace('-','') -ne $Change.sha1){
+            if(!$local){Stop-ModProviderRequest tool.modIntegrity 'Incomplete transfer or checksum mismatch. Existing mods were kept.'}
             Refuse 'Incomplete transfer or checksum mismatch. Existing mods were kept.'
         }
         $digest=[BitConverter]::ToString($sha256.Hash).Replace('-','')
         if($local -and $Target -and $digest -cne $Change.localHash){Refuse 'The local JAR changed after review. Select it again.'}
         $failed=$false
         $digest
-    }catch [OperationCanceledException]{throw}
-    catch [IO.InvalidDataException]{throw}
+    }catch [OperationCanceledException]{$failed=$_;throw}
+    catch [IO.InvalidDataException]{$failed=$_;throw}
     catch{
+        $failed=$_
         if($Change.manual){Refuse 'ECC could not read the selected JAR. Check file permissions and choose it again.'}
-        Refuse 'CurseForge transfer failed. Check access, storage and connectivity. Existing mods were kept.'
+        Stop-ModProviderRequest tool.modTransfer 'CurseForge transfer failed. Check access, storage and connectivity. Existing mods were kept.'
     }
     finally{
         foreach($resource in $output,$stream,$response,$sha256,$sha1){if($resource){$resource.Dispose()}}
+        # Only a successful CreateNew gives this operation a partial file to clean.
+        if($failed -and $output){[IO.File]::Delete((LocalPath $Target))}
         if($script:eccWork){
             $span=if($Change.manual){'Verify-LocalModJar'}else{'Save-ModTransfer'}
             Complete-EccSpan $span $watch $failed
@@ -1001,6 +1021,7 @@ function Assert-ModJar($Path,$Context){
             Forge {'META-INF/mods.toml';'mcmod.info'}
             NeoForge {'META-INF/neoforge.mods.toml';'META-INF/mods.toml'}
             Hytale {'manifest.json'}
+            MinecraftPack {'fabric.mod.json';'quilt.mod.json';'META-INF/neoforge.mods.toml';'META-INF/mods.toml';'mcmod.info'}
         }
         $entry=$null
         foreach($candidate in $manifest){$entry=$zip.GetEntry($candidate);if($entry){break}}
@@ -1048,7 +1069,7 @@ function Assert-ModInstallState($Context){
             }
         }
         if($Context.UpdatePack){
-            $current=Get-MinecraftLayout $Context.Folder
+            $current=Get-MinecraftLayout $Context.Folder $Context.Policy
             foreach($field in 'protectedPack','packConflict','packName','packProjectId','packFileId','packVersion','version','loader','loaderVersion'){
                 if($current.$field -cne $Context.Layout.$field){Refuse 'Minecraft server details changed during download. Review the pack again.'}
             }
@@ -1088,16 +1109,42 @@ function Install-ModPlan($Context,$Plan,[switch]$PreviewPack,[string]$ReviewedTo
         if(!$Context.UpdatePack -and !$Context.HytalePackReview){Refuse 'Only verified server pack updates support archive preview.'}
     }else{Assert-EccModLease $policy.CanApply}
     $stages=[Collections.Generic.List[object]]::new()
-    $root=LocalPath "$($policy.EccRoot)\Requirements\Downloads\ModStaging"
+    $downloadRoot=$pending=$null
+    if(@($Plan.changes | Where-Object {!$_.manual -and !$_.adoptLocal}).Count){
+        if([IO.File]::Exists("$PSScriptRoot\LocalGuards.ps1")){
+            . "$PSScriptRoot\LocalGuards.ps1"
+            $downloadRoot=Get-EccDownloadFolder -Root $policy.EccRoot -Kind Mods
+        }elseif([IO.File]::Exists("$($policy.EccRoot)\Config\Settings.json")){
+            Refuse 'Missing download folder support. Repair the desktop installation.'
+        }
+    }
+    $root=LocalPath "$($policy.EccRoot)\Requirements\GameWork\ModStaging"
     $null=[IO.Directory]::CreateDirectory($root)
     $job=Resolve-EccModStageRoot $policy.EccRoot "$root\$([guid]::NewGuid().ToString('N'))"
     [Ecc.ModStageIO]::Reserve($job)
     try{
         foreach($change in $Plan.changes){
             Assert-ModJob $policy
+            if($change.adoptLocal){
+                $hash=Save-ModTransfer $Context $change ''
+                if($hash -cne $change.localHash){Refuse 'The local JAR changed after review. Select it again.'}
+                $stages.Add([pscustomobject]@{IdentityOnly=$true;ProjectId=$change.projectId;FileId=$change.fileId
+                    Name=$change.name;Required=$change.required;Files=@(@{RelativePath=$change.path;Bytes=$change.bytes;Sha256=$hash})})
+                continue
+            }
             if($policy.Progress){$null=& $policy.Progress 'Downloading files' $stages.Count $Plan.changes.Count}
             $temp="$job\$($change.fileId).part"
+            if($downloadRoot -and !$change.manual){
+                $projectNumber=Get-ModNumber $change.projectId
+                $releaseNumber=Get-ModNumber $change.fileId
+                $extension=if($Context.Packs){'zip'}else{'jar'}
+                $cache=LocalPath "$downloadRoot\CurseForge"
+                [void][IO.Directory]::CreateDirectory($cache)
+                $archive=LocalPath "$cache\$projectNumber-$releaseNumber.$extension"
+                $temp="$cache\$([guid]::NewGuid().ToString('N')).part"
+            }
             $hash=Save-ModTransfer $Context $change $temp
+            if($downloadRoot -and !$change.manual){$pending=$temp}
             $location="$root\$([guid]::NewGuid().ToString('N'))"
             $params=@{EccRoot=$policy.EccRoot;StageRoot=$location;Source=$temp;Sha256=$hash;ExpectedBytes=$change.bytes;Cancelled=$policy.Cancelled}
             if($Context.Packs){$params.Kind='Zip'}
@@ -1112,9 +1159,43 @@ function Install-ModPlan($Context,$Plan,[switch]$PreviewPack,[string]$ReviewedTo
             if($Context.Packs -and ($staged.Files.RelativePath -match '^(?:[^\\]+\\)?(?:manifest\.json$|overrides\\|\.minecraft\\|instance\.cfg$)')){
                 Refuse 'This archive has a client pack layout. No server folder was created.'
             }
+            if($Context.Packs){
+                # Filtering a mixed archive can leave a server missing required settings or scripts.
+                $pattern=if($Context.Game -eq 'Minecraft'){'\Amods\\[^\\]+\.jar\z'}else{'\Amods\\[^\\]+\.(jar|zip)\z'}
+                foreach($item in $staged.Files){
+                    if($item.RelativePath -notmatch $pattern -and $item.RelativePath -notmatch '\A(?:readme|license)(?:\.md|\.txt)?\z'){
+                        Refuse 'This server pack includes non-mod files. Choose a mods-only archive and follow publisher instructions for server setup.'
+                    }
+                }
+            }
             if($Context.UpdatePack){Select-ActivePackFiles $Context $staged $change}
             elseif($Context.HytalePackReview){Select-HytalePackFiles $Context $staged}
-            [IO.File]::Delete((LocalPath $temp))
+            elseif($Context.Packs){
+                $staged.Files=@($staged.Files|Where-Object {$_.RelativePath -match $pattern})
+                if(!$staged.Files.Count){Refuse 'Select a server pack with mod archives directly in mods. Install the server separately using publisher instructions.'}
+            }
+            if($Context.Packs){
+                $loader=if($Context.Game -eq 'Hytale'){'Hytale'}elseif($Context.Layout.loader -in 'Fabric','Quilt','Forge','NeoForge'){$Context.Layout.loader}else{'MinecraftPack'}
+                foreach($file in $staged.Files){
+                    Assert-ModJob $policy
+                    $relative=Assert-EccModFile $Context.Kind $file.RelativePath
+                    Assert-ModJar "$location\$relative" @{Loader=$loader}
+                }
+            }
+            if($pending){
+                Assert-ModJob $policy
+                if((Get-EccDownloadFolder -Root $policy.EccRoot -Kind Mods) -ne $downloadRoot){
+                    Refuse 'Download folder changed. Review the installation again.'
+                }
+                if([IO.File]::Exists((LocalPath $archive))){
+                    if((Get-EccModHash $archive) -ne $hash){Refuse 'A different download already exists for this release. Check the download folder.'}
+                    [Ecc.ModStageIO]::DeleteVerified((LocalPath $pending),$hash)
+                }else{
+                    if((Get-EccModHash $pending) -ne $hash){Refuse 'The download changed during staging.'}
+                    [Ecc.ModStageIO]::MoveOriginal((LocalPath $pending),$archive)
+                }
+                $pending=$null
+            }else{[IO.File]::Delete((LocalPath $temp))}
         }
         if($Context.UpdatePack -or $Context.HytalePackReview){
             # The catalog has no file inventory. Compare the verified ZIP with the
@@ -1167,14 +1248,15 @@ function Install-ModPlan($Context,$Plan,[switch]$PreviewPack,[string]$ReviewedTo
         $tx=Invoke-EccModTransaction @argsTx
         $message=if($Context.UpdatePack){"Updated the active pack and removed $($Context.Remove.Count) obsolete JARs. Kept existing configuration, scripts and resources. Check these files and loader requirements before starting."}
         elseif($Context.HytalePackReview){"Updated reviewed mods in $($Plan.destination). Kept worlds, settings, scripts and unselected manual files. Review publisher setup and client requirements before starting."}
-        elseif($Context.Packs){"Server pack installed in $($Plan.destination). Review its setup instructions before using it. No scripts ran and the active profile was not replaced."}
+        elseif($Context.Packs){"Installed only the pack's mods in $($Plan.destination). Follow publisher instructions for the server, loader and settings before starting."}
         else{"Installed $($Plan.changes.Count) verified releases. Start the server to load them."}
         @{transactionId=$tx.Id;message=$message;restartRequired=$true}
     }finally{
-        foreach($path in @($stages|ForEach-Object {$_.StageRoot})+@($job)){
+        foreach($path in @($stages|Where-Object StageRoot|ForEach-Object {$_.StageRoot})+@($job)){
             try{Remove-EccModStage $policy.EccRoot $path}
             catch{Complete-EccSpan 'Remove-EccModStage' ([Diagnostics.Stopwatch]::StartNew()) $true}
         }
+        if($pending){[Ecc.ModStageIO]::DeleteVerified((LocalPath $pending),$hash)}
     }
 }
 
@@ -1218,10 +1300,13 @@ function Invoke-ModHistoryAction($InputData,$Policy,$Game,$Folder,$SavedProfile)
         $release=Get-ModNumber $InputData.fileId
         $package=$active["Minecraft/$id"]
         if(!$package -or $package.FileId -ne $release -or $package.State -eq 'Removed'){Refuse 'Managed release changed. Refresh the mod inventory.'}
-        $layout=Get-MinecraftLayout $Folder
+        $layout=Get-MinecraftLayout $Folder $Policy
         if($layout.protectedPack -or $layout.loader -in 'Mixed','Vanilla'){Refuse 'Resolve the server loader or protected pack before changing JARs.'}
         $tx=Invoke-EccModTransaction -EccRoot $Policy.EccRoot -GameRoot $Folder -Kind Minecraft -Prefix $Policy.Prefix -Revision $Policy.Revision -CanApply $Policy.CanApply -ManagePackage $package -ManageAction $InputData.action
         return @{transactionId=$tx.Id;message='Managed mod changed. Check Downloads for recovery and restart the server to load changes.';restartRequired=$true}
+    }
+    if($entries|Where-Object {$_.Id -ceq $InputData.transactionId -and $_.NoRestore}){
+        Refuse 'No previous server files were retained for this transaction.'
     }
     $selected=@($entries|Where-Object {$_.Id -ceq $InputData.transactionId -and $_.CanRestore})
     if($selected.Count -ne 1){Refuse 'Refresh Downloads. Restore newer changes and dependent mods first.'}
@@ -1262,7 +1347,7 @@ function Invoke-EccModProvider($InputData,$Policy,[string]$Game,[string]$Folder,
                 Search {$reply=Find-ModProjects $ctx $InputData}
                 Versions {
                     $project=Get-ModProject $ctx $InputData.projectId
-                    $localPack=if($packs -and $Game -eq 'Minecraft'){Get-MinecraftLayout $Folder}
+                    $localPack=if($packs -and $Game -eq 'Minecraft'){Get-MinecraftLayout $Folder $Policy}
                     $releases=@(Get-ModReleases $ctx $project)
                     $versions=@(foreach($release in $releases){
                         $side=Get-ModSide $release.gameVersions
@@ -1306,7 +1391,7 @@ function Invoke-EccModProvider($InputData,$Policy,[string]$Game,[string]$Folder,
                         }
                     }
                     catch [IO.InvalidDataException]{
-                        if($InputData.op -ne 'Plan'){throw}
+                        if($InputData.op -ne 'Plan' -or $_.Exception.Data['Ecc.ModReason']){throw}
                         $plan=@{ok=$false;issues=@($_.Exception.Message);changes=@();optional=@();token='';destination=''}
                     }
                     if($InputData.op -eq 'Plan'){$reply=@{plan=$plan;message='Reviewed proposed changes. No files were installed.'}}
@@ -1326,8 +1411,8 @@ function Invoke-EccModProvider($InputData,$Policy,[string]$Game,[string]$Folder,
         }
         $failed=$false
         return $reply
-    }catch [OperationCanceledException]{throw}
-    catch [IO.InvalidDataException]{throw}
-    catch{Refuse 'Could not confirm the mod operation. Check archive format, permissions and Downloads before retrying.'}
+    }catch [OperationCanceledException]{$failed=$_;throw}
+    catch [IO.InvalidDataException]{$failed=$_;throw}
+    catch{$failed=$_;Refuse 'Could not confirm the mod operation. Check archive format, permissions and Downloads before retrying.'}
     finally{if($script:eccWork){Complete-EccSpan 'Invoke-EccModProvider' $timer $failed}}
 }

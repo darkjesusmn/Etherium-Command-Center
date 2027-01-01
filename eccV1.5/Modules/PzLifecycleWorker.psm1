@@ -27,6 +27,7 @@ function Get-EccPzLifecycleBinding {
     $key=$Prefix.ToUpperInvariant()
     $profile=$SharedState.Profiles[$key];$entry=$SharedState.RunningServers[$key]
     if(-not $profile -or (Get-EccLogKnownGame $profile) -ne 'projectzomboid'){throw 'PZ lifecycle requires a Project Zomboid profile.'}
+    if($profile.Prefix -and $profile.Prefix -ne $key){throw 'The PZ profile no longer matches the selected server.'}
     if(-not $entry -or -not $entry.Pid){throw 'Tracked PZ process is unavailable.'}
     $source=Get-EccCurrentLogSource $SharedState $key
     if(-not $source){throw 'Current PZ log source has not been verified by the log-tail worker.'}
@@ -47,6 +48,7 @@ function Get-EccPzLifecycleBinding {
     foreach($peer in @($SharedState.RunningServers.Keys)){
         if($peer -eq $key){continue}
         $other=$SharedState.RunningServers[$peer]
+        if($other.ServerLogPath -eq $path -or $path -in $SharedState.GameLogSources[$peer].Files){throw 'Another server claims this player log.'}
         if($other.Pid -eq $entry.Pid -or $entry.Pid -in $other.StopProcessIdentities.Pid -or
            [object]::ReferenceEquals($SharedState.StdinHandles[$peer],$stdin)){throw 'Another server claims the PZ process or input.'}
     }
@@ -58,9 +60,10 @@ function Get-EccPzLifecycleBinding {
         if($job -and !$job.Owner.VerifyMember($process.Id,($started-$started%10L))){throw 'PZ process is outside its launch job.'}
         if(-not $entry.Process -or $entry.Process.Id -ne $process.Id -or $entry.Process.StartTime.ToUniversalTime().Ticks -ne $started){throw 'Tracked PZ process object does not match its native identity.'}
         if($Expected -and ($Expected.ProcessId -ne $process.Id -or $Expected.StartedUtc -ne $started -or
+            ![object]::ReferenceEquals($entry,$Expected.Entry) -or ![object]::ReferenceEquals($profile,$Expected.Profile) -or
             $Expected.SourceIdentity -ne [string]$source.Identity -or -not [string]::Equals($Expected.Path,$path,[StringComparison]::OrdinalIgnoreCase) -or
             -not [object]::ReferenceEquals($Expected.Stdin,$stdin))){throw 'PZ process, source or stdin ownership changed; delayed action refused.'}
-        $binding=@{Prefix=$key;ProcessId=$process.Id;StartedUtc=$started;SourceIdentity=[string]$source.Identity;Path=$path;Stdin=$stdin;Entry=$entry}
+        $binding=@{Prefix=$key;Profile=$profile;ProcessId=$process.Id;StartedUtc=$started;SourceIdentity=[string]$source.Identity;Path=$path;Stdin=$stdin;Entry=$entry}
         if((Get-EccLogSourceIdentity $SharedState.Profiles[$key] $SharedState.RunningServers[$key]) -ne $binding.SourceIdentity){throw 'PZ source changed during identity validation.'}
         return $binding
     } finally {if($process){$process.Dispose()}}
@@ -105,7 +108,7 @@ function Invoke-EccPzLifecycleWorker {
         [Parameter(Mandatory)][ValidateSet('Stop','Restart')][string]$Action,
         [ValidateSet('Ecc','Discord','Scheduled','EccExit','Idle')][string]$Source='Ecc',
         [Parameter(Mandatory)]$Coordinator,[scriptblock]$Dispatch,
-        $OperationContext,[scriptblock]$WaitStep,[scriptblock]$QueryFactory,[int]$WriteTimeoutMilliseconds=5000,$IdlePolicy
+        $OperationContext,[scriptblock]$WaitStep,[scriptblock]$QueryFactory,[int]$WriteTimeoutMilliseconds=5000,$IdlePolicy,$ExpectedRequest
     )
     # The caller must own a background worker, shutdown registration and admission route.
     # Tests may substitute Dispatch; production uses the expected-instance adapter.
@@ -130,10 +133,26 @@ function Invoke-EccPzLifecycleWorker {
     $key=$Prefix.ToUpperInvariant();$owner=$null;$query=$null;$dispatchStarted=$false;$dispatchCompleted=$false
     $queryAttempted=$false;$queryPublished=$false;$queryBoundary='failed'
     $probe=$null;$probeToken=[guid]::Empty;$degraded=$false
+    $freshQuery=$null
     $primary=$null;$cleanup=@{}
     $receipt=@{Id=[guid]::NewGuid().ToString('N');Primary='pending';Write='not_started';Warning='not_attempted';QueryCancel='not_attempted';Terminal='not_attempted';Release='not_owned';Dispatch='not_started';CleanupFailures=0}
     $validate={
         $currentBinding=Get-EccPzLifecycleBinding $SharedState $key $binding
+        if($ExpectedRequest){
+            if(![object]::ReferenceEquals($currentBinding.Entry,$ExpectedRequest.Entry) -or
+                ![object]::ReferenceEquals($currentBinding.Entry.Process,$ExpectedRequest.Process) -or
+                ![object]::ReferenceEquals($currentBinding.Profile,$ExpectedRequest.Profile) -or
+                ![object]::ReferenceEquals($currentBinding.Stdin,$ExpectedRequest.Stdin) -or
+                $currentBinding.ProcessId -ne $ExpectedRequest.ProcessId -or $currentBinding.Entry.StartTime -ne $ExpectedRequest.StartTime -or
+                ($ExpectedRequest.LogIdentity -and ($currentBinding.SourceIdentity -ne $ExpectedRequest.LogIdentity -or $currentBinding.Path -notin $ExpectedRequest.Files))){
+                throw 'The PZ target changed while the request was pending. Refresh server status.'
+            }
+            if($Source -eq 'Scheduled' -and ($currentBinding.Profile.ScheduledRestartEnabled -ne $ExpectedRequest.ProfileSchedule -or
+                $SharedState.Settings.ScheduledRestartEnabled -ne $ExpectedRequest.Schedule -or
+                $SharedState.Settings.ScheduledRestartHours -ne $ExpectedRequest.Interval)){
+                throw [OperationCanceledException]::new('Scheduled restart settings changed. The PZ request was cancelled.')
+            }
+        }
         if($Source -eq 'Idle'){
             $currentProfile=$SharedState.Profiles[$key]
             # A return and second departure start a new window, even when
@@ -148,16 +167,35 @@ function Invoke-EccPzLifecycleWorker {
                     ![object]::ReferenceEquals($current,$window.Activity) -or !$current.DetectionAvailable -or
                     $null -eq $current.CurrentCount -or $current.CurrentCount -ne 0 -or
                     $current.PendingRule -ne $window.Rule -or $current.ShutdownDueAt -ne $window.DueAt -or $window.DueAt -gt (Get-Date)
+                if($window.EvidenceId){
+                    $health=$SharedState.PlayerObservationHealth[$key]
+                    $age=((Get-Date)-$window.ObservedAt).TotalSeconds
+                    # A queued job must start inside the monitor window. Its
+                    # own query can then publish a newer empty observation.
+                    $obsolete=$obsolete -or $health.OwnerId -ne $window.EvidenceOwner -or
+                        $health.LastPositive -gt $window.ObservedAt -or $SharedState.LatestPlayerCounts[$key] -ne 0 -or
+                        $SharedState.LatestPlayers[$key].Count -gt 0 -or $health.Poll.Result -ne 'success' -or
+                        (!$queryAttempted -and ($age -lt 0 -or $age -gt 25 -or $health.Poll.RequestId -ne $window.EvidenceId))
+                }
             }
             if($obsolete -or -not [object]::ReferenceEquals($currentProfile,$IdlePolicy.Profile) -or [string]$currentProfile.ShutdownIfNoPlayersAfterStartupMinutes -cne $IdlePolicy.StartupMinutes -or [string]$currentProfile.ShutdownIfEmptyAfterLastPlayerLeavesMinutes -cne $IdlePolicy.EmptyMinutes){
                 if($OperationContext -and $SharedState.EccOperations.Manager){[void]$SharedState.EccOperations.Manager.Cancel($OperationContext.Id)}
                 throw [OperationCanceledException]::new('Idle policy changed; queued idle stop cancelled.')
             }
         }
+        # Automatic actions must still have a fresh result after progress and
+        # notification callbacks. A failed recheck cannot authorize a restart.
+        if($dispatchStarted -and $Source -in 'Idle','Scheduled'){
+            $limit=if($receipt.Rechecks){35000}else{15000}
+            if($degraded -or !$freshQuery -or $freshQuery.ElapsedMilliseconds -ge $limit){
+                throw 'Automatic PZ action paused because player evidence expired or became unavailable.'
+            }
+        }
         return $currentBinding
     }
     $checkCancel={
-        if(($SharedState.AppClosing -and $Source -ne 'EccExit') -or ($OperationContext -and $OperationContext.IsCancellationRequested)){
+        if(($SharedState.AppClosing -and $Source -ne 'EccExit') -or ($SharedState.StopMonitor -and $Source -in 'Idle','Scheduled') -or
+           ($OperationContext -and $OperationContext.IsCancellationRequested)){
             throw [OperationCanceledException]::new('PZ lifecycle cancelled before destructive dispatch.')
         }
     }
@@ -199,6 +237,8 @@ function Invoke-EccPzLifecycleWorker {
         $receipt.Release='pending'
         Write-EccPzLifecycleEvent $SharedState $key ("$Action requested from $Source; exact process/source validated; fresh player query required.")
         & $report 'Querying current PZ players'
+        $null=& $validate
+        $freshQuery=[Diagnostics.Stopwatch]::StartNew()
         $queryAttempted=$true
         if($QueryFactory){$query=& $QueryFactory $binding $owner.QueryToken}else{$query=[Ecc.PzPlayerQuery]::new($binding.Path,$owner.QueryToken,$binding.ProcessId,$binding.StartedUtc)}
         if($query -isnot [Ecc.PzPlayerQuery]){$query=$null;throw 'PZ query factory did not return the owned native query type.'}
@@ -282,6 +322,7 @@ function Invoke-EccPzLifecycleWorker {
                         $degraded=$true
                     }elseif($decision -eq 'stale'){throw 'PZ countdown ownership changed during recheck.'}
                     else{
+                        $freshQuery.Restart()
                         if($degraded){Write-EccPzLifecycleEvent $SharedState $key 'Fresh player rechecks resumed.'}
                         $degraded=$false
                         $receipt.EarlyEmpty=$decision -eq 'empty'

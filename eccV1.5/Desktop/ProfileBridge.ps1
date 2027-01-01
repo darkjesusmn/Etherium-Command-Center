@@ -5,7 +5,7 @@ param(
 )
 # One local request per process. Keep module output, console diagnostics and secret fields off the wire.
 $ErrorActionPreference='Stop'
-. "$PSScriptRoot\WorkerTiming.ps1"
+. "$PSScriptRoot\WorkerTiming.ps1" -PortableRoot $Root
 $eccWorkerClock=[Diagnostics.Stopwatch]::StartNew()
 $eccSetupMs=$null
 $WarningPreference='SilentlyContinue'
@@ -34,7 +34,7 @@ function LocalPath([string]$Path){
     $full=[IO.Path]::GetFullPath($Path)
     $item=[IO.DirectoryInfo]::new($full)
     while($item){
-        if($item.Exists -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){Fail 'Select a local folder without links or junctions.'}
+        if(($item.Exists -or [IO.File]::Exists($item.FullName)) -and ([IO.File]::GetAttributes($item.FullName) -band [IO.FileAttributes]::ReparsePoint)){Fail 'Select a local path without links or junctions.'}
         $item=$item.Parent
     }
     return $full
@@ -93,6 +93,15 @@ function Assert-StructuredDepth($value,$depth){
 }
 function Set-AdvancedField($p,$row,$key,$value){
     if($key -in $row.protectedFields){Fail 'This field is protected. Use the original configuration source.'}
+    if($p.KnownGame -eq 'Satisfactory' -and $key -eq 'SaveMethod' -and $value -ne 'none'){
+        Fail 'Satisfactory manages its own autosaves. ECC does not create named saves during shutdown.'
+    }
+    if($p.KnownGame -eq 'Hytale' -and $key -in 'SaveMethod','StopMethod','StdinSaveCommand','StdinStopCommand'){
+        Fail 'Hytale uses its native stop command. ECC does not request a separate backup.'
+    }
+    if($key -in 'StdinSaveCommand','StdinStopCommand' -and $value -match '^\s*/?backup(?:\s|$)'){
+        Fail 'Use a native save or stop command. ECC does not request server backups.'
+    }
     if($key -in $logAndStopFlags){
         if($value -isnot [bool]){Fail 'Expected a log or console switch.'}
     }elseif($key -in $startupFields){
@@ -142,7 +151,7 @@ function Set-AdvancedField($p,$row,$key,$value){
                 }
             }
             LogStrategy {if($value -notin 'SingleFile','NewestFile','PZSessionFolder','SPTSessionFolder','ValheimUserFolder'){Fail 'Unsupported log strategy.'}}
-            SaveMethod {if($value -notin 'none','rest','stdin','SatisfactoryApi'){Fail 'Unsupported save method.'}}
+            SaveMethod {if($value -notin 'none','rest','stdin'){Fail 'Unsupported save method.'}}
             StopMethod {if($value -notin 'stdin','processKill','processName','SatisfactoryApi' -and !($value -eq 'manual' -and $p.KnownGame -eq 'Ark')){Fail 'Unsupported stop method.'}}
             StdinWindowProcessName {if($value -match '[\\/:*?"<>|]'){Fail 'Use a process name without a path.'}}
             ServerLogFile {if($value -and $value -ne '$LOGFILE' -and ($value -match '[\\/:]' -or $value -notmatch '\.(log|txt)$')){Fail 'Choose a log or text file pattern without a path.'}}
@@ -160,6 +169,54 @@ function Set-AdvancedField($p,$row,$key,$value){
         }
     }
     $p[$key]=$value
+}
+function Test-DormantPzHeap($p){
+    # Legacy Classic settings can contain bounds while explicitly disabled.
+    # A previously managed copy, however, used those fields unconditionally.
+    if($p.EccDesktop.launch -eq 'Managed copy' -or $p.Executable -notmatch '\.bat\z'){return $false}
+    $plan=Get-EccProfileMemoryPlan $p
+    return $plan.Mode -eq 'PzBatch' -and !$plan.Enabled
+}
+function Set-DesktopHeap($p,$fields,[bool]$dormant=$false){
+    $edit=$fields.ContainsKey('ram') -or $fields.ContainsKey('minRam')
+    if(!$edit -and !$fields.ContainsKey('executable') -and !$fields.ContainsKey('args') -and
+        !$fields.ContainsKey('launch') -and !$fields.ContainsKey('directory')){return}
+    if($dormant){
+        # A direct Java target would immediately consume the hidden BAT
+        # values. Keep them only while the new target still ignores them.
+        if(!$edit -and (Test-DormantPzHeap $p)){return}
+        $p.MinRamGB=$null
+        $p.MaxRamGB=$null
+    }
+    foreach($field in 'minRam','ram'){
+        if(!$fields.ContainsKey($field)){continue}
+        $v=$fields[$field]
+        if($v -is [string] -and $v.Length -eq 0){$v=$null}
+        elseif(($v -isnot [int] -and $v -isnot [long]) -or $v -lt 1 -or $v -gt 512){
+            Fail 'Enter a whole number from 1 to 512 GiB for RAM or leave it blank.'
+        }
+        if($field -eq 'ram'){$p.MaxRamGB=$v}else{$p.MinRamGB=$v}
+    }
+    $hasBounds=[bool]($p.MaxRamGB -or $p.MinRamGB)
+    $memory=Get-EccProfileMemoryPlan $p
+    if($memory.Mode -eq 'PzBatch' -and $edit){
+        $p.PzHeapOverrideEnabled=$hasBounds
+        $memory=Get-EccProfileMemoryPlan $p
+    }
+    if(!$hasBounds){return}
+    if($memory.Error){Fail $memory.Error}
+    if($p.Executable -match '\.bat\z'){
+        if($p.EccDesktop.launch -ne 'Managed copy' -and
+            ($memory.Mode -ne 'PzBatch' -or $p.EccDesktop.launch -eq 'Manual')){
+            Fail 'Choose a supported launcher before setting RAM, or clear both RAM fields.'
+        }
+        . "$PSScriptRoot\LocalGuards.ps1"
+        . "$PSScriptRoot\ManagedLauncher.ps1"
+        $inspection=Invoke-DesktopLauncher -Profile $p -Operation Inspect
+        if(!$inspection.canApply){Fail 'Check the original BAT, inherited heap limits and conflicting Java options before saving RAM.'}
+    }elseif(!$memory.Supported){
+        Fail 'This launcher does not support Java heap settings. Clear both RAM fields before saving.'
+    }
 }
 function Project($p,[switch]$Defaults){
     Initialize-EccDesktopShutdown -Profile $p
@@ -181,6 +238,10 @@ function Project($p,[switch]$Defaults){
         if($p[$route+'Host']){$d.address=[string]$p[$route+'Host']}
     }
     if(!$Defaults){
+        if($id -eq 'pz'){
+            $d.launch='Original'
+            if(Test-DormantPzHeap $p){$d.ram='';$d.minRam=''}
+        }
         $d.profile=$p.GameName
         $d.directory=$p.FolderPath
         if($p.EditionId -is [string] -and $p.EditionId -cin 'bed','ase','asa','terraria','rust'){$d.editionId=$p.EditionId}
@@ -200,6 +261,8 @@ function Project($p,[switch]$Defaults){
             }
         }
     }
+    # Retired metadata may still be present in a legacy profile.
+    $d.backup=$false
     # Don't expose arbitrary imported launcher text or credentials to the web preview.
     if(($Defaults -or ($p.EccDesktop -and $p.EccDesktop.argsVisible -eq $true)) -and !(Test-PrivateArguments $p)){$d.args=[string]$p.LaunchArgs}
     if($d.address -match '[@/?#\\]'){$d.address=''}
@@ -209,6 +272,16 @@ function Project($p,[switch]$Defaults){
     }
     return $d
 }
+function Assert-CurrentProfileSource($record){
+    # Public revisions stay content hashes. Also bind the current worker's
+    # write to the exact path and file it opened under the profile lock.
+    try{
+        $path=[Ecc.ConfigFiles]::PathFor($dir,$record.Source)
+        $actual=[Ecc.ConfigFiles]::ReadExistingConfig($path,$null)
+        if($actual.Hash -ceq $record.storageRevision -and $actual.ContentHash -ceq $record.Row.revision){return}
+    }catch{}
+    Fail 'Profile changed or disappeared. Reload profiles before saving.'
+}
 function ReadProfiles {
     param($Target,$Issues,$Sources)
     $eccSpan=[Diagnostics.Stopwatch]::StartNew()
@@ -216,6 +289,7 @@ function ReadProfiles {
     try {
 
     $seen=@{}
+    $pinSource=$Action -eq 'Restore' -or ($Target -and $Action -notin 'Join','Verify')
     $matchesTarget=0
     $rows=[ordered]@{}
     if(![IO.Directory]::Exists($dir)){return}
@@ -228,7 +302,8 @@ function ReadProfiles {
                 Fail $reason
             }
             # Avoid startup Fika auto-probing server paths from existing profiles (possibly on shares).
-            $read=[Ecc.ConfigFiles]::Read($file.FullName,$null)
+            $read=if($pinSource){[Ecc.ConfigFiles]::ReadExistingConfig($file.FullName,$null)}
+                else{[Ecc.ConfigFiles]::Read($file.FullName,$null)}
             if(!$read.Text.TrimStart().StartsWith('{')){Fail $reason}
             $p=ConvertTo-Hashtable -Object ($read.Text|ConvertFrom-Json)
             if($Target -and $p.Prefix -is [string] -and $p.Prefix -eq $Target.Prefix){$matchesTarget++}
@@ -238,7 +313,7 @@ function ReadProfiles {
             $reason='Command definitions failed the profile safety check.'
             Test-ProfileSafety -Profile $p | Out-Null
             $row=Project $p
-            $row.revision=$read.Hash
+            $row.revision=if($pinSource){$read.ContentHash}else{$read.Hash}
         }catch{
             # Creation requires a complete scan. Updates recheck target uniqueness below.
             if($null -eq $Issues){Fail $reason}
@@ -256,9 +331,10 @@ function ReadProfiles {
             continue
         }
         $seen[$row.prefix]=$label
-        if($null -ne $Sources){$Sources[$row.prefix]=$file.Name}
+        if($null -ne $Sources){$Sources[$row.prefix]=@{Source=$file.Name;storageRevision=$read.Hash;Row=$row}}
         if($Target -and $Target.Prefix -eq $row.prefix){
             $Target.Source=$file.Name
+            $Target.storageRevision=$read.Hash
             $Target.Profile=$p
             $Target.Row=$row
         }
@@ -331,7 +407,8 @@ function Invoke-Recovery($request){
     try {
 
     if(![IO.Directory]::Exists($dir)){if($Action -eq 'Restore'){Fail 'Profile folder missing.'};return @{ok=$true;copies=@();skipped=0}}
-    $lock=[IO.File]::Open((Join-Path $dir '.ecc-create.lock'),'OpenOrCreate','ReadWrite','None')
+    Assert-EccPortableStorage $Root
+    $lock=[IO.File]::Open((LocalPath (Join-Path $dir '.ecc-create.lock')),'OpenOrCreate','ReadWrite','None')
     try{
         $inventory=@{skipped=0}
         $issues=[Collections.Generic.List[object]]::new()
@@ -350,7 +427,7 @@ function Invoke-Recovery($request){
             if($issues.Count){$info.blocked='Resolve profile file issues before restoring.'}
             elseif($current){
                 $info.revision=$current.revision
-                if($current.id -cne $info.id -or $sources[$info.prefix] -ne $entry.Source){
+                if($current.id -cne $info.id -or ![string]::Equals($sources[$info.prefix].Source,$entry.Source,[StringComparison]::OrdinalIgnoreCase)){
                     $info.blocked='This prefix belongs to a different profile.'
                 }elseif($current.revision -ceq $entry.Hash){$info.blocked='Already current.'}
             }elseif([IO.File]::Exists($path) -or ($removed.ContainsKey($entry.Source) -and $removed[$entry.Source] -ne $info.prefix)){
@@ -363,7 +440,7 @@ function Invoke-Recovery($request){
         $entry=$match[0]
         $info=$entry.Info
         foreach($key in 'id','prefix','revision','copy'){
-            if($request[$key] -isnot [string] -or $info[$key] -cne $request[$key]){Fail 'Profile changed. Refresh recovery copies before restoring.'}
+            if($request[$key] -isnot [string] -or ![string]::Equals($info[$key],$request[$key],[StringComparison]::Ordinal)){Fail 'Profile changed. Refresh recovery copies before restoring.'}
         }
         if($info.blocked){Fail $info.blocked}
         $file=[IO.FileInfo]::new($entry.File)
@@ -372,10 +449,12 @@ function Invoke-Recovery($request){
         if($read.Hash -cne $entry.Hash){Fail 'Recovery copy changed. Refresh and retry.'}
         $p=ConvertTo-Hashtable -Object ($read.Text|ConvertFrom-Json)
         & $manager {param($profile) _NormalizeProfileSchema $profile} $p
+        Assert-EccGameSeparation $Root $p
         $row=Project $p
         # Keep unknown fields and private settings. A replacement creates a fresh verified backup.
         if($info.revision){
-            $saved=[Ecc.ConfigFiles]::Save($dir,$entry.Source,$read.Text,$info.revision,$read.CodePage,$read.Bom,$null)
+            Assert-CurrentProfileSource $sources[$info.prefix]
+            $saved=[Ecc.ConfigFiles]::SaveOwned($dir,$entry.Source,$read.Text,$info.revision,$read.CodePage,$read.Bom,$null)
         }else{
             $saved=[Ecc.ConfigFiles]::RestoreRemoved($dir,$entry.Source,$file.Name,$entry.Hash,$null)
         }
@@ -390,8 +469,8 @@ function Invoke-Recovery($request){
 }
 function Get-SetupLaunchers {
     [ordered]@{
-        pw='PalServer.exe';vh='valheim_server.exe';mc='server.jar';bed='bedrock_server.exe';hy='Server\HytaleServer.jar'
-        spt='SPT.Server.exe','SPT_Runtime\SPT.Server.exe';pz='StartServer64.bat';sf='FactoryServer.exe'
+        pw='PalServer.exe';vh='valheim_server.exe';mc='server.jar';bed='bedrock_server.exe';hy='Server\HytaleServer.jar','HytaleServer.jar'
+        spt='SPT.Server.exe','SPT_Runtime\SPT.Server.exe';pz='StartServer64.bat','StartServer64_nosteam.bat','ProjectZomboidServer.bat';sf='FactoryServer.exe'
         dz='7DaysToDieServer.exe';terraria='TerrariaServer.exe';rust='RustDedicated.exe'
         ase='ShooterGame\Binaries\Win64\ShooterGameServer.exe';asa='ShooterGame\Binaries\Win64\ArkAscendedServer.exe'
     }
@@ -429,7 +508,7 @@ function Inspect-Setup($d){
     }
     try{
         if($path.Length -gt 4096 -or $path -notmatch '^[a-zA-Z]:[\\/]' -or $path.Substring(2) -match '[:%*?"<>|\x00-\x1f]|[. ]([\\/]|$)' -or
-            $path -match '(?:^|[\\/])(?:backups?|archives?|archived|old|\.bak)(?:[ _.-][^\\/]*)?(?:[\\/]|$)'){return $detail}
+            $path -match '(?:^|[\\/])(?:old(?:[ _.-][^\\/]*)?|\.ecc-(?:server-update-|[^\\/]*staging)[^\\/]*|(?:[^\\/]*[ _.-])?(?:backups?|archives?|archived|bak|rollback)(?:[ _.-][^\\/]*)?)(?:[\\/]|$)'){return $detail}
         $drive=[IO.DriveInfo]::new($path.Substring(0,1))
         if($drive.DriveType -ne 'Fixed'){return $detail}
         $folder=[IO.Path]::GetFullPath($path).TrimEnd('\')
@@ -450,7 +529,9 @@ function Inspect-Setup($d){
             $occupied=$true
             if(++$count -gt 10000){$detail.message='Choose a more specific server folder with fewer entries.';return $detail}
             if($entry.Attributes -band [IO.FileAttributes]::ReparsePoint){return $detail}
-            if($entry -is [IO.FileInfo] -and $entry.Name -match '^(minecraft[_-]server|paper|spigot|purpur|fabric-server-launch|forge-server)([._-][\w.+-]+)?\.jar$' -and $entry.Length){$javaPacks++}
+            if($entry -is [IO.FileInfo] -and $entry.Length -and
+               $entry.Name -match '^(minecraft[_-]server|paper|spigot|purpur|fabric-server(?:-launch)?|(?:neo)?forge(?:-server)?)([._-][\w.+-]+)?\.jar$' -and
+               $entry.Name -notmatch '(?:^|[._ -])(?:installer|sources?|javadoc)(?:[._ -].*)?\.jar$'){$javaPacks++}
             if($entry -is [IO.DirectoryInfo] -and $entry.Name -in 'behavior_packs','resource_packs'){$bedrockPack=$true}
         }
         $packages=@()
@@ -485,7 +566,7 @@ function Inspect-Setup($d){
                     $detail.found+=$acf
                 }
             }
-            if($base -in 'mc','ase','asa' -and @($packages|Where-Object {$_ -eq $base}).Count -gt 1){
+            if($base -in 'mc','hy','ase','asa' -and @($packages|Where-Object {$_ -eq $base}).Count -gt 1){
                 $detail.message='Several server launchers found. Select one installation or use manual setup to choose the intended launcher.'
                 return $detail
             }
@@ -500,6 +581,10 @@ function Inspect-Setup($d){
             }
         }
         $required=@($launchers[$base])
+        if($base -eq 'pz'){
+            $required=@($launchers.pz[0])
+            if($detail.launcher){$required[0]=$detail.launcher}
+        }
         if($base -eq 'spt'){
             if($detail.launcher -eq 'SPT.Server.exe' -and (Test-Marker 'SPT_Runtime\SPT.Server.exe')){
                 $detail.message='Two SPT backends found. Confirm the active package and separate the installations first.'
@@ -510,7 +595,7 @@ function Inspect-Setup($d){
         }
         $steps=@{
             pw='Preserve the active settings. Verify the game port and advertised port separately.'
-            vh='Keep the original BAT. Set name, world, password and ports in a managed copy before starting.'
+            vh='Select the server EXE or a supported BAT. Confirm the name, world, password and ports before starting.'
             mc='Verify the matching Java runtime and server JAR. Review the EULA yourself before accepting it. Use the pack guide for custom loaders.'
             bed='Check the Windows Bedrock release and both UDP ports. Do not use Java launch arguments.'
             hy='Verify Java 25, memory and matching assets. Server authorization is separate from downloader sign-in.'
@@ -519,7 +604,7 @@ function Inspect-Setup($d){
             head='Verify the headless profile and wait for the backend before starting one manager on this PC.'
             pz='After first start and a clean stop, pair the server INI and SandboxVars files under the server account.'
             sf='Verify the bound ports, claim the running server in Server Manager and create or load a factory.'
-            dz='Use a managed batch file and matching XML copy. Confirm the map, save name and port before launch.'
+            dz='Select the server EXE or a supported BAT. Check the active XML, map, save name and port before starting.'
             terraria='Choose or create a world. Save and exit before setting the world path in a managed config.'
             rust='Set a stable identity and separate game and query ports. Check the config under that identity.'
             ase='Verify the Evolved map and ports. Preserve saves and review both WindowsServer INIs after launch.'
@@ -536,7 +621,6 @@ function Inspect-Setup($d){
                     $message='Initialize once and stop. Check the active PalWorldSettings.ini and seed from the default only if needed. Preserve existing values.'
                 }
             }
-            vh {$required+='start_headless_server.bat'}
             mc {$detail.generated=Test-Marker 'eula.txt'}
             bed {$required+='server.properties'}
             terraria {
@@ -556,8 +640,15 @@ function Inspect-Setup($d){
                 elseif(Test-Marker 'ShooterGame\Content' -Directory){$detail.found+='ShooterGame\Content'}
                 else{$detail.missing+='ShooterGame\Content or WindowsServer GameUserSettings.ini'}
             }
-            hy {$required+='Assets.zip'}
-            dz {$required+='startdedicated.bat','serverconfig.xml'}
+            hy {
+                # A single JAR in either layout uses the assets at the package root.
+                $required=@($launchers.hy[0],'Assets.zip')
+                if($detail.launcher){$required[0]=$detail.launcher}
+            }
+            dz {
+                $detail.generated=Test-Marker 'serverconfig.xml'
+                $required+='serverconfig.xml'
+            }
             spt {
                 $required+='SPT.Launcher.exe'
                 if($id -in 'fika','head'){
@@ -569,6 +660,13 @@ function Inspect-Setup($d){
         }
         foreach($marker in $required){
             if(Test-Marker $marker){$detail.found+=$marker}else{$detail.missing+=$marker}
+        }
+        if($id -eq 'head' -and $detail.found -contains 'FikaHeadlessManager.exe'){
+            $headless=Get-EccFikaInstallation @{KnownGame='SPT';FolderPath=$folder}
+            if($headless.Status -ne 'Detected'){
+                $detail.message='Check FikaHeadlessManager.exe in the SPT root. Select the complete Windows headless installation.'
+                return $detail
+            }
         }
         if(@($packages|Where-Object {$_ -ne $base}).Count){
             $detail.message='Different or mixed server packages detected. Select the separate folder for this game and edition.'
@@ -591,6 +689,8 @@ function Inspect-Setup($d){
                     }
                 }
                 if($base -eq 'hy'){$detail.prerequisite+=' Check Java 25 and at least 4 GB of system memory.'}
+            }elseif($base -eq 'pz'){
+                $detail.prerequisite='Verify the selected server BAT, its bundled Java runtime, classpath and heap for this branch before launch.'
             }elseif($base -eq 'spt'){
                 $detail.prerequisite='Verify the licensed base game and matching component versions separately.'
             }
@@ -599,7 +699,7 @@ function Inspect-Setup($d){
             # Reuse client-only detection and bounded literal BAT checks. No
             # launcher text or worker exception is sent back to the UI.
             try{
-                $known=if($base -eq 'spt'){'SPT'}else{''}
+                $known=if($base -eq 'spt'){'SPT'}elseif($base -eq 'pz'){'ProjectZomboid'}else{''}
                 foreach($target in @($required[0])+@($detail.found|Where-Object {$_ -like '*.bat' -and $_ -ne $required[0]})){
                     Assert-EccDesktopServerFiles $folder $target $known {param($p) LocalPath $p}
                 }
@@ -613,11 +713,8 @@ function Inspect-Setup($d){
             }
         }
         if($detail.freeBytes -le 0){$detail.message='Free space on this drive before continuing.';return $detail}
-        $detail.message='ECC could not create and remove a temporary file. Check folder permissions and free space.'
-        $probe=[IO.Path]::Combine($folder,'.ecc-setup-'+[guid]::NewGuid().ToString('N')+'.tmp')
-        $stream=[IO.FileStream]::new($probe,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None,4096,[IO.FileOptions]::DeleteOnClose)
-        try{$stream.WriteByte(0);$stream.Flush($true)}finally{$stream.Dispose()}
-        if([IO.File]::Exists($probe)){return $detail}
+        $detail.message='ECC could not verify permission to add files. Check the folder permissions.'
+        if(![Ecc.ConfigFiles]::CanAddGameFile($folder)){return $detail}
         $detail.writable=$true
         if(!$occupied){
             $detail.status='empty'
@@ -625,6 +722,9 @@ function Inspect-Setup($d){
         }elseif($detail.missing.Count){
             $detail.status='incomplete'
             $detail.message='Required files are missing or empty. Check the package root and verify the selected build before continuing.'
+            if($base -eq 'dz' -and !$detail.generated){
+                $detail.message='Choose the server folder containing serverconfig.xml. For a differently named existing XML, use Manual setup.'
+            }
             if($d.route -eq 'install' -and !$detail.launcher){
                 $detail.status='blocked'
                 $detail.message='Choose an empty installation folder. Keep existing files separate or connect to the existing server.'
@@ -641,7 +741,9 @@ function CreateProfile($d){
         if(!$d.ContainsKey($field)){$d[$field]=if($field -eq 'restartDelay'){10}else{0}}
     }
     if(!$d.ContainsKey('useIntervals')){$d.useIntervals=$false}
+    if(!$d.ContainsKey('backup')){$d.backup=$false}
     $limits=$limits.Clone()
+    if($d.id -eq 'vh'){$limits.port=65534} # Valheim also binds the following port.
     foreach($field in 'id','profile','prefix','directory','config','executable','args','launch','priority','protocol','address'){
         if($d[$field] -isnot [string] -or $d[$field].Length -gt 4096 -or $d[$field] -match '[\x00-\x1f]'){Fail "Invalid profile field: $field."}
     }
@@ -650,7 +752,9 @@ function CreateProfile($d){
     if(!$d.profile -or $d.profile.Length -gt 28 -or $d.profile -match '[\[\]]|^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)'){Fail 'Choose another profile name.'}
     if(!$d.executable.Trim() -or !$priorityNames.ContainsKey($d.priority) -or $d.launch -notin 'Managed copy','Original','Manual'){Fail 'Check launcher settings.'}
     foreach($field in $flags){if($d[$field] -isnot [bool]){Fail "Invalid switch: $field."}}
-    if($d.ram -ne ''){$limits.ram=512}
+    # Older clients still submit this retired preference.
+    $d.backup=$false
+    foreach($field in 'ram','minRam'){if(!$d.ContainsKey($field)){$d[$field]=''}}
     $protocol=@{'RCON'='Rcon';'Telnet'='Telnet';'HTTPS API'='SatisfactoryApi';'REST'='Rest'}[$d.protocol]
     if($protocol){
         if(!$d.address.Trim() -or $d.address -match '[@/?#\\]'){Fail 'Enter a host or IP address without a URL or credentials.'}
@@ -666,12 +770,15 @@ function CreateProfile($d){
     $folder=LocalPath $d.directory
     if(![IO.Directory]::Exists($folder) -or $folder -match '%|^[A-Z]:\\$'){Fail 'Choose a specific existing local server folder.'}
     Assert-EccDesktopServerFiles $folder $d.executable $games[$d.id] {param($path) LocalPath $path}
+    $configRoot=$null
     if($d.config){
         $config=LocalPath ([IO.Path]::Combine($folder,$d.config))
         $configRoot=[IO.Path]::GetDirectoryName($config)
     }
+    Assert-EccGameSeparation $Root @{FolderPath=$folder;Executable=$d.executable;ConfigRoot=$configRoot}
+    Assert-EccPortableStorage $Root
     [void][IO.Directory]::CreateDirectory($dir)
-    $lock=[IO.File]::Open((Join-Path $dir '.ecc-create.lock'),'OpenOrCreate','ReadWrite','None')
+    $lock=[IO.File]::Open((LocalPath (Join-Path $dir '.ecc-create.lock')),'OpenOrCreate','ReadWrite','None')
     try{
         $rows=@(ReadProfiles)
         if($rows.prefix -contains $d.prefix){Fail 'Another profile uses this prefix.'}
@@ -691,6 +798,9 @@ function CreateProfile($d){
                 }
             }
             $inspection=Inspect-Setup ([pscustomobject]@{id=$guide;directory=$folder;route='connect'})
+            if($guide -in 'spt','fika' -and $inspection.launcher -and $d.executable.Replace('/','\') -ne $inspection.launcher){
+                Fail 'Choose the inspected SPT.Server.exe backend. The player launcher and headless manager run separately.'
+            }
             if($inspection.status -ne 'ready' -or ($guide -in 'pw','mc' -and !$inspection.generated)){
                 Fail 'The installation changed. Recheck the package and generated files in the guide.'
             }
@@ -723,22 +833,40 @@ function CreateProfile($d){
             }
         }
         $key=$games[$d.id]
+        if($key -eq 'Valheim' -and $d.ContainsKey('overrideArgs') -and $d.overrideArgs -isnot [bool]){
+            Fail 'Check the launch argument preference.'
+        }
         $explicitExe=(!$key -or $d.overrideExecutable -ne $false)
         $explicitArgs=(!$key -or $d.overrideArgs -ne $false)
         $options=@{}
         if($explicitExe){$options.Executable=$d.executable}
         if($explicitArgs){$options.LaunchArgs=$d.args}
-        $p=New-GameProfile -FolderPath $folder -GameName $d.profile -KnownGame $key -Prefix $d.prefix -ForceGeneric:(!$key) @options
+        # ProfileManager may write host-only discovery warnings. Keep stdout JSON-only.
+        $p=New-GameProfile -FolderPath $folder -GameName $d.profile -KnownGame $key -Prefix $d.prefix -ForceGeneric:(!$key) @options 6>$null
         if($p.KnownGame -ne $key){Fail 'Detected game differs from your selection. Check the game or use Custom.'}
         $detected=$p.Executable
         # The shipped SPT template uses the display name "Single Player Tarkov", not its lookup key.
         if($d.id -eq 'spt'){& $manager {param($p,$defaults) _ApplyDefaultProfileValues $p $defaults} $p $templates.spt}
         $p.Executable=if($explicitExe -or $detected -eq 'server.exe'){$d.executable}else{$detected}
+        if($d.id -eq 'spt' -and $p.Executable -eq 'SPT.Server.exe'){
+            # The shipped defaults describe the nested package. A flat
+            # installation may still have an unused SPT_Runtime directory.
+            $p.WorkingDirectory='.'
+            $p.ServerLogSubDir='user\logs\spt'
+            $p.ServerLogNote='SPT.Server logs are read from user\logs\spt.'
+        }
         if($p.Executable -ne $d.executable){Assert-EccDesktopServerFiles $folder $p.Executable $key {param($path) LocalPath $path}}
         if($d.ContainsKey('guideId')){
             # The operator may choose a different working copy in the wizard.
             # Recheck the actual saved selection as well as the package markers.
             $selected=LocalPath ([IO.Path]::Combine($folder,$p.Executable))
+            if($guide -in 'spt','fika'){
+                if($selected -ne (LocalPath ([IO.Path]::Combine($folder,$inspection.launcher)))){
+                    Fail 'The selected SPT backend changed. Check the installation again.'
+                }
+                # A backend profile does not authorize starting a separate headless client.
+                Set-EccFikaManualChoice $p $false
+            }
             if(!$selected.StartsWith($folder.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase) -or
                 ![IO.File]::Exists($selected) -or [IO.FileInfo]::new($selected).Length -eq 0){
                 Fail 'Select an existing nonempty launcher inside this server installation. Recheck the selected copy before saving.'
@@ -756,9 +884,12 @@ function CreateProfile($d){
                     if($leaf -eq [IO.Path]::GetFileName($candidate)){Fail 'The launcher belongs to another game or edition. Choose the working copy for this installation.'}
                 }
             }
-            if($guide -in 'vh','dz' -and ($leaf -notmatch '\.bat$' -or
-                ($leaf -in 'start_headless_server.bat','startdedicated.bat' -and $d.launch -ne 'Managed copy'))){
-                Fail 'Select the working BAT for this world or choose Managed copy for the original BAT. Preserve the vendor launcher.'
+            if($guide -in 'vh','dz'){
+                $direct=$leaf -eq $inspection.launcher -and $d.launch -eq 'Original'
+                $batch=$leaf -match '\.bat\z' -and $leaf -notmatch '^\.ecc-' -and $d.launch -in 'Original','Managed copy'
+                if($p.Executable -ne $leaf -or !($direct -or $batch)){
+                    Fail 'Select the dedicated server EXE with Original or a supported BAT in the server folder with Original or Managed copy.'
+                }
             }
         }
         if($explicitArgs -and $p.LaunchArgs -cne $d.args){
@@ -769,14 +900,16 @@ function CreateProfile($d){
         foreach($field in $policyFields.Keys){$p[$policyFields[$field]]=[int]$d[$field]}
         $p.EnableAutoRestart=$d.auto
         $p.MaxRestartsPerHour=$d.retries
-        $p.MaxRamGB=if($d.ram -ne ''){$d.ram}
         if($configRoot){
             $p.ConfigRoot=$configRoot
             $p.ConfigRoots=[string[]]@($configRoot; $p.ConfigRoots | Where-Object {$_ -ne $configRoot})
         }
         if($protocol){$p[$protocol+'Host']=$d.address;$p[$protocol+'Port']=$d.remote}
         $p.EccDesktop=@{argsVisible=($explicitArgs -or $p.LaunchArgs -ceq $d.args)}
+        # Showing detected arguments does not authorize replacing vendor settings.
+        if($key -eq 'Valheim'){$p.EccDesktop.overrideArgs=$d.overrideArgs -eq $true}
         foreach($field in $extras){$p.EccDesktop[$field]=$d[$field]}
+        Set-DesktopHeap $p $d
         if($key -eq 'Palworld' -and !$explicitArgs){
             Sync-PalworldArguments $p
         }
@@ -785,6 +918,9 @@ function CreateProfile($d){
             Fail 'The saved launcher must match the selected edition.'
         }
         if($p.EditionId -eq 'bed' -and $protocol -eq 'Rcon'){Fail 'Bedrock does not use Java RCON settings. Choose Console or Disabled.'}
+        if($p.EditionId -in 'bed','terraria','rust','ase','asa' -and ($d.boot -or $d.auto -or $protocol)){
+            Fail 'For a provisional profile, leave automatic startup, restart and remote commands off during setup.'
+        }
         if($p.StopMethod -eq 'manual'){$p.EnableAutoRestart=$false}
         CommitProfile $p
     }finally{$lock.Dispose()}
@@ -821,6 +957,8 @@ function CommitProfile($p,$Source){
     try {
 
     Assert-DesktopRestPolicy $p
+    Assert-EccPortableStorage $Root
+    Assert-EccGameSeparation $Root $p
     # The same serializer, validation, source filename and compare-before-replace
     # contract as ProfileStore, without its server-side Fika discovery.
     $stage=Join-Path $dir ('.ecc-profile-stage-'+[guid]::NewGuid().ToString('N'))
@@ -832,7 +970,8 @@ function CommitProfile($p,$Source){
         $text=[IO.File]::ReadAllText($file)
         $result=Project $p
         if($Source){
-            try{$saved=[Ecc.ConfigFiles]::Save($dir,$Source.Source,$text,$Source.Row.revision,65001,$true,$null)}
+            Assert-CurrentProfileSource $Source
+            try{$saved=[Ecc.ConfigFiles]::SaveOwned($dir,$Source.Source,$text,$Source.Row.revision,65001,$true,$null)}
             catch{Fail 'Could not verify profile save. Check folder access and reload profiles before retrying.'}
         }else{
             $name=[IO.Path]::GetFileName($file)
@@ -866,41 +1005,56 @@ function Stop-ProfileRead([string]$code,[string]$message){
 function Read-SptJoinConfig($p){
     $stage='folder'
     try{
-        $root=LocalPath $p.FolderPath
+        $root=LocalPath ([Environment]::ExpandEnvironmentVariables([string]$p.FolderPath))
         if(!(Test-EccLocalEntry $root -Directory)){
             Stop-ProfileRead profile_folder_missing 'Join lookup failed. The SPT server folder is missing. Check the installation in Profiles.'
         }
         $stage='join_config'
-        $folders=@(
-            if($p.ConfigRoot){LocalPath $p.ConfigRoot}
-            if([string]$p.ExePath -match '(^|[\\/])SPT_Runtime[\\/]'){ "$root\SPT_Runtime\SPT_Data\configs" }
-            "$root\SPT_Data\configs"
-            "$root\SPT_Runtime\SPT_Data\configs"
-            $root
-            "$root\SPT_Runtime"
-            "$root\Aki_Data\configs"
-            "$root\SPT_Runtime\Aki_Data\configs"
-        )
-        foreach($folder in $folders){
-            $file=LocalPath "$folder\http.json"
+        # A selected http.json is authoritative. A ConfigRoot directory may
+        # instead contain only mod settings, so keep discovery for that case.
+        $selected=[string]$p.EccDesktop.config
+        $launcher=if($p.Executable){[string]$p.Executable}else{[string]$p.ExePath}
+        $nested=$launcher -match '(^|[\\/])SPT_Runtime[\\/]'
+        $files=if($selected -match '(^|[\\/])http\.json\z'){
+            [IO.Path]::Combine($root,$selected)
+        }else{
+            if($p.ConfigRoot){
+                [IO.Path]::Combine($root,[Environment]::ExpandEnvironmentVariables([string]$p.ConfigRoot),'http.json')
+            }
+            $layouts=if($nested){"$root\SPT_Runtime";$root}else{$root;"$root\SPT_Runtime"}
+            foreach($base in $layouts){
+                "$base\SPT_Data\configs\http.json"
+                "$base\http.json"
+                "$base\Aki_Data\configs\http.json"
+            }
+        }
+        foreach($candidate in $files){
+            $file=LocalPath $candidate
             # Only a missing candidate allows trying another layout. Never
             # silently replace a locked or denied active config with a stale copy.
             if(!(Test-EccLocalEntry $file)){continue}
             $raw=[Ecc.ConfigFiles]::Read($file,$null).Text
             $stage='parse'
             $cfg=ConvertFrom-Json -InputObject $raw -ErrorAction Stop
-            if($cfg -isnot [pscustomobject] -or "$($cfg.port)" -notmatch '^[0-9]{1,5}$' -or [int]$cfg.port -lt 1 -or [int]$cfg.port -gt 65535){throw 'port'}
-            $bind=([string]$cfg.ip).Trim().Trim('[',']')
+            if(!$raw.TrimStart().StartsWith('{') -or $cfg -isnot [pscustomobject] -or
+               ($cfg.port -isnot [int] -and $cfg.port -isnot [long] -and $cfg.port -isnot [string]) -or
+               [string]$cfg.port -notmatch '^[0-9]{1,5}\z' -or [int]$cfg.port -lt 1 -or [int]$cfg.port -gt 65535){throw 'port'}
+            # Older port-only files do not establish a bind or a player endpoint.
+            if(!$cfg.PSObject.Properties['ip']){return @{port=[int]$cfg.port;ip='';localOnly=$false}}
+            if($cfg.ip -isnot [string]){throw 'address'}
+            $bind=$cfg.ip.Trim()
+            if($bind -match '^\[([^\[\]]+:[^\[\]]*)\]\z'){$bind=$Matches[1]}
+            if($bind -in 'localhost','localhost.'){return @{port=[int]$cfg.port;ip=$bind;localOnly=$true}}
             $ip=$null
-            if($bind -eq 'localhost' -or ([Net.IPAddress]::TryParse($bind,[ref]$ip) -and [Net.IPAddress]::IsLoopback($ip))){
-                return @{port=[int]$cfg.port;ip=$bind;localOnly=$true}
-            }
-            return @{port=[int]$cfg.port;ip=$bind}
+            if($bind -match '[\[\]\s\x00]' -or ![Net.IPAddress]::TryParse($bind,[ref]$ip) -or
+                ($ip.AddressFamily -eq 'InterNetwork' -and $ip.ToString() -ne $bind)){throw 'address'}
+            if($ip.IsIPv4MappedToIPv6){$ip=$ip.MapToIPv4()}
+            return @{port=[int]$cfg.port;ip=$bind;localOnly=[Net.IPAddress]::IsLoopback($ip)}
         }
     }catch{
         if($_.Exception.Data['profileReason']){throw}
         if($stage -eq 'parse'){
-            Stop-ProfileRead profile_join_config_invalid 'Join lookup failed. Invalid http.json. Check JSON syntax and the game port.'
+            Stop-ProfileRead profile_join_config_invalid 'Join lookup failed. Invalid http.json. Check JSON syntax, the bind address (ip) and the SPT API port (1-65535), then retry Join.'
         }
         $kind=Get-EccLocalFailureKind $_.Exception
         $cause=if($stage -eq 'folder'){'Check the SPT server folder on a fixed local drive and confirm read access.'}
@@ -985,7 +1139,7 @@ function Get-PlayerJoinInfo($p,$row){
             $detail.source="$label differs from the profile. Match the game port in Verify. Player access unverified."
             return $detail
         }
-        if($p.LaunchArgs -match '(?:^|\s)-(?:multihome|ip|bind)\b'){
+        if($p.LaunchArgs -match '(?:(?:^|\s)"?--?|\?)(?:multihome|ip|bind)\b'){
             $detail.source="$label. Check the selected network interface. Player access unverified."
             return $detail
         }
@@ -1013,9 +1167,12 @@ function Get-PlayerJoinInfo($p,$row){
         $cfg=Read-SptJoinConfig $p
         $status=if($cfg.localOnly){'Local connections only. Review the bind address in http.json before LAN use.'}
             else{'Check the multiplayer mod for player connection details.'}
+        $source='SPT http.json API only. No player endpoint verified.'
+        if($cfg.localOnly){$source+=' Keep loopback for solo play. Review the bind address (ip) before LAN use.'}
+        elseif(!$cfg.ip){$source+=' No bind address (ip) is specified. Confirm the active setting before LAN use.'}
         return @{status=$status;apiOnly=$true;localOnly=$cfg.localOnly;addresses=@();port=$cfg.port
             publicDisabled=$true;relay=$false;portVerified=$false;editionId='spt'
-            source='SPT http.json API only. No player endpoint verified.';publicHost='';publicPort=$null;joinPassword='Unknown'}
+            source=$source;publicHost='';publicPort=$null;joinPassword='Unknown'}
     }
     # Other games can still supply a profile or launch port. Preserve that
     # fallback, but make incomplete config evidence visible even if a later
@@ -1127,30 +1284,13 @@ function Get-PlayerJoinInfo($p,$row){
         $opts=@{}
         $exe=[string]$p.Executable
         try{
-            if($exe -match '\.(bat|cmd)$'){
-                # The verified copy can retain vendor options before %*. Never run the BAT.
-                $managed=$p.EccDesktop.launch -eq 'Managed copy'
-                if($managed){
-                    . "$PSScriptRoot\ManagedLauncher.ps1"
-                    $plan=Invoke-DesktopLauncher -Profile $p -Operation Inspect
-                    if($plan.state -ne 'Ready'){throw 'Launcher changed'}
-                    $exe=$plan.managedFile
-                }
-                $path=[Ecc.ConfigFiles]::PathFor((LocalPath $p.FolderPath),$exe)
-                $batch=[Ecc.ConfigFiles]::Read($path,$null)
-                if($batch.Text.Length -gt 65536 -or ($managed -and $batch.Hash -cne $p.EccDesktop.managedLauncher.copyHash)){throw 'Check launcher'}
-                $tail=$null
-                foreach($raw in (($batch.Text -replace '[ \t]+\^\r?\n[ \t]*',' ') -split '\r?\n')){
-                    $entry=$raw.Trim() -replace '^@',''
-                    if(!$entry -or $entry -match '^(?:pause(?:\s*>\s*nul)?|setlocal(?: enableextensions)?|cd /d "%~dp0"|set (?:"SteamAppId=\d+"|SteamAppId=\d+)|(?:echo |rem |::)[^&|<>^%!]*)$'){continue}
-                    if($null -ne $tail -or $entry -notmatch '^(?:start\s+(?:"[^"%&|<>^!]*"\s+)?(?:/(?:wait|b|normal|high|abovenormal)\s+)*)?("?)(?:\.\\)?valheim_server(?:\.exe)?\1(?=\s|$)'){throw 'Ambiguous launcher'}
-                    $tail=$entry.Substring($Matches[0].Length).Trim()
-                }
-                if($null -eq $tail){throw 'Missing server command'}
-                if($tail -match '(?:^|\s)%\*$'){$tail=$tail.Substring(0,$tail.Length-2)+$launch}
-                if($tail -match '[%!^&|<>]'){throw 'Dynamic launcher'}
-                $launch=$tail
-                $launchSource=if($managed){'Managed copy'}else{'Original script (unverified)'}
+            if($exe -match '\.bat\z'){
+                # Use the same non-executing resolution as Start, including vendor
+                # switches and overrides on launchers that do not forward %*.
+                . "$PSScriptRoot\ManagedLauncher.ps1"
+                $plan=Get-DesktopSpecialLauncherPlan -Profile $p -PortableRoot $script:Root
+                $launch=[string]$plan.EffectiveArguments
+                $launchSource=if($p.EccDesktop.launch -eq 'Managed copy'){'Managed copy'}else{'Original script (unverified)'}
                 $port=2456
                 $join=$null
             }elseif($exe -and $exe -notmatch '(^|[\\/])valheim_server\.exe$'){throw 'Unknown launcher'}
@@ -1305,7 +1445,9 @@ function UpdateProfile($request){
        $patch -isnot [Collections.IDictionary] -or !$patch.Count){Fail 'Expected a saved profile and edited fields.'}
     $target=@{Prefix=$request.prefix}
     if(![IO.Directory]::Exists($dir)){Fail 'Profile folder missing. Reload profiles.'}
-    try{$lock=[IO.File]::Open((Join-Path $dir '.ecc-create.lock'),'OpenOrCreate','ReadWrite','None')}
+    # A caller can keep stdin open after startup while another profile changes.
+    Assert-EccPortableStorage $Root
+    try{$lock=[IO.File]::Open((LocalPath (Join-Path $dir '.ecc-create.lock')),'OpenOrCreate','ReadWrite','None')}
     catch{
         # Sharing and lock violations are transient. Do not advise waiting for
         # permanent failures such as denied access or a missing profile store.
@@ -1318,7 +1460,9 @@ function UpdateProfile($request){
         $issues=[Collections.Generic.List[object]]::new()
         $rows=@(ReadProfiles $target $issues)
         $row=$target.Row
-        if(!$row -or $row.id -cne $request.id -or $row.revision -cne $request.revision){
+        if(!$row -or ![string]::Equals($row.id,$request.id,[StringComparison]::Ordinal) -or
+            ![string]::Equals($row.revision,$request.revision,[StringComparison]::Ordinal) -or
+            ($Action -notin 'Join','Verify' -and ![string]::Equals($row.prefix,$request.prefix,[StringComparison]::Ordinal))){
             if($Action -eq 'Join'){Stop-ProfileRead profile_changed 'Join lookup failed. Profile changed or disappeared. Reload profiles before retrying.'}
             if($Action -eq 'Verify'){Stop-ProfileRead profile_changed 'Profile changed or disappeared. Reload profiles before verifying.'}
             Fail 'Profile changed or disappeared. Reload profiles before saving.'
@@ -1369,9 +1513,11 @@ function UpdateProfile($request){
             . "$PSScriptRoot\ProfileIdentity.ps1"
             if($Action -eq 'Remove'){
                 $removeFolder=$dir
-                $removeName=$target.Source
-                $removeHash=$row.revision
-                Assert-ProfileDetached -Prefix $row.prefix -Commit { [void][Ecc.ConfigFiles]::Remove($removeFolder,$removeName,$removeHash,$null) }
+                $removeTarget=$target
+                Assert-ProfileDetached -Prefix $row.prefix -Commit {
+                    Assert-CurrentProfileSource $removeTarget
+                    [void][Ecc.ConfigFiles]::Remove($removeFolder,$removeTarget.Source,$removeTarget.Row.revision,$null)
+                }
                 return @{ok=$true;removed=$true}
             }
             if($issues.Count){Fail 'Resolve profile issues before changing the prefix.'}
@@ -1391,13 +1537,16 @@ function UpdateProfile($request){
         $p=$target.Profile
         if(!$p.ContainsKey('EccDesktop')){$p.EccDesktop=@{}}
         if($p.EccDesktop -isnot [Collections.IDictionary]){Fail 'Invalid desktop metadata.'}
+        $dormant=$row.id -eq 'pz' -and (Test-DormantPzHeap $p)
         if($Action -in 'Launcher','Credentials'){
+            $pendingCopy=@{}
             if($Action -ne 'Credentials' -or $request.mode -ne 'inspect'){Assert-DesktopRestPolicy $p}
             . "$PSScriptRoot\LocalGuards.ps1"
             if($Action -eq 'Launcher'){
                 if($request.mode -cnotin 'inspect','apply','restore'){Fail 'Unknown launcher operation.'}
+                if($dormant -and $request.mode -in 'inspect','apply'){$p.MinRamGB=$null;$p.MaxRamGB=$null}
                 . "$PSScriptRoot\ManagedLauncher.ps1"
-                $detail=Invoke-DesktopLauncher -Profile $p -Operation $request.mode
+                $detail=Invoke-DesktopLauncher -Profile $p -Operation $request.mode -PendingCopy $pendingCopy
                 $changed=$request.mode -ne 'inspect'
             }else{
                 if($request.mode -cnotin 'inspect','apply','rescan' -or $request.protocol -cne $row.protocol){Fail 'Save the connection route before credential setup.'}
@@ -1413,10 +1562,19 @@ function UpdateProfile($request){
                 if($Action -eq 'Credentials' -and $detail.fileReady){$p.EccDesktop.waiting=$false}
                 try{$row=CommitProfile $p $target}
                 catch{
+                    if($pendingCopy.batch){
+                        # A replacement can succeed before verification fails.
+                        # Keep the BAT unless the old profile is still pinned and unchanged.
+                        try{$discarded=$pendingCopy.batch.DiscardIfProfileUnchanged($dir,$target.Source,$target.Row.revision)}
+                        catch{$discarded=$false}
+                        if(!$discarded){Fail 'Launcher save could not be confirmed. ECC retained the copy. Reload the profile and verify its launcher.'}
+                    }
                     if($Action -eq 'Credentials' -and $detail.fileReady -and $request.mode -eq 'apply'){
                         Fail 'Server config saved but profile save could not be confirmed. Reload profiles and use Rescan & import.'
                     }
                     throw
+                }finally{
+                    if($pendingCopy.batch){$pendingCopy.batch.Dispose()}
                 }
             }
             return @{ok=$true;profile=$row;detail=$detail}
@@ -1438,6 +1596,7 @@ function UpdateProfile($request){
             Fail 'Restore the vendor launcher before changing the source or folder.'
         }
         $numbers=$limits.Clone()
+        if($p.KnownGame -eq 'Valheim'){$numbers.port=65534}
         $numbers.ram=512
         $numbers.minRam=512
         $numbers.remote=65535
@@ -1447,6 +1606,7 @@ function UpdateProfile($request){
                 Set-AdvancedField $p $row $field $value
             }elseif($field -cin $flags){
                 if($value -isnot [bool]){Fail 'Invalid profile switch.'}
+                if($field -eq 'backup' -and $value){Fail 'ECC no longer creates game backups.'}
             }elseif($field -cin $numbers.Keys){
                 if($field -in 'ram','minRam','remote' -and $value -is [string] -and $value -eq ''){continue}
                 $min=if($field -in 'warning','retries','idleFirst','idleEmpty','restartDelay'){0}else{1}
@@ -1487,6 +1647,9 @@ function UpdateProfile($request){
             Assert-EccDesktopServerFiles (LocalPath $p.FolderPath) $p.Executable $p.KnownGame {param($path) LocalPath $path}
         }
         if($patch.ContainsKey('args')){
+            if($row.id -eq 'vh' -and ![string]::Equals([string]$p.LaunchArgs,$patch.args,[StringComparison]::Ordinal)){
+                $p.EccDesktop.overrideArgs=$true
+            }
             $p.LaunchArgs=$patch.args
             $p.LaunchArgState=Build-LaunchArgState -GameName $games[$row.id] -LaunchArgs $patch.args
             $p.EccDesktop.argsVisible=$true
@@ -1496,9 +1659,6 @@ function UpdateProfile($request){
             $p.ProcessPriority=$priorityNames[$patch.priority]
         }
         if($patch.ContainsKey('launch') -and $patch.launch -notin 'Managed copy','Original','Manual'){Fail 'Invalid launcher mode.'}
-        if($patch.ContainsKey('ram')){$p.MaxRamGB=if($patch.ram -ne ''){$patch.ram}}
-        if($patch.ContainsKey('minRam')){$p.MinRamGB=if($patch.minRam -ne ''){$patch.minRam}}
-        if(($patch.ContainsKey('minRam') -or $patch.ContainsKey('ram')) -and $p.MaxRamGB -and $p.MinRamGB -gt $p.MaxRamGB){Fail 'Minimum RAM exceeds maximum RAM.'}
         foreach($field in $policyFields.Keys){
             if($patch.ContainsKey($field)){$p[$policyFields[$field]]=[int]$patch[$field]}
         }
@@ -1507,6 +1667,7 @@ function UpdateProfile($request){
         foreach($field in $extras){
             if($patch.ContainsKey($field)){$p.EccDesktop[$field]=$patch[$field]}
         }
+        Set-DesktopHeap $p $patch $dormant
         $state=$p.EccDesktop
         if($row.id -eq 'pw' -and $state.autoPalArgs){
             if($patch.ContainsKey('args') -or (Get-PalArgumentHash $p.LaunchArgs) -cne $state.autoPalArgs){

@@ -17,6 +17,13 @@ namespace Ecc {
         static extern bool GetFileInformationByHandle(SafeFileHandle handle,out FileInformation info);
         [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
         static extern bool CreateDirectory(string path,IntPtr security);
+        [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+        static extern bool MoveFileEx(string from,string to,uint flags);
+        public static void MoveOriginal(string from,string to) {
+            // No MOVEFILE_COPY_ALLOWED or MOVEFILE_REPLACE_EXISTING. The
+            // operating system refuses cross-volume moves and collisions.
+            if(!MoveFileEx(from,to,0))throw new IOException("Move the mod manually or put ECC on the same drive.");
+        }
         public static void Reserve(string path) {
             if(!CreateDirectory(path,IntPtr.Zero))throw new InvalidDataException("Cannot reserve a new mod staging folder. Check permissions and free space.");
         }
@@ -25,6 +32,26 @@ namespace Ecc {
             if(!GetFileInformationByHandle(file.SafeFileHandle,out info) || info.Links!=1 ||
                (info.Attributes & (uint)(FileAttributes.ReparsePoint|FileAttributes.Device|FileAttributes.Directory))!=0)
                 throw new InvalidDataException("Select a regular mod file without links.");
+        }
+
+        // Delete the verified file by its exclusive handle. A second path
+        // lookup could otherwise remove an unrelated replacement.
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+        static extern SafeFileHandle CreateFile(string path,uint access,uint share,IntPtr security,uint mode,uint flags,IntPtr template);
+        [DllImport("kernel32.dll", SetLastError=true)]
+        static extern bool SetFileInformationByHandle(SafeFileHandle handle,int kind,ref byte delete,uint size);
+        public static void DeleteVerified(string path,string expected) {
+            using(var handle=CreateFile(path,0x80010000,0,IntPtr.Zero,3,0x00200000,IntPtr.Zero)) {
+                if(handle.IsInvalid)throw new IOException("Cannot open the selected mod for removal.");
+                using(var file=new FileStream(handle,FileAccess.Read))
+                using(var hash=System.Security.Cryptography.SHA256.Create()) {
+                    EnsureRegular(file);
+                    if(!String.Equals(BitConverter.ToString(hash.ComputeHash(file)).Replace("-",""),expected,StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("Mod changed during removal.");
+                    byte remove=1;
+                    if(!SetFileInformationByHandle(handle,4,ref remove,1))throw new IOException("The selected mod could not be removed.");
+                }
+            }
         }
 
         // .NET Framework's ZipArchive materializes the directory and does not
@@ -131,7 +158,7 @@ function Resolve-EccModStageRoot([string]$EccRoot,[string]$StageRoot){
     $base=(LocalPath $EccRoot).TrimEnd('\')
     $id=[IO.Path]::GetFileName($StageRoot)
     if($base.Length -le 3 -or ![IO.Directory]::Exists($base) -or $id -cnotmatch '\A[0-9a-f]{32}\z' -or
-       ![string]::Equals($StageRoot,"$base\Requirements\Downloads\ModStaging\$id",[StringComparison]::OrdinalIgnoreCase)){
+       ![string]::Equals($StageRoot,"$base\Requirements\GameWork\ModStaging\$id",[StringComparison]::OrdinalIgnoreCase)){
         Refuse 'Invalid ECC mod staging folder.'
     }
     return LocalPath $StageRoot

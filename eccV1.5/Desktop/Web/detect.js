@@ -8,7 +8,7 @@ const steamServerFiles={
   dz:['7 Days to Die Dedicated Server','startdedicated.bat or 7DaysToDieServer.exe',['7daystodie.exe','7daystodie_eac.exe','7dlauncher.exe']],
   pw:['Palworld Dedicated Server','PalServer.exe',['palworld.exe','palworld-win64-shipping.exe']],
   sf:['Satisfactory Dedicated Server','FactoryServer.exe',['factorygame.exe','factorygame-win64-shipping.exe','factorygamesteam.exe']],
-  pz:['Project Zomboid Dedicated Server','StartServer64.bat',['projectzomboid64.exe','projectzomboid32.exe','projectzomboid.exe']]
+  pz:['Project Zomboid Dedicated Server','ProjectZomboidServer.bat, StartServer64.bat or StartServer64_nosteam.bat',['projectzomboid64.exe','projectzomboid32.exe','projectzomboid.exe','projectzomboid64.bat','projectzomboid64showconsole.bat','projectzomboidopengldebug64.bat']]
 }
 const otherServerFiles={
   mc:['server.jar or the server pack’s startup script',['minecraftlauncher.exe','minecraft.exe','minecraft.windows.exe','minecraftlauncherbeta.exe']],
@@ -27,7 +27,8 @@ function clientLaunchProblem(path){
 }
 
 // A filename is a setup hint only. It cannot verify an installation or migrate a saved profile.
-const minecraftServerJar=/^(?:minecraft[_-]server|paper|spigot|purpur|fabric-server-launch|forge-server)(?:[._-][\w.+-]+)?\.jar$/
+const nonLauncherJar=/(?:^|[._ -])(?:installer|sources?|javadoc)(?:[._ -].*)?\.jar$/i
+const minecraftServerJar=/^(?:minecraft[_-]server|paper|spigot|purpur|fabric-server(?:-launch)?|(?:neo)?forge(?:-server)?)(?:[._-][\w.+-]+)?\.jar$/
 const serverEditionFiles={
   'server.jar':'mc','bedrock_server.exe':'bed','shootergameserver.exe':'ase','arkascendedserver.exe':'asa',
   'terrariaserver.exe':'terraria','rustdedicated.exe':'rust','hytaleserver.jar':'hy',
@@ -35,6 +36,7 @@ const serverEditionFiles={
   'factoryserver.exe':'sf','factoryserver-win64-shipping.exe':'sf'
 }
 function editionForName(name){
+  if(nonLauncherJar.test(name))return ''
   return minecraftServerJar.test(name)?'mc':Object.hasOwn(serverEditionFiles,name)?serverEditionFiles[name]:''
 }
 function serverEditionHint(path){
@@ -46,7 +48,14 @@ function serverEditionHint(path){
 function detectServer(files){
   const names=new Map()
   const editions=new Map()
-  let folder=''
+  const launcherRoots=new Set()
+  const pzLaunchers=['startserver64.bat','startserver64_nosteam.bat','projectzomboidserver.bat','startserver32.bat']
+  const scripts=new Set([...pzLaunchers,'start_headless_server.bat','startdedicated.bat','spt.server.exe','aki.server.exe','spt.server.core.dll'])
+  const inactive=p=>/(?:^|[ _.-])(?:backups?|archives?|archived|bak|rollback)(?:[ _.-]|$)|^old(?:[ _.-]|$)|^\.ecc-(?:server-update-|.*staging)/i.test(p)
+  const parent=path=>path.slice(0,path.lastIndexOf('/')+1).toLowerCase()
+  // The packaged shipping binary and the root launcher can belong to the same server.
+  const installation=path=>parent(path).replace(/(^|\/)(?:pal|factorygame)\/binaries\/win64\/$/,'$1')
+  let folder='',skipped=false
   for(const file of files){
     const parts=(file.webkitRelativePath||file.name||'').replaceAll('\\','/').split('/')
     if(parts.some(s=>!s||s==='.'||s==='..'||s.includes(':')))continue
@@ -57,13 +66,15 @@ function detectServer(files){
     }
     const path=parts.join('/'), name=parts.at(-1).toLowerCase()
     // Archived data is never evidence of a running installation.
-    if(parts.slice(0,-1).some(p=>/^(?:backups?|archives?|archived|old|\.bak)(?:[ _.-].*)?$/i.test(p)))continue
+    if(inactive(folder)||parts.slice(0,-1).some(inactive)){skipped=true;continue}
+    if(name.endsWith('.jar')&&(nonLauncherJar.test(name)||parts.slice(0,-1).some(p=>/^(?:mods|plugins|libraries|versions)$/i.test(p))))continue
     const edition=editionForName(name)
+    if(edition||scripts.has(name))launcherRoots.add(installation(path))
     if(edition)editions.set(edition,editions.has(edition)&&editions.get(edition)!==path?null:path)
     const old=names.get(name)
     const active=/^Pal\/Saved\/Config\/WindowsServer\/PalWorldSettings\.ini$/i.test(path)
     if(old?.active)continue
-    if(!active&&old?.depth===parts.length&&old.path!==path){old.ambiguous=true;continue}
+    if(!active&&old?.path&&old.path!==path&&(old.depth===parts.length||name==='server.exe')){old.ambiguous=true;continue}
     // Prefer the active root file to copies in archives or backups.
     if(active||!old||parts.length<old.depth)names.set(name,{path,depth:parts.length,active})
   }
@@ -85,7 +96,7 @@ function detectServer(files){
   const mcJar=find(minecraftServerJar)
   const matches=[
     ['mc',mcJar||pick('server.jar','bedrock_server.exe','server.properties')],
-    ['pz',pick('startserver64.bat','startserver32.bat','servertest.ini')||find(/_sandboxvars\.lua$/)],
+    ['pz',pick(...pzLaunchers,'servertest.ini')||find(/_sandboxvars\.lua$/)],
     ['vh',pick('start_headless_server.bat','valheim_server.exe')],
     ['hy',pick('hytaleserver.jar','hytale-downloader-windows-amd64.exe')],
     ['pw',pick('palserver.exe','palserver-win64-shipping.exe','palworldsettings.ini')],
@@ -97,14 +108,16 @@ function detectServer(files){
     ['ark',pick('shootergameserver.exe','arkascendedserver.exe')||pick('start_ark.bat')]
   ].filter(([,match])=>match)
   const reject=(id,problem)=>({id,folder,launcher:'',config:'',problem})
+  if(skipped&&!names.size)return reject('custom','Choose an active server folder outside backups, archives and staging folders.')
   if(editions.has('mc')&&editions.has('bed'))
     return reject('mc','Both Minecraft Java and Bedrock servers were found. Select only the Java server JAR folder or the Bedrock folder containing bedrock_server.exe.')
   if(editions.has('ase')&&editions.has('asa'))
     return reject('ark','Both ARK editions were found. Select Survival Evolved (ShooterGameServer.exe) or Survival Ascended (ArkAscendedServer.exe) in its own folder.')
   if(matches.length>1)return reject('custom','Several games were found. Select the folder for one dedicated server.')
   const [edition]=editions.keys()
-  if(['mc','bed','ase','asa','rust','terraria'].includes(edition)&&!editions.get(edition))
+  if(['mc','hy','bed','ase','asa','rust','terraria'].includes(edition)&&!editions.get(edition))
     return reject(matches[0][0],'Several server launchers were found. Select one installation or choose the intended launcher manually.')
+  if(launcherRoots.size>1)return reject('custom','Several server launchers were found. Select one installation or choose the intended launcher manually.')
   if(edition==='ase'&&pick('arkascended.exe','arkascended_be.exe')||edition==='asa'&&pick('shootergame.exe','shootergame_be.exe'))
     return reject('ark','The ARK player client belongs to a different edition. Select the dedicated server folder for Survival Evolved or Survival Ascended.')
   if(edition==='mc'&&pick('minecraft.windows.exe'))
@@ -114,11 +127,17 @@ function detectServer(files){
       return reject('custom','The Steam server package and executable do not match. Select a separate folder for one server and verify its app ID.')
   }
   const result=(id,launcher,config)=>{
+    if(skipped&&!launcher&&!config)return reject(id,'Choose an active server folder outside backups, archives and staging folders.')
     // A generic executable suggestion may itself be a nested player client.
     // A config alone also cannot establish that the server is installed.
     const candidate=launcher||(otherServerFiles[id]&&pick(...otherServerFiles[id][1]))
     const problem=candidate&&clientLaunchProblem(candidate)
     if(problem)return {id,folder,launcher:'',config:'',problem}
+    if(launcher&&config){
+      const base=installation(launcher),dir=parent(config)
+      if(!dir.startsWith(base)&&!base.startsWith(dir))
+        return reject(id,'The launcher and configuration belong to separate folders. Choose a single server installation.')
+    }
     for(const file of [launcher,config]){
       if(file&&names.get(file.split('/').pop().toLowerCase())?.ambiguous)
         return {id,folder,launcher:'',config:'',problem:'Several matching installations were found. Select the exact server folder.'}
@@ -138,7 +157,7 @@ function detectServer(files){
     if(matches.length&&matches[0][0]!==id)
       return reject(matches[0][0],clientLaunchProblem(client)+' Select one dedicated server folder.')
     const server={vh:['start_headless_server.bat','valheim_server.exe'],dz:['startdedicated.bat','7daystodieserver.exe'],
-      pw:['palserver.exe','palserver-win64-shipping.exe'],sf:['factoryserver.exe','factoryserver-win64-shipping.exe'],pz:['startserver64.bat','startserver32.bat']}
+      pw:['palserver.exe','palserver-win64-shipping.exe'],sf:['factoryserver.exe','factoryserver-win64-shipping.exe'],pz:pzLaunchers}
     if(!pick(...server[id]))return {...result(id,'',''),problem:clientLaunchProblem(client)}
   }
   // Never splice Minecraft files from sibling installations into a single suggestion.
@@ -158,16 +177,21 @@ function detectServer(files){
     case 'pz':{
       const sandbox=find(/_sandboxvars\.lua$/)
       const ini=sandbox.split('/').pop().replace(/_sandboxvars\.lua$/i,'.ini').toLowerCase()
-      return result('pz',pick('startserver64.bat','startserver32.bat'),pick('servertest.ini',ini))
+      return result('pz',pick(...pzLaunchers),pick('servertest.ini',ini))
     }
     case 'vh':return result('vh',pick('start_headless_server.bat','valheim_server.exe'),pick('adminlist.txt'))
-    case 'hy':return result('hy',pick('start.bat','hytaleserver.jar'),pick('config.json'))
+    case 'hy':return result('hy',pick('hytaleserver.jar')||pick('start.bat'),pick('config.json'))
     case 'pw':return result('pw',pick('palserver.exe','palserver-win64-shipping.exe'),pick('palworldsettings.ini'))
     case 'sf':return result('sf',pick('factoryserver.exe','factoryserver-win64-shipping.exe'),pick('game.ini'))
-    case 'dz':return result('dz',pick('startdedicated.bat','7daystodieserver.exe'),pick('serverconfig.xml'))
+    case 'dz':{
+      const launcher=pick('7daystodieserver.exe','startdedicated.bat'),config=pick('serverconfig.xml')
+      if(launcher&&config&&launcher.slice(0,launcher.lastIndexOf('/')+1)!==config.slice(0,config.lastIndexOf('/')+1))
+        return reject('dz','Select the 7 Days to Die server folder containing the launcher and its configuration.')
+      return result('dz',launcher,config)
+    }
     case 'spt':return result('spt',pick('spt.server.exe','aki.server.exe'),pick('http.json'))
     case 'terraria':case 'rust':case 'ark':return result(matches[0][0],matches[0][1],'')
-    default:return result('custom',pick('start.bat','run.bat','server.exe')||find(/\.(?:exe|bat|cmd|jar|ps1)$/),pick('config.json','server.ini')||find(/\.(?:ini|cfg|toml|json|ya?ml|xml|properties)$/))
+    default:return result('custom',pick('start.bat','run.bat','server.exe')||find(/\.(?:exe|bat|jar)$/),pick('config.json','server.ini')||find(/\.(?:ini|cfg|toml|json|ya?ml|xml|properties)$/))
   }
 }
 
@@ -183,11 +207,11 @@ globalThis.eccOtherGuides={
   ],links:[['Minecraft server download','https://www.minecraft.net/en-us/download/server'],['Minecraft EULA','https://www.minecraft.net/en-us/eula'],['Server files','https://docs.papermc.io/paper/reference/vanilla-data-files/']]},
   hy:{title:'Hytale · dedicated server',steps:[
     'Choose a separate folder with space for the server, assets and backups. Check java -version for Java 25 and allow at least 4 GB of memory.',
-    'Use Hytale Manager to obtain the official downloader, or use the downloader linked in the server manual. Approve the downloader request in your browser. Install the matching server files and Assets.zip together.',
-    'Point ECC at the extracted server installation. Verify Server/HytaleServer.jar and the actual location of Assets.zip. Keep the startup script and relative paths together.',
+    'Stop Hytale. Run the official downloader yourself on the server PC. Approve its browser request and extract the matching server files and Assets.zip together.',
+    'Point ECC at the extracted installation. Verify Assets.zip in the installation root and HytaleServer.jar either there or inside Server. Keep only one server JAR in those two locations.',
     'Start once and follow the server authorization prompt if requested. If necessary send /auth login device and approve the new request. Downloader authorization and server authorization are separate. Never share the codes.',
-    'After authentication, stop gracefully. Back up universe/ and edit the server config.json while stopped. Check --bind for the address and game port (default UDP 5520).',
-    'Start from ECC and check the server log for readiness. Join from a matching client on your LAN. If the versions differ, stop and update in Hytale Manager before retrying.'
+    'After authentication, stop gracefully. Keep the existing universe/ intact and edit the server config.json while stopped. Check --bind for the address and game port (default UDP 5520).',
+    'Start from ECC and check the server log for readiness. Join from a matching client on your LAN. If the versions differ, stop, update with the official downloader and verify files in Hytale Manager before retrying.'
   ],links:[['Hytale server manual','https://support.hytale.com/hc/en-us/articles/45326769420827-Hytale-Server-Manual']]},
   spt:{title:'SPT / Tushanka · server and optional Fika',steps:[
     'Update a licensed Escape from Tarkov installation. Use the SPT Installer to create a separate SPT copy in a new folder. Keep the original game untouched.',
@@ -199,8 +223,8 @@ globalThis.eccOtherGuides={
   ],links:[['SPT Installer','https://forge.sp-tarkov.com/installer'],['Fika installation','https://github.com/project-fika/gitbook-wiki/blob/main/installing-fika/installation.md'],['Headless setup','https://github.com/project-fika/gitbook-wiki/blob/main/advanced-features/headless-client/local-headless-client.md']]},
   terraria:{title:'Terraria · dedicated server',steps:[
     'Locate TerrariaServer.exe in the matching PC distribution or extract the official dedicated server package into a clean folder. Terraria.exe is the game client.',
-    'Run TerrariaServer.exe in that folder. Select or create a world, choose the player limit, game port and optional password. Once ready, type exit to save and close.',
-    'Copy the example serverconfig.txt. Set the world file path, port and maxplayers. Set a password if needed. Keep the world backed up.',
+    'Run TerrariaServer.exe directly. The 1.4.6.2 BAT restarts after exit. Select or create a world, choose the player limit, game port and optional password. Once ready, type exit to save and close.',
+    'Keep the ZIP as a reference. In serverconfig.txt uncomment world=, port= and maxplayers=. Set the full .wld path, port and player limit. Protect your world before editing.',
     'Select TerrariaServer.exe in ECC with -config serverconfig.txt and the correct working folder. Verify the world opens without interactive prompts, then join from a matching client.'
   ],links:[['Terraria server setup','https://terraria.wiki.gg/wiki/Guide:Setting_up_a_Terraria_server']]},
   rust:{title:'Rust · dedicated server',steps:[
@@ -210,11 +234,11 @@ globalThis.eccOtherGuides={
     'Set ECC to RustDedicated.exe, the same working folder, identity and port. Verify the expected world in the log, join locally and check the roster.'
   ],links:[['Facepunch server guide','https://wiki.facepunch.com/rust/Creating-a-server']]},
   ark:{title:'ARK · dedicated server',steps:[
-    'Match the game edition. Choose an empty folder per edition. Install SteamCMD, set force_install_dir to the quoted folder path and run login anonymous.',
-    'Run app_update 376030 validate for Survival Evolved or app_update 2430930 validate for Survival Ascended. Wait for success and type quit.',
-    'In ShooterGame/Binaries/Win64 find ShooterGameServer.exe for Evolved or ArkAscendedServer.exe for Ascended. Use the server guide to set an edition-compatible map, session name, game port and query port.',
-    'Start from that folder. Wait for map loading to complete, save and shut down. Back up ShooterGame/Saved before editing GameUserSettings.ini and Game.ini under Saved/Config/WindowsServer.',
-    'In ECC reuse that server binary, working folder and map arguments. Verify game and query ports, then join from a matching client.'
+    'For new installs, choose an empty folder per edition. Use SteamCMD with force_install_dir and the quoted path. Use login anonymous only if permitted. Stop on an access error. Skip installation for existing servers.',
+    'For a fresh install run app_update 376030 validate for Survival Evolved or app_update 2430930 validate for Survival Ascended. Wait for success and type quit.',
+    'In ShooterGame/Binaries/Win64 use ShooterGameServer.exe with TheIsland?listen?Port=7777?QueryPort=27015 for Evolved or ArkAscendedServer.exe with TheIsland_WP?listen -port=7777 for Ascended. Check your map and ports first.',
+    'Protect existing saves first. Start from that folder. After map loading, save and stop cleanly. Check GameUserSettings.ini and Game.ini under ShooterGame/Saved/Config/WindowsServer. They may be absent before first launch.',
+    'In ECC reuse the tested binary, working folder and arguments. Verify the game port and, for Evolved, its adjacent peer and query ports. Join from a matching client.'
   ],links:[['ARK server setup','https://ark.wiki.gg/wiki/Server_Setup'],['SteamCMD','https://developer.valvesoftware.com/wiki/SteamCMD']]}
 }
 ;globalThis.eccScriptTrace?.('finish','detect.js');
@@ -245,7 +269,7 @@ globalThis.eccInstallGuides=(()=>{
     pw:{title:'Palworld Dedicated Server',source:'https://docs.palworldgame.com/getting-started/deploy-dedicated-server/',provider:'Steam · Pocketpair',launcher:'PalServer.exe',steps:[
       steam('Palworld Dedicated Server'),install,locate('PalServer.exe','Palworld.exe'),
       step('Generate server settings','File Explorer · PalServer.exe',
-        'For a fresh install, run PalServer.exe once from its own folder. Wait for initialization and stop it cleanly before editing. Skip first run if settings already exist.',
+        'For a fresh install, run PalServer.exe once from its own folder. Wait for initialization. In the fresh server console press Ctrl+C and wait for exit before editing. Skip first run if settings already exist.',
         'The server has exited and Pal/Saved/Config/WindowsServer exists.'),
       step('Prepare the configuration','File Explorer · Text editor',
         'Open Pal/Saved/Config/WindowsServer/PalWorldSettings.ini. Only if missing or empty, seed it from DefaultPalWorldSettings.ini. Back up a populated file and keep its values.',
@@ -253,7 +277,7 @@ globalThis.eccInstallGuides=(()=>{
       step('Configure your server','Text editor · ECC profile wizard',
         'Set ServerName and ServerPlayerMaxNum. Keep ServerPassword separate from AdminPassword and enter them privately. Select PalServer.exe and the actual game port. -port=8211 sets the UDP listener. PublicPort and -publicport advertise a port.',
         'The profile matches the launch port and the active settings file.'),
-      create('Check the full server folder, launch arguments and slots. Keep any existing world.'),
+      create('Check slots and review -publiclobby. For REST, enable RESTAPIEnabled, match RESTAPIPort and HTTP or HTTPS, and set AdminPassword privately.'),
       step('Test a direct connection','ECC · Server Control → Palworld',
         'Start once and wait for initialization. From a matching client, open Join Multiplayer Game and enter the server LAN address and game port, normally 8211. Use the player credential if requested.',
         'You enter the intended world. The roster and slot limit match. Test outside access separately.')
@@ -261,19 +285,19 @@ globalThis.eccInstallGuides=(()=>{
     vh:{title:'Valheim Dedicated Server',source:'https://www.valheimgame.com/support/a-guide-to-dedicated-servers/',provider:'Steam · Iron Gate',launcher:'start_headless_server.bat',steps:[
       steam('Valheim Dedicated Server'),install,locate('start_headless_server.bat and valheim_server.exe','Valheim.exe'),
       step('Protect the original launcher','File Explorer',
-        'Preserve start_headless_server.bat. Make a separate working copy for this world or identify the existing managed copy. Keep the original for recovery.',
-        'You can identify the original and the exact working BAT by name.'),
-      step('Set up the world','Text editor · Working BAT',
-        'Before launch set -name, -world, -password and -port privately in the copy. Reuse the correct world name. Check UDP port and port+1, normally 2456–2457. Decide whether to enable -crossplay.',
-        'The copy starts valheim_server.exe with the intended world and network mode.'),
+        'Preserve start_headless_server.bat. Identify the existing launcher for this world. ECC keeps its generated files inside ECC.',
+        'You can identify the intended launcher by name.'),
+      step('Set up the world','ECC profile wizard · Launcher',
+        'Check -name, -world, -password and -port privately. Reuse your world name and replace example passwords. Choose a base port from 1 to 65534 for UDP port and port+1, normally 2456–2457. Check the shipped BAT for -crossplay before choosing LAN.',
+        'The settings for valheim_server.exe match the intended world and network mode.'),
       step('Configure your server','ECC profile wizard · Launcher',
-        'Select the dedicated folder, the working BAT and the first game port. Use Original to run an already edited working copy. If ECC manages the copy instead, review its changes before launch.',
-        'The launcher path and launch mode identify one working copy.'),
-      create('Keep the same working BAT. For Managed copy, apply it in Server Manager → Launcher after saving and verify again.',
-        'The saved profile points to the intended launcher and the working copy is ready.'),
+        'Select the dedicated folder and the first game port. Select a supported BAT for inherited settings or valheim_server.exe with explicit settings. Review the effective settings before launch.',
+        'The launcher path, world and first game port agree.'),
+      create('Keep the same working BAT or executable. For Managed copy, apply it in Server Manager → Launcher after saving and verify again.',
+        'The saved profile points to the intended launcher.'),
       step('Test the selected network mode','ECC · Server Control → Valheim',
         'Start that same copy once. Wait for Game server connected. For Steam LAN use the LAN address and game port. For crossplay use only a join code, server list or public endpoint. Use Ctrl+C in the console to stop cleanly.',
-        'The matching client joins the expected world and appears in the player list.')
+        'Confirm the expected world in the client. ECC may show a connection count without player names.')
     ]},
     mc:{title:'Minecraft Java Edition',source:'https://www.minecraft.net/en-us/download/server',provider:'Minecraft · Mojang',launcher:'server.jar',steps:[
       step('Choose Java Edition','Minecraft website · Terminal',
@@ -281,7 +305,7 @@ globalThis.eccInstallGuides=(()=>{
         'You agree to the terms and the installed Java version matches the server.'),
       step('Get the server JAR','Minecraft website · File Explorer',
         'Choose the server JAR and save it in an empty writable folder with room for the world. Show file extensions and record its actual name. For an existing world, back it up and use its current folder.',
-        'The intended server file is present, for example server.jar.'),
+        'Guided checks require server.jar. For other names, loaders or packs use Manual setup with the actual launcher.'),
       step('Generate the license file','Terminal · Server folder',
         'For a fresh server, open Terminal in that folder. Run java -jar server.jar nogui using the actual filename. The first run normally stops for license review.',
         'eula.txt is beside the server JAR. If missing, check the folder and Java error.'),
@@ -292,7 +316,7 @@ globalThis.eccInstallGuides=(()=>{
         'Set level-name in server.properties before world creation or reuse the generated world. Run the same JAR again. Wait for Done, issue save-all, then stop.',
         'The server exits cleanly and the selected world folder contains level.dat.'),
       step('Configure your server','ECC profile wizard · Launcher',
-        'Choose the working folder and actual server JAR or the pack launcher. Match the configured server-port, normally TCP 25565. Allow enough memory for Windows alongside Java.',
+        'Choose the folder containing server.jar. Use Manual setup for a pack launcher. Match the configured server-port, normally TCP 25565. Allow enough memory for Windows alongside Java.',
         'The selected JAR, world name and port match the files on disk.'),
       create('Check the Java launch source and server.properties.'),
       step('Join and reconnect','ECC · Server Control → Minecraft Java Edition',
@@ -334,7 +358,7 @@ globalThis.eccInstallGuides=(()=>{
         'Start the Windows downloader for the release matching your client. Complete its OAuth sign-in privately. Retry an expired prompt with a fresh code.',
         'The downloader finishes the selected release without an authorization error.'),
       step('Install the server files','File Explorer',
-        'Extract the release into its own clean root or verify the existing folder. Keep Server/HytaleServer.jar inside Server and Assets.zip beside the Server folder.',
+        'Extract the release into its own clean root or verify the existing folder. Keep Assets.zip in the installation root. Use exactly one server JAR, either HytaleServer.jar at the root or Server/HytaleServer.jar.',
         'Both the JAR and assets belong to the same release.'),
       step('Authenticate the server','Hytale server console · Browser',
         'Use the supplied start script. In the server console run /auth login device and complete this separate sign-in privately. Renew expired prompts. Wait for authentication and world readiness, then stop cleanly.',
@@ -358,7 +382,7 @@ globalThis.eccInstallGuides=(()=>{
         'Choose Download Installer. Run it, select the destination and a compatible SPT release. Resolve prerequisite warnings before Start Install. Wait for the copy and patching to finish.',
         'The installer reports completion without unresolved warnings. Close it.'),
       step('Verify the copy','File Explorer · SPT server console',
-        'Find SPT.Server.exe and SPT.Launcher.exe in the separate SPT installation. Start only SPT.Server.exe first and wait for Happy Playing.',
+        'Find SPT.Launcher.exe in the SPT root. Look for SPT.Server.exe there or in SPT_Runtime. Start only that backend and wait for Happy Playing.',
         'The backend is ready and there is only one running copy.'),
       step('Test without mods','SPT.Launcher.exe · Game',
         'Choose the local server, create a clean player profile and complete a solo raid. Close the game, then the launcher and backend before changing files.',
@@ -379,7 +403,7 @@ globalThis.eccInstallGuides=(()=>{
         'Check compatible SPT and Fika versions for the host and every player. Use the official installer for those releases. If Fika already works, verify it before considering changes.',
         'All participants have compatible releases and their own licensed installations.'),
       step('Install Fika','File Explorer · Fika Installer',
-        'Place Fika-Installer.exe in the SPT root beside SPT.Server.exe. Run it and choose Install Fika. Wait for completion and close the installer.',
+        'Find the SPT root beside SPT.Launcher.exe. If SPT.Server.exe is in SPT_Runtime, confirm installer support for that layout first. Follow the matching Fika-Installer.exe instructions and choose Install Fika.',
         'The installer confirms success in the intended SPT folder.'),
       step('Verify both components','SPT.Server.exe · SPT.Launcher.exe',
         'Start the backend. Confirm its Fika module loaded, then launch the local game. Check the Fika and SPT versions on the main menu and look for Online players.',
@@ -405,7 +429,7 @@ globalThis.eccInstallGuides=(()=>{
         'Install the licensed Escape from Tarkov game on the headless PC. Prepare its own matching, working SPT and Fika installation in a separate folder. Stop running copies and back up the profiles.',
         'The headless PC has the full game and a working SPT/Fika root.'),
       step('Install headless components','Fika Installer · Advanced options',
-        'Run Fika-Installer.exe beside SPT.Server.exe on the headless PC. Open Advanced options, select Install Fika Headless, then Create a new headless profile. Close the installer when complete.',
+        'On the headless PC use Fika-Installer.exe for the installed SPT layout. Open Advanced options, select Install Fika Headless, then Create a new headless profile. Close the installer when complete.',
         'The headless profile is created and the installed manager is present.'),
       step('Start the backend first','SPT server console',
         'Start SPT.Server.exe once on the backend PC. Wait for Happy Playing. Check the actual LAN address and listening port from the headless PC before troubleshooting any bind setting.',
@@ -417,79 +441,79 @@ globalThis.eccInstallGuides=(()=>{
         'ECC manages local processes only. Check the backend on its own PC. Keep the headless manager separate on the dedicated PC and use its own console for status.',
         'Each running process belongs to the intended PC and role.'),
       step('Review the existing setup','ECC · Profiles → Fika consoles',
-        'Verify the existing local SPT profile and the independent manager. Reuse the running processes. After a restart bring the backend up first, then run the manager once.',
+        'Verify the existing SPT profile on the backend PC and the independent manager on the headless PC. Reuse the running processes. After a restart bring the backend up first, then run the manager once.',
         'One ready backend and one connected headless client remain visible.'),
       step('Test the remote host','Gaming PC · SPT.Launcher → Fika',
         'Open the player launcher only on the gaming PC. Choose Use Headless Host and Start. Wait for the raid, finish it and confirm the headless session clears.',
         'The raid runs on the headless PC and the client returns to an idle state.')
     ]},
-    pz:{title:'Project Zomboid Dedicated Server',source:'https://pzwiki.net/wiki/Dedicated_server',provider:'Steam · The Indie Stone',launcher:'StartServer64.bat',steps:[
-      steam('Project Zomboid Dedicated Server'),install,locate('StartServer64.bat','ProjectZomboid64.exe'),
+    pz:{title:'Project Zomboid Dedicated Server',source:'https://pzwiki.net/wiki/Dedicated_server',provider:'Steam · The Indie Stone',launcher:'StartServer64.bat (Steam) or StartServer64_nosteam.bat (non-Steam)',steps:[
+      steam('Project Zomboid Dedicated Server'),install,locate('StartServer64.bat, its nosteam variant or a supplied ProjectZomboidServer.bat','ProjectZomboid64.exe'),
       step('Create the administrator','File Explorer · Server console',
-        'Check the installed branch against your client. Confirm the shipped BAT, Java heap and server name before running it. Complete any first admin prompt privately. Wait for startup, enter quit and let saving finish.',
+        'Build 27379959 uses bundled Java and sets both heap limits to 16 GB. Check free RAM first. For Steam run StartServer64.bat once. Set the admin password privately if asked. After startup type quit, wait for saving, then dismiss the pause.',
         'The console has closed and the selected server name is known.'),
       step('Find the world settings','File Explorer · Server account',
-        'Open the server account’s Zomboid/Server folder, or its configured data root. Pair the .ini and _SandboxVars.lua that share the selected server name. Back them up before editing.',
+        'Under the server account, open Zomboid/Server or the configured data folder. Match the .ini and _SandboxVars.lua by name, often servertest. On build 27379959 the Steam BAT forwards two arguments and the nosteam BAT forwards none.',
         'Both files match the same server and world.'),
       step('Configure your server','ECC profile wizard · Launcher',
-        'Select the launcher, server name, player limit and matching INI. Check these defaults against your branch. UDP 16261 handles game and query traffic, UDP 16262 handles direct connections. Give players the configured game port.',
+        'Match the BAT, server name, INI and player limit. Earlier builds used UDP 16261 for game and query, 16262 for direct connections. Check this build before sharing the game port.',
         'The launch name matches the settings pair and you know the actual game port.'),
-      create('Review the heap and launcher. If using Managed copy, apply the copy in Server Manager and verify again before launch.'),
+      create('Check heap limits. Apply any Managed copy in Server Manager and verify before launch.'),
       step('Join the selected world','ECC · Server Control → Project Zomboid',
-        'Wait for readiness. Check Join and Favorites on this build. Add the LAN address and game port, join and reconnect. Test the base world first. If supported on your branch, put Workshop item IDs in WorkshopItems and mod IDs in Mods.',
+        'After startup check Join and Favorites on this build. Add the LAN address and game port, join and reconnect. Test vanilla first. If supported, put Workshop item IDs in WorkshopItems and mod IDs in Mods.',
         'The player enters the selected world and appears on its roster.')
     ]},
     sf:{title:'Satisfactory Dedicated Server',source:'https://satisfactory.wiki.gg/wiki/Dedicated_servers',provider:'Steam · Coffee Stain',launcher:'FactoryServer.exe',steps:[
       steam('Satisfactory Dedicated Server'),install,locate('FactoryServer.exe','FactoryGame.exe'),
       step('Start the server process','Server PC · FactoryServer.exe',
-        'Reuse a running server or start FactoryServer.exe once. Confirm the game listener, normally TCP and UDP 7777. In 1.1, automatic selection checks up to 512 TCP ports starting at 8888 for reliable messaging. Record the chosen port.',
+        'Reuse a running instance or run FactoryServer.exe once. Check TCP and UDP 7777. Version 1.1 tried up to 512 TCP ports starting at 8888 for reliable messaging. On 1.2.6 record the actual game and reliable ports.',
         'The server is listening and you have recorded both bound ports.'),
       step('Claim your factory','Satisfactory PC client · Server Manager',
-        'Add the host and game port. Verify the server identity before trusting it. Claim only an unclaimed server and set the admin credential privately. Authenticate to an existing claim. Create or load the intended factory.',
+        'Use Add Server with the host and game port. Verify the host before trusting it. Claim only an unclaimed server and set the admin password privately. For existing claims, authenticate or contact the owner. Create or load the factory.',
         'The manager shows the correct server, ownership and running world.'),
       step('Configure your server','ECC profile wizard · Launcher',
-        'Select FactoryServer.exe and the actual game port. An unavailable fixed -ReliablePort= prevents startup. Choose a free TCP port and verify it binds. Save and stop the test process before starting through ECC.',
+        'Match FactoryServer.exe and the game port. In 1.1 an unavailable fixed -ReliablePort= prevents startup. Verify the chosen TCP port on this build. Save and stop the test instance before ECC starts it. Never start a second copy.',
         'The profile matches the game listener and the first process has stopped.'),
-      create('Check the server folder and any fixed reliable port. Keep the existing claim and save.'),
+      create('ECC defaults to -ReliablePort=8888. Check availability. Set the HTTPS API token privately for graceful shutdown.'),
       step('Reconnect to the factory','ECC · Server Control → Satisfactory PC client',
         'Start once and confirm the bound ports again. In Server Manager reconnect, check the claim persisted, then join the game. If access changed, verify the host before attempting recovery.',
         'The expected factory loads and the player appears on the server.')
     ]},
-    dz:{title:'7 Days to Die Dedicated Server',source:'https://support.7daystodie.com/hc/en-us/articles/50318172509972-V3-0-Dead-Hot-Summer-Release-Note',provider:'Steam · The Fun Pimps',launcher:'startdedicated.bat',steps:[
+    dz:{title:'7 Days to Die Dedicated Server',source:'https://support.7daystodie.com/hc/en-us/articles/50318172509972-V3-0-Dead-Hot-Summer-Release-Note',provider:'Steam · The Fun Pimps',launcher:'7DaysToDieServer.exe',steps:[
       steam('7 Days to Die Dedicated Server'),install,locate('startdedicated.bat, 7DaysToDieServer.exe and serverconfig.xml','7DaysToDie.exe'),
-      step('Prepare a managed launcher','File Explorer · Text editor',
-        'Preserve the originals. Copy the shipped BAT and XML and set -configfile to the XML copy. For V2.6 to V3.0, use Sandbox Options in game to generate SandboxCode for the settings that moved. Keep other settings in the updated XML.',
-        'The working BAT points to your own version-matched configuration.'),
+      step('Check the active configuration','File Explorer · Text editor',
+        'Build 27247313 uses -configfile=serverconfig.xml in startdedicated.bat. Keep the BAT intact. When migrating V2.6 to V3.0, use Sandbox Options in game to generate SandboxCode for moved settings in the updated XML.',
+        'The dedicated executable and version-matched configuration belong to this server.'),
       step('Initialize the world','Text editor · Server console',
-        'Choose the map, save name and base port before first launch. Start the working BAT once. Wait for world loading, then use the build’s console save and shutdown commands and wait for exit.',
+        'Check GameWorld and GameName (stock Navezgane and MyGame). This BAT deletes older logs. If safe, run startdedicated.bat once from the server folder. After loading, use saveworld then shutdown in an authorized console. Wait for exit.',
         'The intended world has a save and the first process has stopped.'),
       step('Configure your server','ECC profile wizard · Launcher',
-        'Select the same BAT and XML. Check this build’s listeners. The recommended range includes TCP 26900 and UDP 26900–26903. Support currently lists UDP 26903 as unused, so it may have no listener.',
-        'The working BAT, XML path and configured base port agree.'),
-      create('Keep that BAT through review. For Managed copy, apply it in Server Manager and recheck -configfile before launch.'),
+        'Use 7DaysToDieServer.exe and serverconfig.xml for guided setup. Use Manual setup for other XML names. Stock capacity is 8. Check TCP 26900 and UDP 26900–26903 for the default port. Support lists UDP 26903 as unused but recommends allowing it.',
+        'The launcher, XML path and configured base port agree.'),
+      create('Check -configfile, ServerPort and capacity. Use Original for the EXE. Verify before launch.'),
       step('Join the saved world','ECC · Server Control → 7 Days to Die',
         'Start once. Wait for the world and listener to be ready. Check Connect to IP on the matching game build and enter the host address and base game port. Verify the map and settings before introducing mods.',
         'The expected world loads and the server records the player joining.')
     ]},
     terraria:{title:'Terraria vanilla PC server',source:'https://terraria.org/',provider:'Re-Logic · Terraria',launcher:'TerrariaServer.exe',steps:[
       step('Select the PC version','Terraria website',
-        'For 1.4.6 use the PC Dedicated Server link in the Terraria website footer. Match the server release to the vanilla PC client. Keep TShock or custom installations separate.',
+        'Download PC Dedicated Server from the Terraria website footer. Match the vanilla PC client release. This guide covers 1.4.6.2. Keep tModLoader and TShock separate.',
         'The server package and intended PC clients have matching versions.'),
       step('Prepare the server folder','File Explorer',
-        'Extract the Windows files to a clean writable folder with space for worlds. Keep the sample configuration. For existing hosts, back up the .wld files and configuration and skip replacement.',
+        'Extract the entire Windows folder to a clean writable location. Keep the original ZIP for its serverconfig.txt sample. For existing servers, back up your .wld and settings separately and skip replacement.',
         'TerrariaServer.exe is present. Terraria.exe opens the player game.'),
       step('Create or choose a world','TerrariaServer.exe · Console',
-        'Run TerrariaServer.exe. Choose an existing world or create one with the desired size and options. Enter the player limit, TCP game port and any private access credential when prompted.',
+        'Run TerrariaServer.exe directly. The 1.4.6.2 start-server.bat restarts it after exit. Select or create a world. Enter the player limit, TCP port and optional password privately when prompted.',
         'The console shows the selected world running on the configured port, normally 7777.'),
       step('Save the first session','Server console · File Explorer',
         'Enter exit to save and stop. Wait for the process to finish. Locate the selected .wld under the account running the server and copy its complete path.',
         'The world file has a current save time and the server has exited.'),
       step('Set up automatic loading','Text editor · Server configuration',
-        'Copy the shipped sample to your own serverconfig.txt. Set world to the full .wld path and match the port and player limit. Start TerrariaServer.exe with -config and the quoted path to that copy. Use exit after the test.',
+        'In the extracted serverconfig.txt, remove # from world=, maxplayers= and port=. Set world to the full .wld path. Choose capacity and port, for example 8 and 7777. Run TerrariaServer.exe -config "serverconfig.txt" from that folder. Test exit.',
         'The same world loads without a selection prompt and saves on exit.'),
       step('Configure your server','ECC profile wizard · Launcher',
         'Choose TerrariaServer.exe, the full server folder, the same -config argument and the configured TCP port. Use your tested configuration and preserve your world.',
-        'The executable, managed configuration and world path match the unattended test.'),
+        'The executable, existing configuration and world path match the unattended test.'),
       create('Provisional test. Confirm the vanilla server build, player limit and working world configuration.'),
       step('Test a PC connection','ECC · Live Logs → Terraria Multiplayer',
         'Confirm the world in the console. On matching 1.4.6 PC clients, open Multiplayer and choose the local broadcast session or + Add Server. Enter the LAN address and configured port if requested. Check other platforms separately.',
@@ -516,17 +540,17 @@ globalThis.eccInstallGuides=(()=>{
     ]},
     ase:{title:'ARK Survival Evolved',source:'https://ark.wiki.gg/wiki/Dedicated_Server_Setup',provider:'Studio Wildcard · SteamCMD',launcher:'ShooterGame/Binaries/Win64/ShooterGameServer.exe',steps:[
       step('Confirm Evolved','Steam · Game library',
-        'Check the players own ARK Survival Evolved and match its server build. Keep Evolved installations, maps and saves in their own folder.',
+        'Confirm players own Survival Evolved and use compatible versions. Keep its saves separate. If Steam already installed the dedicated tool, skip the SteamCMD download and inspect the existing folder.',
         'The licensed client and chosen server edition both say Survival Evolved.'),
       cmd,depot('376030'),
       step('Locate the server binary','File Explorer',
-        'Open ShooterGame/Binaries/Win64 in the Evolved installation. Select ShooterGameServer.exe. ShooterGame.exe opens the player game.',
+        'Open ShooterGame/Binaries/Win64 in the Evolved folder. Select ShooterGameServer.exe. Avoid ShooterGame_BE.exe and ArkEGSLauncher.exe. Before a first test, protect existing worlds and use a separate clean installation.',
         'The Evolved server binary is present and its full path is known.'),
       step('Initialize the map','Terminal · Evolved server console',
-        'Choose the map, session name and ports before starting. For TheIsland check ?Port=7777, adjacent UDP 7778 and ?QueryPort=27015 against this build. Wait for readiness, save the world and stop cleanly.',
+        'In the clean Win64 folder, test ShooterGameServer.exe TheIsland?listen?Port=7777?QueryPort=27015. Check UDP 7777, adjacent 7778 and query 27015 on this build. After startup save the world and stop cleanly.',
         'The chosen map has saved under ShooterGame/Saved and the process has exited.'),
       step('Configure your server','Text editor · ECC profile wizard',
-        'Back up ShooterGame/Saved. Check GameUserSettings.ini and Game.ini in ShooterGame/Saved/Config/WindowsServer. Match the Evolved executable, map, session and bound ports.',
+        'Build 21241282 shipped without ShooterGame/Saved. After initialization check GameUserSettings.ini and Game.ini under ShooterGame/Saved/Config/WindowsServer. If missing, check the active folder and startup logs. Never substitute Ascended files.',
         'The launcher uses the expected Evolved save and INI files.'),
       create('Provisional test. Confirm the Evolved map and game, peer and query ports. Leave Workshop IDs out until the base game works.'),
       step('Find the Evolved session','ECC · Server Control → ARK Survival Evolved',
@@ -535,22 +559,22 @@ globalThis.eccInstallGuides=(()=>{
     ]},
     asa:{title:'ARK Survival Ascended',source:'https://ark.wiki.gg/wiki/Dedicated_Server_Setup',provider:'Studio Wildcard · SteamCMD',launcher:'ShooterGame/Binaries/Win64/ArkAscendedServer.exe',steps:[
       step('Confirm Ascended','Game library · Platform settings',
-        'Confirm ARK Survival Ascended ownership, current client compatibility and permitted platforms. Use a dedicated Ascended root, separate from all Evolved saves and settings.',
+        'Confirm Ascended client licenses, versions and platforms. Keep saves separate from Evolved. If the dedicated server is already installed, skip the SteamCMD download and inspect that installation.',
         'The licensed client and the selected server are both Survival Ascended.'),
       cmd,depot('2430930'),
       step('Locate the server binary','File Explorer',
-        'Open ShooterGame/Binaries/Win64 in the Ascended installation. Locate ArkAscendedServer.exe. ArkAscended.exe opens the player game.',
+        'Open ShooterGame/Binaries/Win64 in the Ascended folder. Select ArkAscendedServer.exe, not ArkAscended_BE.exe. Protect existing worlds and use a separate clean installation for the first test.',
         'The selected server executable belongs to the Ascended directory.'),
       step('Initialize the map','Terminal · Ascended server console',
-        'Choose a session name and an Ascended map such as TheIsland_WP. Check -port=7777 and the actual listeners for this build. Avoid carrying over Evolved query settings. Start once, wait for the map, save and stop cleanly.',
+        'From the clean Win64 folder, test ArkAscendedServer.exe TheIsland_WP?listen -port=7777. Confirm the game listener on this build. Leave out Evolved query settings. Wait for the map, save and stop cleanly.',
         'The Ascended world has saved and its process has closed.'),
       step('Configure your server','Text editor · ECC profile wizard',
-        'Back up this installation’s ShooterGame/Saved. Review GameUserSettings.ini and Game.ini under ShooterGame/Saved/Config/WindowsServer. Match the Ascended binary, map suffix, session and bound port.',
+        'Build 27817903 shipped without ShooterGame/Saved. After initialization check GameUserSettings.ini and Game.ini under ShooterGame/Saved/Config/WindowsServer. Check startup logs if missing. Never copy Evolved settings.',
         'The selected settings and saved world belong to the same Ascended instance.'),
       create('Provisional test. Confirm the Ascended map and player platform access. Leave CurseForge mod IDs out until the base game works.'),
       step('Find the Ascended session','ECC · Server Control → ARK Survival Ascended',
         'Start once and wait for the world. In a licensed matching client select Unofficial → Show Player Servers where available. Refresh, search for the actual session name and join. Verify build-specific filters if absent.',
-        'The player joins the intended world. Install compatible CurseForge mods in game. The desktop app is unsupported.')
+        'Join the intended world first. For client mods use the in-game CurseForge menu. Check server mod IDs separately.')
     ]}
   }
 })()

@@ -89,7 +89,7 @@ function Read-MinecraftJar($Path,[switch]$Launcher){
     }finally{if($zip){$zip.Dispose()};if($file){$file.Dispose()}}
     return $info
 }
-function Get-MinecraftLayout($Folder){
+function Get-MinecraftLayout($Folder,$Policy=$null){
     $timer=[Diagnostics.Stopwatch]::StartNew()
     $failed=$true
     try{
@@ -204,6 +204,30 @@ function Get-MinecraftLayout($Folder){
                 $result.packNameSource=$result.packVersionSource='ECC-Pack.json'
             }catch{$result.packConflict=$true}
         }
+        # Prefer the latest committed pack record. A reverted row falls back to
+        # the preceding release or the original read-only game marker.
+        if($Policy.EccRoot -and $Policy.Prefix -and $Policy.Revision){
+            $store=Get-EccModStore $Policy.EccRoot $Policy.Prefix $Policy.Revision
+            $scope=Get-EccModScope $Policy.EccRoot $Folder
+            $history=Read-EccModIndex $store
+            for($n=$history.Rows.Count-1;$n -ge 0;$n--){
+                $row=$history.Rows[$n]
+                if($row.Scope -ne $scope -or $row.Kind -ne 'MinecraftPack' -or $row.PackId -notlike 'active-*' -or $row.Status -ne 'Installed'){continue}
+                $pack=$row.Packages[0]
+                if(!$pack.PackVersion){break}
+                $result.protectedPack=$true
+                if($row.PackId -cne "active-$($pack.ProjectId)" -or ($result.packProjectId -and $result.packProjectId -ne "$($pack.ProjectId)")){
+                    $result.packConflict=$true
+                    break
+                }
+                $result.packName=$pack.Name
+                $result.packVersion=$pack.PackVersion
+                $result.packFileId="$($pack.FileId)"
+                $result.packProjectId="$($pack.ProjectId)"
+                $result.packNameSource=$result.packVersionSource='ECC history'
+                break
+            }
+        }
         if($result.protectedPack){
             $label=Get-MinecraftPackLabel $leaf -ExcludedVersions (@($versions.Keys)+@($loaderVersions.Keys)+@($vars.MODLOADER_VERSION))
             if(!$result.packName){$result.packName=$label.name;$result.packNameSource='folder'}
@@ -219,7 +243,7 @@ function Get-MinecraftLayout($Folder){
 }
 function Assert-MinecraftLayout($Context){
     if($Context.Game -ne 'Minecraft' -or $Context.Packs){return}
-    $layout=Get-MinecraftLayout $Context.Folder
+    $layout=Get-MinecraftLayout $Context.Folder $Context.Policy
     if($layout.protectedPack){Refuse 'Existing pack detected. Use an independent server folder to preserve the current pack.'}
     if($layout.loader -eq 'Vanilla'){Refuse 'Vanilla cannot load mods. Configure a supported server loader before installing JARs.'}
     if($layout.loader -eq 'Mixed'){Refuse 'Conflicting Minecraft loaders or versions. Verify this installation before adding mods.'}
@@ -227,7 +251,7 @@ function Assert-MinecraftLayout($Context){
     if($layout.version -and $layout.version -ne $Context.Version){Refuse 'Selected game version does not match the Minecraft server.'}
 }
 function Get-MinecraftInventory($Folder,$Policy){
-    $layout=Get-MinecraftLayout $Folder
+    $layout=Get-MinecraftLayout $Folder $Policy
     $mods=Local "$Folder\mods"
     $managed=@{}
     $seen=@{}

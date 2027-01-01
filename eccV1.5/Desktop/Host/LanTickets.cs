@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text.Json;
 
 namespace Ecc.Desktop;
 
@@ -13,7 +14,28 @@ internal sealed class LanTickets
         foreach(var pair in pending)if(pair.Value.Until<=now)Cancel(pair.Key);
         pending[id]=new(action,prefix,grant,valid,now+90000);
     }
+    internal void IssueWorkspace(string id,string payload,string prefix,LanGrant grant,Func<bool> valid){
+        using var doc=JsonDocument.Parse(payload);
+        var task=doc.RootElement;
+        if(task.GetProperty("family").ValueEquals("manage")){
+            if(prefix.Length!=0||grant.Role!="Owner")return;
+            var operation=task.GetProperty("op").GetString() switch{
+                "schedules"=>"List","save"=>"Save","pause"=>"Pause","resume"=>"Resume","delete"=>"Delete",_=>null
+            };
+            if(operation!=null)Issue(id,"schedule."+operation,prefix,grant,valid);
+            return;
+        }
+        if(!task.GetProperty("family").ValueEquals("game"))return;
+        var action=task.GetProperty("op").GetString() switch{
+            "command"=>"send.command","chat"=>"send.chat","players"=>"players","check"=>"transport",_=>null
+        };
+        if(action!=null)Issue(id,action,prefix,grant,valid);
+    }
     internal void Cancel(string id)=>pending.TryRemove(id,out _);
+    // Consume only at the worker gate, after any wait for an earlier operation.
+    internal bool AllowsSchedule(string id,string op)=>
+        pending.TryRemove(id,out var item)&&item.Action=="schedule."+op&&
+        item.Actor.Role=="Owner"&&item.Until>Environment.TickCount64&&item.Valid();
     internal void Clear()=>pending.Clear();
     internal string? Check(string id,string action,string prefix){
         bool preflight=action=="Preflight";

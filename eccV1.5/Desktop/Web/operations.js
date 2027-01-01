@@ -73,7 +73,7 @@ window.eccOperations=(()=>{
       ['Plan','Preview ready. Check dependencies and any blockers before confirmation.'],
       ['Apply','Changes applied. Review Downloads before starting the affected game or pack.'],
       ['Manage','Managed JAR changed. Check Downloads for recovery and restart to load changes.'],
-      ['Restore','Backup restored. Restart the affected game to load restored files.']
+      ['Restore','Change restored. Restart the affected game to reload files.']
     ])],
     ['SptMod',new Map([
       ['Download','Archive saved to Downloads. Review it before installing.'],
@@ -175,8 +175,8 @@ window.eccOperations=(()=>{
       }
     }
   }
-  const hyActions=new Set(['Files','DownloaderAuthStatus','DownloaderVersion','DownloaderCheck','ServerCheck','DownloaderUpdate','ServerUpdate','DownloaderReauthorize','Conflicts','Toggle','Notes','Add','Delete','Configs','OpenSelected','Folder','ModFolder','SaveDownloader','Search','Link','CheckMods','UpdateMod','ModPage','MoreMods'])
-  const hyStage=/^(?:Starting Hytale downloader|Extracting verified package|Installing verified files|Verified files installed|Reading installed mods|Reading Hytale mod metadata|Checking linked mods|Downloading package|Downloader progress|Waiting for approval|Package staged\. Waiting for managed shutdown|Cancellation requested|Starting server)(?: \d{1,16}\/\d{1,16})?$/
+  const hyActions=new Set(['Files','DownloaderAuthStatus','DownloaderVersion','DownloaderCheck','ServerCheck','DownloaderUpdate','DownloaderReauthorize','Conflicts','Toggle','Notes','Add','Delete','Configs','OpenSelected','Folder','ModFolder','SaveDownloader','Search','Link','CheckMods','UpdateMod','ModPage','MoreMods'])
+  const hyStage=/^(?:Starting Hytale downloader|Extracting verified package|Installing verified files|Verified files installed|Reading installed mods|Reading Hytale mod metadata|Checking linked mods|Downloading package|Downloader progress|Waiting for approval|Cancellation requested|Checking downloader login|Downloader login confirmed|Checking server version|Checking downloader version)(?: \d{1,16}\/\d{1,16})?$/
   function hytale(prefix,action,status,stage){
     if(!/^[A-Z0-9_-]{1,32}$/i.test(prefix)||!hyActions.has(action))return
     let item=hyActive.get(prefix)

@@ -1,6 +1,12 @@
 [CmdletBinding()]
 param([string]$DestinationDirectory='',[switch]$Desktop)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot\EccUpdateBackup.ps1"
+$root=[IO.Path]::GetFullPath((Split-Path $PSScriptRoot))
+Assert-EccToolRoot $root
+if($Desktop -or ($DestinationDirectory -and !$root.Equals($DestinationDirectory.TrimEnd('\'),[StringComparison]::OrdinalIgnoreCase))){
+    throw 'ECC creates shortcuts only in its portable folder. Run Create ECC shortcut.bat there.'
+}
 $operatorTraceFile=Join-Path $PSScriptRoot OperatorTrace.ps1
 $operatorAction='Create the ECC shortcut'
 $operatorClock=$null
@@ -10,18 +16,15 @@ if(Test-Path -LiteralPath $operatorTraceFile){
     $operatorClock=Start-EccOperatorLog $operatorAction
 }
 try {
-$root=[IO.Path]::GetFullPath((Split-Path $PSScriptRoot))
 $shell=$null;$link=$null;$existing=$null;$check=$null;$temporary=$null
-$folder=$null;$priorItem=$null;$newItem=$null;$verifyItem=$null
+$folder=$null;$stageFolder=$null;$priorItem=$null;$newItem=$null;$verifyItem=$null
 $primary=$null;$result=$null
 # This standalone helper has no ECC logger. Keep a bounded caller-owned receipt
 # so a saved shortcut is never reported as rolled back by a later cleanup error.
 $receipt=@{Phase='validate';StagedSettingsVerified=$false;CommitAttempted=$false;CommitReturned=$false;CommitOutcome='not_attempted';CleanupComplete=$false;Cleanup=@()}
 $cleanupErrors=[Collections.Generic.List[object]]::new()
 try {
-    if($Desktop -and $DestinationDirectory){throw 'Choose Desktop or DestinationDirectory, not both.'}
-    $destination=if($Desktop){[Environment]::GetFolderPath('DesktopDirectory')}elseif($DestinationDirectory){[IO.Path]::GetFullPath($DestinationDirectory)}else{$root}
-    if(-not $destination -or -not [IO.Directory]::Exists($destination)){throw 'Shortcut destination folder is unavailable. Choose an existing writable folder.'}
+    $destination=$root
     $launcher=Join-Path $root 'Launch.vbs';$icon=Join-Path $root 'Config\Branding\ECC.ico'
     $wscript=Join-Path ([Environment]::GetFolderPath('Windows')) 'System32\wscript.exe'
     $preview=!(Test-Path -LiteralPath $launcher) -and (Test-Path -LiteralPath (Join-Path $root 'Start ECC Preview.exe') -PathType Leaf)
@@ -40,8 +43,10 @@ try {
         $description='Etherium Command Center - generated portable launcher'
     }
     foreach($required in $requiredFiles){
+        if($required -ne $wscript){Assert-EccBackupPath $required}
         if(-not [IO.File]::Exists($required)){throw "Required launcher file is missing: $required. Extract the complete ECC package first."}
     }
+    Assert-EccBackupPath $path
     # WScript.Shell can convert a path through the local code page. It then
     # silently returns a blank shortcut for a file that actually exists.
     $unicode=($destination+$root) -cmatch '[^\x00-\x7f]'
@@ -71,14 +76,16 @@ try {
             throw 'An unrelated Etherium Command Center shortcut already exists. Rename it or choose a different destination; it has been kept.'
         }
     }
-    $temporary=Join-Path $destination ('.ecc-shortcut-'+[guid]::NewGuid().ToString('N')+'.lnk')
+    # Stage beside the final shortcut so the commit stays on one volume.
+    $temporary=Join-Path $root ('.ecc-shortcut-'+[guid]::NewGuid().ToString('N')+'.lnk')
     $receipt.Phase='prepare'
     $style=if($preview){1}else{7}
     if($unicode){
         # Shell.Application needs a real folder item. Stage only our temporary
         # file and verify it independently before replacing an ECC link.
         [IO.File]::Open($temporary,'CreateNew','Write','None').Dispose()
-        $newItem=$folder.ParseName([IO.Path]::GetFileName($temporary))
+        $stageFolder=$shell.NameSpace($root)
+        $newItem=$stageFolder.ParseName([IO.Path]::GetFileName($temporary))
         $link=$newItem.GetLink
         $link.Path=$target
         $link.SetIconLocation($icon,0)
@@ -91,7 +98,7 @@ try {
     $link.Save()
     $receipt.Phase='verify_staged'
     if($unicode){
-        $verifyItem=$folder.ParseName([IO.Path]::GetFileName($temporary))
+        $verifyItem=$stageFolder.ParseName([IO.Path]::GetFileName($temporary))
         $check=$verifyItem.GetLink
         $savedTarget=$check.Path
         $savedIcon=''
@@ -106,8 +113,14 @@ try {
         throw 'Windows did not retain the shortcut settings. The existing shortcut has been kept.'
     }
     $receipt.StagedSettingsVerified=$true
+    Assert-EccToolRoot $root
+    Assert-EccBackupPath $path
+    Assert-EccBackupPath $temporary
     $receipt.Phase='commit';$receipt.CommitAttempted=$true;$receipt.CommitOutcome='unconfirmed'
-    if([IO.File]::Exists($path)){[IO.File]::Replace($temporary,$path,[NullString]::Value)}else{[IO.File]::Move($temporary,$path)}
+    if([IO.File]::Exists($path)){
+        if(!$existing){throw 'Shortcut destination changed during creation.'}
+        [IO.File]::Replace($temporary,$path,[NullString]::Value)
+    }else{[IO.File]::Move($temporary,$path)}
     $receipt.CommitReturned=$true;$receipt.CommitOutcome='returned';$receipt.Phase='result'
     $result=[pscustomobject]@{Shortcut=$path;Target=$target;Launcher=$launcher;Icon=$icon;WorkingDirectory=$root;Desktop=[bool]$Desktop;Outcome=$receipt}
 } catch {
@@ -117,6 +130,7 @@ try {
     # a COM release failed. Never repeat commit or mask its original ErrorRecord.
     $owned=@(@{Stage='check';Value=$check},@{Stage='existing';Value=$existing},@{Stage='link';Value=$link})
     if($folder){$owned+=@(@{Stage='verifyItem';Value=$verifyItem},@{Stage='priorItem';Value=$priorItem},@{Stage='newItem';Value=$newItem},@{Stage='folder';Value=$folder})}
+    if($stageFolder){$owned+=@{Stage='stageFolder';Value=$stageFolder}}
     foreach($entry in ($owned+@{Stage='shell';Value=$shell})){
         $outcome='not_owned'
         try{

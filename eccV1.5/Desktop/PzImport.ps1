@@ -5,7 +5,7 @@ function Import-PzLocal {
     $clock=[Diagnostics.Stopwatch]::StartNew()
     $failed=$true
     $stage=$null
-    $archive=$null
+    $archive=$archiveInput=$null
     $published=[Collections.Generic.List[object]]::new()
     $committed=$false
     try{
@@ -32,8 +32,16 @@ function Import-PzLocal {
         }
         $destination=Local "$cache\mods"
         if(![IO.Directory]::Exists($cache)){Refuse 'The configured server cache directory was not found.'}
-        if($isFolder -and ($cache -eq $path -or $cache.StartsWith($path+'\',[StringComparison]::OrdinalIgnoreCase))){
-            Refuse 'Select a mod folder, not a directory containing the server cache.'
+        foreach($protected in $Folder,$cache){
+            if(("$path\").StartsWith("$protected\",[StringComparison]::OrdinalIgnoreCase) -or
+               ($isFolder -and ("$protected\").StartsWith("$path\",[StringComparison]::OrdinalIgnoreCase))){
+                Refuse 'Select the original mod download outside the server and cache folders.'
+            }
+        }
+        if(("$EccRoot\").StartsWith("$cache\",[StringComparison]::OrdinalIgnoreCase) -or
+           ($cache.StartsWith("$EccRoot\",[StringComparison]::OrdinalIgnoreCase) -and
+            $cache.Substring($EccRoot.Length+1) -notmatch '^(Games|Servers)\\[^\\]+')){
+            Refuse 'Choose a dedicated server cache separate from ECC application files.'
         }
         $entries=[Collections.Generic.List[object]]::new()
         $names=@{}
@@ -43,7 +51,9 @@ function Import-PzLocal {
             $stack.Push([IO.DirectoryInfo]::new($path))
         }else{
             Add-Type -AssemblyName System.IO.Compression.FileSystem
-            $archive=[IO.Compression.ZipFile]::OpenRead($path)
+            $archiveInput=[IO.File]::OpenRead($path)
+            [Ecc.ModStageIO]::EnsureRegular($archiveInput)
+            $archive=[IO.Compression.ZipArchive]::new($archiveInput,'Read',$true)
         }
         do{
             $items=if($isFolder){$stack.Pop().EnumerateFileSystemInfos()}else{$archive.Entries}
@@ -78,10 +88,12 @@ function Import-PzLocal {
                 $entries.Add(@{relative=$relative;item=$item})
             }
         }while($stack.Count)
-        $stageName='.ecc-pz-'+[guid]::NewGuid().ToString('N')
-        $candidate=Local "$cache\$stageName"
-        if([IO.Directory]::Exists($candidate)){Refuse 'Could not reserve a clean staging directory.'}
-        $stage=[IO.Directory]::CreateDirectory($candidate).FullName
+        if(!$EccRoot){Refuse 'Choose the ECC work directory before importing mods.'}
+        $stageName=[guid]::NewGuid().ToString('N')
+        $candidate=Resolve-EccModStageRoot $EccRoot "$EccRoot\Requirements\GameWork\ModStaging\$stageName"
+        $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($candidate))
+        [Ecc.ModStageIO]::Reserve($candidate)
+        $stage=$candidate
         $manifest=[Collections.Generic.List[string]]::new()
         $buffer=[byte[]]::new(131072)
         foreach($entry in $entries){
@@ -93,6 +105,7 @@ function Import-PzLocal {
                 $inputStream=$entry.item.OpenRead()
             }else{$inputStream=$entry.item.Open()}
             try{
+                if($isFolder){[Ecc.ModStageIO]::EnsureRegular($inputStream)}
                 $output=[IO.File]::Open($target,'CreateNew','ReadWrite','None')
                 try{
                     $remaining=$entry.item.Length
@@ -104,7 +117,11 @@ function Import-PzLocal {
                     if($remaining){Refuse 'A mod file was incomplete. Download the mod again.'}
                     $output.Position=0
                     $sha=[Security.Cryptography.SHA256]::Create()
-                    try{$manifest.Add($entry.relative+'|'+[BitConverter]::ToString($sha.ComputeHash($output)))}finally{$sha.Dispose()}
+                    try{
+                        $digest=[BitConverter]::ToString($sha.ComputeHash($output))
+                        $entry.sha256=$digest.Replace('-','')
+                        $manifest.Add($entry.relative+'|'+$digest)
+                    }finally{$sha.Dispose()}
                 }finally{$output.Dispose()}
             }finally{$inputStream.Dispose()}
         }
@@ -146,23 +163,39 @@ function Import-PzLocal {
                 if($roots.ContainsKey($parent)){Refuse 'Nested mod roots are ambiguous. Choose an individual mod.'}
             }
         }
+        # A root mod.info does not authorize publishing its entire download.
+        # Check every candidate before reserving even the first game directory.
+        foreach($entry in $entries){
+            $source="$stage\$($entry.relative)"
+            $dir=[IO.Path]::GetDirectoryName($source)
+            while($dir -and !$roots.ContainsKey($dir) -and $dir -ne $stage){$dir=[IO.Path]::GetDirectoryName($dir)}
+            if(!$dir -or !$roots.ContainsKey($dir)){
+                # Only descriptive download metadata may sit outside the selected mod trees.
+                if($entry.relative -match '\A(?:(?:readme|license)(?:\.txt|\.md)?|workshop\.txt|preview\.png)\z'){continue}
+                Refuse 'This package contains non-mod files outside its mod folders. Select a mods-only ZIP or an individual mod folder.'
+            }
+            $relative=Resolve-EccModRelativePath $source.Substring($dir.Length+1)
+            if($relative -notmatch '\A(?:(?:common|[0-9]+(?:\.[0-9]+)*)\\)?(?:mod\.info|[^\\]+\.(?:png|jpe?g)|media\\.+\.(?:lua|txt|xml|json|png|jpe?g|dds|pack|tiles|lotheader|lotpack|bin|tmx|tsx|fbx|x|ogg|wav|bank))\z' -or
+               $relative -match '(^|\\)(backups?|temp|cache|logs?|\.ecc[^\\]*)(\\|\.|\z)'){
+                Refuse 'This mod includes unsupported files. Choose a mod.info folder with only game media and artwork, or follow the publisher instructions.'
+            }
+        }
         if($preview){
             $failed=$false
             return @{mods=@($roots.Values|Sort-Object name);importHash=$digest;files=$entries.Count;bytes=$total}
         }
         if($digest -cne $Request.importHash){Refuse 'The downloaded files changed. Preview the mod again.'}
-        $claims=@{}
-        if([IO.Directory]::Exists((Local "$cache\ECC-Local-Mods"))){
-            if(!$EccRoot){Refuse 'Check the local mod recovery history before importing.'}
-            $claims=Get-EccLocalModClaims $EccRoot $cache ProjectZomboid
-        }
+        $claims=Get-EccLocalModClaims $EccRoot $cache ProjectZomboid
         $rows=[Collections.Generic.List[object]]::new()
         $plan=@{}
         foreach($id in $Request.modIds){
             $dir=$ids[$id]
             if(!$dir -or $roots[$dir].id -cne $id){Refuse 'Choose a mod from this package.'}
             if($Inventory.mods|Where-Object {$_.id -eq $id -and $_.installed}){Refuse 'This mod ID is already installed. Existing files were preserved.'}
-            $leaf=if($dir -eq $stage){'ECC-'+$digest.Substring(0,16)}else{[IO.Path]::GetFileName($dir)}
+            $leaf=if($dir -eq $stage){
+                # Rootless archives still need a game mod folder. Prefer the published mod ID.
+                if($id -cmatch '^[a-zA-Z0-9_-]{1,80}\z' -and $id -notmatch '^(con|prn|aux|nul|com[1-9]|lpt[1-9])$'){$id}else{'mod-'+$digest.Substring(0,16)}
+            }else{[IO.Path]::GetFileName($dir)}
             $to=Local "$destination\$leaf"
             if($claims.ContainsKey($to)){Refuse 'This destination belongs to a local mod. Review Existing mods before importing.'}
             if($plan[$to] -or [IO.Directory]::Exists($to) -or [IO.File]::Exists($to)){Refuse 'A destination already exists. No existing mod will be overwritten.'}
@@ -173,8 +206,19 @@ function Import-PzLocal {
         $null=[IO.Directory]::CreateDirectory($destination)
         foreach($to in $plan.Keys){
             $null=Local $to
-            [IO.Directory]::Move($plan[$to],$to)
-            $published.Add(@{source=$plan[$to];target=$to})
+            [Ecc.ModStageIO]::Reserve($to)
+            $written=[Collections.Generic.List[object]]::new()
+            $published.Add(@{files=$written;target=$to})
+            $start=$plan[$to]+'\'
+            foreach($entry in $entries){
+                $source="$stage\$($entry.relative)"
+                if(!$source.StartsWith($start,[StringComparison]::OrdinalIgnoreCase)){continue}
+                $relative=Resolve-EccModRelativePath $source.Substring($start.Length)
+                $row=@{Path=$relative;Before='';After=$entry.sha256}
+                Set-EccModFile $source "$to\$relative" '' $entry.sha256 $written $row
+            }
+            if(!$written.Count){Refuse 'No files found for this local mod.'}
+            Assert-EccModFolder $to $written
         }
         $change=Add-PzSelection -Inventory $Inventory -Request $Request -Rows $rows.ToArray() -WorkshopId ''
         $committed=$true
@@ -185,18 +229,27 @@ function Import-PzLocal {
     finally{
         try{
             if($archive){$archive.Dispose()}
+            if($archiveInput){$archiveInput.Dispose()}
             if(!$committed){
                 foreach($move in $published){
-                    $null=Local $move.target
-                    [IO.Directory]::Move($move.target,$move.source)
+                    $targetFolder=Local $move.target
+                    $dirs=@{}
+                    foreach($row in $move.files){
+                        Remove-EccVerifiedModFile "$targetFolder\$($row.Path)" $row.After
+                        $dir=[IO.Path]::GetDirectoryName($row.Path)
+                        while($dir){$dirs[$dir]=$true;$dir=[IO.Path]::GetDirectoryName($dir)}
+                    }
+                    foreach($dir in ($dirs.Keys|Sort-Object Length -Descending)){
+                        [IO.Directory]::Delete((Local "$targetFolder\$dir"),$false)
+                    }
+                    [IO.Directory]::Delete($targetFolder,$false)
                 }
-            }
-            if($stage -and [IO.Directory]::Exists($stage) -and [IO.Path]::GetFileName($stage) -ceq $stageName){
-                $null=Local $stage
-                [IO.Directory]::Delete($stage,$true)
             }
         }catch{$failed=$_;throw}
         finally{
+            if($stage -and [IO.Directory]::Exists($stage) -and [IO.Path]::GetFileName($stage) -ceq $stageName){
+                Remove-EccModStage $EccRoot $stage
+            }
             if($script:eccWork){Complete-EccSpan 'Import-PzLocal' $clock $failed}
         }
     }

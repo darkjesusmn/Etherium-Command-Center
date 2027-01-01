@@ -8,11 +8,12 @@ window.eccMaintenanceTab=({root,node,button,modal,date,local,profileLabel,profil
   const view=node(page,'div','eo-maint-body')
   const log=(level,text,ms)=>window.eccDiagnostic?.(level,'Maintenance',text,ms)
   const terminal=p=>['Completed','Recovered','Cancelled'].includes(p?.status)
+  const stepLabel=step=>step==='Save'?'Save policy check':step==='Update'?'Legacy update':step
   const eligible=()=>profiles().filter(p=>p.online&&!p.unknown&&!p.shutdown&&!p.pending&&!p.launcherPending&&
     !p.editor?.saving&&p.checked!==false&&/^[A-F0-9]{64}$/.test(p.setup?.revision)&&Number.isSafeInteger(p.pid)&&
     p.pid>0&&Number.isSafeInteger(p.started)&&p.started>0)
   const selected=prefix=>eligible().filter(p=>prefix==='*'||prefix===p.prefix)
-  const targets=prefix=>selected(prefix).map(p=>({prefix:p.prefix,revision:p.setup.revision,pid:p.pid,started:p.started}))
+  const targets=prefix=>selected(prefix).map(p=>({prefix:p.prefix,revision:p.setup.revision,pid:p.pid,started:p.started,gameIdentity:p.gameIdentity}))
   const title=p=>p.prefix==='*'?'Host · '+p.targets.join(', '):profileLabel(profiles().find(t=>t.prefix===p.prefix)||{profile:'Server',prefix:p.prefix})
   let plan,timer,loading=false,writing=false,epoch=0,dialog,rendered,formFor,updateForm,clock,failed=false
   function box(parent,label){
@@ -44,9 +45,9 @@ window.eccMaintenanceTab=({root,node,button,modal,date,local,profileLabel,profil
     const discord=field('discord','Send Discord announcements','checkbox')
     const players=field('players','Notify online players','checkbox')
     discord.checked=players.checked=true
-    const backup=field('backup','Verify backup after shutdown','checkbox')
-    const update=field('update','Install server update','checkbox')
-    node(left,'small','','Backup checks and updates require Hytale on every selected server.')
+    const backup=field('backup','Check for a game backup after shutdown','checkbox')
+    node(left,'small','','ECC only checks for a fresh Hytale world ZIP. Configure backups in Hytale. Install server updates manually outside this plan.')
+    node(left,'small','warn','Missing, unreadable or unrecognized archives require review.')
     const timing=entry(right,'01　Preflight & announcements','Check the running server and send selected notices.')
     entry(right,'02　Graceful shutdown','Use the game’s save and shutdown policy.','')
     entry(right,'03　Verify and restart','Wait for joinability before reporting success.','')
@@ -68,8 +69,8 @@ window.eccMaintenanceTab=({root,node,button,modal,date,local,profileLabel,profil
         previous=key
       }
       const chosen=selected(prefix.value),hy=chosen.length>0&&chosen.every(p=>p.id==='hy')
-      backup.disabled=update.disabled=!hy
-      if(!hy)backup.checked=update.checked=false
+      backup.disabled=!hy
+      if(!hy)backup.checked=false
       timing.textContent=minutes.value+' min'
       issue.textContent=blocked()?'Resolve server recovery or connectivity before scheduling.':
         !chosen.length?'Choose a running server managed by ECC.':
@@ -91,7 +92,7 @@ window.eccMaintenanceTab=({root,node,button,modal,date,local,profileLabel,profil
         return
       }
       confirmAction('Schedule',{prefix:prefix.value,due:time,minutes:minutes.valueAsNumber,
-        discord:discord.checked,players:players.checked,backup:backup.checked,update:update.checked,targets:targets(prefix.value)})
+        discord:discord.checked,players:players.checked,backup:backup.checked,targets:targets(prefix.value)})
     }
   }
   function progress(p){
@@ -124,7 +125,8 @@ window.eccMaintenanceTab=({root,node,button,modal,date,local,profileLabel,profil
     const groups=[
       ['Preflight and notices',[p.discord&&'Discord',p.players&&'Player messages'].filter(Boolean).join(' · ')||'Check ownership',1+Number(p.discord)+Number(p.players)],
       ['Graceful shutdown','Game save policy applies',2],
-      ['Verify and restart',[p.backup&&'Backup check',p.update&&'Update','Confirm joinability',p.discord&&'Discord completion'].filter(Boolean).join(' · '),3+Number(p.backup)+Number(p.update)+Number(p.discord)]
+      // Keep historical receipts aligned with the original step count.
+      ['Verify and restart',[p.backup&&'Backup check',p.update&&'Legacy update','Confirm joinability',p.discord&&'Discord completion'].filter(Boolean).join(' · '),3+Number(p.backup)+Number(!!p.update)+Number(p.discord)]
     ]
     let end=0
     for(const [label,detail,steps] of groups){
@@ -136,7 +138,7 @@ window.eccMaintenanceTab=({root,node,button,modal,date,local,profileLabel,profil
         current&&p.status!=='Scheduled'&&p.status!=='Countdown'?'In progress':'Waiting'
       entry(rows,label,detail,state,done?'good':review&&current?'warn':'')
     }
-    const step=p.step==='Save'?'Save policy check':p.step
+    const step=stepLabel(p.step)
     node(rows,'small','',p.completed+' of '+p.total+' steps confirmed'+(finished||!step?'':' · '+step+(p.current?' ['+p.current+']':'')))
     const actions=node(rows,'div','p12-row')
     node(actions,'small','','Completed steps cannot be undone.')
@@ -166,10 +168,10 @@ window.eccMaintenanceTab=({root,node,button,modal,date,local,profileLabel,profil
     if(scheduling){
       node(form,'p','',date.format(p.due)+' local · '+p.minutes+' min countdown')
       node(form,'p','',[p.discord&&'Discord announcements',p.players&&'Player notices','Graceful shutdown',
-        p.backup&&'Check backup ZIP',p.update&&'Install Hytale update','Verify, restart and wait for joinability'].filter(Boolean).join(' · '))
+        p.backup&&'Check Hytale world ZIP','Verify, restart and wait for joinability'].filter(Boolean).join(' · '))
       node(form,'p','eo-warning','Players will be disconnected. Saves depend on game support. Keep ECC open until the run finishes.')
     }else if(recovering){
-      node(form,'p','',(p.step==='Save'?'Save policy check':p.step)+' '+p.current+' · '+p.message)
+      node(form,'p','',stepLabel(p.step)+' '+p.current+' · '+p.message)
       node(form,'p','eo-warning','Check server processes, saves, backups and notices. Acknowledging closes this plan without replaying any step. Other automatic schedules and recovery actions may resume immediately.')
       const label=node(form,'label')
       Object.assign(node(label,'input'),{type:'checkbox',name:'reviewed',required:true})

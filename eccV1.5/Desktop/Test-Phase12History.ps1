@@ -2,10 +2,21 @@
 $ErrorActionPreference='Stop'
 $base=[IO.Directory]::CreateDirectory("$PSScriptRoot/Host/obj").FullName
 $folder=[IO.Directory]::CreateDirectory((Join-Path $base ('ECC-H05-'+[guid]::NewGuid().ToString('N')))).FullName
+$previousToolsPath=$env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH
 try {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH='false'
     Copy-Item -LiteralPath "$PSScriptRoot/Host/PerformanceHistory.cs" -Destination $folder
     Copy-Item -LiteralPath "$PSScriptRoot/Host/ResourcePlanning.cs" -Destination $folder
     Copy-Item -LiteralPath "$PSScriptRoot/Test-Phase12History.cs" -Destination $folder
+    $guards=& "$PSScriptRoot/Test-StorageGuards.ps1" -IncludeDiagnostics
+    @"
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+using System.Text.Json;
+using System.Text;
+namespace Ecc.Desktop;
+$guards
+"@ | Set-Content -LiteralPath "$folder/Guards.cs" -Encoding utf8
     @"
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
@@ -21,6 +32,7 @@ try {
     dotnet run --project "$folder/History.csproj" -- $folder
     if($LASTEXITCODE){ throw 'H05 timeline failed.' }
 } finally {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=$previousToolsPath
     $resolved=(Resolve-Path -LiteralPath $folder).Path
     if($resolved -eq $folder -and [IO.Path]::GetFileName($resolved) -like 'ECC-H05-*' -and
        [IO.Path]::GetDirectoryName($resolved) -eq $base){

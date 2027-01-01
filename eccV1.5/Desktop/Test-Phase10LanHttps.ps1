@@ -9,7 +9,7 @@ try{
     $null=[IO.Directory]::CreateDirectory($web)
     $null=[IO.Directory]::CreateDirectory("$test\tmp")
     $envs=@{TMP="$test\tmp";TEMP="$test\tmp";DOTNET_CLI_HOME=$test;NUGET_PACKAGES="$test\packages"
-        DOTNET_CLI_TELEMETRY_OPTOUT='1';DOTNET_GENERATE_ASPNET_CERTIFICATE='false';DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE='1'
+        DOTNET_ADD_GLOBAL_TOOLS_TO_PATH='false';DOTNET_CLI_TELEMETRY_OPTOUT='1';DOTNET_GENERATE_ASPNET_CERTIFICATE='false';DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE='1'
         DOTNET_NOLOGO='1';PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD='1'}
     $modules=Join-Path (Split-Path (Split-Path (Get-Command node.exe).Source)) 'node_modules'
     if(Test-Path -LiteralPath "$modules\playwright"){$envs.NODE_PATH=$modules}
