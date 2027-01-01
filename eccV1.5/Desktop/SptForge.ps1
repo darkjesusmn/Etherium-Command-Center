@@ -1,4 +1,90 @@
 # Public Forge API. Only metadata from a fresh response can select a download.
+function Get-SptForgeParent([string]$Base,[switch]$ReadOnly){
+    if([IO.File]::Exists("$PSScriptRoot\LocalGuards.ps1")){
+        . "$PSScriptRoot\LocalGuards.ps1"
+        $configured=Get-EccDownloadFolder -Root $Base -Kind Mods -ReadOnly:$ReadOnly
+        if($configured){return "$configured\SPT"}
+    }elseif([IO.File]::Exists("$Base\Config\Settings.json")){
+        Refuse 'Missing download folder support. Repair the desktop installation.'
+    }
+    "$Base\Requirements\GameWork\SPT"
+}
+
+function Get-SptForgeCaches([string]$Base,[string]$Prefix,[switch]$ReadOnly,[switch]$Inventory){
+    if($Prefix -cnotmatch '\A[A-Z0-9_-]{1,32}\z'){Refuse 'Invalid SPT profile prefix.'}
+    try{
+        $parent=Get-SptForgeParent $Base -ReadOnly:($ReadOnly -or $Inventory)
+        Assert-EccStoragePath "$parent\$Prefix"
+    }catch{
+        if(!$Inventory){throw}
+        # An offline download drive must not disable installed-mod controls.
+        $parent="$Base\Requirements\GameWork\SPT"
+    }
+    foreach($dir in @($parent,"$Base\Requirements\GameWork\SPT","$Base\Requirements\Downloads\SPT") | Select-Object -Unique){
+        $path="$dir\$Prefix"
+        Assert-EccStoragePath $path
+        $path
+    }
+}
+
+function Get-SptForgeReceipt([string]$Archive){
+    $base=[IO.Path]::GetDirectoryName($PSScriptRoot)
+    $cache=[IO.Path]::GetDirectoryName($Archive)
+    $parent=[IO.Path]::GetDirectoryName($cache)
+    $prefix=[IO.Path]::GetFileName($cache)
+    $leaf=[IO.Path]::GetFileName($Archive)
+    if($prefix -cnotmatch '\A[A-Z0-9_-]{1,32}\z' -or $leaf -notmatch '\A[1-9][0-9]{0,12}-[1-9][0-9]{0,12}\.zip\z'){
+        Refuse 'Invalid Forge receipt selection.'
+    }
+    if($parent -in "$base\Requirements\GameWork\SPT","$base\Requirements\Downloads\SPT"){
+        $receipt="$Archive.json"
+    }else{
+        # Keep verification metadata inside ECC. A different download folder
+        # must never inherit a receipt for a same-named archive.
+        $sha=[Security.Cryptography.SHA256]::Create()
+        try{$key=[BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($parent.ToUpperInvariant()))).Replace('-','')}
+        finally{$sha.Dispose()}
+        $receipt="$base\Requirements\GameWork\SPTReceipts\$key\$prefix\$leaf.json"
+    }
+    Assert-EccStoragePath $receipt
+    if([IO.File]::Exists($receipt) -and (Get-Item -LiteralPath $receipt -Force -ErrorAction Stop).LinkType){Refuse 'Linked Forge receipt.'}
+    $receipt
+}
+
+function Assert-SptForgeCache([string]$Path,[switch]$Directory,[switch]$Transfer){
+    $base=[IO.Path]::GetDirectoryName($PSScriptRoot)
+    $parent="$(Get-SptForgeParent $base)\"
+    $pattern=if($Directory){'\A[A-Z0-9_-]{1,32}\z'}
+        elseif($Transfer){'\A[A-Z0-9_-]{1,32}\\[a-f0-9]{32}\.zip\z'}
+        else{'\A[A-Z0-9_-]{1,32}\\[1-9][0-9]{0,9}-[1-9][0-9]{0,9}\.zip\z'}
+    if(!$Path.StartsWith($parent,[StringComparison]::OrdinalIgnoreCase) -or $Path.Substring($parent.Length) -cnotmatch $pattern){
+        throw 'Invalid Forge cache path.'
+    }
+    Assert-EccPortableStorage $base
+    Assert-EccStoragePath $Path
+    if([IO.File]::Exists($Path) -and (Get-Item -LiteralPath $Path -Force -ErrorAction Stop).LinkType){throw 'Linked Forge cache file.'}
+}
+
+function Remove-SptForgeTransfer([string]$Path){
+    # Called only after CreateNew. A settings change must not redirect cleanup
+    # to the new folder or leave a partial ZIP in the original one.
+    $base=[IO.Path]::GetDirectoryName($PSScriptRoot)
+    Assert-EccPortableStorage $base
+    Assert-EccStoragePath $Path
+    $file=[IO.FileInfo]::new($Path)
+    $parent=$file.Directory.Parent
+    if($file.Name -cnotmatch '\A[a-f0-9]{32}\.zip\z' -or $file.Directory.Name -cnotmatch '\A[A-Z0-9_-]{1,32}\z'){
+        Refuse 'Invalid Forge transfer name.'
+    }
+    if(![string]::Equals($parent.FullName,"$base\Requirements\GameWork\SPT",[StringComparison]::OrdinalIgnoreCase)){
+        if($parent.Name -cne 'SPT' -or $parent.Parent.Name -cne 'Mods'){Refuse 'Invalid Forge transfer folder.'}
+        . "$PSScriptRoot\LocalGuards.ps1"
+        $null=Assert-EccDownloadFolder -Root $base -Path $parent.Parent.Parent.FullName
+    }
+    if($file.Exists -and (Get-Item -LiteralPath $Path -Force -ErrorAction Stop).LinkType){Refuse 'Linked Forge transfer.'}
+    [IO.File]::Delete($Path)
+}
+
 function Read-SptForgeUrl([uri]$uri,[string]$path,[long]$expected=0) {
     $clock=[Diagnostics.Stopwatch]::StartNew()
     $failed=$false
@@ -35,6 +121,7 @@ function Read-SptForgeUrl([uri]$uri,[string]$path,[long]$expected=0) {
                 }
                 if($expected -lt 4 -or $expected -gt 512MB -or ($null -ne $length -and $length -ne $expected)){throw 'Unexpected Forge archive size.'}
                 $inputStream=$response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                Assert-SptForgeCache $path -Transfer
                 $file=[IO.File]::Open($path,'CreateNew','Write','None')
                 $created=$true
                 try {
@@ -51,7 +138,7 @@ function Read-SptForgeUrl([uri]$uri,[string]$path,[long]$expected=0) {
         throw 'Too many Forge redirects.'
     } catch {
         $failed=$_
-        if($created){[IO.File]::Delete($path)}
+        if($created){Remove-SptForgeTransfer $path}
         throw
     } finally {
         $timer.Dispose();$client.Dispose()
@@ -191,9 +278,45 @@ function Save-SptForgeArchive($request,[string]$path){
         $zip=[IO.Compression.ZipFile]::OpenRead($path)
         try {if(!$zip.Entries.Count){throw 'Empty Forge ZIP.'}} finally {$zip.Dispose()}
         $requirements=Get-SptForgeRequirements $mod.id
+        Assert-SptForgeCache $path -Transfer
         $required=$null
         if($requirements.ContainsKey([string]$v.id)){$required=@($requirements[[string]$v.id]|ForEach-Object {$_.id})}
         return @{modId=$mod.id;versionId=$v.id;hash=$hash;version=$v.version;name=(ConvertFrom-SptForgeText $mod.name 256)
           spt=$v.spt_version_constraint;size=$v.content_length;fika=$v.fika_compatibility;required=$required}
-    } catch {[IO.File]::Delete($path);throw}
+    } catch {Remove-SptForgeTransfer $path;throw}
+}
+
+function Publish-SptForgeDownload($request,[string]$cacheRoot){
+    $zip="$cacheRoot\$($request.modId)-$($request.versionId).zip"
+    $temp="$cacheRoot\$([guid]::NewGuid().ToString('N')).zip"
+    Assert-SptForgeCache $cacheRoot -Directory
+    Assert-SptForgeCache $zip
+    $receipt=Get-SptForgeReceipt $zip
+    if([IO.File]::Exists($zip)){Refuse 'Already downloaded. Open Downloads to install.'}
+    if([IO.File]::Exists($receipt)){Refuse 'A Forge receipt already exists. Check the ECC Downloads cache before retrying.'}
+    [void][IO.Directory]::CreateDirectory($cacheRoot)
+    $ownTemp=$ownReceipt=$false
+    try{
+        try{$metadata=Save-SptForgeArchive $request $temp}
+        catch{Refuse 'Download failed. Check the Forge release and connection. ECC accepts ZIP files up to 512 MiB from supported Forge and GitHub hosts. Use manual installation for 7z or RAR. No mod was installed.'}
+        $ownTemp=$true
+        if($metadata.hash -notmatch '^[A-Fa-f0-9]{64}$'){Refuse 'The downloaded file could not be verified.'}
+        $bytes=[Text.Encoding]::UTF8.GetBytes(($metadata|ConvertTo-Json -Compress))
+        Assert-SptForgeCache $zip
+        $receipt=Get-SptForgeReceipt $zip
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($receipt))
+        Assert-EccStoragePath $receipt
+        $stream=[IO.File]::Open($receipt,'CreateNew','Write','None')
+        $ownReceipt=$true
+        try{$stream.Write($bytes,0,$bytes.Length)}finally{$stream.Dispose()}
+        Assert-SptForgeCache $temp -Transfer
+        Assert-SptForgeCache $zip
+        [IO.File]::Move($temp,$zip)
+        $ownTemp=$ownReceipt=$false
+    }finally{
+        # Never remove a pre-existing file after a failed CreateNew, or
+        # touch a destination that a profile claimed during the transfer.
+        if($ownReceipt){Assert-EccStoragePath $receipt;[IO.File]::Delete($receipt)}
+        if($ownTemp){Remove-SptForgeTransfer $temp}
+    }
 }

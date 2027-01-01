@@ -12,7 +12,11 @@ function _HTrace($operation,[string]$decision,[long]$count=1){
 function _HRoot($Profile){
     $path=[string]$Profile.FolderPath;if(-not $path){$path=[string]$Profile.ConfigRoot}
     if(-not $path){throw 'This Hytale profile has no server folder.'}
-    [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($path))
+    $path=[Environment]::ExpandEnvironmentVariables($path)
+    if($path -notmatch '^[A-Za-z]:[\\/]' -or $path -match '[. ](?:[\\/]|$)' -or $path.IndexOf(':',2) -ge 0){throw 'Select an absolute local Hytale server folder.'}
+    $path=[IO.Path]::GetFullPath($path)
+    if([IO.DriveInfo]::new([IO.Path]::GetPathRoot($path)).DriveType -eq 'Network' -or ![IO.Directory]::Exists($path)){throw 'Select an existing local Hytale server folder.'}
+    $path
 }
 function _HMap($value){
     if($null -eq $value){return $null}
@@ -31,10 +35,19 @@ function _HRead($root,$name,$versions=$null){
     }finally{if($lease){$lease.Dispose()}}
     if($map -isnot [hashtable]){throw "$name must contain a JSON object."};$map
 }
-function _HWrite($root,$name,$map,$change=$null){
-    $text=$map|ConvertTo-Json -Depth 16
-    if($change){$change.InstallMap($text)}
-    else{[Ecc.HytaleTransfers]::WriteAtomic([Ecc.HytaleTransfers]::Child($root,$name),$text)}
+function _HReadModState($root,$state,$name,$versions=$null){
+    # Import old notes and links on first use. Never mutate or remove legacy inputs.
+    if([IO.File]::Exists([Ecc.HytaleTransfers]::Child($state,$name))){
+        return _HRead $state $name $versions
+    }
+    if($null -ne $versions){$versions[$name]='missing'}
+    _HRead $root $name
+}
+function _HWrite($root,$name,$map,$app){
+    $work=[Ecc.HytaleTransfers]::NewWork($app,$root,$false)
+    try{
+        [Ecc.HytaleTransfers]::WriteText($work,[Ecc.HytaleTransfers]::Child([Ecc.HytaleTransfers]::StateRoot($app,$root),$name),($map|ConvertTo-Json -Depth 16))
+    }finally{[Ecc.HytaleTransfers]::ClearWork($work)}
 }
 function _HName($name){
     if(-not $name -or [IO.Path]::GetFileName($name) -ne $name -or $name -match '[\\/:]' -or $name -notmatch '\.jar$'){throw 'Select a valid mod JAR filename.'};$name
@@ -44,7 +57,9 @@ function _HModPath($root,$parameters){
     $folder=if($parameters.Status -eq 'Disabled'){'mods_disabled'}elseif($parameters.Status -eq 'Enabled'){'mods'}else{throw 'Unknown mod enabled/disabled state.'}
     [Ecc.HytaleTransfers]::Child($root,"$folder/$name")
 }
-function _HDownloader($root,$profile){if($profile.DownloaderPath){[IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables([string]$profile.DownloaderPath))}else{[Ecc.HytaleTransfers]::Child($root,'hytale-downloader-windows-amd64.exe')}}
+function _HDownloader($root,$profile,$app){
+    [Ecc.HytaleTransfers]::DownloaderPath($app,$root,[string]$profile.DownloaderPath)
+}
 function _HAuthOutcome {
     param([ValidateSet('manual_send','lease_open')][string]$Phase,
         [ValidateSet('returned','unconfirmed','refused','cancelled','failed')][string]$Outcome,
@@ -58,14 +73,38 @@ function _HAuthOutcome {
     try{if(('Ecc.Diagnostics' -as [type]) -and [Ecc.Diagnostics]::Enabled){[Ecc.Diagnostics]::Note('hytale-auth-'+$Phase+'-'+$Outcome+'-'+$category)}}catch{}
     return $health
 }
-function _HAcquireDownloaderLease($root,$operation=$null){
+function _HAcquireDownloaderLease($root,$operation,$app){
     _HTrace $operation 'hytale-lease-wait'
-    $path=[Ecc.HytaleTransfers]::Child($root,'.ecc-downloader-auth.lock')
-    try{$lease=[IO.File]::Open($path,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None);_HTrace $operation 'hytale-lease-acquired';return $lease}catch{
+    $state=[Ecc.HytaleTransfers]::StateRoot($app,$root)
+    [void][IO.Directory]::CreateDirectory($state)
+    $path=[Ecc.HytaleTransfers]::Child($state,'downloader.lock')
+    $lease=$null
+    try{
+        $lease=[IO.File]::Open($path,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+        [Ecc.HytaleTransfers]::ValidateSingleLink($lease)
+        _HTrace $operation 'hytale-lease-acquired';return $lease
+    }catch{
+        if($lease){$lease.Dispose()}
         $null=_HAuthOutcome lease_open refused $_
         _HTrace $operation 'hytale-lease-refused'
         throw 'Another downloader action is active for this folder, or its login lock cannot be opened. Finish it or check folder permissions.'
     }
+}
+function _HLoginHash($root,$copyTo=$null){
+    $name='.hytale-downloader-credentials.json'
+    $path=[Ecc.HytaleTransfers]::Child($root,$name)
+    if(![IO.File]::Exists($path)){return 'missing'}
+    $source=[IO.File]::OpenRead($path)
+    try{
+        [Ecc.HytaleTransfers]::ValidateSingleLink($source)
+        if($copyTo){
+            if($source.Length -gt 1MB){throw 'Saved downloader login exceeds the inspection limit. Use Renew Download Login.'}
+            $target=[IO.File]::Open([Ecc.HytaleTransfers]::Child($copyTo,$name),'CreateNew','Write','None')
+            try{$source.CopyTo($target)}finally{$target.Dispose()}
+            $source.Position=0
+        }
+        (Get-FileHash -InputStream $source -Algorithm SHA256).Hash
+    }finally{$source.Dispose()}
 }
 function _HVersion([string]$text){
     $match=[regex]::Match($text,'(?m)^\s*(?:Version:\s*)?(\d{4}\.\d{2}\.\d{2}-[A-Za-z0-9._-]+|\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?)\s*$')
@@ -93,17 +132,18 @@ function _HDownloaderLoginStatus($root,$operation){
     $state='Unavailable';$message='Saved downloader login could not be read. Check folder permissions and retry.'
     try{
         $stream=[IO.File]::Open([Ecc.HytaleTransfers]::Child($root,'.hytale-downloader-credentials.json'),[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+        [Ecc.HytaleTransfers]::ValidateSingleLink($stream)
         if($stream.Length -gt 1MB){$state='Unavailable';$message='Saved downloader login exceeds the inspection limit. Check the credential file or use Renew Download Login.'}
         else{
             $reader=[IO.StreamReader]::new($stream);$raw=$reader.ReadToEnd();$stage='Parse'
             if(-not $raw.TrimStart().StartsWith('{')){throw 'Invalid credential shape'}
             $parsed=ConvertFrom-Json -InputObject $raw -ErrorAction Stop
-            if($parsed -isnot [pscustomobject]){throw 'Invalid credential shape'}
+            if($parsed -isnot [pscustomobject] -or !@($parsed.PSObject.Properties | Where-Object {$_.Value -is [string] -and ![string]::IsNullOrWhiteSpace($_.Value)}).Count){throw 'Invalid credential shape'}
             $state='Present';$message='Saved downloader login is present. Authentication and expiry are not verified.'
         }
     }catch{
         $cause=$_.Exception;while($cause.InnerException){$cause=$cause.InnerException}
-        if($stage -eq 'Parse'){$state='Invalid';$message='Saved downloader login is not a JSON object. Use Renew Download Login to recover it.'}
+        if($stage -eq 'Parse'){$state='Invalid';$message='Saved downloader login is incomplete or invalid. Use Renew Download Login to recover it.'}
         elseif($cause -is [IO.FileNotFoundException]){$state='Missing';$message='No saved downloader login was found. Use Renew Download Login.'}
     }finally{
         if($reader){$reader.Dispose()}elseif($stream){$stream.Dispose()}
@@ -114,16 +154,29 @@ function _HDownloaderLoginStatus($root,$operation){
     _HTrace $operation ('hytale-login-'+$state.ToLowerInvariant())
     @{State=$state;Message=$message;AuthenticationVerified=$false;ExpiryUtc=$null}
 }
-function _HFiles($root,$profile){
-    $downloader=_HDownloader $root $profile;$items=@(foreach($pair in @(@('HytaleServer.jar',[Ecc.HytaleTransfers]::Child($root,'HytaleServer.jar')),@('Downloader',$downloader),@('Assets.zip',[Ecc.HytaleTransfers]::Child($root,'Assets.zip')))){
+function _HServerJar($root,$profile){
+    $direct=[Ecc.HytaleTransfers]::Child($root,'HytaleServer.jar')
+    $selected=([string]$profile.Executable).Replace('/','\')
+    if($selected -in 'HytaleServer.jar','.\HytaleServer.jar',$direct){return $direct}
+    $nested=[Ecc.HytaleTransfers]::Child($root,'Server/HytaleServer.jar')
+    if($selected -in 'Server\HytaleServer.jar','.\Server\HytaleServer.jar',$nested){return $nested}
+    if([IO.File]::Exists($nested)){
+        if([IO.File]::Exists($direct)){throw 'Two Hytale server JARs found. Select the intended launcher first.'}
+        return $nested
+    }
+    return $direct
+}
+function _HFiles($root,$profile,$ecc){
+    $downloader=_HDownloader $root $profile $ecc;$items=@(foreach($pair in @(@('HytaleServer.jar',(_HServerJar $root $profile)),@('Downloader',$downloader),@('Assets.zip',[Ecc.HytaleTransfers]::Child($root,'Assets.zip')))){
         [pscustomobject]@{Name=$pair[0];FullPath=$pair[1];Exists=[IO.File]::Exists($pair[1])}
     });$all=@($items|Where-Object {-not $_.Exists}).Count -eq 0
     @{Success=$all;Message=$(if($all){'All required files are present.'}else{'Missing required files.'});Data=@{InstallRoot=$root;DownloaderPath=$downloader;Items=$items;AllPresent=$all};Logs=@()}
 }
-function _HSnapshot($root,$profile,$prefix,$operation){
+function _HSnapshot($root,$profile,$prefix,$operation,$ecc){
+    $state=[Ecc.HytaleTransfers]::StateRoot($ecc,$root)
     _HTrace $operation 'hytale-snapshot-start'
     [Ecc.HytaleTransfers]::Report($operation,'Reading Hytale mod metadata')
-    $metadata=_HRead $root 'cf_mod_metadata.json';$notes=_HRead $root 'mod_notes.json'
+    $metadata=_HReadModState $root $state 'cf_mod_metadata.json';$notes=_HReadModState $root $state 'mod_notes.json'
     $rows=[Collections.Generic.List[object]]::new()
     $missingFolders=0
     foreach($pair in @(@('mods','Enabled'),@('mods_disabled','Disabled'))){
@@ -142,13 +195,19 @@ function _HSnapshot($root,$profile,$prefix,$operation){
     _HTrace $operation 'hytale-snapshot-folders-missing' $missingFolders
     _HTrace $operation 'hytale-snapshot-mods' $rows.Count
     _HTrace $operation 'hytale-snapshot-ready'
-    @{FileStatus=(_HFiles $root $profile);Rows=$rows.ToArray();Metadata=$metadata;Notes=$notes;Running=$running}
+    @{FileStatus=(_HFiles $root $profile $ecc);Rows=$rows.ToArray();Metadata=$metadata;Notes=$notes;Running=$running}
+}
+function _HRequireProviderKey($options,$operation){
+    if($options.ApiKey -isnot [string] -or $options.ApiKey -cnotmatch '\A[!-~]{1,512}\z'){
+        _HTrace $operation 'hytale-api-key-missing'
+        throw 'CurseForge API key is missing or invalid. Configure a valid key for this profile or in Classic settings, then reopen Hytale Manager.'
+    }
 }
 function _HApi($options,$route,$operation){
     _HTrace $operation 'hytale-api-start'
     [Ecc.HytaleTransfers]::Check($operation)
     if($script:ApiFixture){return & $script:ApiFixture $route}
-    if(-not $options.ApiKey){_HTrace $operation 'hytale-api-key-missing';throw 'CurseForge API key is missing.'}
+    _HRequireProviderKey $options $operation
     $uri=([string]$options.ApiBase).TrimEnd('/')+'/'+$route
     # API keys are headers only; never include them in URLs, logs or error messages.
     try{
@@ -156,11 +215,13 @@ function _HApi($options,$route,$operation){
         $responseReceived=$false
         $response=Invoke-WebRequest -Uri $uri -Headers @{'x-api-key'=$options.ApiKey;Accept='application/json'} -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 30 -ErrorAction Stop
         if([int]$response.StatusCode -notin 200..299){throw 'Unexpected CurseForge response status.'}
+        if(([string]$response.Content).Contains($options.ApiKey)){throw 'Unexpected provider response.'}
         $responseReceived=$true
         $parsed=$response.Content|ConvertFrom-Json -ErrorAction Stop
         _HTrace $operation 'hytale-api-success'
         $parsed
     }catch{
+        if($operation -and $operation.IsCancellationRequested){throw [OperationCanceledException]::new('Hytale request cancelled.')}
         if($responseReceived){_HTrace $operation 'hytale-api-json-failed'}
         else{try{if($_.Exception.Response){_HTrace $operation 'hytale-api-http-status' ([int]$_.Exception.Response.StatusCode)}}catch{}}
         _HTrace $operation 'hytale-api-failed'
@@ -228,62 +289,31 @@ function _HValidateModDownload($path,$file,[long]$bytes,$operation){
     [Ecc.HytaleTransfers]::ValidateZip($path)
     _HTrace $operation 'hytale-mod-archive-accepted'
 }
-function _HReplaceMod($root,$source,$parameters,$newName,$metadata,$notes,$operation=$null){
+function _HReplaceMod($root,$source,$parameters,$newName,$metadata,$notes,$operation,$state){
     _HTrace $operation 'hytale-mod-replace-start'
     $old=_HModPath $root $parameters;$new=[Ecc.HytaleTransfers]::Child((Split-Path -Parent $old),(_HName $newName))
     if($new -ne $old -and [IO.File]::Exists($new)){_HTrace $operation 'hytale-mod-replace-refused';throw 'The updated filename already exists; no mod was replaced.'}
-    $recovery=[Ecc.HytaleTransfers]::Child($root,('.ecc-mod-recovery-'+[guid]::NewGuid().ToString('N')))
-    $saved=[Ecc.HytaleTransfers]::Child($recovery,'original.jar')
-    $original=[Ecc.HytaleTransfers+ModChange]::new($old,$saved,$parameters.ConfirmedReviewHash)
-    if(![IO.File]::Exists($saved)){throw 'The original mod is missing. Refresh before updating.'}
-    $destination=if($new -eq $old){$original}else{[Ecc.HytaleTransfers+ModChange]::new($new,$null,$null)}
-    $maps=@{}
-    foreach($name in @('cf_mod_metadata.json','mod_notes.json')){
-        $maps[$name]=[Ecc.HytaleTransfers+ModChange]::new([Ecc.HytaleTransfers]::Child($root,$name),[Ecc.HytaleTransfers]::Child($recovery,$name),$null)
-        if($parameters.MapVersions){$maps[$name].CheckMap($parameters.MapVersions[$name])}
-    }
-    _HTrace $operation 'hytale-mod-recovery-ready'
-    # Call returns describe this invocation; they do not certify readback, durability or UI refresh.
-    $outcome=@{Id=[guid]::NewGuid().ToString('N');StartedUtc=[datetime]::UtcNow;EndedUtc=$null;ElapsedMs=$null;Phase='replacement';FailedPhase=$null;MutationAttempts=0;MutationReturns=0;RollbackAttempts=0;RollbackReturns=0;RollbackFailures=0;Rollback='not_requested'}
-    $clock=[Diagnostics.Stopwatch]::StartNew()
+    $work=Split-Path -Parent $source
+    $encoding=[Text.UTF8Encoding]::new($true)
+    [IO.File]::WriteAllText([Ecc.HytaleTransfers]::Child($work,'cf_mod_metadata.json'),($metadata|ConvertTo-Json -Depth 16),$encoding)
+    [IO.File]::WriteAllText([Ecc.HytaleTransfers]::Child($work,'mod_notes.json'),($notes|ConvertTo-Json -Depth 16),$encoding)
     try{
-        $outcome.MutationAttempts++
-        $destination.InstallJar($source,[Ecc.HytaleTransfers]::Child($recovery,'replacement.pending'));$outcome.MutationReturns++
-        if($new -ne $old){$outcome.MutationAttempts++;$original.Retire();$outcome.MutationReturns++}
-        $outcome.Phase='metadata';$outcome.MutationAttempts++;_HWrite $root 'cf_mod_metadata.json' $metadata $maps['cf_mod_metadata.json'];$outcome.MutationReturns++
-        $outcome.Phase='notes';$outcome.MutationAttempts++;_HWrite $root 'mod_notes.json' $notes $maps['mod_notes.json'];$outcome.MutationReturns++
-        $outcome.Phase='verify'
-        foreach($change in $maps.Values){$change.VerifyInstalled()}
-        $destination.VerifyInstalled()
-        $outcome.Phase='returned'
+        [Ecc.HytaleTransfers]::InstallMod($state,$source,$old,$new,$parameters.ConfirmedReviewHash,$work,$parameters.MapVersions,$operation)
         _HTrace $operation 'hytale-mod-replace-success'
-    }catch{
-        $primary=$_;$outcome.FailedPhase=$outcome.Phase;$outcome.Phase='rollback';$outcome.Rollback='unconfirmed'
-        $recoveryErrors=[Collections.Generic.List[Exception]]::new()
-        _HTrace $operation 'hytale-mod-rollback-start'
-        # One failed recovery call must not skip the other independently owned recovery files.
-        $changes=@($destination)
-        if($new -ne $old){$changes+=$original}
-        foreach($change in ($changes+@($maps.Values))){
-            if(!$change.Changed){continue}
-            try{$outcome.RollbackAttempts++;$change.Rollback();$outcome.RollbackReturns++}catch{$recoveryErrors.Add($_.Exception)}
-        }
-        $outcome.RollbackFailures=$recoveryErrors.Count
-        $failure=$primary.Exception
-        if($recoveryErrors.Count){
-            _HTrace $operation 'hytale-mod-rollback-failed'
-            $failure=[IO.IOException]::new("Mod replacement failed; recovery calls returned $($outcome.RollbackReturns)/$($outcome.RollbackAttempts). Inspect installed files and recovery files before retrying. Recovery files: $recovery",$primary.Exception)
-        }else{$outcome.Rollback='calls_returned';_HTrace $operation 'hytale-mod-rollback-finished'}
-        try{$failure.Data['Ecc.HytaleModOutcome']=$outcome;$failure.Data['Ecc.HytaleModPrimaryError']=$primary;$failure.Data['Ecc.HytaleModRollbackErrors']=$recoveryErrors.ToArray()}catch{}
-        if($recoveryErrors.Count){throw $failure};throw $primary
-    }finally{
-        $outcome.EndedUtc=[datetime]::UtcNow;$outcome.ElapsedMs=$clock.Elapsed.TotalMilliseconds
+    }catch{_HTrace $operation 'hytale-mod-rollback-start';throw}
+}
+function _HSaveDownload($ecc,$kind,$source,$leaf,$hash){
+    # Classic installations without Desktop support predate optional retention.
+    $helper=Join-Path (Split-Path -Parent $PSScriptRoot) 'Desktop/LocalGuards.ps1'
+    if(![IO.File]::Exists($helper)){
+        if([IO.File]::Exists((Join-Path $ecc 'Config/Settings.json'))){throw 'Missing download folder support. Repair the desktop installation.'}
+        return
     }
-    # Keep the original JAR as a recovery copy rather than deleting it on an update.
-    $recovery
+    . $helper
+    $null=Save-EccDownload -Root $ecc -Kind $kind -SourcePath $source -Leaf $leaf -ExpectedHash $hash
 }
 function _InvokeHytaleActionCore {
-    param([string]$Action,[hashtable]$Profile,[string]$Prefix,[hashtable]$Parameters=@{},[hashtable]$Api=@{},$Operation,$LogQueue)
+    param([string]$Action,[hashtable]$Profile,[string]$Prefix,[hashtable]$Parameters=@{},[hashtable]$Api=@{},$Operation,$LogQueue,[string]$EccRoot=(Split-Path -Parent $PSScriptRoot))
     $downloadFailure={
         param($exception)
         while($exception){
@@ -304,14 +334,29 @@ function _InvokeHytaleActionCore {
         }
     }
     $ErrorActionPreference='Stop';$root=_HRoot $Profile;$logs=[Collections.Generic.List[string]]::new();$data=@{};$message='';$success=$true
+    $ecc=$EccRoot
+    $state=[Ecc.HytaleTransfers]::StateRoot($ecc,$root)
+    $stageRoot=$null
+    if($Action -eq 'ServerUpdate'){throw 'Use the Hytale vendor installer outside ECC, then refresh the existing server files.'}
+    if($Action -eq 'Delete'){throw 'ECC cannot retain a removed server mod. Disable it here or remove it manually with the server stopped.'}
+    if($Action -in 'Add','Toggle','UpdateMod'){
+        if($Profile.KnownGame -ne 'Hytale' -or ![IO.Directory]::Exists($root)){throw 'Select an existing Hytale server folder before changing mods.'}
+        if($Action -eq 'UpdateMod' -and !$Parameters.ConfirmedReviewHash){throw 'Review the selected mod in the desktop mod manager before updating.'}
+        [Ecc.HytaleTransfers]::Check($Operation)
+    }
+    if($Action -in 'DownloaderUpdate','DownloaderReauthorize','UpdateMod','DownloaderCommand','DownloaderVersion','DownloaderCheck','ServerCheck'){
+        [Ecc.HytaleTransfers]::Check($Operation)
+        $stageRoot=[Ecc.HytaleTransfers]::NewWork($ecc,$root,$false)
+    }
+    try{
     [Ecc.HytaleTransfers]::Report($Operation,"Hytale: $Action")
     switch($Action){
-        'Refresh' {$data.Snapshot=_HSnapshot $root $Profile $Prefix $Operation;$message='Hytale files and mods loaded.'}
-        'Files' {return _HFiles $root $Profile}
+        'Refresh' {$data.Snapshot=_HSnapshot $root $Profile $Prefix $Operation $ecc;$message='Hytale files and mods loaded.'}
+        'Files' {return _HFiles $root $Profile $ecc}
         'DownloaderAuthStatus' {
             if($Profile.KnownGame -ne 'Hytale'){throw 'Downloader login inspection requires a Hytale profile.'}
             [Ecc.HytaleTransfers]::Report($Operation,'Inspecting saved downloader login without exposing credentials')
-            $data.DownloaderLogin=_HDownloaderLoginStatus $root $Operation
+            $data.DownloaderLogin=_HDownloaderLoginStatus $state $Operation
             $message=$data.DownloaderLogin.Message+' Server authentication is separate.'
             $success=$data.DownloaderLogin.State -eq 'Present'
         }
@@ -337,15 +382,28 @@ function _InvokeHytaleActionCore {
         }
         {$_ -in @('DownloaderCommand','DownloaderVersion','DownloaderCheck','ServerCheck')} {
             $arguments=switch($Action){DownloaderVersion{'-version'} DownloaderCheck{'-check-update'} ServerCheck{'-print-version'} default{[string]$Parameters.Arguments}}
-            if($Action -eq 'ServerCheck' -and $null -ne $Parameters.Prompt){
-                $data=_HDeviceRun (_HDownloader $root $Profile) $arguments $root 960 $Operation $Parameters.Prompt
+            if($Action -eq 'DownloaderCommand' -and $arguments.Trim() -notin '-version','-check-update','-print-version'){
+                throw 'Use the managed download and update actions. Custom output paths are not supported.'
+            }
+            if($arguments.Trim() -eq '-print-version'){
+                # A version check may refresh a token or print a device code. Keep
+                # both the mutable login and raw process output out of shared state.
+                $expected=_HLoginHash $state $stageRoot
+                $seconds=if($null -ne $Parameters.Prompt){960}else{90}
+                $data=_HDeviceRun (_HDownloader $root $Profile $ecc) '-print-version' $stageRoot $seconds $Operation $Parameters.Prompt
                 $data.Output=$data.Version
-            }else{$data=[Ecc.HytaleTransfers]::Run((_HDownloader $root $Profile),$arguments,$root,90,$Operation,$LogQueue)}
+                if((_HLoginHash $stageRoot) -ne $expected){
+                    if((_HDownloaderLoginStatus $stageRoot $Operation).State -ne 'Present'){throw 'Downloader returned an invalid login. The previous login was preserved.'}
+                    [Ecc.HytaleTransfers]::InstallLogin($stageRoot,$state,$expected,$Operation)
+                }
+            }else{$data=[Ecc.HytaleTransfers]::Run((_HDownloader $root $Profile $ecc),$arguments,$stageRoot,90,$Operation,$LogQueue)}
             if($data.ExitCode -ne 0){throw "Hytale downloader exited with code $($data.ExitCode). $($data.ErrorOutput)"}
             $message=if($Action -eq 'ServerCheck'){
                 $version=_HVersion $data.Output;if(-not $version){throw 'Downloader did not return a recognizable server version.'}
-                $receipt=_HRead $root '.ecc-hytale-installed.json';$installed='';$jar=[Ecc.HytaleTransfers]::Child($root,'HytaleServer.jar')
-                if($receipt.Version -and $receipt.JarSha256 -and [IO.File]::Exists($jar) -and (Get-FileHash -LiteralPath $jar).Hash -eq $receipt.JarSha256){$installed=[string]$receipt.Version}
+                $receipt=_HRead ([Ecc.HytaleTransfers]::StateRoot($ecc,$root)) 'installed.json'
+                if(!$receipt.Version){$receipt=_HRead $root '.ecc-hytale-installed.json'}
+                $installed='';$jar=_HServerJar $root $Profile
+                if($receipt.Version -is [string] -and ![string]::IsNullOrWhiteSpace($receipt.Version) -and $receipt.JarSha256 -is [string] -and [IO.File]::Exists($jar) -and (Get-FileHash -LiteralPath $jar).Hash -eq $receipt.JarSha256){$installed=$receipt.Version}
                 $data.RemoteVersion=$version;$data.InstalledVersion=$installed;$data.DownloaderVersion=$version;$data.ZipVersion=$installed;$data.UpdateAvailable=if($installed){$installed -ne $version}else{$null}
                 if($installed){if($data.UpdateAvailable){"Update available: installed $installed; available $version."}else{"Installed server is up to date: $installed."}}else{"Available server: $version. Installed version is unknown; a downloaded ZIP does not prove installation."}
             }else{[string]$data.Output};if(-not $message){$message='Downloader command completed.'}
@@ -353,97 +411,49 @@ function _InvokeHytaleActionCore {
         'DownloaderReauthorize' {
             if($Profile.KnownGame -ne 'Hytale' -or -not $Parameters.ConfirmReset){throw 'Confirm downloader reauthorization for this Hytale profile first.'}
             _HTrace $Operation 'hytale-auth-reset-confirmed'
-            $exe=_HDownloader $root $Profile
+            $exe=_HDownloader $root $Profile $ecc
             if(-not [IO.File]::Exists($exe)){throw 'Hytale downloader is missing; install it before authentication.'}
-            $credential=[Ecc.HytaleTransfers]::Child($root,'.hytale-downloader-credentials.json')
-            $recovery=[Ecc.HytaleTransfers]::Child($root,('.ecc-downloader-credentials-'+[guid]::NewGuid().ToString('N')+'.recovery'))
-            $saved=$false;$accepted=$false;$resetStarted=$false;$lease=$null
-
+            # Authorize in a clean working directory. Leave the previous login in
+            # place until the downloader has returned a complete replacement.
+            $lease=$null
             try{
                 [Ecc.HytaleTransfers]::Check($Operation)
-                $lease=_HAcquireDownloaderLease $root $Operation
-                if([IO.File]::Exists($credential)){[IO.File]::Move($credential,$recovery);$saved=$true;_HTrace $Operation 'hytale-auth-recovery-saved'}
-                $resetStarted=$true
+                $lease=_HAcquireDownloaderLease $root $Operation $ecc
+                $expected=_HLoginHash $state
                 _HTrace $Operation 'hytale-auth-downloader-attempt'
-                $run=[Ecc.HytaleTransfers]::RunAuthentication($exe,$root,960,$Operation,$Parameters.Prompt)
+                $run=[Ecc.HytaleTransfers]::RunAuthentication($exe,$stageRoot,960,$Operation,$Parameters.Prompt)
                 if($run.ExitCode -ne 0 -or -not $run.Version){throw 'Downloader authorization did not complete. Retry and finish its browser login.'}
-                if(-not [IO.File]::Exists($credential)){throw 'Downloader did not save credentials; authorization was not accepted.'}
-                $savedStatus=_HDownloaderLoginStatus $root $Operation
-                if($savedStatus.State -ne 'Present'){throw 'Downloader saved invalid credentials or the credential file could not be read; previous credentials will be restored.'}
+                $savedStatus=_HDownloaderLoginStatus $stageRoot $Operation
+                if($savedStatus.State -ne 'Present'){throw 'Downloader did not save a valid new login. The previous login was preserved.'}
+                [Ecc.HytaleTransfers]::InstallLogin($stageRoot,$state,$expected,$Operation)
                 _HTrace $Operation 'hytale-auth-credentials-accepted'
-                $accepted=$true;$data=@{RemoteVersion=$run.Version;CredentialSaved=$true};$message='Downloader authorization completed and credentials saved. Server authentication is separate.'
+                $data=@{RemoteVersion=$run.Version;CredentialSaved=$true};$message='Downloader authorization completed and credentials saved. Server authentication is separate.'
             }finally{
-                try{if($resetStarted -and -not $accepted){
-                    _HTrace $Operation 'hytale-auth-restore-start'
-                    if([IO.File]::Exists($credential)){
-                        $failed=[Ecc.HytaleTransfers]::Child($root,('.ecc-downloader-credentials-'+[guid]::NewGuid().ToString('N')+'.failed'))
-                        [IO.File]::Move($credential,$failed)
-                    }
-                    if($saved){[IO.File]::Move($recovery,$credential)}
-                    _HTrace $Operation 'hytale-auth-restore-finished'
-                }
-                }finally{
-                    try{if($Parameters.Prompt){$Parameters.Prompt.Clear();_HTrace $Operation 'hytale-auth-prompt-cleared'}}
-                    finally{if($lease){$lease.Dispose();_HTrace $Operation 'hytale-lease-released'}}
-                }
+                try{if($Parameters.Prompt){$Parameters.Prompt.Clear();_HTrace $Operation 'hytale-auth-prompt-cleared'}}
+                finally{if($lease){$lease.Dispose();_HTrace $Operation 'hytale-lease-released'}}
             }
         }
         'DownloaderUpdate' {
             if(-not [IO.Directory]::Exists($root)){throw 'Hytale server folder does not exist.'}
-            $stageRoot=[Ecc.HytaleTransfers]::Child($root,('.ecc-downloader-'+[guid]::NewGuid().ToString('N')));[void][IO.Directory]::CreateDirectory($stageRoot)
+            [Ecc.HytaleTransfers]::Check($Operation)
             $zip=[Ecc.HytaleTransfers]::Child($stageRoot,'downloader.zip');$url=if($Parameters.DownloadUrl){$Parameters.DownloadUrl}else{'https://downloader.hytale.com/hytale-downloader.zip'}
             try{[void][Ecc.HytaleTransfers]::Download($url,$zip,$null,$Operation,60)}
             catch{[void](& $downloadFailure $_.Exception);throw}
+            $zipHash=(Get-FileHash -LiteralPath $zip -ErrorAction Stop).Hash
             $stage=[Ecc.HytaleTransfers]::Child($stageRoot,'stage');$files=[Ecc.HytaleTransfers]::Stage($zip,$stage,$false,$Operation)
             [Ecc.HytaleTransfers]::Check($Operation)
             $exe=@($files|Where-Object {[IO.Path]::GetFileName($_) -eq 'hytale-downloader-windows-amd64.exe'})
             if($exe.Count -ne 1){throw 'Downloader archive does not contain exactly one Windows downloader.'}
-            $verified=[Ecc.HytaleTransfers]::Run([Ecc.HytaleTransfers]::Child($stage,$exe[0]),'-version',$root,90,$Operation,$LogQueue)
+            $verified=[Ecc.HytaleTransfers]::Run([Ecc.HytaleTransfers]::Child($stage,$exe[0]),'-version',$stageRoot,90,$Operation,$LogQueue)
             if($verified.ExitCode -ne 0 -or -not (_HVersion $verified.Output)){throw 'Downloaded downloader failed its version check; existing downloader was preserved.'}
-            $destination=_HDownloader $root $Profile;$destinationRoot=Split-Path -Parent $destination;$leaf=Split-Path -Leaf $destination
+            $destination=[Ecc.HytaleTransfers]::ManagedDownloader($ecc,$root);$destinationRoot=Split-Path -Parent $destination;$leaf=Split-Path -Leaf $destination
             $flat=[Ecc.HytaleTransfers]::Child($stageRoot,'flat');[void][IO.Directory]::CreateDirectory($flat);[IO.File]::Copy([Ecc.HytaleTransfers]::Child($stage,$exe[0]),[Ecc.HytaleTransfers]::Child($flat,$leaf),$false)
             [Ecc.HytaleTransfers]::Check($Operation)
-            $data=[Ecc.HytaleTransfers]::Apply($flat,$destinationRoot,@($leaf),[Ecc.HytaleTransfers]::Child($stageRoot,'backup'),$Operation);$data.DownloaderPath=$destination;$data.RecoveryPath=$stageRoot;$message='Downloader updated and original backed up.'
-        }
-        'ServerUpdate' {
-            $stageRoot=[Ecc.HytaleTransfers]::Child($root,('.ecc-server-update-'+[guid]::NewGuid().ToString('N')));[void][IO.Directory]::CreateDirectory($stageRoot)
-            $zip=[Ecc.HytaleTransfers]::Child($stageRoot,'package.zip');$exe=_HDownloader $root $Profile
-            if($null -ne $Parameters.Prompt){
-                $version=(_HDeviceRun $exe '-print-version' $root 960 $Operation $Parameters.Prompt).Version
-            }else{
-                $versionResult=[Ecc.HytaleTransfers]::Run($exe,'-print-version',$root,90,$Operation,$LogQueue);if($versionResult.ExitCode -ne 0){throw 'Could not read the available server version.'};$version=_HVersion $versionResult.Output
+            if($url -ceq 'https://downloader.hytale.com/hytale-downloader.zip'){
+                _HSaveDownload $ecc Servers $zip ('hytale-downloader-'+$zipHash.Substring(0,24)+'.zip') $zipHash
             }
-            if(-not $version){throw 'Downloader did not return a recognizable server version.'}
-            if($null -ne $Parameters.Prompt){
-                $Parameters.Prompt.Clear()
-                $download=_HDeviceRun $exe ('-download-path "'+$zip+'"') $root 1800 $Operation $Parameters.Prompt
-            }else{$download=[Ecc.HytaleTransfers]::Run($exe,('-download-path "'+$zip+'"'),$root,1800,$Operation,$LogQueue)}
-            if($download.ExitCode -ne 0){throw "Server download exited with code $($download.ExitCode)."}
-            if(-not [IO.File]::Exists($zip)){throw 'Downloader completed without producing the requested new package; old ZIPs were not used.'}
-            $stage=[Ecc.HytaleTransfers]::Child($stageRoot,'stage');$files=@([Ecc.HytaleTransfers]::Stage($zip,$stage,$true,$Operation)|Where-Object {-not [Ecc.HytaleTransfers]::Persistent($_)})
-            # Honor a cancellation during final extraction before starting the shutdown/install sequence.
             [Ecc.HytaleTransfers]::Check($Operation)
-            if($Parameters.DesktopBeforeApply -is [scriptblock]){
-                & $Parameters.DesktopBeforeApply
-                [Ecc.HytaleTransfers]::Check($Operation)
-            }
-            $wasRunning=[bool](Get-ServerStatus -Prefix $Prefix).Running
-            if($wasRunning){
-                [Ecc.HytaleTransfers]::Report($Operation,'Stopping Hytale before installing verified files')
-                $stopped=Invoke-SafeShutdown -Prefix $Prefix -Quiet -SkipInGameAnnouncements
-                if($stopped -eq $false){throw 'Hytale shutdown failed; no server files were replaced.'}
-                $end=(Get-Date).AddSeconds(60);while([bool](Get-ServerStatus -Prefix $Prefix).Running){if((Get-Date) -ge $end){throw 'Hytale is still running; no server files were replaced.'};Start-Sleep -Milliseconds 250}
-            }
-            $receiptStage=[Ecc.HytaleTransfers]::Child($stage,'.ecc-hytale-installed.json')
-            [Ecc.HytaleTransfers]::WriteAtomic($receiptStage,(@{Version=$version;JarSha256=(Get-FileHash -LiteralPath ([Ecc.HytaleTransfers]::Child($stage,'HytaleServer.jar'))).Hash;InstalledAtUtc=[datetime]::UtcNow.ToString('o')}|ConvertTo-Json))
-            $files+=@('.ecc-hytale-installed.json');$data=[Ecc.HytaleTransfers]::Apply($stage,$root,$files,[Ecc.HytaleTransfers]::Child($stageRoot,'backup'),$Operation)
-            $data.WasRunning=$wasRunning;$data.Restarted=$false;$data.RecoveryPath=$stageRoot;$data.DownloadedZip=$zip;$data.InstallRoot=$root
-            if($wasRunning -and $Parameters.AutoRestart){
-                [Ecc.HytaleTransfers]::Report($Operation,'Restarting Hytale after verified installation')
-                try{$started=Start-GameServer -Prefix $Prefix;$data.Restarted=($started -eq $true -or $started -eq 'already_running')}catch{$data.RestartError=$_.Exception.Message}
-                if(-not $data.Restarted){$success=$false;$message='Server files were installed, but Hytale restart failed. The original files are backed up.'}
-            }
-            if(-not $message){$message='Hytale server files installed; user data preserved.'}
+            $data=[Ecc.HytaleTransfers]::InstallDownloader($ecc,$root,$stageRoot,$Operation);$data.DownloaderPath=$destination;$message='Downloader updated and verified.'
         }
         'Search' {
             if(-not $Parameters.Query){throw 'Enter a CurseForge search term.'}
@@ -454,11 +464,13 @@ function _InvokeHytaleActionCore {
         'Link' {
             $path=_HModPath $root $Parameters;$info=_HProject $Api ([int]$Parameters.ProjectId) $Profile $Operation
             $installed=_HVerifiedInstalled $path $info $Operation;$hash=if($installed){(Get-FileHash -LiteralPath $path).Hash}else{''}
-            $map=_HRead $root 'cf_mod_metadata.json';$map[$Parameters.FileName]=_HMeta $info $installed $hash;_HWrite $root 'cf_mod_metadata.json' $map
+            $map=_HReadModState $root $state 'cf_mod_metadata.json';$map[$Parameters.FileName]=_HMeta $info $installed $hash;_HWrite $root 'cf_mod_metadata.json' $map $ecc
             $message=if($installed){'Project linked; installed file identity verified.'}else{'Project linked; installed file identity remains unknown.'}
         }
         'CheckMods' {
-            $map=_HRead $root 'cf_mod_metadata.json';$failures=[Collections.Generic.List[string]]::new();$keys=@($map.Keys)
+            $map=_HReadModState $root $state 'cf_mod_metadata.json';$failures=[Collections.Generic.List[string]]::new();$keys=@($map.Keys)
+            # A batch with no usable key must not rewrite every link as a failed check.
+            if($keys.Count -and !$script:ApiFixture){_HRequireProviderKey $Api $Operation}
             for($i=0;$i -lt $keys.Count;$i++){
                 $key=$keys[$i];[Ecc.HytaleTransfers]::Report($Operation,"Checking linked mod $key",$i,$keys.Count)
                 try{$info=_HProject $Api ([int]$map[$key].ProjectId) $Profile $Operation;$path=@([Ecc.HytaleTransfers]::Child($root,"mods/$key"),[Ecc.HytaleTransfers]::Child($root,"mods_disabled/$key"))|Where-Object {[IO.File]::Exists($_)}|Select-Object -First 1
@@ -475,18 +487,19 @@ function _InvokeHytaleActionCore {
                     $map[$key].CheckError=$reason
                     $failures.Add("$key : $reason")
                 }
-            };_HWrite $root 'cf_mod_metadata.json' $map;$data.Failures=$failures.ToArray();$success=$failures.Count -eq 0;$message="Checked $($keys.Count) linked mods; $($failures.Count) checks failed.";$logs.AddRange([string[]]$failures.ToArray())
+            };_HWrite $root 'cf_mod_metadata.json' $map $ecc;$data.Failures=$failures.ToArray();$success=$failures.Count -eq 0;$message="Checked $($keys.Count) linked mods; $($failures.Count) checks failed.";$logs.AddRange([string[]]$failures.ToArray())
         }
         'UpdateMod' {
-            $old=_HModPath $root $Parameters;$map=_HRead $root 'cf_mod_metadata.json';$meta=$map[$Parameters.FileName];if(-not $meta){throw 'Link this mod to a CurseForge project first.'}
+            $old=_HModPath $root $Parameters;$map=_HReadModState $root $state 'cf_mod_metadata.json';$meta=$map[$Parameters.FileName];if(-not $meta){throw 'Link this mod to a CurseForge project first.'}
             if($Parameters.ConfirmedProject -and [int]$meta.ProjectId -ne $Parameters.ConfirmedProject){throw 'Project link changed before download.'}
             $info=_HProject $Api ([int]$meta.ProjectId) $Profile $Operation;$file=$info.Latest;$newName=_HName ([string]$file.fileName)
+            if($newName -ieq $Parameters.FileName){throw 'Install this same-name mod update manually with the server stopped.'}
             # An update can rename the JAR to a path reserved for local recovery.
             if($Parameters.ReservedMods -and $Parameters.ReservedMods.ContainsKey($newName)){
                 throw 'The update name belongs to a managed mod. Review Existing mods or pack recovery before updating.'
             }
             $url=[string]$file.downloadUrl;if(-not $url){$url=[string](_HApi $Api "mods/$($meta.ProjectId)/files/$($file.id)/download-url" $Operation).data};if(-not $url){throw 'CurseForge does not permit downloading this file. Open its mod page.'}
-            $temp=[Ecc.HytaleTransfers]::Child($root,('.ecc-mod-download-'+[guid]::NewGuid().ToString('N')+'.jar'))
+            $temp=[Ecc.HytaleTransfers]::Child($stageRoot,'download.jar')
             $update=@{Id=[guid]::NewGuid().ToString('N');StartedUtc=[datetime]::UtcNow;EndedUtc=$null;ElapsedMs=$null;Phase='download';FailedPhase=$null;DownloadAttempted=$false;DownloadReturned=$false;ValidationReturned=$false;ReplacementAttempted=$false;ReplacementReturned=$false;CleanupAttempted=$false;CleanupReturned=$false;Temporary='not_observed'}
             $updateClock=[Diagnostics.Stopwatch]::StartNew();$primary=$null;$cleanupError=$null
             try{
@@ -496,16 +509,20 @@ function _InvokeHytaleActionCore {
                 _HValidateModDownload $temp $file $bytes $Operation
                 [Ecc.HytaleTransfers]::Check($Operation)
                 $Parameters.MapVersions=@{}
-                $map=_HRead $root 'cf_mod_metadata.json' $Parameters.MapVersions
+                $map=_HReadModState $root $state 'cf_mod_metadata.json' $Parameters.MapVersions
                 if([int]$map[$Parameters.FileName].ProjectId -ne [int]$meta.ProjectId -or
                    ($Parameters.ConfirmedProject -and [IO.File]::GetLastWriteTimeUtc($old).Ticks -ne $Parameters.ConfirmedWriteTime)){
                     throw 'The selected mod or project changed during download. Refresh before updating.'
                 }
                 $update.ValidationReturned=$true;$update.Phase='prepare_maps'
-                $notes=_HRead $root 'mod_notes.json' $Parameters.MapVersions;$newMeta=_HMeta $info ([int]$file.id) ((Get-FileHash -LiteralPath $temp).Hash)
+                $notes=_HReadModState $root $state 'mod_notes.json' $Parameters.MapVersions;$newMeta=_HMeta $info ([int]$file.id) ((Get-FileHash -LiteralPath $temp).Hash)
                 $null=$map.Remove($Parameters.FileName);$map[$newName]=$newMeta;if($notes.ContainsKey($Parameters.FileName)){$notes[$newName]=$notes[$Parameters.FileName];if($newName -ne $Parameters.FileName){$null=$notes.Remove($Parameters.FileName)}}
+                [Ecc.HytaleTransfers]::ValidateMod($temp)
+                $update.Phase='retain_download'
+                _HSaveDownload $ecc Mods $temp ('hytale-'+[int]$info.Project.id+'-'+[int]$file.id+'.jar') $newMeta.InstalledSha256
+                [Ecc.HytaleTransfers]::Check($Operation)
                 $update.Phase='replacement';$update.ReplacementAttempted=$true
-                $data.RecoveryPath=_HReplaceMod $root $temp $Parameters $newName $map $notes $Operation;$update.ReplacementReturned=$true;$message='Mod updated and verified; enabled state and notes preserved.'
+                _HReplaceMod $root $temp $Parameters $newName $map $notes $Operation $state;$update.ReplacementReturned=$true;$message='Mod updated and verified; enabled state and notes preserved.'
             }catch{$primary=$_;$update.FailedPhase=$update.Phase}
             # Cleanup is independent of replacement. A returned copy is not undone by a locked temp.
             $transfer=if($primary -and !$update.DownloadReturned){& $downloadFailure $primary.Exception}
@@ -529,41 +546,20 @@ function _InvokeHytaleActionCore {
         }
         'Add' {
             $sources=@($Parameters.Paths);if(-not $sources.Count){throw 'Choose mod files to add.'}
-            $targets=@{};foreach($source in $sources){$name=_HName ([IO.Path]::GetFileName($source));[Ecc.HytaleTransfers]::ValidateZip($source);$target=[Ecc.HytaleTransfers]::Child($root,"mods/$name");if([IO.File]::Exists($target) -or $targets.ContainsKey($target)){throw "Mod $name already exists; no files were added."};$targets[$target]=$source}
-            $added=[Collections.Generic.List[string]]::new()
-            try{
-                foreach($target in $targets.Keys){
-                    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $target))
-                    [IO.File]::Copy($targets[$target],$target,$false)
-                    $added.Add($target)
-                }
-            }catch{
-                $original=$_
-                $rollback=@{CopiesReturned=$added.Count;DeleteReturned=0;DeleteUnconfirmed=0;CurrentCopy='unconfirmed'}
-                $firstDelete=$null
-                foreach($target in $added){
-                    try{[IO.File]::Delete($target);$rollback.DeleteReturned++}
-                    catch{$rollback.DeleteUnconfirmed++;if(!$firstDelete){$firstDelete=$_}}
-                }
-                try{
-                    $original.Exception.Data['Ecc.HytaleAddOutcome']=$rollback
-                    if($firstDelete){$original.Exception.Data['Ecc.HytaleAddCleanup']=$firstDelete}
-                    if($firstDelete -and $null -ne $LogQueue){[void]$LogQueue.Enqueue('[WARN][Hytale] Mod copy rollback incomplete. Inspect the mod folder before retrying.')}
-                }catch{}
-                throw
-            }
-            $message="$($added.Count) mods added."
+            [Ecc.HytaleTransfers+ModChange]::AddMods($root,[string[]]$sources,$Operation)
+            $message="$($sources.Count) mods added."
+
         }
-        'Toggle' {$source=_HModPath $root $Parameters;$folder=if($Parameters.Status -eq 'Enabled'){'mods_disabled'}else{'mods'};$target=[Ecc.HytaleTransfers]::Child($root,"$folder/$($Parameters.FileName)");if([IO.File]::Exists($target)){throw 'The destination already contains this mod; no file was overwritten.'};[void][IO.Directory]::CreateDirectory((Split-Path -Parent $target));[IO.File]::Move($source,$target);$message='Mod enabled state changed.'}
-        'Delete' {
-            $path=_HModPath $root $Parameters;$recovery=[Ecc.HytaleTransfers]::Child($root,('.ecc-deleted-mod-'+[guid]::NewGuid().ToString('N')+'.jar'))
-            if($Parameters.ConfirmedReviewHash){[Ecc.HytaleTransfers+ModChange]::MoveReviewed($path,$recovery,$Parameters.ConfirmedReviewHash)}
-            else{[IO.File]::Move($path,$recovery)}
-            # Keep notes/link metadata so restoring the original filename also restores its information.
-            $data.RecoveryPath=$recovery;$message='Mod removed from its load folder; a recovery copy and notes were kept.'
+        'Toggle' {
+            $source=_HModPath $root $Parameters
+            $folder=if($Parameters.Status -eq 'Enabled'){'mods_disabled'}else{'mods'}
+            $target=[Ecc.HytaleTransfers]::Child($root,"$folder/$($Parameters.FileName)")
+            [Ecc.HytaleTransfers+ModChange]::MoveReviewed($source,$target,$Parameters.ConfirmedReviewHash)
+            $message='Mod enabled state changed.'
         }
-        'Notes' {$name=_HName ([string]$Parameters.FileName);$notes=_HRead $root 'mod_notes.json';$notes[$name]=[string]$Parameters.Text;_HWrite $root 'mod_notes.json' $notes;$message='Mod notes saved.'}
-        'Conflicts' {$snapshot=_HSnapshot $root $Profile $Prefix $Operation;$groups=@($snapshot.Rows|Where-Object Status -eq Enabled|Group-Object {($_.DisplayName -replace '[^a-zA-Z0-9]','').ToLowerInvariant()}|Where-Object Count -gt 1);$data.Conflicts=@($groups|ForEach-Object {($_.Group.FileName -join '; ')});$message=if($groups.Count){'Potential duplicate enabled mods: '+($data.Conflicts -join '; ')}else{'No obvious duplicate enabled mods found. This does not validate runtime compatibility.'}}
+
+        'Notes' {$name=_HName ([string]$Parameters.FileName);$notes=_HReadModState $root $state 'mod_notes.json';$notes[$name]=[string]$Parameters.Text;_HWrite $root 'mod_notes.json' $notes $ecc;$message='Mod notes saved.'}
+        'Conflicts' {$snapshot=_HSnapshot $root $Profile $Prefix $Operation $ecc;$groups=@($snapshot.Rows|Where-Object Status -eq Enabled|Group-Object {($_.DisplayName -replace '[^a-zA-Z0-9]','').ToLowerInvariant()}|Where-Object Count -gt 1);$data.Conflicts=@($groups|ForEach-Object {($_.Group.FileName -join '; ')});$message=if($groups.Count){'Potential duplicate enabled mods: '+($data.Conflicts -join '; ')}else{'No obvious duplicate enabled mods found. This does not validate runtime compatibility.'}}
         'Configs' {$name=([string]$Parameters.DisplayName -replace '[^a-zA-Z0-9]','').ToLowerInvariant();if(-not $name){throw 'Select a mod to browse its configuration.'};foreach($folder in @('mods','mods_disabled','config','configs')){$path=[Ecc.HytaleTransfers]::Child($root,$folder);if([IO.Directory]::Exists($path)){$match=Get-ChildItem -LiteralPath $path -Directory -ErrorAction Stop|Where-Object {(($_.Name -replace '[^a-zA-Z0-9]','').ToLowerInvariant()).Contains($name)}|Select-Object -First 1;if($match){$data.Path=$match.FullName;break}}};if(-not $data.Path){throw 'No likely configuration folder was found for this mod.'};$message='Configuration folder found.'}
         default {throw "Unknown Hytale action: $Action"}
     }
@@ -571,7 +567,7 @@ function _InvokeHytaleActionCore {
         # Action-step return and refreshed view are separate facts. Never replay a mutation here.
         $refresh=@{Id=[guid]::NewGuid().ToString('N');Action=$Action;ActionStepReturned=$true;ActionReportedSuccess=[bool]$success;SnapshotAttempted=$true;SnapshotReturned=$false;StartedUtc=[datetime]::UtcNow;EndedUtc=$null;ElapsedMs=$null}
         $refreshClock=[Diagnostics.Stopwatch]::StartNew()
-        try{$data.Snapshot=_HSnapshot $root $Profile $Prefix $Operation;$refresh.SnapshotReturned=$true}
+        try{$data.Snapshot=_HSnapshot $root $Profile $Prefix $Operation $ecc;$refresh.SnapshotReturned=$true}
         catch{
             $primary=$_
             $context='The Hytale action step returned, but refreshing the manager view failed. Changes may already be saved; inspect files before repeating the action.'
@@ -582,16 +578,26 @@ function _InvokeHytaleActionCore {
         $data.ActionRefresh=$refresh
     }
     @{Success=$success;Message=$message;Data=$data;Logs=$logs.ToArray()}
+    }finally{
+        if($stageRoot){
+            try{[Ecc.HytaleTransfers]::ClearWork($stageRoot)}
+            catch{
+                if($null -ne $LogQueue){[void]$LogQueue.Enqueue("[WARN][Hytale] Could not remove temporary ECC work files. Check $stageRoot before retrying.")}
+                Write-Warning "Could not remove Hytale temporary files in $stageRoot."
+            }
+        }
+    }
 }
 function Invoke-EccHytaleAction {
-    param([string]$Action,[hashtable]$Profile,[string]$Prefix,[hashtable]$Parameters=@{},[hashtable]$Api=@{},$Operation,$LogQueue)
+    param([string]$Action,[hashtable]$Profile,[string]$Prefix,[hashtable]$Parameters=@{},[hashtable]$Api=@{},$Operation,$LogQueue,[string]$EccRoot=(Split-Path -Parent $PSScriptRoot))
     $span=[Ecc.Diagnostics]::Begin("Hytale:$Action",'HytaleManagement.psm1:239',$null)
     $lease=$null
     $actionClock=[Diagnostics.Stopwatch]::StartNew()
     _HTrace $Operation 'hytale-action-start'
     _HTrace $Operation ('hytale-action-'+([string]$Action).ToLowerInvariant())
     try{
-        if($Action -in @('DownloaderAuthStatus','DownloaderCommand','DownloaderVersion','DownloaderCheck','ServerCheck','DownloaderUpdate','ServerUpdate')){$lease=_HAcquireDownloaderLease (_HRoot $Profile) $Operation}
+        if($EccRoot -notmatch '^[A-Za-z]:[\\/]' -or $EccRoot.Replace('/','\').TrimEnd('\') -ine (Split-Path -Parent $PSScriptRoot).TrimEnd('\')){throw 'Use the current portable ECC installation for Hytale storage.'}
+        if($Action -in @('DownloaderAuthStatus','DownloaderCommand','DownloaderVersion','DownloaderCheck','ServerCheck','DownloaderUpdate')){$lease=_HAcquireDownloaderLease (_HRoot $Profile) $Operation $EccRoot}
         $result=_InvokeHytaleActionCore @PSBoundParameters
         _HTrace $Operation $(if($result -and $result.Success){'hytale-action-success'}else{'hytale-action-failed'})
         [Ecc.Diagnostics]::ResultObject($span,$result)

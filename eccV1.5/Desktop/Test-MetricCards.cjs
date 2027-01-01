@@ -1,6 +1,6 @@
 const fs=require('fs'),path=require('path'),os=require('os'),{spawn}=require('child_process'),{pathToFileURL}=require('url')
 const wait=ms=>new Promise(r=>setTimeout(r,ms)),tmp=fs.mkdtempSync(path.join(os.tmpdir(),'ecc5b-'))
-const child=spawn(process.env.ECC_TEST_CHROME||process.env.CHROME||path.join(process.env.ProgramFiles,'Google','Chrome','Application','chrome.exe'),['--headless=new','--disable-background-networking','--no-first-run','--disable-sync','--no-default-browser-check','--remote-debugging-port=0','--user-data-dir='+tmp,'about:blank'],{windowsHide:true,stdio:'ignore'})
+const child=spawn('C:/Program Files/Google/Chrome/Application/chrome.exe',['--headless=new','--disable-background-networking','--no-first-run','--disable-sync','--no-default-browser-check','--remote-debugging-port=0','--user-data-dir='+tmp,'about:blank'],{windowsHide:true,stdio:'ignore'})
 async function main(){
 const info=path.join(tmp,'DevToolsActivePort')
 for(let i=0;i<100&&!fs.existsSync(info);i++)await wait(100)

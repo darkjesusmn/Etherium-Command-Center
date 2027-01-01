@@ -179,20 +179,29 @@ internal sealed class PerformanceHistory
             var line=lines[""];
             if(at<=line.Latest)return;
             var disks=Get(host,"disks");
-            var disk=disks.ValueKind==JsonValueKind.Array?
-                disks.EnumerateArray().FirstOrDefault(d=>Text(d,"drive")==item.Drive):default;
+            var volumes=Volumes(disks);
+            VolumeReading? capacity=null;
+            JsonElement disk=default;
+            if(volumes!=null&&DriveLetter(item.Drive) is char letter){
+                capacity=volumes.GetValueOrDefault(letter);
+                foreach(var candidate in disks.EnumerateArray()){
+                    if(DriveLetter(Text(candidate,"drive"))!=letter)continue;
+                    if(disk.ValueKind!=JsonValueKind.Undefined){disk=default;break;}
+                    disk=candidate;
+                }
+            }
             var cpu=Value(host,"cpu",100);
             var ram=Value(host,"ram");
             var total=Value(host,"ramTotal");
             if(ram>total)ram=null;
-            latest=new(at,cpu,ram,total){Volumes=Volumes(disks)};
+            latest=new(at,cpu,ram,total){Volumes=volumes};
             var uptime=Environment.TickCount64/1000;
             var moved=line.Drive!=null&&line.Drive!=item.Drive;
             string? change=moved?"ECC drive changed":uptime<line.HostUptime?"Host restarted":null;
             line.Drive=item.Drive is {Length:2} drive&&char.IsAsciiLetter(drive[0])&&drive[1]==':'?drive:null;
             line.HostUptime=uptime;
             Add(line,at,cpu,ram,Value(host,"cpuTemp",200),Value(host,"gpuTemp",200),
-                moved?null:Value(disk,"free"),Value(disk,"total"),Value(disk,"read"),Value(disk,"write"),uptime,marker:change);
+                moved||capacity?.Total==null?null:capacity.Free,capacity?.Total,Value(disk,"read"),Value(disk,"write"),uptime,marker:change);
             return;
         }
         foreach(var key in item.Crashes){
@@ -226,9 +235,12 @@ internal sealed class PerformanceHistory
 
     private static void Guard(string path)
     {
-        try{
-            if((File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)throw new IOException("Linked storage.");
-        }catch(FileNotFoundException){}
+        // Recheck the parent chain at checkpoint time as well as at startup.
+        for(string? part=Path.GetFullPath(path);part!=null;part=Path.GetDirectoryName(part)){
+            try{
+                if((File.GetAttributes(part)&FileAttributes.ReparsePoint)!=0)throw new IOException("Linked storage.");
+            }catch(FileNotFoundException){}catch(DirectoryNotFoundException){}
+        }
     }
 
     private void Load(string file)
@@ -303,12 +315,13 @@ internal sealed class PerformanceHistory
         }
     }
 
-    private void Save(string file)
+    private void Save(string dataRoot,string file)
     {
         var timer=Stopwatch.StartNew();
         try{
             Prune(now());
             string temp=file+".tmp";
+            StorageInventory.CheckOwnership(dataRoot);
             Guard(file);
             Guard(temp);
             if(File.Exists(temp))File.Delete(temp);
@@ -316,6 +329,8 @@ internal sealed class PerformanceHistory
                 JsonSerializer.Serialize(stream,lines);
                 stream.Flush(true);
             }
+            StorageInventory.CheckOwnership(dataRoot);
+            Guard(file);
             File.Move(temp,file,true);
             if(warning!=null)DesktopTrace.Log("CONTEXT",Area,"History storage recovered.");
             warning=null;
@@ -327,9 +342,11 @@ internal sealed class PerformanceHistory
 
     private async Task Run(string root)
     {
+        var dataRoot=root;
         FileStream? lease=null;
         string? path=null;
         try{
+            StorageInventory.CheckOwnership(dataRoot);
             Guard(root);
             foreach(var name in new[]{"Logs","Desktop","PerformanceHistory"}){
                 root=Path.Combine(root,name);
@@ -355,12 +372,12 @@ internal sealed class PerformanceHistory
                 lock(gate)Ingest(item);
                 dirty=true;
                 if(path!=null&&Environment.TickCount64>=next){
-                    Save(path);
+                    Save(dataRoot,path);
                     next=Environment.TickCount64+300000;
                     dirty=warning!=null;
                 }
             }
-            if(path!=null&&dirty)Save(path);
+            if(path!=null&&dirty)Save(dataRoot,path);
             DesktopTrace.Log("DEBUG",Area,"History worker stopped.");
         }
     }

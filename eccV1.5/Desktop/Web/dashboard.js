@@ -56,14 +56,15 @@ function buildDashboard(){
     for(const [name,glyph] of Object.entries({'Server Control':'Profiles','Server Manager':'manager','Server Commands':'commands','Profile Editor':'editor','Config Editor':'code','Log Explorer':'search'})){
       action(name,glyph,()=>openProfile(p,name))
     }
-    if(p.special)action(p.special,gameTools(p.id)[p.special],()=>openProfile(p,p.special))
+    const shortcut=p.special&&gameTools(p.id,p.setup?.editionId)[p.special]
+    if(shortcut)action(p.special,shortcut,()=>openProfile(p,p.special))
     menu.append(document.createElement('hr'))
     if(nativeProfiles&&serverLocked(p)){
       action(p.shutdown?shutdownStage(p).label:serverBatch?'Operation in progress':'Checking server…','clock',null)
     }else if(p.online){
       action('Restart','refresh',()=>confirmTargets('Restart',[p]))
       action('Stop','stop',()=>confirmTargets('Stop',[p]))
-    }else if(missing(p))action('Install server','down',()=>openProfile(p,p.special))
+    }else if(missing(p))action('Review manual setup','Profiles',()=>openProfile(p,p.special))
     else if(!ready(p))action('Authorize server','play',()=>{openProfile(p,'Server Control');startSelected()})
     else action('Start','play',()=>confirmTargets('Start',[p]))
     menu.showPopover()
@@ -99,11 +100,11 @@ function buildDashboard(){
       const uptime=(seconds>=86400?Math.floor(seconds/86400)+'d ':'')+
         (seconds>=3600?Math.floor(seconds/3600)%24+'h ':'')+Math.floor(seconds/60)%60+'m'
       const state=nativeProfiles?serverState(p):p.online?'Online':missing(p)?'Setup needed':'Stopped'
-      const running=p.online&&!serverStatusError
+      const running=p.online&&(!nativeProfiles||headerStatusFresh(p,serverStatusError,now))
       set(label,p.profile+' ['+p.prefix+']')
       set(cells[1],state)
-      setTip(cells[1],p.serverError||(!running?'':p.login?.joinable?'Joinable confirmed':'Joinability unverified'))
-      set(cells[2],running?measurement(p.players,' / '+p.capacity):'—')
+      setTip(cells[1],p.serverError||(!running?'':state.startsWith('Joinable')?'Joinable confirmed':'Joinability unverified'))
+      set(cells[2],running?playerReading(p,now):'—')
       set(cells[3],running?measurement(p.cpu,'%'):'—')
       set(cells[4],running?measurement(p.ram,nativeProfiles?' GiB':' GB'):'—')
       set(cells[5],running&&p.started?uptime:'—')
@@ -113,7 +114,7 @@ function buildDashboard(){
   return now=>{
     while(rows.length<profiles.length)rows.push(addRow(profiles[rows.length]))
     const active=profiles.filter(p=>p.online)
-    const running=serverStatusError?'Status unavailable':active.length+' / '+profiles.length+' running'
+    const running=serverStatusError||nativeProfiles&&profiles.some(p=>!headerStatusFresh(p,serverStatusError,now))?'Status unavailable':active.length+' / '+profiles.length+' running'
     const count=totalPlayers(),players=count+(count===1?' player':' players')
     if(runningTotal.textContent!==running)runningTotal.textContent=running
     if(playerTotal.textContent!==players)playerTotal.textContent=players

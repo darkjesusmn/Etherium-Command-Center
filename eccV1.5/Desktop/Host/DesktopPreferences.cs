@@ -43,3 +43,4 @@ internal sealed partial class DesktopWindow
         initialWindow=false;
     }
 }
+

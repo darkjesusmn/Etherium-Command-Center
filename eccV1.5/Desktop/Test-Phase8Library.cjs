@@ -20,7 +20,7 @@ function fixture(){
   const messages={ready:'No missing requirements found.',optional:'Command credential missing.',pending:'Config pending first launch.',blocked:'Launcher missing.',mismatch:'Command ports differ.'}
   host.postMessage=({type,requestId,profile,level,area,durationMs,description})=>{
     calls.push({type,level,area,profile,durationMs,description,phase:window.framePhase})
-    if(!requestId)return
+    if(type==='desktop.diagnostic'||!requestId)return
     const reply={requestId,result:{},layouts:{},servers:[],ok:true}
     if(type==='settings.request')reply.result.values={Theme:'High Contrast'}
     if(type==='profiles.list')Object.assign(reply,{profiles:rows,defaults:[],issues:window.fixtureIssues||[]})

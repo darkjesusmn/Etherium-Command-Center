@@ -79,6 +79,25 @@ function Assert-Failure($Action,$Pattern){
     try{$null=& $Action}catch{if($_.Exception.Message -notmatch $Pattern){throw};return}
     throw "Expected failure matching $Pattern"
 }
+function Add-LegacyFixture($Id){
+    # Construct old recovery data only after new metadata-only behavior has
+    # been verified. Use publisher fixture bytes, never copy the game files.
+    $store="$base\Requirements\GameWork\Mods\MC"
+    $history=Read-EccModIndex $store
+    $entry=$history.Rows | Where-Object Id -eq $Id
+    if(!$entry.NoRestore -or [IO.Directory]::Exists("$store\$Id\files")){throw 'Update retained server files.'}
+    Assert-Failure {Run-ModFixture @{op='Restore';transactionId=$Id}} 'No previous server files'
+    $entry.PSObject.Properties.Remove('NoRestore')
+    $record=Get-Content -LiteralPath "$store\$Id\receipt.json" -Raw | ConvertFrom-Json
+    foreach($item in $record.Files){
+        if(!$item.Before){continue}
+        $file="$store\$Id\files\$($item.Path)"
+        $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))
+        $release=switch([IO.Path]::GetFileName($file)){'core.jar'{'11'} 'lib.jar'{'21'} default{throw 'Unexpected fixture input.'}}
+        [IO.File]::WriteAllBytes($file,$script:binary[$release])
+    }
+    Save-EccModIndex $history
+}
 function Invoke-WorkerProbe($Action,$Id){
     $req=@{prefix='MC';operation='Mod';op=$Action;transactionId=$Id;profileRevision=$policy.Revision}
     $raw=Invoke-GameFixtureWorker $req $base
@@ -154,7 +173,7 @@ try{
     $script:interrupted='11'
     try{Assert-Failure {Run-ModFixture $request} 'Incomplete transfer'}finally{if($script:receiver){$script:receiver.Dispose()}}
     $script:interrupted=''
-    if([IO.Directory]::GetFileSystemEntries("$gameDir\mods").Length -or [IO.Directory]::GetFileSystemEntries("$base\Requirements\Downloads\ModStaging").Length){throw 'Partial transfer left files.'}
+    if([IO.Directory]::GetFileSystemEntries("$gameDir\mods").Length -or [IO.Directory]::GetFileSystemEntries("$base\Requirements\GameWork\ModStaging").Length){throw 'Partial transfer left files.'}
     $savedProgress=$policy.Progress
     $policy.Progress={param($label) if($label -eq 'Downloading files'){[IO.File]::WriteAllText("$manual.disabled",'manual copy')}}
     Assert-Failure {Run-ModFixture $request} 'disabled copy appeared'
@@ -189,6 +208,7 @@ try{
     $updated=Run-ModFixture $request
     $history=Invoke-WorkerProbe History
     if($history.history.Count -ne 2 -or $history.history[1].CanRestore -or (Test-Path $manual)){throw 'Superseded install or rename failed.'}
+    Add-LegacyFixture $updated.transactionId
     $null=Invoke-WorkerProbe Restore $updated.transactionId
     if(!(Test-Path $manual) -or (Test-Path "$gameDir\mods\core-next.jar")){throw 'Worker restore failed.'}
     $script:db['1'].allowModDistribution=$false
@@ -217,6 +237,7 @@ try{
     if(!(Test-Path "$gameDir\mods\extra.jar") -or (Get-EccModHash "$gameDir\mods\core-next.jar") -ne (Get-EccModHash $local)){throw 'Local deployment failed.'}
     $localRequest.op='Plan'
     if((Run-ModFixture $localRequest).plan.ok){throw 'Repeated local import was accepted.'}
+    Add-LegacyFixture $manualInstall.transactionId
     $null=Run-ModFixture @{op='Restore';transactionId=$manualInstall.transactionId}
     if(!(Test-Path $manual) -or (Test-Path "$gameDir\mods\extra.jar") -or !(Test-Path $local)){throw 'Local restore failed.'}
     foreach($title in 'Minecraft','Hytale'){
@@ -322,9 +343,9 @@ try{
                 (Test-Path "$gameDir\ECC-ServerPacks\4") -or [IO.File]::ReadAllText("$gameDir\config\new.toml") -ne 'enabled=true' -or
                 [Convert]::ToBase64String([IO.File]::ReadAllBytes("$gameDir\mods\extra.jar")) -ne [Convert]::ToBase64String($script:binary['31'])){throw 'Active modpack was not applied to the server.'}
             if([IO.File]::ReadAllText($config) -ne 'custom' -or [IO.File]::ReadAllText($world) -ne 'save'){throw 'Pack update replaced operator data.'}
-            $current=Get-MinecraftLayout $gameDir
+            $current=Get-MinecraftLayout $gameDir $policy
             if(!$current.protectedPack -or $current.packConflict -or $current.packProjectId -ne '4' -or $current.packFileId -ne '43' -or
-                $current.packVersionSource -ne 'ECC-Pack.json'){throw 'Updated pack receipt was not detected.'}
+                $current.packVersionSource -ne 'ECC history' -or (Test-Path "$gameDir\ECC-Pack.json")){throw 'Updated pack receipt was not detected.'}
             $script:files.Remove('43')
             $report=Run-ModFixture $compare
             if(($report.versions|Where-Object id -eq '44').comparison -ne 'Recorded release' -or $report.comparison -match 'missing'){
@@ -347,12 +368,13 @@ try{
             'PASS paired Minecraft release identity, unavailable server ZIP and unlisted server ZIP comparisons.'
             [IO.File]::AppendAllText($edited,'local edit after update')
             $localHashes[$custom[0]]=Get-EccModHash $edited
+            Add-LegacyFixture $active.transactionId
             $null=Run-ModFixture @{op='Restore';transactionId=$active.transactionId}
             foreach($relative in $custom){
                 if((Get-EccModHash (Join-Path $gameDir $relative)) -ne $localHashes[$relative]){throw "Pack undo replaced $relative."}
             }
             if((Test-Path "$gameDir\kubejs\server_scripts\new.js") -or (Test-Path "$gameDir\resourcepacks\new.zip")){throw 'Pack undo left new scripts or resources.'}
-            $restored=Get-MinecraftLayout $gameDir
+            $restored=Get-MinecraftLayout $gameDir $policy
             if((Test-Path "$gameDir\ECC-Pack.json") -or $restored.packConflict -or $restored.packFileId -ne '41'){throw 'Pack identity did not roll back.'}
             if((Get-EccModHash $manual) -ne $prior -or (Get-EccModHash "$gameDir\mods\lib.jar") -ne $priorLib -or (Test-Path "$gameDir\mods\extra.jar") -or
                 (Test-Path "$gameDir\config\new.toml") -or [IO.File]::ReadAllText($config) -ne 'custom' -or [IO.File]::ReadAllText($world) -ne 'save'){throw 'Active pack undo failed.'}
@@ -371,11 +393,12 @@ try{
         $pack.op='Apply'
         $pack.token=$review.token
         $published=Run-ModFixture $pack $title
-        if(!(Test-Path "$gameDir\ECC-ServerPacks\$pidKey\config\server.properties")){throw 'Pack target missing.'}
+        $portablePack=Get-EccDetachedPack $base $gameDir $pidKey
+        if((Test-Path "$gameDir\ECC-ServerPacks") -or !(Test-Path "$portablePack\config\server.properties")){throw 'Pack target missing.'}
         $pack.op='Plan'
         if((Run-ModFixture $pack $title).plan.ok){throw 'Pack overwrite allowed.'}
         $null=Run-ModFixture @{op='Restore';transactionId=$published.transactionId} $title
-        if(Test-Path "$gameDir\ECC-ServerPacks\$pidKey"){throw 'Pack undo failed.'}
+        if(Test-Path $portablePack){throw 'Pack undo failed.'}
     }
     Add-Release 6 61 hy.jar manifest.json 70216 9137 '{"Group":"Example","Name":"Example","Version":"1.0.0"}'
     $hy=@{op='Plan';targets=@(@{projectId=6;fileId=61});gameVersion='1.21.1'}

@@ -168,7 +168,7 @@ internal sealed partial class ServerChannel
         Require(File.Exists(Path.Combine(fixture,"SyntheticGame",pid+".events.complete")),"Backup incomplete");
         if(File.Exists(Path.Combine(fixture,"SyntheticGame","HytaleServer.jar"))){
             var commands=File.ReadAllLines(Path.Combine(fixture,"SyntheticGame",pid+".events"));
-            Require(commands.Where(line=>line=="backup"||line=="stop").SequenceEqual(new[]{"backup","stop"}),"Missing, repeated or out-of-order Hytale backup and stop");
+            Require(commands.Where(line=>line=="backup"||line=="stop").SequenceEqual(new[]{"stop"}),"Expected one Hytale stop without an ECC backup request");
         }
         channel.Exiting=true;
         Require(await channel.ConfirmUpdateIdleAsync(),"Idle worker did not confirm update");

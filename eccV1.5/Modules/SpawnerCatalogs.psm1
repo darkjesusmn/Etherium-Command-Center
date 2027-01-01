@@ -186,6 +186,29 @@ function _PZSharedCatalogCacheDirectory {
     Join-Path (_PZSharedAssetCacheRoot) 'Catalogs'
 }
 
+function _DesktopPzScriptSignature([string]$Directory) {
+    # Portable caches omit the absolute install path. Matching Steam timestamps
+    # alone cannot identify the scripts belonging to a particular installation.
+    $manifest=[Text.StringBuilder]::new()
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try {
+        $folders=[Collections.Generic.Stack[string]]::new()
+        $folders.Push($Directory)
+        while($folders.Count){
+            $folder=$folders.Pop()
+            foreach($child in Get-ChildItem -LiteralPath $folder -ErrorAction Stop | Sort-Object Name){
+                if($child.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Linked catalog source.'}
+                if($child.PSIsContainer){$folders.Push($child.FullName);continue}
+                if($child.Extension -ne '.txt'){continue}
+                $stream=[IO.File]::OpenRead($child.FullName)
+                try{$digest=[BitConverter]::ToString($sha.ComputeHash($stream))}finally{$stream.Dispose()}
+                [void]$manifest.Append($child.FullName.Substring($Directory.Length)).Append('|').AppendLine($digest)
+            }
+        }
+        [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($manifest.ToString())))
+    }finally{$sha.Dispose()}
+}
+
 function _PzPortableCatalogKey {
     param([string]$CacheKey)
     $signature=(@($CacheKey -split '\|' | Select-Object -Skip 1) -join '|').TrimEnd('|')
@@ -561,7 +584,8 @@ function _MinecraftSharedAssetCacheRoot {
     $workspaceRoot = Split-Path -Parent $script:ModuleRoot
     $dir = Join-Path $workspaceRoot 'Config\AssetCache\Minecraft'
     if (-not (Test-Path -LiteralPath $dir)) {
-        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        Assert-EccCachePath $dir
+        [void][IO.Directory]::CreateDirectory($dir)
     }
     return $dir
 }
@@ -859,7 +883,8 @@ function _MinecraftSharedItemTextureManifestPath {
 function _MinecraftSharedItemTextureDirectory {
     $dir = Join-Path (_MinecraftSharedAssetCacheRoot) 'Items'
     if (-not (Test-Path -LiteralPath $dir)) {
-        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        Assert-EccCachePath $dir
+        [void][IO.Directory]::CreateDirectory($dir)
     }
     return $dir
 }
@@ -934,7 +959,8 @@ function _HytaleSharedAssetCacheRoot {
 function _HytaleSharedItemTextureDirectory {
     $dir = Join-Path (_HytaleSharedAssetCacheRoot) 'Items'
     if (-not (Test-Path -LiteralPath $dir)) {
-        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        Assert-EccCachePath $dir
+        [void][IO.Directory]::CreateDirectory($dir)
     }
     return $dir
 }
@@ -1129,6 +1155,7 @@ function _SyncHytaleItemAssetCache {
 
         $cacheFileName = (($fullType -replace '[\\/:*?"<>|]+', '_') + '.png')
         $cachePath = Join-Path $cacheDir $cacheFileName
+        Assert-EccCachePath $cachePath
 
         if ($best -and $bestScore -ge 20) {
             try {
@@ -1433,6 +1460,7 @@ function _SyncMinecraftItemAssetCache {
 
                 if ($textureEntry.Count -gt 0 -and $textureEntry[0]) {
                     $outputPath = Join-Path $itemCacheRoot ("{0}.png" -f ($itemId -replace '[^A-Za-z0-9\-_\.]+', '_'))
+                    Assert-EccCachePath $outputPath
                     try {
                         _ImageResolutionCount copy_attempted
                         $sourceStream = $null
@@ -2021,7 +2049,8 @@ function _SyncProjectZomboidItemAssetCache {
         }
     } catch { }
 
-    New-Item -ItemType Directory -Force -Path $itemsCacheRoot | Out-Null
+    Assert-EccCachePath $itemsCacheRoot
+    [void][IO.Directory]::CreateDirectory($itemsCacheRoot)
 
     $manifestMap = @{}
     $copiedTargets = @{}
@@ -2042,9 +2071,10 @@ function _SyncProjectZomboidItemAssetCache {
             $relativePath = Split-Path -Leaf $sourcePath
         }
         $targetPath = Join-Path $itemsCacheRoot $relativePath
+        Assert-EccCachePath $targetPath
         $targetDir = Split-Path -Parent $targetPath
         if (-not (Test-Path -LiteralPath $targetDir)) {
-            New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+            [void][IO.Directory]::CreateDirectory($targetDir)
         }
 
         if (-not $copiedTargets.ContainsKey($targetPath)) {
@@ -2157,12 +2187,13 @@ function _GetProjectZomboidItemCatalog {
     }
 
     $latestTicks = 0L
-    try {
+    if($script:DesktopPzCache){$latestTicks=_DesktopPzScriptSignature $scriptsDir}
+    else {try {
         $latestFile = Get-ChildItem -LiteralPath $scriptsDir -Recurse -File -Include *.txt -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTimeUtc -Descending |
             Select-Object -First 1
         if ($latestFile) { $latestTicks = $latestFile.LastWriteTimeUtc.Ticks }
-    } catch { }
+    } catch { }}
 
     # The desktop worker resolves thumbnails for visible rows after paging.
     $assetManifest = if($script:DesktopPzCache){[pscustomobject]@{SourceTicks='desktop'}}else{_LoadProjectZomboidAssetCacheManifest}
@@ -2306,6 +2337,7 @@ function _GetProjectZomboidItemCatalog {
     )
     $script:ProjectZomboidItemCatalogCache.Clear()
     # Keep useful partial rows for this response, but allow a later retry.
+    if($script:DesktopPzCache -and $latestTicks -ne (_DesktopPzScriptSignature $scriptsDir)){throw 'Item scripts changed during the scan.'}
     if ($scan.ScanOutcome -eq 'no_detected_gaps') {
         _SaveProjectZomboidCatalogCache -CatalogName 'pz-item-catalog' -CacheKey $cacheKey -Entries $catalog -Receipt $scan
         $script:ProjectZomboidItemCatalogCache[$cacheKey] = $catalog
@@ -2357,12 +2389,13 @@ function _GetProjectZomboidVehicleCatalog {
     }
 
     $latestTicks = 0L
-    try {
+    if($script:DesktopPzCache){$latestTicks=_DesktopPzScriptSignature $scriptsDir}
+    else {try {
         $latestFile = Get-ChildItem -LiteralPath $scriptsDir -Recurse -File -Include *.txt -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTimeUtc -Descending |
             Select-Object -First 1
         if ($latestFile) { $latestTicks = $latestFile.LastWriteTimeUtc.Ticks }
-    } catch { }
+    } catch { }}
 
     $cacheKey = "$gameRoot|vehicles|$latestTicks"
     if ($script:ProjectZomboidVehicleCatalogCache.ContainsKey($cacheKey)) {
@@ -2502,6 +2535,7 @@ function _GetProjectZomboidVehicleCatalog {
     )
     $script:ProjectZomboidVehicleCatalogCache.Clear()
     # Keep useful partial rows for this response, but allow a later retry.
+    if($script:DesktopPzCache -and $latestTicks -ne (_DesktopPzScriptSignature $scriptsDir)){throw 'Vehicle scripts changed during the scan.'}
     if ($scan.ScanOutcome -eq 'no_detected_gaps') {
         _SaveProjectZomboidCatalogCache -CatalogName 'pz-vehicle-catalog' -CacheKey $cacheKey -Entries $catalog -Receipt $scan
         $script:ProjectZomboidVehicleCatalogCache[$cacheKey] = $catalog

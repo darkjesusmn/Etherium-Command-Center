@@ -12,6 +12,22 @@ internal sealed partial class DesktopWindow
     private int pendingWrites;
     private bool savingSettings=>pendingWrites!=0;
     private bool pendingSettings, diagnosticsBusy;
+    private static string CheckDownloadsDirectory(string path)
+    {
+        if(path.Length<=3 || !char.IsAsciiLetter(path[0]) || path[1]!=':' || path[2]!='\\' ||
+           path.AsSpan(3).Contains(':') || Path.GetFullPath(path)!=path)throw new InvalidDataException();
+        DiagnosticExports.Check(path);
+        if(!Directory.Exists(path))throw new DirectoryNotFoundException();
+        return path;
+    }
+
+    private static ProcessStartInfo DownloadsExplorer(JsonElement reply)
+    {
+        if(!reply.GetProperty("ok").GetBoolean())throw new InvalidDataException();
+        var folder=CheckDownloadsDirectory(reply.GetProperty("result").GetProperty("path").GetString()??"");
+        var explorer=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"explorer.exe");
+        return new ProcessStartInfo(explorer){UseShellExecute=false,ArgumentList={folder}};
+    }
     // Preserve the last applied preference when update preparation temporarily stops capture.
     private sealed record MonitorPreferences(int PollSeconds,bool MonitorAi,bool Debug,bool Recording);
     private volatile MonitorPreferences? monitorPreferences;
@@ -27,10 +43,12 @@ internal sealed partial class DesktopWindow
         var gate = new SemaphoreSlim(1);
         var updater = updates = new EccUpdates(dataRoot, token);
         bool pickingUpdate = false;
+        bool choosingFolder = false;
         int generation = 0;
         var jobs=new Dictionary<Guid,CancellationTokenSource>();
         core.NavigationStarting += (_, _) => {
             generation++;pendingSettings=false;
+            history=new HistoryMaintenance(dataRoot); // Review tickets belong to one page.
             foreach(var job in jobs.Values)job.Cancel();
         };
         core.WebMessageReceived += async (_, e) =>
@@ -56,9 +74,40 @@ internal sealed partial class DesktopWindow
                 if (body.GetProperty("type").GetString() != "settings.request") return;
                 requestId = body.GetProperty("requestId").GetInt32();
                 var input = body.GetProperty("profile");
-                var op = input.GetProperty("op").GetString();
+                var op = input.GetProperty("op").GetString()??throw new InvalidDataException();
                 area=DesktopTrace.Context("Global Settings",requestId,default);
 
+                if(op is "PickDownloads" or "OpenDownloads" or "PickDisabledMods" or "OpenDisabledMods"){
+                    if(choosingFolder || pickingUpdate || input.EnumerateObject().Count()!=1){
+                        core.PostWebMessageAsJson(JsonSerializer.Serialize(new{requestId,ok=false,error="Finish the current folder request and try again."}));
+                        return;
+                    }
+                    choosingFolder=true;
+                    bool disabledMods=op is "PickDisabledMods" or "OpenDisabledMods";
+                    try{
+                        if(op is "PickDownloads" or "PickDisabledMods"){
+                            using var dialog=new FolderBrowserDialog{
+                                Description=disabledMods?"Choose an empty folder on the game drive for disabled mods":"Choose an existing local downloads folder",
+                                UseDescriptionForTitle=true,ShowNewFolderButton=false,AddToRecent=false};
+                            var cancelled=dialog.ShowDialog(this)!=DialogResult.OK;
+                            var path=cancelled?"":CheckDownloadsDirectory(dialog.SelectedPath);
+                            response=JsonSerializer.Serialize(new{requestId,ok=true,result=new{cancelled,path}});
+                        }else{
+                            await gate.WaitAsync(token);
+                            try{
+                                var saved=await RunSettingsWorker(dataRoot,disabledMods?"{\"op\":\"ResolveDisabledMods\"}":"{\"op\":\"ResolveDownloads\"}",token);
+                                if(token.IsCancellationRequested || page!=generation || updateClosing)return;
+                                Process.Start(DownloadsExplorer(saved))?.Dispose();
+                                response=JsonSerializer.Serialize(new{requestId,ok=true,result=new{opened=true}});
+                            }finally{gate.Release();}
+                        }
+                    }catch(Exception ex){
+                        DesktopTrace.Log("CONTEXT",area,$"{op} folder unavailable ({ex.GetType().Name}).");
+                        response=JsonSerializer.Serialize(new{requestId,ok=false,error="Choose an existing local folder without links and save it before opening it."});
+                    }finally{choosingFolder=false;}
+                    if(!token.IsCancellationRequested && page==generation && !updateClosing)core.PostWebMessageAsJson(response);
+                    return;
+                }
                 if(op=="StorageReview"){
                     area=DesktopTrace.Context("Storage review",requestId,default);
                     using var review=CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -192,22 +241,23 @@ internal sealed partial class DesktopWindow
                     if(!token.IsCancellationRequested&&generation==page)core.PostWebMessageAsJson(response);
                     return;
                 }
-                if(op is "HistoryPreview" or "HistoryArchive" or "Private" or "Replay" or "Sanitized" or "Preview" or "Cleanup" or "RetryRecording" or "JournalExport"){
+                bool historyAction=op is "HistoryPreview" or "HistoryClassicPreview" or "HistoryArchive" or "HistoryDelete" or "HistoryArchiveCopy" or "HistoryCancel";
+                if(historyAction||op is "Private" or "Replay" or "Sanitized" or "Preview" or "Cleanup" or "RetryRecording" or "JournalExport"){
                     area=DesktopTrace.Context("Diagnostics · "+op,requestId,default);
                     if(op=="JournalExport" && (diagnosticsBusy || servers?.Exiting==true || input.EnumerateObject().Count()!=1)){
                         core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId,ok=false,error="Close other diagnostics or shutdown reviews and retry the Journal export."}));
                         return;
                     }
-                    if(diagnosticsBusy || servers?.Exiting==true || (op is not ("RetryRecording" or "JournalExport") && DesktopPreferences.Recording)){
+                    if(diagnosticsBusy || servers?.Exiting==true || (op is not ("RetryRecording" or "JournalExport" or "HistoryCancel") && DesktopPreferences.Recording)){
                         core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId,ok=false,error="Stop recording, save settings and wait for active diagnostics to finish."}));
                         return;
                     }
                     var ticket=input.TryGetProperty("ticket",out var t)?t.GetString():null;
                     using var work=CancellationTokenSource.CreateLinkedTokenSource(token);
-                    bool exporting=op is "Private" or "Sanitized";
-                    if(exporting&&!jobs.TryAdd(id,work))throw new InvalidDataException();
+                    bool tracked=historyAction||op is "Private" or "Sanitized";
+                    if(tracked&&!jobs.TryAdd(id,work))throw new InvalidDataException();
                     IProgress<object> updatesProgress=new Progress<object>(progress=>{
-                        if(!work.IsCancellationRequested&&generation==page&&jobs.ContainsKey(id))
+                        if(!work.IsCancellationRequested&&generation==page&&jobs.TryGetValue(id,out var current)&&ReferenceEquals(current,work))
                             core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId,progress}));
                     });
                     diagnosticsBusy=true;
@@ -217,18 +267,22 @@ internal sealed partial class DesktopWindow
                         if(op=="RetryRecording"){
                             telemetry?.RetryRecording();
                             result=new {ok=true,message="Recording retry requested. Check the next sample."};
-                        }else if(op is "HistoryPreview" or "HistoryArchive")
-                            result=await Task.Run(()=>history.RunAsync(op,ticket,token),token);
+                        }else if(historyAction)
+                            result=await history.RunWithProgressAsync(op,ticket,work.Token,
+                                (stage,bytes,done,total)=>updatesProgress.Report(new {stage,bytes,done,total}));
                         else result=await Task.Run(()=>exports.RunAsync(op,ticket,work.Token,
-                            (bytes,done,total)=>updatesProgress.Report(new {bytes,done,total})),token);
-                        if(op is "Cleanup" or "HistoryArchive")telemetry?.RetryRecording();
+                            (bytes,done,total)=>updatesProgress.Report(new {bytes,done,total}),requestId,DesktopTrace.MonitorError),token);
+                        if(op is "Cleanup" or "HistoryArchive" or "HistoryDelete")telemetry?.RetryRecording();
                         var data=JsonSerializer.SerializeToElement(result);
                         bool success=data.GetProperty("ok").GetBoolean();
-                        if(!success&&work.IsCancellationRequested)DesktopTrace.Log("CONTEXT",area,"Export cancelled. Original files retained.");
-                        else DesktopTrace.Log(success?"CONTEXT":"ERROR",area,success?(op=="HistoryArchive"?"Reviewed history archived. Check the removal summary.":"Local action completed. Original files retained."):"Local action failed. Review Logging & recording.");
+                        // DiagnosticExports already published its own correlated result.
+                        if(historyAction)
+                            DesktopTrace.Log(success||work.IsCancellationRequested?"CONTEXT":"ERROR",area,
+                                data.GetProperty("message").GetString()!);
+                        else if(op=="RetryRecording")DesktopTrace.Log("CONTEXT",area,"Recording retry requested.");
                         if(!token.IsCancellationRequested&&generation==page)
                             core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId,ok=true,result=data}));
-                    }finally{if(exporting)jobs.Remove(id);diagnosticsBusy=false;}
+                    }finally{if(tracked)jobs.Remove(id);diagnosticsBusy=false;}
                     return;
                 }
                 if(op=="Save"&&diagnosticsBusy){
@@ -313,13 +367,13 @@ internal sealed partial class DesktopWindow
     {
         var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
         {
-            WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true,
+            WorkingDirectory = dataRoot, UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
             StandardInputEncoding = new UTF8Encoding(false), StandardOutputEncoding = Encoding.UTF8
         };
         info.Environment.Remove("PSModulePath");
         foreach (var arg in new[] { "-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass",
-            "-File", Path.Combine(root,"Desktop",archive?"ServerBridge.ps1":profiles?"ProfileBridge.ps1":"SettingsBridge.ps1"), "-Root", dataRoot })
+            "-File", Path.Combine(dataRoot,"Desktop",archive?"ServerBridge.ps1":profiles?"ProfileBridge.ps1":"SettingsBridge.ps1"), "-Root", dataRoot })
             info.ArgumentList.Add(arg);
         if(archive)info.ArgumentList.Add("-ArchiveSearch");
         if(profiles){info.ArgumentList.Add("-Action");info.ArgumentList.Add("List");}

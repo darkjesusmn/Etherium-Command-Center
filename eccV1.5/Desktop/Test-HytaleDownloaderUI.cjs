@@ -21,7 +21,7 @@ async function exercise(){
       postMessage(){},addEventListener:(_,fn)=>{receive=fn},removeEventListener:()=>{receive=null}
     }}}}
   vm.runInNewContext(bridgeSource.slice(begin,bridgeSource.indexOf('if(nativeProfiles)',begin)),transport)
-  const pending=transport.request('tools.game',{operation:'Hytale',op:'ServerUpdate'})
+  const pending=transport.request('tools.game',{operation:'Hytale',op:'DownloaderReauthorize'})
   receive({data:{requestId:2,progress:{stage:'Unrelated'}}})
   assert.equal(tick,1)
   for(const progress of [{url:'fixture'},{stage:'Downloading server package'},{stage:'Downloader progress 20/100'}]){
@@ -46,8 +46,14 @@ async function exercise(){
   render()
   assert.ok(!body.find('Mods'))
   for(const tab of ['Login','Verify','Config','Live output','Updates','Install'])body.find(tab).onclick()
-  body.find('Start Downloader').onclick()
-  body.find('Start Downloader').onclick()
+  assert.ok(!body.find('Start Downloader'))
+  assert.ok(body.find('Verify files'))
+  body.find('Updates').onclick()
+  assert.ok(!body.find('Update Server'))
+  assert.ok(body.find('Check Server Update'))
+  body.find('Login').onclick()
+  body.find('Renew Download Login').onclick()
+  body.find('Renew Download Login').onclick()
   const code='TEST-1234',url='https://accounts.hytale.com/device?user_code='+code
   await progress({url,code})
   render()

@@ -17,6 +17,7 @@ function Start-EccDiagnostics {
         if($config -isnot [pscustomobject] -or ($config.PSObject.Properties['Enabled'] -and $config.Enabled -isnot [bool])){throw 'Recorder preference must contain a boolean Enabled value.'}
         if ($config.Enabled -ne $true) { return }
         $multiDay=$config.MultiDayBudget -is [bool] -and $config.MultiDayBudget
+        [Ecc.Diagnostics]::AssertPortableWrite((Split-Path -Parent $PSScriptRoot),(Join-Path $Root 'Logs\Diagnostics'))
         $logPath = [Ecc.Diagnostics]::StartWithArchive((Join-Path $Root 'Logs\Diagnostics'), [int]$config.SampleIntervalMs, [int]$config.MaxFileMB, [int]$config.MaxSegments,$multiDay)
         # A returned recorder start is functional state. Optional metadata/host
         # publication cannot relabel that active recording as a failed start.
@@ -31,6 +32,10 @@ function Start-EccDiagnostics {
 function Stop-EccDiagnostics { [Ecc.Diagnostics]::Stop() }
 function Export-EccDiagnosticRecording {
     param([string]$Root,[string]$Destination,[Windows.Forms.Control]$Owner,[Windows.Forms.Label]$Status,[switch]$Sanitized)
+    $app=Split-Path -Parent $PSScriptRoot
+    if([IO.Path]::GetFullPath($Root).TrimEnd('\') -ine $app.TrimEnd('\')){throw 'Use the current portable ECC recorder.'}
+    [Ecc.Diagnostics]::AssertPortableWrite($app,(Join-Path $Root 'Logs\Diagnostics'))
+    [Ecc.Diagnostics]::AssertPortableWrite($app,$Destination)
     # Keep the existing byte-copy API for private archives. Sharing requires
     # a separate projection and never falls back to an original on failure.
     $mode=if($Sanitized){'summary'}else{'original'}
@@ -88,6 +93,7 @@ function Save-EccLongRunRecorderPreset {
     $config|Add-Member -NotePropertyName MaxFileMB -NotePropertyValue $(if($MultiDay){128}else{64}) -Force
     $config|Add-Member -NotePropertyName MaxSegments -NotePropertyValue $(if($MultiDay){32}else{16}) -Force
     $config|Add-Member -NotePropertyName MultiDayBudget -NotePropertyValue ([bool]$MultiDay) -Force
+    [Ecc.Diagnostics]::AssertPortableWrite((Split-Path -Parent $PSScriptRoot),$path)
     [void][IO.Directory]::CreateDirectory((Split-Path $path))
     $config|ConvertTo-Json -Depth 10|Set-Content -LiteralPath $path -Encoding UTF8 -ErrorAction Stop
 }
@@ -128,6 +134,7 @@ function Save-EccDiagnosticRecordingPreference {
     $path=Join-Path $Root 'Config/Diagnostics.json'
     $config=if(Test-Path -LiteralPath $path){Get-Content -LiteralPath $path -Raw -Encoding UTF8 -ErrorAction Stop|ConvertFrom-Json -ErrorAction Stop}else{[pscustomobject]@{SampleIntervalMs=2000;MaxFileMB=64;MaxSegments=16}}
     $config|Add-Member -NotePropertyName Enabled -NotePropertyValue $Enabled -Force
+    [Ecc.Diagnostics]::AssertPortableWrite((Split-Path -Parent $PSScriptRoot),$path)
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $path))
     $config|ConvertTo-Json -Depth 10|Set-Content -LiteralPath $path -Encoding UTF8 -ErrorAction Stop
 }

@@ -44,7 +44,7 @@ internal sealed partial class ServerChannel
             return "Check players, stop the servers yourself and resolve pending restarts before updating.";
         if(Working || manualTargets.Count!=0)
             return "Wait for server commands, maintenance or profile changes to finish in Operations.";
-        if(hytaleJobs.Count!=0 || stagedUpdates.Count!=0 || toolSlots.CurrentCount!=3)
+        if(hytaleJobs.Count!=0 || toolSlots.CurrentCount!=3)
             return "Wait for game tools and staged server updates to finish.";
         if(discord?.UpdateIdle==false)
             return "Wait for the current Discord request to finish before updating.";

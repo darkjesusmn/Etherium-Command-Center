@@ -18,16 +18,37 @@ internal static class Program
         return File.Exists(packaged) ? packaged : Path.Combine(root, "Desktop", name);
     }
 
+    internal static void PreparePortableRuntime(string root)
+    {
+        StorageInventory.CheckOwnership(root);
+        string temp = Path.Combine(root, "Requirements", "Temp");
+        DiagnosticExports.Check(temp);
+        Directory.CreateDirectory(temp);
+        DiagnosticExports.Check(temp);
+        foreach (string key in new[] { "TEMP", "TMP", "TMPDIR" })
+        {
+            var prior = Environment.GetEnvironmentVariable(key);
+            if (string.Equals(prior, temp, StringComparison.OrdinalIgnoreCase)) continue;
+            Environment.SetEnvironmentVariable("ECC_ORIGINAL_" + key, prior);
+            Environment.SetEnvironmentVariable(key, temp);
+        }
+        // An inherited override would supersede the explicit per-installation browser profile.
+        foreach(string key in new[]{"WEBVIEW2_USER_DATA_FOLDER","WEBVIEW2_BROWSER_EXECUTABLE_FOLDER","WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS","WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER"})
+            Environment.SetEnvironmentVariable(key,null);
+        var cache=Path.Combine(temp,"ModuleAnalysisCache");
+        DiagnosticExports.Check(cache);
+        Environment.SetEnvironmentVariable("PSModuleAnalysisCachePath",cache);
+    }
+
     [STAThread]
     private static int Main(string[] args)
     {
-        if(args.Length==4 && args[0]=="--extract-update") return UpdateHandoff.Extract(args[1],args[2],args[3]);
-        if (args.Length != 0 && (args.Length != 2 || args[0] != "--smoke"))
+        bool extracting=args.Length==4 && args[0]=="--extract-update";
+        if (!extracting && args.Length != 0 && (args.Length != 2 || args[0] != "--smoke"))
         {
             Console.Error.WriteLine("Usage: Ecc.Desktop.dll [--smoke screenshot.png]");
             return 2;
         }
-        ApplicationConfiguration.Initialize();
         try
         {
             var dir = new DirectoryInfo(AppContext.BaseDirectory);
@@ -35,7 +56,10 @@ internal static class Program
             if (dir.Parent?.Parent == null || !dir.Parent.Name.Equals("Desktop", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("Keep this host in ECC's Desktop/Host folder.");
             string root = dir.Parent.Parent.FullName;
-            string? screenshot = args.Length == 2 ? Path.GetFullPath(args[1]) : null;
+            string? screenshot = args.Length == 2 ? StorageInventory.CapturePath(root,args[1]) : null;
+            PreparePortableRuntime(root);
+            if(extracting)return UpdateHandoff.Extract(root,args[1],args[2],args[3]);
+            ApplicationConfiguration.Initialize();
             using var lease=screenshot==null ? UpdateHandoff.OpenHost(root) : null;
             using var trace=new DesktopTrace(root,screenshot!=null);
             using var shell = new DesktopWindow(root, screenshot);
@@ -196,14 +220,12 @@ internal sealed partial class DesktopWindow : Form
                 StopTray();
                 await StopLanAsync();
                 CloseAgentBrowser();
+                bool recorded=true;
                 try { if(servers!=null)await servers.CloseAsync(); }
-                finally { if(telemetry!=null)await telemetry.CloseAsync(); }
+                finally { if(telemetry!=null)recorded=await telemetry.CloseAsync(); }
                 view.Dispose();
                 await app.StopAsync();
-                if(exitConfirmed && session!=null && servers?.PausedForRecovery!=true && servers?.LostWorker!=true){
-                    await Task.Run(session.Complete);
-                    UpdateShutdownClean=true;
-                }
+                await CompleteSessionAsync(recorded);
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -220,6 +242,20 @@ internal sealed partial class DesktopWindow : Form
         }
     }
 
+    private async Task CompleteSessionAsync(bool recorded)
+    {
+        if(!recorded){
+            // Keep the session marker for recovery and block restart or update handoff.
+            Failure=new IOException("REC shutdown was not confirmed. Check recording storage and the last saved session before restarting.");
+            DesktopTrace.Log("CONTEXT","Shutdown","REC shutdown was not confirmed. The session remains marked for recovery.");
+            return;
+        }
+        if(exitConfirmed && session!=null && servers?.PausedForRecovery!=true && servers?.LostWorker!=true){
+            await Task.Run(session.Complete);
+            UpdateShutdownClean=true;
+        }
+    }
+
     internal static CoreWebView2EnvironmentOptions DesktopBrowserOptions()
     {
         // Share the desktop renderer with the native frame probe. Other WebView2
@@ -233,6 +269,65 @@ internal sealed partial class DesktopWindow : Form
         return options;
     }
 
+    private static void PrepareBrowserFolder(string path)
+    {
+        DiagnosticExports.Check(path);
+        Directory.CreateDirectory(path);
+        DiagnosticExports.Check(path);
+        using var probe=new FileStream(Path.Combine(path,Path.GetRandomFileName()),FileMode.CreateNew,
+            FileAccess.Write,FileShare.None,1,FileOptions.DeleteOnClose);
+        DiagnosticExports.Verify(probe.SafeFileHandle,probe.Name);
+        probe.WriteByte(1);
+        probe.Flush(true);
+    }
+
+    private static void BindBrowserStorage(CoreWebView2 core,string root,string data)
+    {
+        // WebView2 can create a partial file even when DownloadStarting cancels.
+        // Keep that transient file in the same checked temp tree as the host.
+        core.DownloadStarting+=(_,args)=>args.Cancel=true;
+        var profile=Path.GetFullPath(core.Profile.ProfilePath);
+        if(!profile.StartsWith(data+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase))
+            throw new IOException("WebView2 opened a profile outside the portable browser folder.");
+        DiagnosticExports.Check(profile);
+        var folder=Path.Combine(root,"Requirements","Temp","WebView2Downloads");
+        PrepareBrowserFolder(folder);
+        core.Profile.DefaultDownloadFolderPath=folder;
+        var selected=Path.TrimEndingDirectorySeparator(Path.GetFullPath(core.Profile.DefaultDownloadFolderPath));
+        if(!string.Equals(folder,selected,StringComparison.OrdinalIgnoreCase))
+            throw new IOException("WebView2 did not accept ECC's portable download folder.");
+        DiagnosticExports.Check(folder);
+    }
+
+    private static async Task<CoreWebView2Environment> PortableBrowser(string runtime,string data,
+        CoreWebView2EnvironmentOptions? options,CancellationToken token)
+    {
+        DiagnosticExports.Check(runtime);
+        DiagnosticExports.Check(data);
+        // WebView2 checks Windows policies after its environment variables.
+        // An override can redirect the profile before the first navigation.
+        var executable=Path.GetFileName(Environment.ProcessPath)??throw new IOException();
+        foreach(var hive in new[]{Microsoft.Win32.Registry.LocalMachine,Microsoft.Win32.Registry.CurrentUser})
+        foreach(var setting in new[]{"UserDataFolder","BrowserExecutableFolder","AdditionalBrowserArguments"}){
+            using var policy=hive.OpenSubKey(@"Software\Policies\Microsoft\Edge\WebView2\"+setting);
+            if(policy==null)continue;
+            foreach(var app in new[]{executable,"Ecc.Desktop","Ecc.Desktop.exe","*"})
+                if(policy.GetValue(app) is string value&&!string.IsNullOrWhiteSpace(value))
+                    throw new IOException("Windows WebView2 policy overrides ECC browser storage or startup options.");
+        }
+        // A missing or unwritable profile can silently fall back to LocalAppData
+        // even if the environment reports the originally requested folder.
+        token.ThrowIfCancellationRequested();
+        PrepareBrowserFolder(data);
+        PrepareBrowserFolder(Path.Combine(data,"EBWebView"));
+        PrepareBrowserFolder(Path.Combine(data,"EBWebView","Default"));
+        var environment=await CoreWebView2Environment.CreateAsync(runtime,data,options).WaitAsync(token);
+        if(!string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(environment.UserDataFolder)),data,StringComparison.OrdinalIgnoreCase))
+            throw new IOException("WebView2 did not use the portable ECC profile.");
+        DiagnosticExports.Check(data);
+        return environment;
+    }
+
     private async Task OpenPage(Uri home, CancellationToken token)
     {
         string requirements = Path.Combine(root, "Requirements");
@@ -244,9 +339,10 @@ internal sealed partial class DesktopWindow : Form
         string runtime = Path.Combine(requirements, "WebView2", "Runtime", Path.GetFileName(version));
         string data = Path.Combine(root, "Desktop", "Host", "Data", screenshot == null ? "WebView2" : "Smoke");
         var options=DesktopBrowserOptions();
-        var environment = await CoreWebView2Environment.CreateAsync(runtime, data, options).WaitAsync(token);
+        var environment = await PortableBrowser(runtime,data,options,token);
         await view.EnsureCoreWebView2Async(environment).WaitAsync(token);
         var core = view.CoreWebView2;
+        BindBrowserStorage(core,root,data);
         core.Settings.AreHostObjectsAllowed = false;
         if(screenshot==null && UpdateHandoff.HealthFolder is {} folder){
             core.Settings.IsWebMessageEnabled=false;
@@ -306,7 +402,6 @@ internal sealed partial class DesktopWindow : Form
             finally{DesktopTrace.Log("PERF",area,"Browser handoff",watch.Elapsed.TotalMilliseconds);}
         };
         core.PermissionRequested += (_, e) => e.State = CoreWebView2PermissionState.Deny;
-        core.DownloadStarting += (_, e) => e.Cancel = true;
         core.NavigationStarting += (_, e) => {
             if (!Uri.TryCreate(e.Uri, UriKind.Absolute, out var page) || page.GetLeftPart(UriPartial.Authority) != home.GetLeftPart(UriPartial.Authority))
                 e.Cancel = true;
@@ -352,25 +447,29 @@ internal sealed partial class DesktopWindow : Form
         int changes=0,allocations=0;
         Size last=Size.Empty;
         double work=0,peak=0;
+        Rectangle Surface(){
+            int top=WindowState==FormWindowState.Normal?Math.Min(topGrip,ClientSize.Height):0;
+            return new Rectangle(0,top,ClientSize.Width,ClientSize.Height-top);
+        }
         view.Dock=DockStyle.None;
-        view.Bounds=ClientRectangle;
+        view.Bounds=Surface();
         void Publish(bool reset){
             try{
                 if(!core.Settings.IsWebMessageEnabled)return;
                 core.PostWebMessageAsJson(JsonSerializer.Serialize(new {
                     type="desktop.viewport",
                     width=reset?100:100d*ClientSize.Width/view.Width,
-                    height=reset?100:100d*ClientSize.Height/view.Height
+                    height=reset?100:100d*Surface().Height/view.Height
                 }));
             }catch(Exception ex) when(ex is InvalidOperationException or System.Runtime.InteropServices.COMException){
-                view.Bounds=ClientRectangle;
+                view.Bounds=Surface();
                 DesktopTrace.Log("ERROR","Window resize","WebView did not accept the viewport update. Restored exact bounds ("+ex.GetType().Name+").");
             }
         }
         void Finish(object? sender,EventArgs args){
             settle.Stop();
             if(view.IsDisposed||WindowState==FormWindowState.Minimized)return;
-            view.Bounds=ClientRectangle;
+            view.Bounds=Surface();
             if(changes==0)return;
             Publish(true);
             DesktopTrace.Log("PERF","Window resize",
@@ -384,15 +483,17 @@ internal sealed partial class DesktopWindow : Form
                 Finish(sender,args);
                 return;
             }
-            if(changes>0&&last==ClientSize)return;
-            last=ClientSize;
+            var surface=Surface();
+            if(view.Top!=surface.Top)view.Top=surface.Top;
+            if(changes>0&&last==surface.Size)return;
+            last=surface.Size;
             var clock=System.Diagnostics.Stopwatch.StartNew();
             settle.Stop();
             changes++;
             // A single restore should resize once. Reserve extra space only for a continuing drag.
             int Fit(int requested,int actual,int margin) =>
                 requested>actual||actual-requested>margin*4 ? requested+(changes>1?margin:0) : actual;
-            var size=new Size(Fit(ClientSize.Width,view.Width,96),Fit(ClientSize.Height,view.Height,56));
+            var size=new Size(Fit(ClientSize.Width,view.Width,96),Fit(surface.Height,view.Height,56));
             if(size!=view.Size){view.Size=size;allocations++;}
             Publish(false);
             settle.Start();
@@ -476,6 +577,7 @@ internal sealed partial class DesktopWindow : Form
               const panel=document.querySelector('[data-name="'+name+'"] .eccEditor')
               for(const [key,value] of Object.entries(fields)){
                 const input=panel.querySelector('[data-key="'+key+'"]')
+                if(!input||input.disabled||input.readOnly)return false
                 input.value=value
                 input.dispatchEvent(new Event('input',{bubbles:true}))
               }
@@ -521,13 +623,13 @@ internal sealed partial class DesktopWindow : Form
             foreach(var scale in new[]{100,125,150,200}){
                 view.ZoomFactor=scale/100d;
                 await Task.Delay(280,token);
-                await using var image=File.Create(Path.Combine(images,$"Desktop-Zoom-{scale}.png"));
+                await using var image=StorageInventory.OpenCapture(root,Path.Combine(images,$"Desktop-Zoom-{scale}.png"));
                 await core.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png,image).WaitAsync(token);
             }
         } finally { view.ZoomFactor=priorZoom; }
         Console.WriteLine("Desktop tools passed: twelve minimize and restore cycles. Captured four browser zoom levels.");
         await Task.Delay(300,token);
-        await using(var capture=File.Create(Path.Combine(images,"Config-Editor-WebView2.png")))
+        await using(var capture=StorageInventory.OpenCapture(root,Path.Combine(images,"Config-Editor-WebView2.png")))
             await core.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png,capture).WaitAsync(token);
         var submitted=await core.ExecuteScriptAsync("""
             (()=>{
@@ -544,13 +646,13 @@ internal sealed partial class DesktopWindow : Form
         if(await core.ExecuteScriptAsync("document.querySelector('.nativeCfg output').textContent.startsWith('Saved to disk')")!="true")
             throw new InvalidOperationException("Config save failed: "+await core.ExecuteScriptAsync("document.querySelector('.nativeCfg output').textContent"));
         var file=Path.Combine(game,"server.properties");
-        var backup=Directory.GetFiles(game,"server.properties.*.bak").Single();
+        var backups=Directory.GetFiles(game,"server.properties.*.bak");
         var encoding=new System.Text.UTF8Encoding(true);
         if(!File.ReadAllBytes(file).SequenceEqual(encoding.GetPreamble().Concat(encoding.GetBytes(original.Replace("max-players=37","max-players=44")))) ||
-           !File.ReadAllBytes(backup).SequenceEqual(encoding.GetPreamble().Concat(encoding.GetBytes(original))) ||
+           backups.Length!=0 ||
            File.ReadAllText(Path.Combine(game,"whitelist.json"))!="[]" ||
            await core.ExecuteScriptAsync("!eccErrors.length && document.querySelector('.nativeCfg output').textContent.startsWith('Saved')")!="true")
-            throw new InvalidOperationException("Config disk, backup or editor mismatch.");
+            throw new InvalidOperationException("Config disk, server file ownership or editor mismatch.");
         await core.ExecuteScriptAsync("document.querySelector('.nativeCfg [data-action=fields]').click()");
         await WaitForPage("document.querySelector('.nativeCfg [data-action=fields]').getAttribute('aria-pressed')==='true'||document.querySelector('.nativeCfg output').textContent.includes('failed')",token);
         if(await core.ExecuteScriptAsync("document.querySelector('.nativeCfg [data-action=fields]').getAttribute('aria-pressed')==='true'")!="true")
@@ -573,7 +675,7 @@ internal sealed partial class DesktopWindow : Form
         await WaitForPage("/^(Saved to disk|Save failed)/.test(document.querySelector('.nativeCfg output')?.textContent||'')",token);
         if(File.ReadAllText(large)!=data.Replace("TestPlayer4999","Edited4999"))throw new Exception("Large config round trip failed.");
         Console.WriteLine("Large raw config passed with 5,000 rows.");
-        Console.WriteLine("Config Editor passed: Explorer, Unicode read, Ctrl+S, BOM, CRLF, backup, adjacent file unchanged.");
+        Console.WriteLine("Config Editor passed: Explorer, Unicode read, Ctrl+S, BOM, CRLF, no server backup, adjacent file unchanged.");
     }
 
     private async Task CheckLiveLogs(string folder,int pid,CancellationToken token)
@@ -597,6 +699,11 @@ internal sealed partial class DesktopWindow : Form
                 })
                 """+"("+JsonSerializer.Serialize(mode)+","+JsonSerializer.Serialize(text)+")");
             if(submitted!="true")throw new InvalidOperationException("Live Logs composer unavailable: "+mode);
+            if(mode=="command"){
+                await WaitForPage("!!document.querySelector('.patch-decision[open] button[value=send]')",token);
+                if(await core.ExecuteScriptAsync("(()=>{const d=document.querySelector('.patch-decision[open]');if(!d.innerText.includes('[FIX]')||!d.innerText.includes('"+text+"'))return false;d.querySelector('button[value=send]').click();return true})()")!="true")
+                    throw new InvalidOperationException("Command confirmation did not match the fixture.");
+            }
             await WaitForPage("document.querySelector('#message').value==='' && document.querySelector('#feed').textContent.includes('Fixture received "+expected+"')",token);
         }
         await WaitForPage("document.querySelector('#feed').textContent.includes('Burst row 239')",token);
@@ -651,7 +758,7 @@ internal sealed partial class DesktopWindow : Form
               const panel=document.createElement('section')
               const draft={tab:'Items',entries:[{id:'Base.Apple',label:'Apple',kind:'Item',source:'Food',
                 command:'/additem "{player}" "Base.Apple" {quantity}'}],total:1,
-                loaded:JSON.stringify(['demo','Items',null,null,null,null,null,null])}
+                loaded:JSON.stringify(['TEST','pz','demo','Items',null,null,null,null,null,null])}
               const fixture={id:'pz',profile:'Local',prefix:'TEST',checked:true,online:false,setup:{revision:'demo'},
                 tools:{'Item Spawner':draft}}
               document.body.append(panel)
@@ -717,7 +824,7 @@ internal sealed partial class DesktopWindow : Form
         var source=Path.Combine(root,"Tools","ServerControlFixture.cs");
         if(!File.Exists(source))return;
         var core=view.CoreWebView2;
-        var folder=fixture.CreateSubdirectory("Console Test").FullName;
+        var folder=fixture.Parent!.CreateSubdirectory("Console Test").FullName;
         string exe=Path.Combine(folder,"EccFixture.exe");
         var compile=new System.Diagnostics.ProcessStartInfo(Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.Windows),"Microsoft.NET","Framework64","v4.0.30319","csc.exe"))
@@ -731,7 +838,7 @@ internal sealed partial class DesktopWindow : Form
         var draft=new {id="custom",prefix="FIX",profile="Console Fixture",directory=folder,executable="EccFixture.exe",
             args="fixture-argument",launch="Manual",priority="Default",config="",protocol="Console",address="127.0.0.1",
             remote="",ram="",capacity=10,port=2456,save=5,restart=360,warning=5,poll=5,cpu=90,memory=90,retries=3,
-            auto=false,boot=false,backup=false,drain=false,monitor=false,readback=false,waiting=false};
+            auto=false,boot=false,drain=false,monitor=false,readback=false,waiting=false};
         await core.ExecuteScriptAsync("""
             window.fixtureSaved=false
             chrome.webview.addEventListener('message',e=>{if(e.data.requestId===-1)window.fixtureSaved=e.data.ok?'ok':'error'})
@@ -779,13 +886,34 @@ internal sealed partial class DesktopWindow : Form
                     await core.ExecuteScriptAsync("document.querySelector('.patch-decision button').click()");
                     if(servers!.Exiting)throw new InvalidOperationException("Failed exit did not release scheduler.");
                 }else{
-                    var approved=await core.ExecuteScriptAsync("(()=>{document.getElementById('"+action+"').click();if(!dialog.open||!dialog.querySelector('.patch-band'))return false;document.querySelector('#confirm').click();return true})()");
+                    var approved=await core.ExecuteScriptAsync("(()=>{document.getElementById('"+action+"').click();if(!dialog.open||!dialog.querySelector('.patch-band'))return false;return true})()");
                     if(approved!="true")throw new InvalidOperationException("Missing Patch confirmation for "+action);
+                    await WaitForPage("dialog.open && !!dialog.querySelector('#confirm:enabled')",token);
+                    await core.ExecuteScriptAsync("dialog.querySelector('#confirm').click()");
                 }
                 await WaitForPage("!sim.pending && (sim.serverError || sim.pid!=="+prior+") ? true:false",token);
+                if(action=="restart"){
+                    // The monitor can observe the old PID exiting before Restart replies.
+                    // Never retry a command. Independently check fresh managed ownership.
+                    await core.ExecuteScriptAsync("""
+                        window.restartedFix=null
+                        serverRequest('status').then(reply=>{
+                          const fix=reply.servers.find(row=>row.prefix==='FIX')
+                          acceptServers(reply.servers)
+                          window.restartedFix=fix?.online&&!fix.unknown&&!fix.shutdown&&!fix.launcherPending&&fix.gameIdentity&&
+                            fix.gameIdentity===sim.gameIdentity&&fix.pid===sim.pid&&fix.started===sim.started?'verified':'unknown'
+                        },()=>window.restartedFix='unavailable')
+                        """);
+                    await WaitForPage("!!window.restartedFix",token);
+                    if(await core.ExecuteScriptAsync("restartedFix==='verified' && (!sim.serverError||sim.serverError.startsWith('Restart returned after the target changed.'))")!="true")
+                        throw new InvalidOperationException("Restart ownership not confirmed.");
+                    var boots=Directory.GetFiles(folder,"*.events");
+                    if(boots.Length!=2||boots.Any(file=>File.ReadLines(file).FirstOrDefault()!="boot fixture-argument"))
+                        throw new InvalidOperationException("Unexpected restart fixture count.");
+                }
                 int pid=int.Parse(await core.ExecuteScriptAsync("sim.pid"));
                 if((action=="stop")!=(pid==0) || pid==prior || servers!.Busy!=(pid!=0) ||
-                    await core.ExecuteScriptAsync("!sim.serverError && !eccErrors.length")!="true")
+                    await core.ExecuteScriptAsync(action=="restart"?"!eccErrors.length":"!sim.serverError && !eccErrors.length")!="true")
                     throw new InvalidOperationException(action+" failed: "+await core.ExecuteScriptAsync("[sim.serverError,eccErrors]"));
                 prior=pid;
                 if(action=="start"){
@@ -808,8 +936,10 @@ internal sealed partial class DesktopWindow : Form
                         ;(async()=>{
                           const p=sim
                           for(const priority of ['Below normal','Default']){
+                            const gameIdentity=p.gameIdentity,pid=p.pid,started=p.started
                             p.setup=await updateStoredProfile(p,{priority})
-                            const response=await serverRequest('priority',p,{mode:priority.replace(' ',''),op:'Apply'})
+                            if(!gameIdentity||p.pid!==pid||p.started!==started||p.gameIdentity!==gameIdentity)throw Error('Fixture identity changed')
+                            const response=await serverRequest('priority',p,{gameIdentity,mode:priority.replace(' ',''),op:'Apply'})
                             if(!response.result.success||!response.result.applied)throw Error(priority+' · '+response.result.message)
                           }
                           window.priorityCheck='ok'
@@ -824,6 +954,26 @@ internal sealed partial class DesktopWindow : Form
             }
             if(Directory.GetFiles(folder,"*.events").Length!=2)throw new InvalidOperationException("Missing fixture executions.");
             Console.WriteLine("Server Control passed: confirmations, launch, replacement PID, stop, close guard.");
+            // Scheduled stops need a current monitored roster. Keep the direct controls on the original custom profile.
+            var scheduled=System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path))!;
+            File.Copy(exe,Path.Combine(folder,"minecraft_server.exe"));
+            var logFolder=Directory.CreateDirectory(Path.Combine(folder,"logs")).FullName;
+            var latest=Path.Combine(logFolder,"latest.log");
+            File.WriteAllText(latest,"Old session"+Environment.NewLine);
+            File.WriteAllText(Path.Combine(folder,"maintenance.fixture"),"readiness");
+            File.WriteAllText(Path.Combine(folder,"smoke-roster.fixture"),"synthetic");
+            scheduled["Executable"]="minecraft_server.exe";
+            scheduled["KnownGame"]="Minecraft";
+            scheduled["StdinPreferWindow"]=false;
+            scheduled["StdinSaveCommand"]="save-all";
+            scheduled["SaveWaitSeconds"]=1; // Exercise status polling during the save wait.
+            scheduled["ServerLogRoot"]=logFolder;
+            scheduled["ServerLogFile"]="latest.log";
+            scheduled["ServerLogPath"]=latest;
+            File.WriteAllText(path,scheduled.ToJsonString());
+            await core.ExecuteScriptAsync("window.eccProfilesLoaded=undefined");
+            core.Reload();
+            await WaitForPage("window.eccProfilesLoaded===true && profiles.some(p=>p.prefix==='FIX'&&p.checked)",token);
             await core.ExecuteScriptAsync("opsNav.click()");
             await WaitForPage("document.querySelector('.eo-create')?.disabled===false",token);
             var saved=await core.ExecuteScriptAsync("""
@@ -846,18 +996,23 @@ internal sealed partial class DesktopWindow : Form
             await core.ExecuteScriptAsync("window.eccProfilesLoaded=undefined");
             core.Reload();
             await WaitForPage("window.eccProfilesLoaded===true && profiles.some(p=>p.prefix==='FIX'&&p.online)",token);
+            await VerifySmokeRoster(folder,token);
             await core.ExecuteScriptAsync("""
-                window.operationRequest('Save',{prefix:'FIX',kind:'Stop',due:Date.now()+3000,repeat:'Once',
-                    profileRevision:profiles.find(p=>p.prefix==='FIX').setup.revision}).then(()=>opsNav.click())
+                window.operationRequest('Save',{prefix:'FIX',kind:'Stop',minutes:0,enabled:true,due:Date.now()+5000,repeat:'Once',
+                    profileRevision:profiles.find(p=>p.prefix==='FIX').setup.revision}).then(()=>{window.smokeStop='saved';opsNav.click()},e=>window.smokeStop=e.message)
                 """);
+            await WaitForPage("!!window.smokeStop",token);
+            if(await core.ExecuteScriptAsync("window.smokeStop==='saved'")!="true")throw new InvalidOperationException("Smoke stop schedule rejected: "+await core.ExecuteScriptAsync("window.smokeStop"));
             await WaitForPage("profiles.some(p=>p.prefix==='FIX'&&p.checked&&!p.online) && !!opsPage.querySelector('.eo-tabs')",token);
-            await core.ExecuteScriptAsync("opsPage.querySelector('.eo-tabs button:last-child').click();window.eccOperations.refresh()");
+            await core.ExecuteScriptAsync("[...opsPage.querySelectorAll('.eo-tabs button')].find(b=>b.textContent==='History').click();window.eccOperations.refresh()");
             await WaitForPage("opsPage.querySelectorAll('.eo-row').length>=5",token);
             if(Directory.GetFiles(folder,"*.events").Length!=3 ||
                 await core.ExecuteScriptAsync("!eccErrors.length && opsPage.innerText.includes('Succeeded')")!="true")
                 throw new InvalidOperationException("Scheduled process or history mismatch: "+await core.ExecuteScriptAsync("eccErrors"));
             Console.WriteLine("Operations passed: reviewed schedule, WebView reload, automatic start and stop, manual and scheduled history.");
             await CheckDiscord(fixture,folder,token);
+            File.Delete(Path.Combine(folder,"maintenance.fixture"));
+            File.Delete(Path.Combine(folder,"smoke-roster.fixture"));
             // Exercise the native monitor independent of WebView status polling.
             profile["EnableAutoRestart"]=true;
             profile["MaxRestartsPerHour"]=1;
@@ -872,7 +1027,7 @@ internal sealed partial class DesktopWindow : Form
             var firstPid=await core.ExecuteScriptAsync("testServer.pid");
             File.WriteAllText(Path.Combine(folder,"exit-"+firstPid+".fixture"),"");
             await WaitForPage("testServer.online&&testServer.pid!=="+firstPid,token);
-            await core.ExecuteScriptAsync("void serverRequest('stop',testServer).then(r=>acceptServers(r.servers))");
+            await core.ExecuteScriptAsync("void serverRequest('stop',testServer,{gameIdentity:testServer.gameIdentity}).then(r=>acceptServers(r.servers))");
             await WaitForPage("!testServer.online",token);
             await Task.Delay(4500,token);
             if(Directory.GetFiles(folder,"*.events").Length!=before+2 ||
@@ -924,7 +1079,7 @@ internal sealed partial class DesktopWindow : Form
     private async Task CheckMaintenance(DirectoryInfo fixture,CancellationToken token)
     {
         var core=view.CoreWebView2;
-        var dir=fixture.CreateSubdirectory("Maintenance").FullName;
+        var dir=fixture.Parent!.CreateSubdirectory("Maintenance").FullName;
         string config=Path.Combine(dir,"server.properties");
         File.WriteAllText(config,"enable-rcon=false\r\nrcon.port=25575\r\nrcon.password=\r\n");
         File.WriteAllText(Path.Combine(dir,"server.jar"),"fixture");
@@ -935,22 +1090,43 @@ internal sealed partial class DesktopWindow : Form
               const w=document.querySelector('#profileWizard'),next=()=>w.querySelector('[type=submit]').click()
               const set=(k,v)=>{const el=w.querySelector('[name='+k+']');el.value=v
                 el.dispatchEvent(new Event('input'));el.dispatchEvent(new Event('change'))}
-              addProfile.click();next()
+              window.openProfileWizard(true);next()
               set('prefix','MAINT');set('profile','Maintenance');set('directory',directory);set('port',25579);next()
-              set('launch','Managed copy');set('executable','start.bat');set('args','nogui');next()
-              set('protocol','RCON');set('remote',25575);set('credentialMode','apply');set('serverCredential','ECC-SYNTHETIC-A')
-              next();next();next()
               return true
             })
             """+"("+JsonSerializer.Serialize(dir)+")");
+        if(start!="true")throw new Exception("Maintenance server details unavailable.");
+        await WaitForPage("!profileWizard.hasAttribute('aria-busy') && !!profileWizard.querySelector('[name=launch]')",token);
+        await core.ExecuteScriptAsync("""
+            (()=>{
+              const w=document.querySelector('#profileWizard')
+              for(const [k,v] of [['launch','Managed copy'],['executable','start.bat'],['args','nogui']]){
+                const el=w.querySelector('[name='+k+']');el.value=v
+                el.dispatchEvent(new Event('input'));el.dispatchEvent(new Event('change'))
+              }
+              w.querySelector('[type=submit]').click()
+            })()
+            """);
+        await WaitForPage("!profileWizard.hasAttribute('aria-busy') && !!profileWizard.querySelector('[name=protocol]')",token);
+        start=await core.ExecuteScriptAsync("""
+            (()=>{
+              const w=document.querySelector('#profileWizard'),next=()=>w.querySelector('[type=submit]').click()
+              const set=(k,v)=>{const el=w.querySelector('[name='+k+']');el.value=v
+                el.dispatchEvent(new Event('input'));el.dispatchEvent(new Event('change'))}
+              set('protocol','RCON');set('remote',25575);set('credentialMode','apply');set('serverCredential','ECC-SYNTHETIC-A')
+              next();next();next()
+              return true
+            })()
+            """);
         if(start!="true")throw new Exception("Maintenance wizard controls unavailable.");
-        await WaitForPage("!profileWizard.open||profileWizard.querySelector('[data-credential-recovery]')||(!profileWizard.querySelector('[type=submit]').disabled&&profileWizard.querySelector('output').textContent.length)",token);
+        await WaitForPage("!profileWizard.open||!!profileWizard.querySelector('[data-credential-recovery]')||(!profileWizard.querySelector('[type=submit]').disabled&&profileWizard.querySelector('output').textContent.length>0)",token);
         if(!File.ReadAllText(config).Contains("ECC-SYNTHETIC-A"))throw new Exception("Wizard credential write failed.");
         await core.ExecuteScriptAsync("""
+            if(profileWizard.open)Array.from(profileWizard.querySelectorAll('button')).find(b=>b.textContent==='Done').click()
             window.mProfile=profiles.find(p=>p.prefix==='MAINT')
             switchDesktop(mProfile);bringTool('Server Manager')
             window.mPanel=()=>document.querySelector('[data-name="Server Manager"] .eccEditor')
-            window.mClick=k=>mPanel().querySelector('[data-action="'+k+'"]').click()
+            window.mClick=k=>{const b=mPanel().querySelector('[data-action="'+k+'"]');if(!b||b.disabled||!b.offsetWidth)throw Error(k);b.click()}
             window.mFrames=[]
             requestAnimationFrame(function sample(t){if(window.mFrames){mFrames.push(t);requestAnimationFrame(sample)}})
             """);
@@ -971,7 +1147,9 @@ internal sealed partial class DesktopWindow : Form
             await WaitForPage("!mProfile.editor.saving",token);
             var message=await core.ExecuteScriptAsync("mPanel().querySelector('output').textContent");
             if(message.Contains("ECC-SYNTHETIC")||message.Contains("failed")||message.Contains("Stop this server"))throw new Exception("Maintenance operation rejected "+op);
-            if(op=="launcher:apply"&&Directory.GetFiles(dir,".ecc-managed-*.bat").Length!=1)throw new Exception("Missing managed BAT.");
+            if(op=="launcher:apply"&&(Directory.GetFiles(dir,".ecc-managed-*.bat").Length!=0||
+                Directory.GetFiles(Path.Combine(fixture.FullName,"Requirements","GameWork","Launchers"),".ecc-managed-*.bat").Length!=1))
+                throw new Exception("Expected one managed BAT under ECC only.");
         }
         if(!File.ReadAllText(config).Contains("ECC-SYNTHETIC-B")||await core.ExecuteScriptAsync("mProfile.setup.launch==='Original'&&!JSON.stringify(mProfile.setup).includes('ECC-SYNTHETIC')&&!eccErrors.length")!="true")
             throw new Exception("Maintenance readback failed.");
@@ -981,6 +1159,24 @@ internal sealed partial class DesktopWindow : Form
             """));
     }
 
+    private static DirectoryInfo CreateSmokeFixture(string root)
+    {
+        var path=Path.Combine(root,"Desktop","Host","obj","smoke-"+Guid.NewGuid().ToString("N"));
+        // The selected screenshot can be in Docs. Verify the separate scratch tree too.
+        StorageInventory.CheckOwnership(root,path);
+        if(Directory.Exists(path)||File.Exists(path))throw new IOException("Smoke fixture already exists.");
+        return Directory.CreateDirectory(path);
+    }
+
+    private static void RemoveSmokeFixture(string root,DirectoryInfo fixture)
+    {
+        StorageInventory.CheckOwnership(root,fixture.FullName);
+        for(int attempt=0;;attempt++){
+            try{fixture.Delete(true);return;}
+            catch(Exception ex) when(attempt<24 && (ex is IOException or UnauthorizedAccessException)){Thread.Sleep(150);}
+        }
+    }
+
     private async Task CheckProfileStorage(string captureDirectory, CancellationToken token)
     {
         var core = view.CoreWebView2;
@@ -988,13 +1184,44 @@ internal sealed partial class DesktopWindow : Form
         {
             if (Environment.GetEnvironmentVariable("ECC_WALKTHROUGH") != "1") return;
             await Task.Delay(220,token);
-            await using var image=File.Create(Path.Combine(captureDirectory,name+".png"));
+            await using var image=StorageInventory.OpenCapture(root,Path.Combine(captureDirectory,name+".png"));
             await core.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png,image).WaitAsync(token);
         }
-        var fixture = Directory.CreateDirectory(Path.Combine(root,"Desktop","Host","obj","smoke-"+Guid.NewGuid().ToString("N")));
+        using var smokeLifetime=CancellationTokenSource.CreateLinkedTokenSource(token);
+        token=smokeLifetime.Token;
+        var scratch=CreateSmokeFixture(root);
         try
         {
-            string game = fixture.CreateSubdirectory("Test Game").FullName;
+            var fixture=scratch.CreateSubdirectory("ECC");
+            // A worker may only handle its own portable installation. Use the embedded
+            // inventory to isolate code from user profiles, secrets, logs and games.
+            var workers = StorageInventory.ReadManaged().Where(file =>
+                file.StartsWith("Modules/",StringComparison.Ordinal) ||
+                     file.StartsWith("Desktop/",StringComparison.Ordinal) && file.EndsWith(".ps1",StringComparison.Ordinal) ||
+                     file=="Desktop/Host/bin/Portable/Ecc.ProfileTypes.dll");
+            foreach(var file in workers.Append("Config/DefaultProfileTemplates.json").Append("Config/LaunchArgCatalog.json")){
+                // PrepareDiscordFixture supplies only a synthetic transport when available.
+                if(file is "Desktop/DiscordBridge.ps1" or "Modules/DiscordListener.psm1")continue;
+                var source=Path.Combine(root,file);
+                var destination=Path.Combine(fixture.FullName,file);
+                DiagnosticExports.Check(source);
+                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                DiagnosticExports.Check(destination);
+                File.Copy(source,destination);
+                using var originalCode=File.OpenRead(source);
+                using var stagedCode=File.OpenRead(destination);
+                if(!System.Security.Cryptography.SHA256.HashData(originalCode).SequenceEqual(System.Security.Cryptography.SHA256.HashData(stagedCode)))
+                    throw new IOException("Smoke worker copy changed.");
+            }
+            string game = scratch.CreateSubdirectory("Test Game").FullName;
+            var malformed=Path.Combine(fixture.CreateSubdirectory("Profiles").FullName,"malformed.json");
+            await File.WriteAllTextAsync(malformed,"{",token);
+            try{
+                StorageInventory.CheckOwnership(fixture.FullName);
+                throw new InvalidOperationException("Malformed profile did not block storage.");
+            }catch(JsonException){}
+            finally{File.Delete(malformed);}
+            Console.WriteLine("Malformed profile blocked storage before recording.");
             using(var interrupted=new DesktopSession(fixture.FullName)){
                 if(interrupted.Interrupted)throw new InvalidOperationException("Unexpected session state.");
                 try{
@@ -1016,7 +1243,7 @@ internal sealed partial class DesktopWindow : Form
             File.WriteAllText(Path.Combine(game,"whitelist.json"),"[]");
             core.Settings.IsWebMessageEnabled = true;
             PrepareDiscordFixture(fixture);
-            servers=new ServerChannel(root,fixture.FullName,token,new DiscordAiFixture());
+            servers=new ServerChannel(fixture.FullName,fixture.FullName,token,new DiscordAiFixture());
             AttachLifetime(core,new Uri(core.Source),servers,token);
             servers.PausedForRecovery=true;
             AttachSettings(core,new Uri(core.Source),fixture.FullName,token);
@@ -1028,7 +1255,7 @@ internal sealed partial class DesktopWindow : Form
             for(int pass=0;pass<2;pass++)
             {
                 var broken=Path.Combine(fixture.FullName,"Profiles","ECC-broken-test.json");
-                if(pass==1)await File.WriteAllTextAsync(broken,"{invalid-profile-private-marker",token);
+                if(pass==1)await File.WriteAllTextAsync(broken,JsonSerializer.Serialize(new{FolderPath=game,Prefix="!invalid!",GameName="invalid-profile-private-marker"}),token);
                 await core.ExecuteScriptAsync("window.eccProfilesLoaded=undefined");
                 core.Reload();
                 await WaitForPage("typeof window.eccProfilesLoaded==='boolean'",token);
@@ -1039,27 +1266,27 @@ internal sealed partial class DesktopWindow : Form
                         throw new InvalidOperationException("Folder validation failed.");
                     if(await core.ExecuteScriptAsync("""
                         (()=>{
-                          const status=document.querySelector('#profileStatus'), popup=document.querySelector('#profileWizard')
+                          const status=document.querySelector('#profileStatus'), popup=document.querySelector('#profilesLibrary')
                           if(status.hidden||!document.querySelector('#addProfile').disabled)return false
                           status.querySelector('button').click()
-                          return popup.open && popup.querySelector('.profile-warning')?.textContent.includes('ECC-broken-test.json')
-                            && !popup.textContent.includes('invalid-profile-private-marker') && !!popup.querySelector('[aria-label^="Edit "]')
+                          return !popup.hidden && popup.querySelector('.profile-warning')?.textContent.includes('ECC-broken-test.json')
+                            && !popup.textContent.includes('invalid-profile-private-marker') && !!popup.querySelector('.pl-row')
                         })()
                         """)!="true")throw new InvalidOperationException("Profile isolation UI failed.");
                     await CaptureFixture("ProfileRecovery");
                     File.Delete(broken);
-                    await core.ExecuteScriptAsync("document.querySelector('#profileWizard .recheck').click()");
-                    await WaitForPage("!document.querySelector('#profileWizard .profile-warning') && !document.querySelector('#addProfile').disabled && profiles.length===1",token);
+                    await core.ExecuteScriptAsync("document.querySelector('#profilesLibrary .recheck').click()");
+                    await WaitForPage("!document.querySelector('#profilesLibrary .profile-warning') && !document.querySelector('#addProfile').disabled && profiles.length===1",token);
                     if(Environment.GetEnvironmentVariable("ECC_WALKTHROUGH")=="1"){
-                        await core.ExecuteScriptAsync("const libraryFilter=document.querySelector('#setupForm input[type=search]');libraryFilter.value='missing-fixture';libraryFilter.dispatchEvent(new Event('input'))");
-                        await WaitForPage("document.querySelector('#setupForm .profile-link').offsetWidth===0",token);
-                        await core.ExecuteScriptAsync("document.querySelector('#setupForm input[type=search]').value='MC3';document.querySelector('#setupForm input[type=search]').dispatchEvent(new Event('input'))");
-                        await WaitForPage("document.querySelector('#setupForm .profile-link').offsetWidth>0",token);
-                        await core.ExecuteScriptAsync("Array.from(document.querySelectorAll('#profileWizard button')).find(b=>b.textContent==='Verify all').click()");
-                        await WaitForPage("document.querySelector('#profileWizard').textContent.includes('1 reviewed')",token);
+                        await core.ExecuteScriptAsync("const libraryFilter=document.querySelector('#profilesLibrary input[type=search]');libraryFilter.value='missing-fixture';libraryFilter.dispatchEvent(new Event('input'))");
+                        await WaitForPage("document.querySelector('#profilesLibrary .pl-row').offsetWidth===0",token);
+                        await core.ExecuteScriptAsync("document.querySelector('#profilesLibrary input[type=search]').value='MC3';document.querySelector('#profilesLibrary input[type=search]').dispatchEvent(new Event('input'))");
+                        await WaitForPage("document.querySelector('#profilesLibrary .pl-row').offsetWidth>0",token);
+                        await core.ExecuteScriptAsync("Array.from(document.querySelectorAll('#profilesLibrary button')).find(b=>b.textContent==='Verify all').click()");
+                        await WaitForPage("document.querySelector('#profilesLibrary').textContent.includes('1 reviewed')",token);
                         await CaptureFixture("VerifyAll");
                     }
-                    await core.ExecuteScriptAsync("document.querySelector('#profileWizard').close()");
+                    await core.ExecuteScriptAsync("home.click()");
                     Console.WriteLine("Profile isolation and recheck passed.");
                     break;
                 }
@@ -1073,7 +1300,7 @@ internal sealed partial class DesktopWindow : Form
                     (directory=>{
                       const w=document.querySelector('#profileWizard'),next=()=>w.querySelector('[type=submit]').click()
                       const input=(key,v)=>{const el=w.querySelector('[name='+key+']');el.value=v;el.dispatchEvent(new Event('input'))}
-                      document.querySelector('#addProfile').click()
+                      window.openProfileWizard(true)
                       for(const name of ['Terraria','Rust','ARK','Minecraft']){
                         const button=[...w.querySelectorAll('.wGames button')].find(b=>b.textContent.trim()===name)
                         if(!button)throw Error('Missing wizard choice '+name)
@@ -1083,11 +1310,13 @@ internal sealed partial class DesktopWindow : Form
                       }
                       next()
                       input('prefix','MC3');input('profile','Café Test');input('directory',directory);input('capacity',37)
-                      next();next();next();next();next()
+                      next()
                       return true
                     })
                     """ + "(" + JsonSerializer.Serialize(game) + ")");
                 if(start!="true")throw new InvalidOperationException("Wizard interaction failed: "+await core.ExecuteScriptAsync("eccErrors"));
+                await WaitForPage("!profileWizard.hasAttribute('aria-busy') && !!profileWizard.querySelector('[name=launch]')",token);
+                await core.ExecuteScriptAsync("for(let i=0;i<4;i++)profileWizard.querySelector('[type=submit]').click()");
                 await WaitForPage("!document.querySelector('#profileWizard').open || document.querySelector('#profileWizard output').textContent.length>0 && !document.querySelector('#profileWizard [type=submit]').disabled", token);
                 if(await core.ExecuteScriptAsync("profiles.length===1")!="true")
                     throw new InvalidOperationException("Save failed: "+await core.ExecuteScriptAsync("[eccErrors,document.querySelector('#profileWizard output').textContent]"));
@@ -1096,7 +1325,7 @@ internal sealed partial class DesktopWindow : Form
                 if(await core.ExecuteScriptAsync("""
                     (()=>{
                       const menu=settingsPage.querySelectorAll('[data-page]');
-                      const sections='general appearance images servers automation browser discord agents performance logging updates about'.split(' ');
+                      const sections='general appearance downloads disabledMods curseforge images servers automation browser performance logging updates about'.split(' ');
                       if(menu.length!==sections.length||sections.some(page=>![...menu].some(button=>button.dataset.page===page)))return false;
                       for(const b of menu)b.click();
                       settingsPage.querySelector('[data-page=images]').click();
@@ -1110,7 +1339,7 @@ internal sealed partial class DesktopWindow : Form
                       return !eccErrors.length;
                     })()
                     """)!="true")throw new InvalidOperationException("Settings UI failed "+await core.ExecuteScriptAsync("eccErrors"));
-                await WaitForPage("settingsPage.querySelector('.gs-status').dataset.kind==='ok'||settingsPage.querySelector('.gs-status').dataset.kind==='error'",token);
+                await WaitForPage("settingsPage.querySelector('.gs-bottom .gs-status').textContent.includes('Settings saved and checked.')",token);
                 if(await core.ExecuteScriptAsync("document.documentElement.classList.contains('reduce-motion')")!="true" || pendingSettings)
                     throw new InvalidOperationException("Global settings save failed "+await core.ExecuteScriptAsync("settingsPage.querySelector('.gs-status').textContent"));
                 await core.ExecuteScriptAsync("""
@@ -1136,10 +1365,11 @@ internal sealed partial class DesktopWindow : Form
             using(var sampleFile=new StreamReader(new FileStream(segment,FileMode.Open,FileAccess.Read,FileShare.ReadWrite)))
             using(var sample=JsonDocument.Parse(sampleFile.ReadLine()!)){
                 if(!sample.RootElement.TryGetProperty("utc",out _)||!sample.RootElement.TryGetProperty("ram",out _)||
-                   sample.RootElement.EnumerateObject().Any(v=>v.Name!="utc"&&v.Value.ValueKind!=JsonValueKind.Number))
+                   sample.RootElement.EnumerateObject().Any(v=>v.Name=="utc" ? !v.Value.TryGetDateTime(out var stamp)||stamp.Kind!=DateTimeKind.Utc :
+                       v.Name=="journal.events" ? v.Value.ValueKind!=JsonValueKind.Array : v.Value.ValueKind!=JsonValueKind.Number))
                     throw new InvalidOperationException("Unexpected recorder payload.");
             }
-            Console.WriteLine("Global Settings passed: twelve pages including browser access, image repair, save, reload, reduced motion, numeric recording and required file check.");
+            Console.WriteLine("Global Settings passed: thirteen pages including browser access, image repair, save, reload, reduced motion, numeric recording and required file check.");
             await CaptureFixture("GlobalSettings");
             if(await core.ExecuteScriptAsync("switchDesktop(profiles[0]); eccLayout.get().icons?.size==='small' && control.style.left==='120px' && !eccErrors.length")!="true")
                 throw new InvalidOperationException("Desktop layout did not survive reload.");
@@ -1147,7 +1377,7 @@ internal sealed partial class DesktopWindow : Form
             await core.ExecuteScriptAsync("settingsNav.click()");
             await WaitForPage("!!settingsPage.querySelector('[data-page=logging]')",token);
             await core.ExecuteScriptAsync("settingsPage.querySelector('[data-page=logging]').click()");
-            await WaitForPage("document.querySelector('#journal-health')?.textContent.includes('Healthy') && document.querySelector('#recording-health')?.textContent.includes('Active')",token);
+            await WaitForPage("document.querySelector('#journal-health')?.textContent.includes('Healthy') && document.querySelector('#recording-health .gs-rec-state')?.textContent==='Recording'",token);
             if(await core.ExecuteScriptAsync("recStatus.textContent.includes('Active') && listenerStatus.textContent.includes(location.host) && !recStatus.closest('button')")!="true")
                 throw new Exception("Recording and listener footer did not match the native session.");
             await CaptureFixture("RecordingFooter");
@@ -1172,7 +1402,7 @@ internal sealed partial class DesktopWindow : Form
             if(await core.ExecuteScriptAsync("document.querySelector('.patch-decision[open] textarea')?.value.includes("+JsonSerializer.Serialize(Path.GetFileName(segment))+")")!="true")
                 throw new Exception("History review did not show the recording.");
             await CaptureFixture("History");
-            await core.ExecuteScriptAsync("document.querySelector('.patch-decision[open] button[value=yes]').click()");
+            await core.ExecuteScriptAsync("document.querySelector('.patch-decision[open] button[value=move]').click()");
             await WaitForPage("!settingsPage.querySelector('[data-diag=HistoryPreview]').disabled",token);
             if(File.Exists(segment)||Directory.GetFiles(Path.Combine(fixture.FullName,"Exports"),"Private-History-*.zip").Length!=1)
                 throw new Exception("Reviewed history archive failed.");
@@ -1181,7 +1411,7 @@ internal sealed partial class DesktopWindow : Form
             Console.WriteLine("Diagnostics passed: journal health, recording, budget, private ZIP, sanitized report and original retention.");
             Console.WriteLine("Personalization passed: profile icon size and window placement survived WebView reload.");
             await core.ExecuteScriptAsync("perfNav.click()");
-            await WaitForPage("series[0].length>=2 && series[1].length>=2 && perfPage.querySelectorAll('.pf-track canvas:first-child').length===6 && [...perfPage.querySelectorAll('.pf-track canvas:first-child')].every(c=>c.width>100 && c.height>40 && c.width!==300 && c.clientHeight>40) || eccErrors.length>0",token);
+            await WaitForPage("series[0].length>=2 && series[1].length>=2 && perfPage.querySelectorAll('.pf-track canvas:first-child').length===5 && [...perfPage.querySelectorAll('.pf-track canvas:first-child')].every(c=>c.width>100 && c.height>40 && c.width!==300 && c.clientHeight>40) || eccErrors.length>0",token);
             await CaptureFixture("Performance");
             if(await core.ExecuteScriptAsync("""
                 (()=>{
@@ -1198,7 +1428,7 @@ internal sealed partial class DesktopWindow : Form
                 (()=>{
                   perfPage.querySelector('.pf-detail button').click()
                   perfPage.querySelector('.pf-range button:last-child').click()
-                  perfPage.querySelector('.pf-switch button:last-child').click()
+                  Array.from(perfPage.querySelectorAll('.pf-switch button')).find(b=>b.textContent==='AI Metrics').click()
                   return perfPage.querySelectorAll('.pf-track canvas:first-child').length===3
                 })()
                 """)!="true")throw new InvalidOperationException("Performance failed: "+await core.ExecuteScriptAsync("[eccErrors,perfPage.innerText.slice(0,300)]"));
@@ -1216,7 +1446,7 @@ internal sealed partial class DesktopWindow : Form
             }
             Console.WriteLine("Graph detail passed: host dual series and repeated keyboard open and close for MC3.");
             await core.ExecuteScriptAsync("home.click()");
-            Console.WriteLine("Performance passed: native CPU and RAM samples, disk selection, six graphs, AI Metrics and server routing.");
+            Console.WriteLine("Performance passed: native CPU and RAM samples, disk selection, five host and six server graphs, AI Metrics and server routing.");
             await core.ExecuteScriptAsync("agentNav.click()");
             await WaitForPage("!!document.querySelector('.ea-config:not(:disabled)')",token);
             await core.ExecuteScriptAsync("""
@@ -1269,8 +1499,13 @@ internal sealed partial class DesktopWindow : Form
                 await servers.CloseAsync();
                 servers=null;
             }
-            if(telemetry!=null){await telemetry.CloseAsync();telemetry=null;}
-            fixture.Delete(true);
+            if(telemetry!=null){
+                var feed=telemetry;
+                telemetry=null;
+                if(!await feed.CloseAsync())throw new IOException("Smoke recording shutdown was not confirmed. Fixture retained.");
+            }
+            smokeLifetime.Cancel();
+            await Task.Run(()=>RemoveSmokeFixture(root,scratch));
         }
     }
 
@@ -1279,33 +1514,32 @@ internal sealed partial class DesktopWindow : Form
         var core=view.CoreWebView2;
         foreach(var op in new[]{"rename","remove","restore"}){
             await core.ExecuteScriptAsync("""
-                window.libraryButton=t=>Array.from(profileWizard.querySelectorAll('button')).find(b=>b.textContent===t)
+                window.libraryButton=t=>Array.from(profilesLibrary.querySelectorAll('button')).find(b=>b.textContent===t)
                 openProfileWizard()
                 """);
             if(op=="rename"){
                 await core.ExecuteScriptAsync("libraryButton('Verify all').click()");
-                await WaitForPage("profileWizard.textContent.includes('1 reviewed')",token);
+                await WaitForPage("profilesLibrary.textContent.includes('1 reviewed') && !!profilesLibrary.querySelector('.pl-rename-button:enabled')",token);
                 await core.ExecuteScriptAsync("""
-                    profileWizard.close();openProfileWizard()
-                    libraryButton('Rename prefix').click()
-                    profileWizard.querySelector('[aria-label="New prefix for MC3"]').value='MC4'
+                    profilesLibrary.querySelector('.pl-rename-button').click()
+                    profilesLibrary.querySelector('[aria-label="New prefix for MC3"]').value='MC4'
                     libraryButton('Review rename').click()
                     """);
             }else if(op=="remove"){
-                await core.ExecuteScriptAsync("profileWizard.querySelector('.remove-profile').click()");
+                await core.ExecuteScriptAsync("profilesLibrary.querySelector('.remove-profile').click()");
             }else{
                 await core.ExecuteScriptAsync("libraryButton('Recovery copies').click()");
                 await WaitForPage("!!libraryButton('Restore copy')",token);
                 await core.ExecuteScriptAsync("libraryButton('Restore copy').click()");
             }
             var button="document.querySelector('.patch-decision[open] button[value="+op+"]')";
-            await WaitForPage("!!"+button+"||!!profileWizard.querySelector('output').textContent",token);
+            await WaitForPage("!!"+button+"||!!profilesLibrary.querySelector('output').textContent",token);
             if(await core.ExecuteScriptAsync("!!"+button)!="true")
-                throw new InvalidOperationException(op+" blocked: "+await core.ExecuteScriptAsync("profileWizard.querySelector('output').textContent"));
+                throw new InvalidOperationException(op+" blocked: "+await core.ExecuteScriptAsync("profilesLibrary.querySelector('output').textContent"));
             await core.ExecuteScriptAsync("window.oldLibrary=true;"+button+".click()");
-            await WaitForPage("(!window.oldLibrary&&window.eccProfilesLoaded)|| (window.oldLibrary&&!profileWizard.hasAttribute('aria-busy')&&!!profileWizard.querySelector('output').textContent)",token);
+            await WaitForPage("(!window.oldLibrary&&window.eccProfilesLoaded)|| (window.oldLibrary&&!profilesLibrary.hasAttribute('aria-busy')&&!!profilesLibrary.querySelector('output').textContent)",token);
             if(await core.ExecuteScriptAsync("!window.oldLibrary&&!eccErrors.length&&"+(op=="remove"?"profiles.length===0":"profiles.length===1&&profiles[0].prefix==='MC4'&&profiles[0].capacity==44"))!="true")
-                throw new InvalidOperationException(op+" failed: "+await core.ExecuteScriptAsync("profileWizard.querySelector('output')?.textContent"));
+                throw new InvalidOperationException(op+" failed: "+await core.ExecuteScriptAsync("profilesLibrary.querySelector('output')?.textContent"));
             Console.WriteLine("Profile library passed "+op+" and reload.");
         }
     }
@@ -1349,34 +1583,33 @@ internal sealed partial class DesktopWindow : Form
             """);
         Console.WriteLine(result);
         await Task.Delay(200, token);
-        await using var stream = File.Create(path);
+        await using var stream = StorageInventory.OpenCapture(root,path);
         await core.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, stream).WaitAsync(token);
         var wizard = await core.ExecuteScriptAsync("""
             (() => {
               const w=document.querySelector('#profileWizard'), next=()=>w.querySelector('[type=submit]').click()
               for(const custom of [false,true]){
-                document.querySelector('#addProfile').click()
+                window.openProfileWizard(true)
                 if(custom)w.querySelector('.wGames button:last-child').click()
                 next()
                 const input=(key,v)=>{const el=w.querySelector('[name='+key+']');el.value=v;el.dispatchEvent(new Event('input'))}
-                input('prefix','MC');next()
-                if(!w.querySelector('output').textContent)return 'duplicate'
+                input('directory',custom?'C:\\Preview\\Custom':'C:\\Preview\\Minecraft');input('prefix','MC');next()
+                if(!w.querySelector('output').textContent.includes('That prefix is in use.'))return 'duplicate'
                 input('prefix',custom?'TEST':'MC2');next()
                 if(custom)input('executable','Test.exe')
                 next();next();next();next()
                 if(w.open)return w.querySelector('h3').textContent+' '+w.querySelector('output').textContent
-                window.openProfileWizard()
-                Array.from(w.querySelectorAll('form .profile-link')).at(-1).click()
-                if(desk.hidden||sim.id!==(custom?'custom':'mc'))return 'desktop'
+                profiles.at(-1).nav.click()
+                if(desk.hidden||sim!==profiles.at(-1)||sim.id!==(custom?'custom':'mc'))return 'desktop'
                 home.click()
               }
-              document.querySelector('#addProfile').click()
+              window.openProfileWizard(true)
               return w.open && profiles.length===10 && document.querySelector('#fleet').rows.length===10 && !eccErrors.length
             })()
             """);
         if (wizard != "true") throw new InvalidOperationException("Profile wizard smoke failed " + wizard + await core.ExecuteScriptAsync("eccErrors"));
         await Task.Delay(300, token);
-        await using var wizardImage = File.Create(Path.Combine(Path.GetDirectoryName(path)!, "Create-Profile-WebView2.png"));
+        await using var wizardImage = StorageInventory.OpenCapture(root,Path.Combine(Path.GetDirectoryName(path)!, "Create-Profile-WebView2.png"));
         await core.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, wizardImage).WaitAsync(token);
         using var document = JsonDocument.Parse(result);
         var report = document.RootElement;

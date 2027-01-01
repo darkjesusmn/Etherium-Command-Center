@@ -17,7 +17,8 @@
 .gt .mv-filters input{width:100%;padding-left:2.55em;background:#040d22;flex:1}
 .mv-filters input::placeholder{color:#a7bbda}
 .gt .mv-filters select{max-width:min(14em,100%);font-size:.93em}
-.mv-pane{flex:1;min-height:10em;display:grid;grid-template-columns:minmax(0,1fr) 34%;gap:.86em}
+.mv-viewport{flex:1;min-height:10em;position:relative;overflow:clip}
+.mv-pane{position:absolute;inset:0;display:grid;grid-template-columns:minmax(0,1fr) 34%;gap:.86em}
 .mv-master,.mv-details{display:flex;flex-direction:column;min-height:0;min-width:0;border:1px solid var(--line);border-radius:.68em;background:#071028;overflow:hidden}
 .mv-summary{padding:.58em .84em;background:#0d1a36;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
 .mv-summary strong,.mv-facts small{color:var(--cyan)}

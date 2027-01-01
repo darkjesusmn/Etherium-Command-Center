@@ -1,6 +1,10 @@
 # Disposable worker regression. No ECC data or installed game folders are read.
 $ErrorActionPreference='Stop'
 $test=Join-Path $PSScriptRoot ('Host\obj\phase8-config-'+[guid]::NewGuid().ToString('N'))
+if($PSScriptRoot -notmatch '^C:\\'){throw 'Use desktop fixtures only.'}
+for($dir=$test;$dir;$dir=Split-Path $dir){
+    if((Test-Path -LiteralPath $dir) -and ([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint)){throw 'Redirected test path'}
+}
 $utf8=[Text.UTF8Encoding]::new($false)
 $game=Join-Path $test 'Sample Game'
 $file=Join-Path $game 'server.properties'
@@ -17,10 +21,11 @@ $script:worker=$null
 function Start-ConfigFixture {
     $info=[Diagnostics.ProcessStartInfo]::new()
     $info.FileName=Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
-    $info.Arguments='-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+$PSScriptRoot+'\ConfigBridge.ps1" -Action Session -Root "'+$test+'"'
+    $info.Arguments='-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+$test+'\Desktop\ConfigBridge.ps1" -Action Session -Root "'+$test+'"'
     $info.UseShellExecute=$false
     $info.WorkingDirectory=$test
     $info.EnvironmentVariables.Remove('PSModulePath')
+    foreach($key in 'TEMP','TMP','TMPDIR'){$info.EnvironmentVariables[$key]="$test\Requirements\Temp"}
     $info.CreateNoWindow=$true
     $info.RedirectStandardInput=$info.RedirectStandardOutput=$true
     $info.StandardOutputEncoding=$utf8
@@ -44,18 +49,27 @@ function Invoke-ConfigFixture($op,$payload=@{},[switch]$Reject){
     if(!$line){throw "No reply to $op"}
     if(($Reject -or $op -in 'Preview','History') -and ($line -match 'FIXTURE_HIDDEN|server.properties|Sample Game|private value|password=')){throw "Private data in $op"}
     $reply=$line|ConvertFrom-Json
+    if($op -in 'Preview','Revert'){
+        if(!$Reject -or $reply.ok -ne $false -or $reply.error -notmatch 'change details' -or $reply.work.OpenConfig){throw "Retired $op reached the editor"}
+        return
+    }
     if($reply.workerMs -le 0 -or $reply.setupMs -le 0 -or !$reply.work){throw "Missing timings for $op"}
-    if($reply.work.OpenConfig -and $reply.work.OpenConfig.errors -ne [int]$Reject.IsPresent){throw "Worker error counter for $op"}
+    if($reply.work.OpenConfig -and $reply.work.OpenConfig.errors -ne [int]$Reject.IsPresent){throw "Worker error counter for $op ($($reply.error)) at $((Get-PSCallStack)[1].ScriptLineNumber)"}
     if($Reject){if($reply.ok){throw "Unexpected success for $op"};return}
     if(!$reply.ok){throw "$op failed: $($reply.error)"}
     if($op -eq 'List'){return $reply.files}
     return $reply.document
 }
 try{
+    foreach($folder in 'Desktop','Modules','Requirements\Temp'){[void][IO.Directory]::CreateDirectory("$test\$folder")}
+    foreach($fileName in 'WorkerTiming.ps1','ConfigBridge.ps1','LocalGuards.ps1','Credentials.ps1','ManagedLauncher.ps1'){[IO.File]::Copy("$PSScriptRoot\$fileName","$test\Desktop\$fileName")}
+    foreach($fileName in 'ConfigDocuments.psm1','ConfigFiles.cs','Diagnostics.cs','Diagnostics.psm1','Operations.cs','Operations.psm1','UiTheme.cs','UiTheme.psm1','DiagnosticPolicy.psm1'){
+        [IO.File]::Copy("$PSScriptRoot\..\Modules\$fileName","$test\Modules\$fileName")
+    }
     Start-ConfigFixture
     $base.fileId=(Invoke-ConfigFixture List).fileId
     $doc=Invoke-ConfigFixture Read
-    if($doc.revision -ne $initial -or $doc.eol -ne 'Mixed'){throw 'Initial revision'}
+    if(!$doc.revision -or $doc.revision -eq $initial -or $doc.text -cne $original -or $doc.eol -ne 'Mixed'){throw 'Initial revision'}
     $base.revision=$doc.revision
     [IO.File]::WriteAllText((Join-Path $test 'Config'),'blocked history directory',$utf8)
     Invoke-ConfigFixture Save @{text='blocked'} -Reject
@@ -68,6 +82,8 @@ try{
     # The game folder is an external profile setting. Move the ECC data and
     # reconnect the fixture to its moved game, without editing the history.
     $moved=$test+' moved'
+    if((Split-Path (Resolve-Path -LiteralPath $test).ProviderPath) -ne (Join-Path $PSScriptRoot 'Host\obj') -or
+       (Split-Path $test -Leaf) -notmatch '^phase8-config-[a-f0-9]{32}$' -or (Test-Path -LiteralPath $moved)){throw 'Unexpected move destination'}
     [IO.Directory]::Move($test,$moved)
     $test=$moved
     $game=Join-Path $test 'Sample Game'
@@ -76,14 +92,23 @@ try{
     $def.ConfigRoot=$def.FolderPath=$game
     [IO.File]::WriteAllText($profile,($def|ConvertTo-Json),$utf8)
     $base.profileRevision=(Get-FileHash $profile).Hash
-    $next.backup=Join-Path $game (Split-Path $next.backup -Leaf)
+    if($next.backup -or (Get-ChildItem $game -Filter '*.bak')){throw 'Server config was backed up'}
+    # Seed pre-policy recovery data independently. Current saves must never create it.
+    $audit=Get-ChildItem "$test/Config/History" -Recurse -Filter '*.audit'
+    $legacyId=[guid]::NewGuid().ToString('N')
+    $next.backup="$file.ecc-$legacyId.bak"
+    [IO.File]::WriteAllText($next.backup,$original,$utf8)
+    [IO.File]::Move($audit.FullName,(Join-Path $audit.DirectoryName "$legacyId.history"))
     Start-ConfigFixture
     $base.fileId=(Invoke-ConfigFixture List).fileId
+    Invoke-ConfigFixture History -Reject
+    $base.revision=$next.revision=(Invoke-ConfigFixture Read).revision
+    $nextHash=(Get-FileHash $file).Hash
     $history=Invoke-ConfigFixture History
     if($history.items.Count -ne 1 -or $history.items[0].reason -ne 'Raw edit'){throw 'History missing across worker restart'}
     $item=@{historyId=$history.items[0].id}
-    $preview=Invoke-ConfigFixture Preview $item
-    if($preview.target -ne $initial -or $preview.summary -notmatch 'line 1'){throw 'Wrong restore preview'}
+    if($history.items[0].canRestore -ne $false){throw 'Legacy copy offered as restorable'}
+    Invoke-ConfigFixture Preview $item -Reject
     $confirm=$item+@{target=$initial;confirm=$true}
     Invoke-ConfigFixture Revert ($item+@{target=@();confirm=$true}) -Reject
     Invoke-ConfigFixture Revert ($confirm+@{lanActor=''}) -Reject
@@ -117,28 +142,24 @@ try{
         Invoke-ConfigFixture Revert $confirm -Reject
     }finally{$locked.Dispose()}
     if((Invoke-ConfigFixture History).items.Count -ne 1){throw 'Failed write published a revision'}
-    if((Get-FileHash $file).Hash -ne $next.revision){throw 'Failed restore changed disk'}
+    if((Get-FileHash $file).Hash -ne $nextHash){throw 'Failed restore changed disk'}
     $sibling=Join-Path $test 'Profiles\Other.json'
     $second=$def.Clone()
     $second.Prefix='OTHER'
     [IO.File]::WriteAllText($sibling,($second|ConvertTo-Json),$utf8)
     $review=$confirm+@{activeOwners=@('OTHER')}
     Invoke-ConfigFixture Revert $review -Reject
-    if((Get-FileHash $file).Hash -ne $next.revision){throw 'Shared config changed during a running sibling session'}
+    Invoke-ConfigFixture Save @{text='shared'} -Reject
+    if((Get-FileHash $file).Hash -ne $nextHash){throw 'Shared config changed during a running sibling session'}
     $second.ConfigRoot=$second.FolderPath=[IO.Directory]::CreateDirectory((Join-Path $test 'Other game')).FullName
     [IO.File]::WriteAllText((Join-Path $second.ConfigRoot 'server.properties'),'independent',$utf8)
     [IO.File]::WriteAllText($sibling,($second|ConvertTo-Json),$utf8)
-    $restore=Invoke-ConfigFixture Revert $review
-    if($restore.revision -ne $initial -or (Get-FileHash $file).Hash -ne $initial){throw 'Recovery mismatch'}
-    $base.revision=$initial
-    $undo=(Invoke-ConfigFixture History).items|Where-Object reason -eq 'Restore'
-    $redo=Invoke-ConfigFixture Revert @{historyId=$undo.id;target=$next.revision;confirm=$true}
-    if($redo.revision -ne $next.revision){throw 'Undo restore mismatch'}
-    $base.revision=$redo.revision
+    Invoke-ConfigFixture Revert $review -Reject
+    if((Get-FileHash $file).Hash -ne $nextHash -or (Get-FileHash $next.backup).Hash -ne $initial){throw 'Retired restore changed files'}
+    if((Invoke-ConfigFixture History).items.Count -ne 1){throw 'Restore published a record'}
     [IO.File]::AppendAllText($next.backup,'changed',$utf8)
     Invoke-ConfigFixture Preview $item -Reject
-    $null=Invoke-ConfigFixture Save @{text=$redo.text.Replace('=12','=24');lanActor='fixture.owner'}
-    $base.revision=(Get-FileHash $file).Hash
+    $base.revision=(Invoke-ConfigFixture Save @{text=$next.text.Replace('=12','=24');lanActor='fixture.owner'}).revision
     if('LAN fixture.owner' -notin (Invoke-ConfigFixture History).items.actor){throw 'No LAN attribution'}
     $liveDoc=Invoke-ConfigFixture Read
     $fields=(Invoke-ConfigFixture Parse @{text=$liveDoc.text}).fields
@@ -148,39 +169,71 @@ try{
     $base.revision=$generated.revision
     $gen=(Invoke-ConfigFixture History).items|Where-Object reason -eq 'Generated edit'
     if($gen.summary -cne 'Only line 1 changed. Values hidden.'){throw 'Wrong generated diff'}
-    $undoGenerated=Invoke-ConfigFixture Revert @{historyId=$gen.id;target=$liveDoc.revision;confirm=$true}
-    if($undoGenerated.revision -ne $liveDoc.revision){throw 'Generated rollback failed'}
+    if($gen.canRestore -or $generated.backup){throw 'Unexpected generated backup'}
+    Invoke-ConfigFixture Revert @{historyId=$gen.id;target=$liveDoc.revision;confirm=$true} -Reject
+
     $large=Join-Path $game 'large.ini'
     $largeText=("# comment padding`n"*9000)+"password=FIXTURE_HIDDEN"
     [IO.File]::WriteAllText($large,$largeText,[Text.Encoding]::Unicode)
     $base.fileId=((Invoke-ConfigFixture List)|Where-Object name -eq 'large.ini').fileId
-    $base.revision=$largeHash=(Get-FileHash $large).Hash
+    $base.revision=(Invoke-ConfigFixture Read).revision
     Invoke-ConfigFixture Parse @{text=$largeText} -Reject
     Invoke-ConfigFixture Save @{text=('x'*524288)} -Reject
     $largeSave=Invoke-ConfigFixture Save @{text=$largeText.Replace('FIXTURE_HIDDEN','private value')}
     $base.revision=$largeSave.revision
     $largeItem=(Invoke-ConfigFixture History).items[0]
-    $check=Invoke-ConfigFixture Preview @{historyId=$largeItem.id}
-    if($largeItem.summary -notmatch 'First change at line 9001\.' -or $check.summary -notmatch 'First change at line 9001\.'){throw 'Wrong large diff'}
-    $restored=Invoke-ConfigFixture Revert @{historyId=$largeItem.id;target=$largeHash;confirm=$true}
-    if($restored.revision -ne $largeHash -or (Get-FileHash $large).Hash -ne $largeHash){throw 'Large UTF-16 restore changed bytes'}
+    if($largeItem.canRestore -or $largeItem.summary -notmatch 'First change at line 9001\.'){throw 'Wrong large diff'}
+    Invoke-ConfigFixture Preview @{historyId=$largeItem.id} -Reject
+    if($largeSave.backup -or [IO.File]::ReadAllText($large) -cne $largeText.Replace('FIXTURE_HIDDEN','private value') -or (Invoke-ConfigFixture Read).revision -ne $largeSave.revision){throw 'Unexpected large recovery data'}
     foreach($f in Get-ChildItem "$test/Config/History" -Recurse -File){
-        if($f.Extension -ne '.history' -or [IO.File]::ReadAllText($f.FullName) -match 'FIXTURE_HIDDEN|server.properties|Sample Game|password=|private value'){throw 'Unsafe index'}
+        if($f.Extension -notin '.history','.audit' -or [IO.File]::ReadAllText($f.FullName) -match 'FIXTURE_HIDDEN|server.properties|Sample Game|password=|private value'){throw 'Unsafe index'}
     }
     $json=Join-Path $game 'test.json'
     [IO.File]::WriteAllText($json,'{bad',$utf8)
     $base.fileId=((Invoke-ConfigFixture List)|Where-Object name -eq 'test.json').fileId
-    $base.revision=(Get-FileHash $json).Hash
+    $base.revision=(Invoke-ConfigFixture Read).revision
     $ok=Invoke-ConfigFixture Save @{text='{"valid":true}'}
     $base.revision=$ok.revision
     $bad=(Invoke-ConfigFixture History).items[0]
     Invoke-ConfigFixture Preview @{historyId=$bad.id} -Reject
-    if((Get-FileHash $json).Hash -ne $ok.revision){throw 'JSON changed'}
-    'PASS moved config history, redaction, actor, conflict checks, cancellation, failed write, byte-identical restore, undo, tamper and syntax validation'
+    if([IO.File]::ReadAllText($json) -cne '{"valid":true}' -or (Invoke-ConfigFixture Read).revision -ne $ok.revision){throw 'JSON changed'}
+    # Exercise the shared worker with every game family and distinct edition.
+    # No game or provider is started. A legacy user backup must stay untouched.
+    $families=[ordered]@{mc='Minecraft';bed='Minecraft';pz='ProjectZomboid';vh='Valheim';hy='Hytale';pw='Palworld';sf='Satisfactory';dz='7DaysToDie';spt='SPT';terraria='Terraria';rust='Rust';ase='Ark';asa='Ark';custom=''}
+    foreach($id in $families.Keys){
+        $folder=[IO.Directory]::CreateDirectory("$test\Games\$id").FullName
+        $leaf=switch($id){pz {'servertest.ini'} dz {'serverconfig.xml'} default {'settings.ini'}}
+        $target=Join-Path $folder $leaf
+        $content=if($id -eq 'dz'){'<ServerSettings><property name="flag" value="1"/></ServerSettings>'}else{'flag=1'}
+        $content+=[Environment]::NewLine
+        $edited=$content.Replace('1','2')
+        $keep="$target.bak"
+        [IO.File]::WriteAllText($keep,'user managed',$utf8)
+        [IO.File]::WriteAllText($target,$content,$utf8)
+        $def.ConfigRoot=$def.FolderPath=$folder
+        $def.GameName=$id
+        $def.KnownGame=$families[$id]
+        $def.EditionId=$id
+        [IO.File]::WriteAllText($profile,($def|ConvertTo-Json),$utf8)
+        $base=@{prefix='TEST';profileRevision=(Get-FileHash $profile).Hash}
+        $base.fileId=(Invoke-ConfigFixture List).fileId
+        $base.revision=(Invoke-ConfigFixture Read).revision
+        $updated=Invoke-ConfigFixture Save @{text=$edited}
+        if($updated.backup -or $updated.revision -ne (Invoke-ConfigFixture Read).revision -or
+           [IO.File]::ReadAllText($target) -cne $edited -or [IO.File]::ReadAllText($keep) -cne 'user managed' -or
+           [IO.Directory]::GetFileSystemEntries($folder).Length -ne 2){throw "Unexpected server files for $id"}
+        $base.revision=$updated.revision
+        $log=Invoke-ConfigFixture History
+        if($log.items.Count -ne 1 -or $log.items[0].canRestore){throw "Incorrect change history for $id"}
+    }
+    "PASS $($families.Count) server config cases, no additional files, existing backups unchanged"
+    'PASS moved config history, redaction, actor, conflict checks, failed write, legacy restore refused, metadata-only saves, tamper and syntax validation'
     'PASS generated and large UTF-16 edits, stale profile, invalid actors, blocked index, rejected malformed data and worker error timings'
 }finally{
     Stop-ConfigFixture
     $resolved=(Resolve-Path -LiteralPath $test).ProviderPath
     if((Split-Path $resolved) -ne (Join-Path $PSScriptRoot 'Host\obj') -or (Split-Path $resolved -Leaf) -notmatch '^phase8-config-[a-f0-9]{32}( moved)?$'){throw 'Unexpected config fixture path'}
+    if((Get-Item -LiteralPath $resolved).Attributes -band [IO.FileAttributes]::ReparsePoint -or
+       (Get-ChildItem -LiteralPath $resolved -Force -Recurse -Attributes ReparsePoint)){throw 'Redirected fixture cleanup path'}
     Remove-Item -LiteralPath $resolved -Recurse -Force
 }

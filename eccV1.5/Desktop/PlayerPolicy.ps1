@@ -1,15 +1,35 @@
 # Loaded by the native server worker only. Track the launch entry rather than
 # the prefix so a replacement process never inherits a pending idle deadline.
+function Test-DesktopFreshRoster($entry,[datetime]$now,[switch]$Display){
+    $r=$entry.DesktopRoster
+    $age=if($Display){30}else{15}
+    return [bool]($r -is [hashtable] -and $r.ContainsKey('Count') -and $entry.StartTime -is [datetime] -and
+        $r.Count -is [int] -and $r.Count -ge 0 -and $r.Observed -is [datetime] -and $r.Until -is [datetime] -and
+        $r.Observed -ge $entry.StartTime -and $r.Observed -le $now -and $r.Observed -ge $now.AddSeconds(-$age) -and
+        $r.Until -gt $now -and (!$entry.DesktopActivityAt -or $r.Observed -gt $entry.DesktopActivityAt) -and
+        (!$entry.DesktopGameIdentity -or $r.gameIdentity -ceq $entry.DesktopGameIdentity) -and
+        (!$entry.ValheimSample -or $entry.ValheimSample.Until -le $now))
+}
+
 function Assert-EmptyRoster($entry,$expected){
     $now=[datetime]::UtcNow
     $roster=$entry.DesktopRoster
-    if(!$entry.DesktopReadyConfirmed -or !$roster -or $roster.Count -isnot [int] -or $roster.Count -ne 0 -or
-       $roster.Observed -lt $entry.StartTime -or $roster.Observed -gt $now -or $roster.Observed -lt $now.AddSeconds(-15) -or
-       ($entry.DesktopActivityAt -and $entry.DesktopActivityAt -gt $roster.Observed) -or
-       $roster.Until -le $now -or $entry.ValheimSample.Until -gt $now -or
+    if($entry.DesktopReadyConfirmed -isnot [bool] -or !$entry.DesktopReadyConfirmed -or
+       !(Test-DesktopFreshRoster $entry $now) -or $roster.Count -ne 0 -or
        ([datetimeoffset]$roster.Observed).ToUnixTimeMilliseconds() -ne $expected){
         Refuse 'The last-player shutdown needs a fresh confirmed empty roster for this launch. No stop was sent.'
     }
+}
+
+function Assert-DesktopAutomaticRoster($key,$entry,$request){
+    if(!$entry -or ![object]::ReferenceEquals($entry,$state.RunningServers[$key]) -or
+       $entry.DesktopReadyConfirmed -isnot [bool] -or !$entry.DesktopReadyConfirmed -or
+       !(Test-DesktopFreshRoster $entry ([datetime]::UtcNow)) -or
+       ([datetimeoffset]$entry.DesktopRoster.Observed).ToUnixTimeMilliseconds() -ne $request.emptyObserved -or
+       ($state.Profiles[$key].KnownGame -eq 'Hytale' -and !(Test-EccHytaleJoinable $state $key))){
+        Refuse 'Automatic shutdown paused. Verify readiness and refresh the complete roster for this launch.'
+    }
+    if($request.requireEmpty){Assert-EmptyRoster $entry $request.emptyObserved}
 }
 
 function Add-DesktopPlayerStatus($row,$entry){
@@ -60,7 +80,7 @@ function Invoke-DesktopPlayerPolicy($key,[datetime]$now=[datetime]::UtcNow){
         $entry.DesktopIdle=@{first=$limits.first;empty=$limits.empty;game=$limits.game;status='Disabled';next=[datetime]::MinValue}
     }
     $idle=$entry.DesktopIdle
-    $drain=$entry.DesktopRoutine.Waiting -eq $true
+    $drain=$entry.DesktopRoutine.Waiting -eq $true -or $entry.DesktopRoutine.CheckOccupancy -eq $true
     if($idle.game -eq 'Hytale' -and $state.DesktopTrackLaunch -and !(Test-EccHytaleJoinable $state $key)){
         $idle.emptySince=$null
         $idle.pending=$false
@@ -136,10 +156,7 @@ function Invoke-DesktopPlayerPolicy($key,[datetime]$now=[datetime]::UtcNow){
     }
     # Replies are dated at dispatch. A late reply to a pre-visit query
     # cannot restart the clock, even if it arrives after the departure.
-    if(!$roster -or $roster.Count -isnot [int] -or $roster.Count -lt 0 -or
-       $roster.Observed -isnot [datetime] -or $roster.Observed -lt $entry.StartTime -or $roster.Observed -gt $now -or
-       ($entry.DesktopActivityAt -and $roster.Observed -lt $entry.DesktopActivityAt) -or
-       $roster.Until -le $now){
+    if(![object]::ReferenceEquals($entry,$state.RunningServers[$key]) -or !(Test-DesktopFreshRoster $entry $now -Display)){
         $idle.emptySince=$null
         if($idle.game -eq 'Hytale'){
             return Set-DesktopIdleResult $idle Unknown 'Idle shutdown paused until Hytale who confirms all world counts. Check STDIN and Live Logs.'
@@ -176,7 +193,7 @@ function Invoke-DesktopPlayerPolicy($key,[datetime]$now=[datetime]::UtcNow){
     # Never use a cached zero from before the deadline. Require a second
     # distinct empty observation even if the first comes after the timeout.
     if($roster.Observed -lt $due -or $roster.Observed -le $idle.emptySince -or
-       $roster.Observed -lt $now.AddSeconds(-15) -or $idle.pending){
+       !(Test-DesktopFreshRoster $entry $now) -or $idle.pending -or !$entry.DesktopReadyConfirmed){
         if(!$idle.pending){$idle.next=$now}
         return Set-DesktopIdleResult $idle Confirming 'Idle deadline reached. Waiting for another confirmed empty roster.' $due
     }

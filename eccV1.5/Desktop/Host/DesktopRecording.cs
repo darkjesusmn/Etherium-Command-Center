@@ -20,7 +20,7 @@ internal sealed class DesktopRecording
     private static long Free(string path)=>GetDiskFreeSpaceEx(path+Path.DirectorySeparatorChar,out var free,IntPtr.Zero,IntPtr.Zero)
         ?free:throw new IOException("Cannot determine recording space.");
     private static long NextBudget=>(DesktopPreferences.MultiDayBudget?4L:1L)<<30;
-    private sealed record SampleRow(byte[] Data,int Events,bool Debug);
+    private sealed record SampleRow(byte[] Data,int Events,bool Debug,DateTime Utc);
     private readonly Channel<SampleRow> samples=Channel.CreateBounded<SampleRow>(32);
     private const string Folder="Logs/Desktop/Recordings/";
     private sealed record Session(Guid sessionId,DateTime startedUtc,DateTime? endedUtc,DateTime? lastWriteUtc,
@@ -39,11 +39,15 @@ internal sealed class DesktopRecording
         item with {outcome=outcome,endedUtc=end};
     private void Save(Session? active,Session[] prior)
     {
+        StorageInventory.CheckOwnership(root);
+        DiagnosticExports.Check(LedgerPath);
         var temp=LedgerPath+"."+Guid.NewGuid().ToString("N")+".tmp";
         using(var file=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
             JsonSerializer.Serialize(file,new Ledger(active,prior));
             file.Flush(true);
         }
+        StorageInventory.CheckOwnership(root);
+        DiagnosticExports.Check(LedgerPath);
         File.Move(temp,LedgerPath,true);
     }
     // The active checkpoint stores totals BEFORE its segment. Replaying only that
@@ -69,23 +73,28 @@ internal sealed class DesktopRecording
                 if(Directory.Exists(archive))Guard(archive);
                 path=Path.Combine(archive,name);
             }
-            if(File.Exists(path)){
-                Guard(path);
-                using var file=File.OpenRead(path);
-                if(file.Length>SegmentBytes)throw new InvalidDataException();
-                var last=File.GetLastWriteTimeUtc(path);
-                var data=new byte[(int)file.Length];
-                file.ReadExactly(data);
-                int start=0;
-                for(int i=0;i<data.Length;i++){
-                    if(data[i]!=10)continue;
-                    using var doc=JsonDocument.Parse(data.AsMemory(start,i-start));
-                    var row=doc.RootElement;
-                    int events=row.TryGetProperty("journal.events",out var array)?array.GetArrayLength():0;
-                    active=active with {written=active.written+1,eventCount=active.eventCount+events,
-                        bytesWritten=active.bytesWritten+i-start+1,lastWriteUtc=last};
-                    start=i+1;
-                }
+            // The checkpoint excludes this segment. A missing file cannot be
+            // treated as zero samples or replaced by a plausible-looking total.
+            Guard(path);
+            using var file=File.OpenRead(path);
+            DiagnosticExports.Verify(file.SafeFileHandle,path);
+            if(file.Length>SegmentBytes)throw new InvalidDataException();
+            var data=new byte[(int)file.Length];
+            file.ReadExactly(data);
+            int start=0;
+            for(int i=0;i<data.Length;i++){
+                if(data[i]!=10)continue;
+                using var doc=JsonDocument.Parse(data.AsMemory(start,i-start));
+                var row=doc.RootElement;
+                // A later partial append can change the file modification time.
+                // Only a complete, timestamped JSONL row establishes coverage.
+                if(!row.TryGetProperty("utc",out var stamp)||stamp.ValueKind!=JsonValueKind.String||
+                    !stamp.TryGetDateTime(out var utc)||utc.Kind!=DateTimeKind.Utc)throw new InvalidDataException();
+                int events=row.TryGetProperty("journal.events",out var array)?array.GetArrayLength():0;
+                active=active with {written=active.written+1,eventCount=active.eventCount+events,
+                    startedUtc=active.written==0?utc:active.startedUtc,
+                    bytesWritten=active.bytesWritten+i-start+1,lastWriteUtc=utc};
+                start=i+1;
             }
         }
         var recovered=Complete(active,"Interrupted",active.lastWriteUtc??active.startedUtc);
@@ -231,7 +240,8 @@ internal sealed class DesktopRecording
     }
     private static SampleRow Encode(Dictionary<string,object> row,bool? debug=null)=>new(
         Encoding.UTF8.GetBytes(JsonSerializer.Serialize(row)+Environment.NewLine),
-        row.GetValueOrDefault("journal.events") is Array events?events.Length:0,debug??DesktopTrace.DebugEnabled);
+        row.GetValueOrDefault("journal.events") is Array events?events.Length:0,debug??DesktopTrace.DebugEnabled,
+        (DateTime)row["utc"]);
     internal Task Finish()
     {
         lock(admission)closing=true;
@@ -246,6 +256,8 @@ internal sealed class DesktopRecording
     }
     private long Measure(bool create)
     {
+        StorageInventory.CheckOwnership(root);
+        DiagnosticExports.Check(directory);
         Guard(root);
         var cursor=root;
         foreach(var child in new[]{"Logs","Desktop","Recordings"}){
@@ -267,13 +279,16 @@ internal sealed class DesktopRecording
     // earlier archive. After interruption both folders remain reviewable.
     private void Archive()
     {
+        StorageInventory.CheckOwnership(root);
         string archive=Path.Combine(root,"Logs","Desktop","RecordingArchive");
+        DiagnosticExports.Check(archive);
         Directory.CreateDirectory(archive);
         Guard(archive);
         int moved=0;
         foreach(var file in new DirectoryInfo(directory).EnumerateFiles("Performance-*.jsonl")){
             if(!Segment.IsMatch(file.Name))continue;
             Guard(file.FullName);
+            StorageInventory.CheckOwnership(root);
             File.Move(file.FullName,Path.Combine(archive,file.Name));
             Interlocked.Increment(ref archived);
             moved++;
@@ -284,7 +299,9 @@ internal sealed class DesktopRecording
     private sealed class Blocked(string message):IOException(message);
     private FileStream Acquire()
     {
+        StorageInventory.CheckOwnership(root);
         var path=Path.Combine(directory,".ecc-recording.lock");
+        DiagnosticExports.Check(path);
         if(File.Exists(path))Guard(path);
         try{return new FileStream(path,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);}
         catch(IOException ex) when((ex.HResult&0xffff)==32){
@@ -349,7 +366,11 @@ internal sealed class DesktopRecording
                 }
                 if(current==null){
                     budget=NextBudget;
-                    current=new(Guid.NewGuid(),cut?.Utc??DateTime.UtcNow,null,null,0,0,0,Folder,"Recording",cut?.Debug??DesktopTrace.DebugEnabled);
+                    // The writer may be delayed until shutdown. Keep the time and
+                    // mode of the first admitted sample, even with a stop queued.
+                    samples.Reader.TryPeek(out var first);
+                    current=new(Guid.NewGuid(),first?.Utc??cut?.Utc??DateTime.UtcNow,null,null,0,0,0,Folder,"Recording",
+                        first?.Debug??cut?.Debug??DesktopTrace.DebugEnabled);
                 }
                 bool flushing=false;
                 SampleRow? tail=null;
@@ -373,6 +394,8 @@ internal sealed class DesktopRecording
                         var data=sample.Data;
                         Interlocked.Exchange(ref usableBytes,-1);
                         long free=Math.Max(0,available(directory)-Reserve);
+                        StorageInventory.CheckOwnership(root);
+                        DiagnosticExports.Check(directory);
                         Interlocked.Exchange(ref usableBytes,free);
                         if(free<data.Length)
                             throw new Blocked("Low space. Keep 256 MiB free beyond the next sample. Retrying with buffered samples.");
@@ -384,6 +407,7 @@ internal sealed class DesktopRecording
                         if(path==null||size+data.Length>SegmentBytes||current.debug!=sample.Debug){
                             string name=$"Performance-{DateTime.UtcNow:yyyyMMdd-HHmmssfff}-{Guid.NewGuid():N}.jsonl";
                             string target=Path.Combine(directory,name);
+                            DiagnosticExports.Check(target);
                             using(new FileStream(target,FileMode.CreateNew,FileAccess.Write,FileShare.Read)){}
                             var checkpoint=current with {destination=Folder+name,debug=sample.Debug};
                             Save(checkpoint,history);
@@ -394,6 +418,7 @@ internal sealed class DesktopRecording
                         Guard(path);
                         var timer=Stopwatch.StartNew();
                         using(var output=new FileStream(path,FileMode.Open,FileAccess.Write,FileShare.Read,4096,true)){
+                            DiagnosticExports.Verify(output.SafeFileHandle,path);
                             if(output.Length!=size)throw new IOException("Recording changed on disk.");
                             output.Position=size;
                             try{
@@ -412,7 +437,7 @@ internal sealed class DesktopRecording
                         retained+=data.Length;
                         Interlocked.Exchange(ref usableBytes,free-data.Length);
                         current=current with {written=current.written+1,eventCount=current.eventCount+sample.Events,
-                            bytesWritten=current.bytesWritten+data.Length,lastWriteUtc=DateTime.UtcNow};
+                            bytesWritten=current.bytesWritten+data.Length,lastWriteUtc=sample.Utc};
                         if(queued!=null)samples.Reader.TryRead(out _);
                         else tail=null;
                         if(retryAfter!=0)DesktopTrace.Log("CONTEXT","Desktop recording","Storage recovered. Buffered samples are being written.");

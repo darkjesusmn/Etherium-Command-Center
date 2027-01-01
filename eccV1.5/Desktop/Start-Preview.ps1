@@ -9,6 +9,7 @@ $startupAttempt=0
 $startupStage='update-check'
 $startupResult='failed'
 $startupDrops=0
+$storageReady=$false
 $totalClock=[Diagnostics.Stopwatch]::StartNew()
 $hostFolder=Join-Path $PSScriptRoot 'Host\bin\Portable'
 $assembly=Join-Path $hostFolder 'Ecc.Desktop.dll'
@@ -57,9 +58,17 @@ function Assert-EccMonitorFiles {
     }
 }
 function Write-SetupLog([string]$Text) {
+    if(!$storageReady){return}
     try {
+        # The startup process outlives its first profile check, including
+        # error and shutdown reporting. Refuse before creating even Logs.
+        Assert-EccPortableStorage $root
+        Assert-EccStoragePath $log
         $safeLog=LocalPath $log
+        if(![string]::Equals($safeLog,"$root\Logs\Startup\Preview.log",[StringComparison]::OrdinalIgnoreCase)){throw 'Invalid startup log path.'}
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($safeLog))
+        Assert-EccStoragePath $safeLog
+        if((Test-EccLocalEntry $safeLog) -and (Get-Item -LiteralPath $safeLog -Force -ErrorAction Stop).LinkType){throw 'Linked startup log.'}
         $link=" request=$startupRequest parent=$startupParent attempt=$startupAttempt stage=$startupStage"
         if($updateRequest -ne 'none'){$link+=" updateRequest=$updateRequest"}
         [IO.File]::AppendAllText($safeLog,([DateTime]::Now.ToString('s')+'  '+$Text+$link+[Environment]::NewLine))
@@ -110,8 +119,27 @@ function Set-Stage([int]$Percent,[string]$Detail) {
     if (!$splash -and $Smoke) { Write-Host "$Percent% $Detail" }
     if ($capture) {Write-EccDesktopTranscript $capture stage $Percent}
 }
+function Initialize-EccPreviewTemp([string]$root){
+    # Place compiler and runtime scratch files in this installation, including on first run.
+    $portableTemp=LocalPath (Join-Path $root 'Requirements\Temp')
+    [void][IO.Directory]::CreateDirectory($portableTemp)
+    $null=LocalPath $portableTemp
+    foreach($key in 'TEMP','TMP'){
+        $value=[Environment]::GetEnvironmentVariable($key)
+        if(![string]::Equals($value,$portableTemp,[StringComparison]::OrdinalIgnoreCase)){
+            [Environment]::SetEnvironmentVariable("ECC_ORIGINAL_$key",$value)
+            [Environment]::SetEnvironmentVariable($key,$portableTemp)
+        }
+    }
+}
 try {
     . (Join-Path $PSScriptRoot 'LocalGuards.ps1')
+    $startupRemedy='Check profile paths and keep game folders separate from ECC storage. Check access to Desktop\WorkerTiming.ps1.'
+    . (Join-Path $PSScriptRoot 'WorkerTiming.ps1') -StorageOnly -PortableRoot $root
+    Assert-EccStoragePath $log
+    Assert-EccStoragePath (Join-Path $root 'Requirements\Temp')
+    $storageReady=$true
+    Initialize-EccPreviewTemp $root
     Write-SetupLog "[DEBUG] Start-Preview.ps1 | Checking update state. Offline=$Offline Smoke=$Smoke."
     $startupRemedy='Open Logs\Startup\Preview.log and check the last confirmed stage before reopening ECC.'
     if (!$Smoke -and !$env:ECC_UPDATE_TOKEN) {
@@ -228,12 +256,12 @@ try {
             $startupStage='storage'
             $startupRemedy='Runtime verified. Check write access to Desktop\Host\Data and click Retry.'
             Set-Stage 81 'Preparing local browser storage'
-            [void][IO.Directory]::CreateDirectory((Join-Path $PSScriptRoot 'Host\Data'))
+            [void][IO.Directory]::CreateDirectory((LocalPath (Join-Path $PSScriptRoot 'Host\Data')))
             Set-Stage 88 'Checking local desktop resources'
             if ($Smoke) {
                 $startupStage='smoke'
                 $startupRemedy='Desktop checks failed. Inspect the WebView2 installation and rerun the local smoke check.'
-                $folder=Join-Path $root 'Docs\eccV1.5-Phase3'
+                $folder=LocalPath (Join-Path $root 'Docs\eccV1.5-Phase3')
                 [void][IO.Directory]::CreateDirectory($folder)
                 Set-Stage 92 'Testing the local desktop'
                 & $runtime.DotNet $assembly --smoke (Join-Path $folder 'Dashboard-WebView2.png')

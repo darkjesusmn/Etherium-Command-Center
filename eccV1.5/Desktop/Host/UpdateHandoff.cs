@@ -46,10 +46,10 @@ internal sealed record UpdateHandoff(string Version,string Channel,bool Rollback
         }catch{lease.Dispose();throw;}
     }
 
-    internal static int Extract(string version,string channel,string token){
+    internal static int Extract(string root,string version,string channel,string token){
         try{
             if(!Valid(version)|| !EccReleaseFeed.Newer(version) || !Regex.IsMatch(token,@"\A[a-f0-9]{32}\z"))return 2;
-            var root=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"..","..","..",".."));
+            StorageInventory.CheckOwnership(root);
             var package=Package(root,version);
             var dest=Path.Combine(Stage(root,token),"Files");
             Local(dest);
@@ -84,6 +84,8 @@ internal sealed record UpdateHandoff(string Version,string Channel,bool Rollback
     }
 
     internal void Prepare(string root,string? offline,CancellationToken token,string area){
+        token.ThrowIfCancellationRequested();
+        StorageInventory.CheckOwnership(root);
         if(!Valid(Version)||!File.Exists(Path.Combine(root,"Start ECC Preview.exe"))||
             !File.Exists(Path.Combine(root,"Tools","EccUpdateWorker.ps1"))||
             new[]{"ECC-Git","ECC-Signing",".git"}.Any(n=>Directory.Exists(Path.Combine(root,n)))||
@@ -101,7 +103,8 @@ internal sealed record UpdateHandoff(string Version,string Channel,bool Rollback
             using var test=new FileStream(Path.Combine(folder,Path.GetRandomFileName()),FileMode.CreateNew,FileAccess.Write,FileShare.None,1,FileOptions.DeleteOnClose);
         }
         if(Rollback){
-            if(ReadState(root).rollbackVersion!=Version)throw new InvalidDataException();
+            long restore=RollbackBudget(root,Version,token);
+            if(drive.AvailableFreeSpace<restore)throw new IOException("Insufficient backup space.");
             return;
         }
         if(!EccReleaseFeed.Newer(Version))throw new InvalidOperationException("Choose a newer version of ECC.");
@@ -133,13 +136,11 @@ internal sealed record UpdateHandoff(string Version,string Channel,bool Rollback
                 foreach(var item in dir.EnumerateFileSystemInfos()){
                     token.ThrowIfCancellationRequested();
                     if(item.Attributes.HasFlag(FileAttributes.ReparsePoint))throw new IOException("Linked application entry.");
+                    var rel=Path.GetRelativePath(root,item.FullName).Replace('\\','/');
+                    if(!SnapshotEntry(rel,item is DirectoryInfo))continue;
                     if(item is DirectoryInfo child){
-                        var rel=Path.GetRelativePath(root,child.FullName);
-                        if(!rel.Equals(@"Backups\EccUpdates",StringComparison.OrdinalIgnoreCase) &&
-                           !rel.Equals(@"Requirements\Updates",StringComparison.OrdinalIgnoreCase)){
-                            dirs.Push(child);
-                            entries++;
-                        }
+                        if(!rel.Equals("Backups",StringComparison.OrdinalIgnoreCase))dirs.Push(child);
+                        entries++;
                     }else if(item is FileInfo file){
                         installed=checked(installed+file.Length);
                         entries++;
@@ -155,6 +156,15 @@ internal sealed record UpdateHandoff(string Version,string Channel,bool Rollback
         }
     }
 
+    // Recovery covers the same managed payload as the transaction worker.
+    private static readonly Lazy<HashSet<string>> managed=new(()=>{
+        var paths=StorageInventory.ReadManaged();
+        paths.Add("Desktop/Host/Ecc.UpdateFiles.txt");
+        return paths;
+    });
+    internal static bool SnapshotEntry(string relative,bool directory)=>
+        directory?managed.Value.Any(path=>path.StartsWith(relative+"/",StringComparison.OrdinalIgnoreCase)):
+            managed.Value.Contains(relative);
     // The signed desktop DLL carries its matching worker. Older package inventories
     // deliberately exclude Tools, so never overwrite the installed recovery tools.
     private static string StageWorker(string root,string id){
@@ -174,6 +184,11 @@ internal sealed record UpdateHandoff(string Version,string Channel,bool Rollback
 
     internal void Launch(string root){
         var id=Guid.NewGuid().ToString("N");
+        StorageInventory.CheckOwnership(root);
+        if(File.Exists(Path.Combine(Storage(root),"Pending.txt")))
+            throw new InvalidOperationException("A recovery transaction is pending.");
+        if(Rollback && new DriveInfo(Path.GetPathRoot(root)!).AvailableFreeSpace<RollbackBudget(root,Version,default))
+            throw new IOException("Insufficient backup space.");
         var workerPath=StageWorker(root,id);
         var info=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe")){
             WorkingDirectory=root,UseShellExecute=false,CreateNoWindow=true};
@@ -194,6 +209,51 @@ internal sealed record UpdateHandoff(string Version,string Channel,bool Rollback
             if(worker.HasExited||clock.Elapsed.TotalSeconds>15)throw new IOException("Updater failed to acquire the handoff lock. Review update history.");
             Thread.Sleep(100);
         }
+    }
+
+    // Match the worker's restore scope. A legacy snapshot may also contain
+    // profiles or games. Never enumerate those trees to estimate a rollback.
+    internal static long RollbackBudget(string root,string version,CancellationToken token){
+        var last=LatestCommit(Storage(root))??throw new InvalidDataException();
+        Local(last.FullName);
+        var previous=Path.Combine(last.DirectoryName!,"Previous.txt");
+        Local(previous);
+        if(new FileInfo(previous).Length>128 || File.ReadAllText(previous)!=version)throw new InvalidDataException();
+        var files=Path.Combine(last.DirectoryName!,"Files");
+        var inventory=Path.Combine(files,"Desktop","Host","Ecc.UpdateFiles.txt");
+        Local(inventory);
+        using var stream=File.OpenRead(inventory);
+        DiagnosticExports.Verify(stream.SafeFileHandle,inventory);
+        if(stream.Length>8*1024*1024)throw new InvalidDataException();
+        using var reader=new StreamReader(stream);
+        var installed=Path.Combine(root,"Desktop","Host","Ecc.UpdateFiles.txt");
+        Local(installed);
+        using var installedStream=File.OpenRead(installed);
+        DiagnosticExports.Verify(installedStream.SafeFileHandle,installed);
+        if(installedStream.Length>8*1024*1024)throw new InvalidDataException();
+        using var installedReader=new StreamReader(installedStream);
+        var shipped=StorageInventory.ReadManaged();
+        var entries=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var directories=new HashSet<string>(StringComparer.OrdinalIgnoreCase){"Desktop","Desktop/Host"};
+        long bytes=stream.Length, count=1;
+        while(reader.ReadLine() is {} path){
+            token.ThrowIfCancellationRequested();
+            if(installedReader.ReadLine()!=path || !shipped.TryGetValue(path,out var canonical) ||
+               path!=canonical || !entries.Add(path))throw new InvalidDataException();
+            var item=Path.Combine(files,path.Replace('/',Path.DirectorySeparatorChar));
+            Local(item);
+            try{
+                using var file=File.OpenRead(item);
+                bytes=checked(bytes+DiagnosticExports.Verify(file.SafeFileHandle,item).Bytes);
+            }catch(IOException ex) when(path=="Modules/PerformanceCounterReader.cs" && ex is FileNotFoundException or DirectoryNotFoundException){
+                continue;
+            }
+            count++;
+            for(int i=path.LastIndexOf('/');i>0;i=path.LastIndexOf('/',i-1))directories.Add(path[..i]);
+        }
+        if(installedReader.ReadLine()!=null || !entries.Contains("Desktop/Host/bin/Portable/Ecc.Desktop.dll"))
+            throw new InvalidDataException();
+        return checked(bytes+4096*(count+directories.Count)+(128L<<20));
     }
 
     internal sealed record Ledger(string rollbackVersion,Transaction[] transactions);
@@ -252,13 +312,17 @@ internal sealed record UpdateHandoff(string Version,string Channel,bool Rollback
         return new(timestamp,Field("actor")=="Worker"?"Worker":"Unknown",Valid(version)?version:"",
             level,outcome,message,elapsed){Request=Field("request")};
     }
+    private static FileInfo? LatestCommit(string store){
+        Local(store);
+        return new DirectoryInfo(store).EnumerateDirectories().Where(d=>Regex.IsMatch(d.Name,@"\A[a-f0-9]{32}\z") &&
+            !d.Attributes.HasFlag(FileAttributes.ReparsePoint)).Select(d=>new FileInfo(Path.Combine(d.FullName,"Committed.txt")))
+            .Where(f=>f.Exists).OrderByDescending(f=>f.LastWriteTimeUtc).FirstOrDefault();
+    }
+
     internal static Ledger ReadState(string root){
         var store=Storage(root);
         if(!Directory.Exists(store))return new("",[]);
-        Local(store);
-        var last=new DirectoryInfo(store).EnumerateDirectories().Where(d=>Regex.IsMatch(d.Name,@"\A[a-f0-9]{32}\z") &&
-            !d.Attributes.HasFlag(FileAttributes.ReparsePoint)).Select(d=>new FileInfo(Path.Combine(d.FullName,"Committed.txt")))
-            .Where(f=>f.Exists).OrderByDescending(f=>f.LastWriteTimeUtc).FirstOrDefault();
+        var last=LatestCommit(store);
         string version="";
         if(last!=null){
             var prev=new FileInfo(Path.Combine(last.DirectoryName!,"Previous.txt"));
@@ -301,7 +365,10 @@ internal sealed partial class DesktopWindow
                 list.GetProperty("profiles").GetArrayLength()!=(Directory.Exists(Path.Combine(root,"Profiles"))?
                     Directory.EnumerateFiles(Path.Combine(root,"Profiles"),"*.json").Count():0))
                 throw new InvalidDataException("Settings or profile verification failed.");
-            File.WriteAllText(Path.Combine(folder,"Ready.tmp"),EccReleaseFeed.Current);
+            StorageInventory.CheckOwnership(root);
+            DiagnosticExports.Check(folder);
+            using(var ready=new StreamWriter(File.Open(Path.Combine(folder,"Ready.tmp"),FileMode.CreateNew,FileAccess.Write,FileShare.None)))
+                ready.Write(EccReleaseFeed.Current);
             File.Move(Path.Combine(folder,"Ready.tmp"),Path.Combine(folder,"Healthy.txt"));
             while(!File.Exists(Path.Combine(folder,"Accepted.txt"))){
                 if(timer.Elapsed.TotalSeconds>90||File.Exists(Path.Combine(folder,"Rejected.txt")))throw new IOException("Update not committed.");

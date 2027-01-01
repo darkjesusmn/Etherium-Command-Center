@@ -207,7 +207,11 @@ async function run({root,url,password,profiles}){
       const verify=enabled=>{
         if(prefix==='SPT'){
           assert.equal(fs.existsSync(pathFor('SPT','user/mods/Same/package.json')),enabled)
-          assert.equal(fs.existsSync(pathFor('SPT','user/ECC-disabled-mods/Same/package.json')),!enabled)
+          assert.equal(fs.existsSync(pathFor('SPT','user/ECC-disabled-mods')),false)
+          const disabledRoot=path.join(root,'Requirements','GameWork','DisabledMods')
+          const parked=fs.existsSync(disabledRoot)&&fs.readdirSync(disabledRoot).some(scope=>
+            fs.existsSync(path.join(disabledRoot,scope,'SptServer','Same','package.json')))
+          assert.equal(parked,!enabled)
           assert.equal(file('SPT','BepInEx/plugins/Same/Same.dll'),'{}')
         }else if(prefix==='PZ'){
           assert.equal(file('PZ','cache/Server/game.ini'),enabled?original:original.replace('Mods=Same','Mods='))

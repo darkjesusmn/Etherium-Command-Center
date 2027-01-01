@@ -141,6 +141,7 @@ internal sealed partial class DiscordChannel
         var dir=Path.Combine(dataRoot,"Config");
         if(!Path.IsPathFullyQualified(dir)||dir.StartsWith(@"\\")||new DriveInfo(Path.GetPathRoot(dir)!).DriveType!=DriveType.Fixed)
             throw new InvalidDataException("Discord requires local configuration storage.");
+        if(!Directory.Exists(dir))StorageInventory.CheckOwnership(dataRoot);
         Directory.CreateDirectory(dir);
         var path=Path.Combine(dir,"DesktopDiscord.dat");
         if((File.GetAttributes(dir)&FileAttributes.ReparsePoint)!=0 ||
@@ -336,6 +337,7 @@ internal sealed partial class DiscordChannel
         finally{if(File.Exists(temp))File.Delete(temp);}
     }
     private void CommitAccount(Account next,string temp,string path,bool createOnly=false,bool keepChat=false){
+        StorageInventory.CheckOwnership(dataRoot);
         File.Move(temp,path,!createOnly);
         account=next;
         settingsRevision=Guid.NewGuid().ToString("N");
@@ -343,6 +345,7 @@ internal sealed partial class DiscordChannel
     }
     private (string temp,string path) StageAccount(Account next){
         Validate(next);
+        StorageInventory.CheckOwnership(dataRoot);
         var path=ConfigFile();
         var temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
         var plain=JsonSerializer.SerializeToUtf8Bytes(next);

@@ -150,6 +150,8 @@ internal sealed partial class ServerChannel(string root, string dataRoot, Cancel
                     Refuse("Wait for maintenance to finish or cancel it in Operations.");
                     return;
                 }
+                var reviewedExit=Exiting;
+                var reviewedRecovery=PausedForRecovery;
                 changing=action!="Status";
                 if (changing) pending++;
                 if(action is "Start" or "Restart" or "Preflight" && (restoringConfig||updating.Contains(Field("prefix")?.GetString()??""))){
@@ -185,13 +187,20 @@ internal sealed partial class ServerChannel(string root, string dataRoot, Cancel
                         DesktopTrace.Log("PERF",area,"Wait before cancellation",timer.Elapsed.TotalMilliseconds);
                         return;
                     }
-                    if((reserved!=null||action=="Priority") && action!="Stop" && (Exiting||PausedForRecovery)){
-                        Refuse("Server control began closing or recovering before dispatch. Check paused actions in Operations.");
+                    if(changing&&((MaintenanceBusy&&!Exiting)||(!reviewedExit&&Exiting)||(!reviewedRecovery&&PausedForRecovery))){
+                        Refuse("Maintenance, recovery or shutdown began while queued. Review Server Control before retrying.");
+                        return;
+                    }
+                    if(reserved!=null && (restoringConfig || updating.Contains(reserved))){
+                        Refuse("Wait for the current profile change to finish. Review Server Control before retrying.");
                         return;
                     }
                     string? actor=null;
                     if(payload.TryGetProperty("lanTicket",out var ticket)){
-                        actor=BrowserTickets?.Check(ticket.GetString()??"",action,reserved??"");
+                        // The browser session can expire while a live workspace request waits for this gate.
+                        var operationKey=action=="Send"?"send."+Field("mode")?.GetString():action;
+                        var serverKey=action is "Send" or "Players" or "Transport"?Field("prefix")?.GetString():reserved;
+                        actor=BrowserTickets?.Check(ticket.GetString()??"",operationKey,serverKey??"");
                         if(actor==null){
                             Refuse("Browser authorization expired or was revoked. Sign in and check the server.");
                             return;

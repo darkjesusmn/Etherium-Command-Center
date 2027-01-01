@@ -18,7 +18,13 @@ $last=$listener.IndexOf('function _SendBotMessage {')
 if($first -lt 0 -or $last -le $first){throw 'Missing fixture boundaries'}
 Set-Content "$fixture/Modules/DiscordListener.psm1" ($listener.Substring(0,$first)+(Get-Content "$root/Tools/DiscordFixture.ps1" -Raw)+"`n"+$listener.Substring($last)) -Encoding utf8BOM
 $sdk=Join-Path $root 'Requirements\WebView2\SDK\1.0.4402.50'
-dotnet build "$hostPath\Ecc.Desktop.csproj" "-p:WebViewSdk=$sdk" -p:StartupObject=Ecc.Desktop.DiscordChannel -p:OutputType=Exe --verbosity quiet
-if($LASTEXITCODE){throw 'Discord test build failed'}
+$previousAddGlobalTools=$env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH
+try {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH='false'
+    dotnet build "$hostPath\Ecc.Desktop.csproj" "-p:WebViewSdk=$sdk" -p:StartupObject=Ecc.Desktop.DiscordChannel -p:OutputType=Exe --verbosity quiet
+    if($LASTEXITCODE){throw 'Discord test build failed'}
+} finally {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=$previousAddGlobalTools
+}
 dotnet "$hostPath\bin\Debug\net10.0-windows\Ecc.Desktop.dll" $fixture
 if($LASTEXITCODE){throw "Discord migration test failed. Fixture retained at $test"}

@@ -95,13 +95,15 @@ function Start-EccTranscriptCapture {
     if($Capture.Uncertain){
         Set-EccTranscriptCaptureOutcome $Capture start refused $started $watch.Elapsed.TotalMilliseconds unconfirmed_start -SharedState $SharedState;return
     }
+    try{Assert-EccPortableWrite $Path}
+    catch{Set-EccTranscriptCaptureOutcome $Capture start refused $started $watch.Elapsed.TotalMilliseconds start_failed access_denied $SharedState;return}
     if($Clear){
         try{[IO.File]::WriteAllText($Path,'');Set-EccTranscriptCaptureOutcome $Capture clear returned $started $watch.Elapsed.TotalMilliseconds -SharedState $SharedState}
         catch{Set-EccTranscriptCaptureOutcome $Capture clear failed $started $watch.Elapsed.TotalMilliseconds clear_failed (_TranscriptCaptureErrorKind $_) $SharedState;return}
     }
     $started=[datetime]::UtcNow;$watch.Restart();$Capture.StartAttempts++
     try{
-        if($Append){Start-Transcript -Path $Path -Append -ErrorAction Stop|Out-Null}else{Start-Transcript -Path $Path -Force -ErrorAction Stop|Out-Null}
+        if($Append){Start-Transcript -LiteralPath $Path -Append -ErrorAction Stop|Out-Null}else{Start-Transcript -LiteralPath $Path -Force -ErrorAction Stop|Out-Null}
         Set-EccTranscriptCaptureOutcome $Capture start returned $started $watch.Elapsed.TotalMilliseconds -SharedState $SharedState
     }catch{Set-EccTranscriptCaptureOutcome $Capture start failed $started $watch.Elapsed.TotalMilliseconds start_failed (_TranscriptCaptureErrorKind $_) $SharedState}
 }

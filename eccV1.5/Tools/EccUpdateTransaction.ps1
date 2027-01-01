@@ -3,32 +3,23 @@
 # callbacks, after session shutdown. No serialized commands or input from the web.
 . "$PSScriptRoot\EccUpdateBackup.ps1"
 
-function Get-EccApplicationPaths([string]$Base) {
-    $inventory="$Base\Desktop\Host\Ecc.UpdateFiles.txt"
-    Assert-EccBackupPath $inventory
-    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach($entry in [IO.File]::ReadAllLines($inventory)){
-        if ($entry -cnotmatch '\A(?:Desktop/[\w.-]+\.ps1|Desktop/Web/[\w.-]+\.(?:css|js|html|svg)|Desktop/Host/bin/Portable/[\w.-]+\.(?:dll|json)|Modules/[\w.-]+\.(?:ps1|psm1|cs))\z' -or !$seen.Add($entry)){
-            throw 'Invalid application inventory.'
-        }
-        $entry.Replace('/','\')
+# Compare user data in memory only. Profiles, configuration and arbitrary
+# server content must never be copied to an application rollback folder.
+function Get-EccUpdateUserData([string]$Base) {
+    foreach($name in 'Config','Profiles'){
+        Assert-EccBackupPath "$Base\$name"
+        if (![IO.Directory]::Exists("$Base\$name")){continue}
+        "D $name"
+        [string[]]$rows=@(Get-EccBackupTree "$Base\$name" -WorkPhase userData)
+        [Array]::Sort($rows,[StringComparer]::Ordinal)
+        $rows
     }
-    if (!$seen.Contains('Desktop/Host/bin/Portable/Ecc.Desktop.dll')) { throw 'Missing desktop inventory.' }
 }
 
-function Assert-EccUserData([string]$Base,[string]$Snapshot) {
-    foreach($name in 'Config','Profiles'){
-        foreach($dir in "$Base\$name","$Snapshot\Files\$name"){
-            Assert-EccBackupPath $dir
-        }
-        if (![IO.Directory]::Exists("$Base\$name") -and ![IO.Directory]::Exists("$Snapshot\Files\$name")){continue}
-        [string[]]$actual=@(Get-EccBackupTree "$Base\$name" -WorkPhase userData)
-        [string[]]$expected=@(Get-EccBackupTree "$Snapshot\Files\$name" -WorkPhase snapshotData)
-        [Array]::Sort($actual,[StringComparer]::Ordinal)
-        [Array]::Sort($expected,[StringComparer]::Ordinal)
-        if (![string]::Equals(($actual -join "`n"),($expected -join "`n"),[StringComparison]::Ordinal)){
-            throw 'Settings or profiles changed during startup.'
-        }
+function Assert-EccUserData([string]$Base) {
+    $actual=@(Get-EccUpdateUserData $Base)
+    if (![string]::Equals(($actual -join "`n"),($userDataBeforeUpdate -join "`n"),[StringComparison]::Ordinal)){
+        throw 'Settings or profiles changed during startup.'
     }
 }
 
@@ -36,11 +27,103 @@ function Write-EccPendingRecord([string]$Work,[string]$Record) {
     $temp="$Work\$([guid]::NewGuid().ToString('N')).tmp"
     $stream=[IO.File]::Open($temp,'CreateNew','Write','None')
     try {
-        $data=[Text.Encoding]::ASCII.GetBytes($Record)
-        $stream.Write($data,0,$data.Length)
-        $stream.Flush($true)
-    } finally { $stream.Dispose() }
-    [IO.File]::Move($temp,"$Work\Pending.txt")
+        try {
+            $data=[Text.Encoding]::ASCII.GetBytes($Record)
+            $stream.Write($data,0,$data.Length)
+            $stream.Flush($true)
+        } finally { $stream.Dispose() }
+        [IO.File]::Move($temp,"$Work\Pending.txt")
+    } finally {
+        if([IO.File]::Exists($temp)){Assert-EccBackupPath $temp;[IO.File]::Delete($temp)}
+    }
+}
+
+function Assert-EccTransactionRecord([string]$Path,[string]$Expected) {
+    Assert-EccBackupPath $Path
+    if(![IO.File]::Exists($Path) -or ([IO.FileInfo]::new($Path)).Length -gt 128 -or
+       ![string]::Equals([IO.File]::ReadAllText($Path),$Expected,[StringComparison]::Ordinal)){
+        throw 'Recovery scope is unclear.'
+    }
+}
+
+function Assert-EccRecoveryClaim([string]$Pending,[string]$Record,[string]$Snapshot,[string]$IdDigest){
+    Assert-EccTransactionRecord $Pending $Record
+    foreach($name in 'Manual.txt','Automatic.txt','Committed.txt','RolledBack.txt'){
+        $marker="$Snapshot\$name"
+        Assert-EccBackupPath $marker
+        if([IO.Directory]::Exists($marker)){throw 'Recovery scope is unclear.'}
+    }
+    # The consumed marker must block replay before the first replacement.
+    if([IO.File]::Exists("$Snapshot\RolledBack.txt")){throw 'Recovery scope is unclear.'}
+    $manual="$Snapshot\Manual.txt"
+    $automatic="$Snapshot\Automatic.txt"
+    $commit="$Snapshot\Committed.txt"
+    if($Record.StartsWith('rollback ',[StringComparison]::Ordinal)){
+        # The commit becomes Manual.txt only after validation and before copying.
+        if([IO.File]::Exists($commit)){
+            if([IO.File]::Exists($manual)){throw 'Recovery scope is unclear.'}
+            Assert-EccTransactionRecord $commit $IdDigest
+            if([IO.File]::Exists($automatic)){Assert-EccTransactionRecord $automatic $IdDigest}
+            return 'commit'
+        }
+        if([IO.File]::Exists($automatic)){throw 'Recovery scope is unclear.'}
+        Assert-EccTransactionRecord $manual $IdDigest
+        return 'manual'
+    }
+    if([IO.File]::Exists($commit)){throw 'Recovery scope is unclear.'}
+    if([IO.File]::Exists($manual)){
+        # Legacy workers moved the commit to Pending.txt with an empty manual marker.
+        if([IO.File]::Exists($automatic)){throw 'Recovery scope is unclear.'}
+        if(([IO.FileInfo]::new($manual)).Length){Assert-EccTransactionRecord $manual $IdDigest}
+        return 'manual'
+    }
+    Assert-EccTransactionRecord $automatic $IdDigest
+    return 'automatic'
+}
+
+# Reopen the exact manifest after callbacks. Historical snapshots can contain
+# unrelated rows. The backup module intersects them with the installed inventory.
+function Get-EccTransactionRows([string]$Base,[string]$Snapshot,[string]$Digest){
+    $manifest="$Snapshot\Manifest.txt"
+    Assert-EccBackupPath $manifest
+    $stream=[IO.File]::OpenRead($manifest)
+    try{
+        if((Get-EccBackupDigest $manifest) -cne $Digest){throw 'Backup inventory changed.'}
+        Get-EccSnapshotRows -Rows ([IO.File]::ReadAllLines($manifest)) -Base $Base -Files "$Snapshot\Files"
+    }finally{$stream.Dispose()}
+}
+
+function Assert-EccRecoverySpace([string]$Base,[string]$Snapshot,[string]$Digest,$Drive){
+    [long]$needed=128MB
+    foreach($line in Get-EccTransactionRows $Base $Snapshot $Digest){
+        $needed+=4096L
+        if($line.StartsWith('D ')){continue}
+        $file=[IO.Path]::Combine("$Snapshot\Files",$line.Substring(65))
+        Assert-EccBackupPath $file
+        $needed+=[IO.FileInfo]::new($file).Length
+    }
+    if($Drive.AvailableFreeSpace -lt $needed){throw 'Insufficient space for application recovery.'}
+}
+
+# The offline base can lack one module that is present in the signed payload.
+# Keep the existing Pending/Committed formats. Bind proof of this addition to
+# the specific snapshot and package bytes, outside the tree replayed on restore.
+function Test-EccReaderAddition([string]$Base,[string]$Snapshot,[string]$ManifestDigest){
+    $relative='Modules\PerformanceCounterReader.cs'
+    if([IO.File]::Exists("$Snapshot\Files\$relative") -or
+       $relative -notin @(Get-EccApplicationPaths "$Snapshot\Files")){return $false}
+    $target="$Base\$relative"
+    Assert-EccBackupPath $target
+    if([IO.Directory]::Exists($target)){throw 'Recovery scope is unclear.'}
+    if(![IO.File]::Exists($target)){return $false}
+    $proof="$Snapshot\AddedReader.txt"
+    Assert-EccBackupPath $proof
+    $id=[IO.Path]::GetFileName($Snapshot)
+    if(![IO.File]::Exists($proof) -or ([IO.FileInfo]$proof).Length -ne 162 -or
+       [IO.File]::ReadAllText($proof) -cne "$id $ManifestDigest $(Get-EccBackupDigest $target)"){
+        throw 'Recovery scope is unclear.'
+    }
+    return $true
 }
 
 # The running worker has verified these application paths. Probe the exact
@@ -76,7 +159,7 @@ function Test-EccUpdateWrites([string]$Base,[string[]]$Paths,[switch]$Restoring)
 
 # Restore from the snapshot, then independently enumerate and hash the result.
 # Only paths obtained from walking the snapshot can be copied or cleaned up.
-function Test-EccScratchRestore([string]$Snapshot,[string]$Digest){
+function Test-EccScratchRestore([string]$Snapshot,[string]$Digest,[string]$Base){
     $scratch="$Snapshot\Probe"
     $files="$Snapshot\Files"
     Assert-EccBackupPath $scratch
@@ -84,9 +167,11 @@ function Test-EccScratchRestore([string]$Snapshot,[string]$Digest){
     if(Test-Path -LiteralPath $scratch){throw 'Scratch folder already exists.'}
     [string[]]$rows=@(Get-EccBackupTree $files -StageName 'Testing backup restore' -StagePercent 64)
     [Array]::Sort($rows,[StringComparer]::Ordinal)
-    $manifest="$Snapshot\Manifest.txt"
-    if(($rows -join "`n") -cne ([IO.File]::ReadAllLines($manifest) -join "`n") -or
-       (Get-EccBackupDigest $manifest) -cne $Digest){throw 'Backup inventory changed.'}
+    [string[]]$authorized=@(Get-EccTransactionRows $Base $Snapshot $Digest)
+    [Array]::Sort($authorized,[StringComparer]::Ordinal)
+    if(![string]::Equals(($rows -join "`n"),($authorized -join "`n"),[StringComparison]::Ordinal)){
+        throw 'Backup inventory changed.'
+    }
     # Moving our own empty directory claims the destination atomically. A
     # concurrent creator must never cause us to adopt an unrelated Probe.
     $created=[Collections.Generic.List[string]]::new()
@@ -135,6 +220,7 @@ function Invoke-EccOfflineTransaction {
         [Parameter(Mandatory,ParameterSetName='Rollback')][string]$ExpectedVersion,
         [Parameter(ParameterSetName='Apply')][string]$PreviousVersion,
         [Parameter(ParameterSetName='Apply')][ValidateNotNullOrEmpty()][string[]]$VerifiedTargets,
+        [Parameter(ParameterSetName='Apply')][ValidatePattern('\A[A-F0-9]{64}\z')][string]$VerifiedReaderDigest,
         [ValidatePattern('\A[a-f0-9]{32}\z')][string]$ParentRequest
     )
     $ErrorActionPreference='Stop'
@@ -149,6 +235,7 @@ function Invoke-EccOfflineTransaction {
     try {
         Write-Verbose "[DEBUG] Checking offline installation. $tag stage=$stage"
         $base=[IO.Path]::GetFullPath($Root).TrimEnd('\')
+        Assert-EccToolRoot $base
         $work="$base\Backups\EccUpdates"
         $pending="$work\Pending.txt"
         $lease="$work\Update.lock"
@@ -163,6 +250,7 @@ function Invoke-EccOfflineTransaction {
         Write-Verbose "[DEBUG] Acquired the offline update lock. $tag stage=$stage"
         if ($Rollback) {
             $stage='validate-rollback'
+            Assert-EccSnapshotScope $base
             if (Test-Path -LiteralPath $pending) { throw 'Recover the previous interrupted update first.' }
             $commits=foreach($folder in [IO.Directory]::GetDirectories($work)){
                 if ([IO.Path]::GetFileName($folder) -cnotmatch '^[a-f0-9]{32}$'){continue}
@@ -179,7 +267,12 @@ function Invoke-EccOfflineTransaction {
             Assert-EccBackupPath "$folder\Manifest.txt"
             $commitRecord="$($last.Directory.Name) $(Get-EccBackupDigest "$folder\Manifest.txt")"
             if ($last.Length -gt 128 -or [IO.File]::ReadAllText($last.FullName) -cne $commitRecord){throw 'Invalid commit.'}
+            if((Test-Path -LiteralPath "$folder\RolledBack.txt") -or (Test-Path -LiteralPath "$folder\Manual.txt")){
+                throw 'Recovery scope is unclear.'
+            }
             Test-EccUpdateBackup $folder
+            Assert-EccRecoverySpace $base $folder $commitRecord.Substring(33) $drive
+            $null=Test-EccReaderAddition $base $folder ($commitRecord.Substring(33))
             $rollbackPaths=@(Get-EccApplicationPaths "$folder\Files")
             $stage='preflight-writes'
             Test-EccUpdateWrites $base $rollbackPaths -Restoring
@@ -202,14 +295,13 @@ function Invoke-EccOfflineTransaction {
             $id=$Matches[1]
             $digest=$Matches[2]
             $destination="$work\$id"
-            $applicationOnly=$record.StartsWith('rollback ')
-            if($Rollback -and !$applicationOnly){throw 'Recovery scope is unclear.'}
+            if($Rollback -and $record -cne "rollback $commitRecord"){throw 'Recovery scope is unclear.'}
         } else {
             $stage='prepare-backup'
             if (Test-Path -LiteralPath $pending) { throw 'Recover the previous interrupted update first.' }
             $id=[guid]::NewGuid().ToString('N')
             $destination="$work\$id"
-            [long]$needed=$RequiredBytes+64MB
+            [long]$needed=$RequiredBytes+128MB
             foreach ($line in Get-EccBackupTree $base -Installed -Sizes) {
                 if ($line -is [long]) { $needed+=2*($line+4096) }
                 else { $needed+=8192 }
@@ -217,11 +309,9 @@ function Invoke-EccOfflineTransaction {
             if ($drive.AvailableFreeSpace -lt $needed) { throw 'Insufficient space for backup and update.' }
             $stage='preflight-writes'
             Write-Verbose "[DEBUG] Checking exclusive file access and replacement rights before backup. $tag stage=$stage"
-            if($VerifiedTargets -or [IO.File]::Exists("$base\Desktop\Host\Ecc.UpdateFiles.txt")){
-                $targets=@(Get-EccApplicationPaths $base)
-                if($VerifiedTargets -and (Compare-Object $targets $VerifiedTargets -CaseSensitive)){throw 'Installed application inventory changed.'}
-                Test-EccUpdateWrites $base $targets
-            }
+            $targets=@(Get-EccApplicationPaths $base)
+            if($VerifiedTargets -and (Compare-Object $targets $VerifiedTargets -CaseSensitive)){throw 'Installed application inventory changed.'}
+            Test-EccUpdateWrites $base $targets
             $stage='prepare-backup'
             New-EccUpdateBackup -Root $base -Destination $destination
             if ($PreviousVersion){[IO.File]::WriteAllText("$destination\Previous.txt",$PreviousVersion)}
@@ -229,24 +319,43 @@ function Invoke-EccOfflineTransaction {
             $stage='scratch-restore'
             Write-Verbose "[CONTEXT] Restoring a temporary copy to prove recovery before changing ECC. $tag stage=$stage"
             $restoreClock=[Diagnostics.Stopwatch]::StartNew()
-            Test-EccScratchRestore $destination $digest
+            Test-EccScratchRestore $destination $digest $base
+            $userDataBeforeUpdate=@(Get-EccUpdateUserData $base)
+            Assert-EccSnapshotScope $base
             Write-Verbose "[PERF] Scratch restore verified. elapsed_ms=$($restoreClock.ElapsedMilliseconds) $tag stage=$stage"
             $stage='write-pending'
-            $applicationOnly=$false
+            $reader='Modules\PerformanceCounterReader.cs'
+            if($reader -in $targets -and ![IO.File]::Exists("$destination\Files\$reader")){
+                Assert-EccBackupPath "$base\$reader"
+                if(!$VerifiedReaderDigest -or !$VerifiedTargets -or (Test-Path -LiteralPath "$base\$reader")){
+                    throw 'Cannot verify the new application module.'
+                }
+                $proof="$destination\AddedReader.txt"
+                Assert-EccBackupPath $proof
+                $stream=[IO.File]::Open($proof,'CreateNew','Write','None')
+                try{
+                    $data=[Text.Encoding]::ASCII.GetBytes("$id $digest $VerifiedReaderDigest")
+                    $stream.Write($data,0,$data.Length)
+                    $stream.Flush($true)
+                }finally{$stream.Dispose()}
+            }
             Assert-EccBackupPath "$destination\Automatic.txt"
             [IO.File]::WriteAllText("$destination\Automatic.txt","$id $digest")
-            Write-EccPendingRecord $work "$id $digest"
+            $record="$id $digest"
+            Write-EccPendingRecord $work $record
             try {
                 $stage='apply'
-                Write-Verbose "[CONTEXT] Full backup verified. Waiting for application health confirmation. $tag stage=$stage"
+                Write-Verbose "[CONTEXT] ECC backup verified. Waiting for application health confirmation. $tag stage=$stage"
                 $null=& $ApplyVerified
                 $stage='confirm-health'
                 $health=@(& $ConfirmHealth $destination)
                 if ($health.Count -ne 1 -or $health[0] -isnot [bool] -or !$health[0]) { throw 'Health unconfirmed.' }
+                Assert-EccUserData $base
+                Test-EccUpdateBackup $destination
                 if ((Get-EccBackupDigest "$destination\Manifest.txt") -cne $digest) { throw 'Backup inventory changed.' }
+                if((Assert-EccRecoveryClaim $pending $record $destination $record) -ne 'automatic'){throw 'Recovery scope is unclear.'}
                 [IO.File]::Move($pending,"$destination\Committed.txt")
                 $result='committed'
-                # A completed install no longer authorizes a full restore.
                 # Never undo a durable commit if housekeeping fails.
                 try{[IO.File]::Delete("$destination\Automatic.txt")}
                 catch{Write-Verbose "[ERROR] Update committed. Could not retire the automatic restore marker. Check backup permissions before rollback. $tag stage=$stage"}
@@ -269,43 +378,35 @@ function Invoke-EccOfflineTransaction {
             }
         }
         $stage='verify-manifest'
+        Assert-EccSnapshotScope $base
         if(Get-Variable EccProgressCallback -Scope Script -ErrorAction SilentlyContinue){
             & $script:EccProgressCallback 'Preparing rollback' 10 'Checking the recovery record and waiting for ECC to close.'
         }
         Assert-EccBackupPath "$destination\Manifest.txt"
         if ((Get-EccBackupDigest "$destination\Manifest.txt") -cne $digest) { throw 'Backup inventory changed.' }
         $stage='verify-scope'
-        foreach($name in 'Manual.txt','Automatic.txt','Committed.txt'){
-            Assert-EccBackupPath "$destination\$name"
-        }
-        $manual="$destination\Manual.txt"
-        $automatic="$destination\Automatic.txt"
-        $commit="$destination\Committed.txt"
-        if($applicationOnly){
-            # Resume safely if interrupted between publishing Pending.txt and
-            # consuming Committed.txt. Never rely on Manual.txt for new records.
-            if([IO.File]::Exists($commit)){
-                if(([IO.FileInfo]$commit).Length -gt 128 -or [IO.File]::ReadAllText($commit) -cne "$id $digest"){throw 'Invalid commit.'}
-                [IO.File]::Delete($automatic)
-                [IO.File]::Move($commit,$manual)
-            }
-        }elseif([IO.File]::Exists($manual)){
-            $applicationOnly=$true
-        }elseif([IO.File]::Exists($commit) -or ![IO.File]::Exists($automatic) -or
-             ([IO.FileInfo]$automatic).Length -gt 128 -or [IO.File]::ReadAllText($automatic) -cne "$id $digest"){
-            throw 'Recovery scope is unclear.'
-        }
+        $claim=Assert-EccRecoveryClaim $pending $record $destination "$id $digest"
         $stage='before-restore'
         if ($BeforeRestore){$null=& $BeforeRestore}
+        Assert-EccSnapshotScope $base
+        if((Assert-EccRecoveryClaim $pending $record $destination "$id $digest") -ne $claim){throw 'Recovery scope is unclear.'}
+        Assert-EccRecoverySpace $base $destination $digest $drive
+        $removeReader=Test-EccReaderAddition $base $destination $digest
         $stage='restore-files'
-        if ($applicationOnly){
+        if ($claim -ne 'automatic'){
+            Assert-EccSnapshotScope $base
             Write-Verbose "[CONTEXT] Restoring application files only. Profiles and settings will be kept. $tag stage=$stage"
             Test-EccUpdateBackup $destination
+            if($claim -eq 'commit'){
+                if((Assert-EccRecoveryClaim $pending $record $destination "$id $digest") -ne $claim){throw 'Recovery scope is unclear.'}
+                [IO.File]::Delete("$destination\Automatic.txt")
+                [IO.File]::Move("$destination\Committed.txt","$destination\Manual.txt")
+            }
             $paths=@(Get-EccApplicationPaths "$destination\Files")
             # Manual rollback rows use the retained application inventory
             # order. Never enumerate unrelated local catalogs to size them.
             $lookup=@{}
-            foreach($line in [IO.File]::ReadAllLines("$destination\Manifest.txt")){
+            foreach($line in Get-EccTransactionRows $base $destination $digest){
                 if(!$line.StartsWith('D ') -and $paths -ccontains $line.Substring(65)){$lookup[$line.Substring(65)]=$line}
             }
             $totalBytes=0L
@@ -319,14 +420,18 @@ function Invoke-EccOfflineTransaction {
         } else {
             Restore-EccUpdateBackup -Root $base -Destination $destination
         }
-        # Only new application-owned path in the current transition from the offline base.
-        $added='Modules\PerformanceCounterReader.cs'
-        if (![IO.File]::Exists("$destination\Files\$added") -and [IO.File]::Exists("$base\$added")) {
+        # Recheck after the potentially long restore. A missing legacy receipt,
+        # changed file or redirected target never grants permission to move it.
+        if ($removeReader) {
+            Assert-EccSnapshotScope $base
+            if(!(Test-EccReaderAddition $base $destination $digest)){throw 'Recovery scope is unclear.'}
+            $added='Modules\PerformanceCounterReader.cs'
             Assert-EccBackupPath "$base\$added"
             [IO.File]::Move("$base\$added","$destination\Added-$([guid]::NewGuid().ToString('N')).cs")
             $metrics=Get-EccUpdateWork
             if($metrics){$metrics.deletedFiles++}
         }
+        Assert-EccTransactionRecord $pending $record
         [IO.File]::Move($pending,"$destination\RolledBack.txt")
         $result='restored'
         Write-Verbose "[CONTEXT] Restored the verified backup. No automatic retry scheduled. $tag stage=$stage"
@@ -339,6 +444,7 @@ function Invoke-EccOfflineTransaction {
             elseif($stage -eq 'preflight-writes'){'Cannot replace an application file. Close other copies of ECC, check read-only attributes and grant Modify access to the installation before retrying.'}
             elseif($stage -eq 'scratch-restore'){'The backup could not be restored and verified in a temporary folder. No application files changed. Check free space, file access and the snapshot before retrying.'}
             elseif($_.Exception.Message -eq 'Insufficient space for backup and update.'){'Free space for the update, the full backup and a temporary restore copy before retrying.'}
+            elseif($_.Exception.Message -eq 'Insufficient space for application recovery.'){'Keep the backup and any Pending.txt intact. Free space on the ECC drive before retrying.'}
             elseif($stage -eq 'before-restore'){'Restore could not start. Keep Pending.txt, close ECC and run Tools\Recover-EccUpdate.ps1.'}
             else{'Check update history and Pending.txt before starting ECC. Verify the backup before retrying.'}
         Write-Verbose "[ERROR] Offline transaction stopped. $tag stage=$stage result=$result. $remedy"

@@ -403,7 +403,16 @@ function Invoke-EccHardwareMonitor($key,$ownerId){
         for($i=0;$i -lt 50 -and !$view.ReadInt32(16);$i++){[Threading.Thread]::Sleep(100)}
         if($view.ReadInt32(16) -ne $PID -or $view.ReadInt32(0) -ne $owner.Id -or
             $view.ReadInt64(8) -ne $owner.StartTime.ToUniversalTime().Ticks){throw 'Monitoring session identity mismatch.'}
-        . (Join-Path $PSScriptRoot 'WorkerTiming.ps1')
+        # RunAs may start with the Windows account's original TEMP and TMP.
+        # The launcher must have created this directory before requesting elevation.
+        $scratch=[IO.DirectoryInfo]::new((Join-Path (Split-Path $PSScriptRoot) 'Requirements\Temp'))
+        for($parent=$scratch;$parent;$parent=$parent.Parent){
+            if(!$parent.Exists -or ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+                throw 'Use the portable launcher with a local, unlinked temporary directory.'
+            }
+        }
+        $env:TEMP=$env:TMP=$scratch.FullName
+        . (Join-Path $PSScriptRoot 'WorkerTiming.ps1') -PortableRoot (Split-Path $PSScriptRoot)
         $provider=Import-Module (Join-Path $modules 'HardwareMetrics.psm1') -DisableNameChecking -PassThru
         Start-DesktopPerformance $modules
         $mail=$script:treeFeed.Mail

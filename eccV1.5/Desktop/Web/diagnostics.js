@@ -65,9 +65,11 @@
     const action=stage==='execute'&&active?.event.eventPhase?active:null
     if(action)action.failed=true
     const code=100*stages.indexOf(stage)+assets.indexOf(asset)
-    // A broken catalog or render loop must not flood Program or the LAN queue.
+    // Keep LAN within its four-slot report queue. Desktop can identify a
+    // mixed burst of missing images, styles and scripts without flooding Program.
     const key=action?code+'-'+action.id:code
-    if(reported.size>=4||reported.has(key)){drops++;return}
+    const limit=window.eccLan?4:8
+    if(reported.size>=limit||reported.has(key)){drops++;return}
     reported.add(key)
     const sequence=action?.sequence||++next
     const id=(action?.id||page+'-'+sequence)+' '+stage+' '+asset

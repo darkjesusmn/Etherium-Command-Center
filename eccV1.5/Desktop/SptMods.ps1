@@ -1,4 +1,4 @@
-﻿# Dot-sourced by GameToolsBridge. Local checks every existing path component.
+# Dot-sourced by GameToolsBridge. Local checks every existing path component.
 function Assert-SptName([string]$name){
     if(!$name -or $name -match '[\\/:*?"<>|\x00-\x1f~]|[. ]\z|\A(?:CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]) *(?:\.|\z)'){
         Refuse 'Invalid SPT mod path.'
@@ -222,6 +222,7 @@ function Get-SptArchivePlan($stage,$roots,$policy,$id,$version){
         }else{Refuse 'Use a ZIP with explicit user/mods or BepInEx/plugins paths. Ambiguous files and patchers require manual review.'}
         if($null -eq $wrapper){$wrapper=$prefix}
         if($wrapper -cne $prefix){Refuse 'The ZIP contains multiple install roots. Review it manually.'}
+        $null=Assert-EccModFile "Spt$kind" $relative
         $top=$relative.Split('\')[0]
         if((Test-SptProtected $top) -or ($relative -match '\.dll$' -and (Test-SptProtected ([IO.Path]::GetFileName($relative)))) -or $relative -match '\.(?:exe|cmd|bat|ps1|vbs|msi|scr)$'){
             Refuse 'This package includes protected components or a separate installer. Follow the publisher instructions.'
@@ -233,7 +234,10 @@ function Get-SptArchivePlan($stage,$roots,$policy,$id,$version){
             $claims=Get-EccLocalModClaims $policy.EccRoot $root "Spt$kind"
             Assert-EccModDestination $claims $target $top
             $disabled=if($kind -eq 'Server'){"$root\user\ECC-disabled-mods"}else{"$root\BepInEx\ECC-disabled-plugins"}
-            foreach($candidate in "$target\$top","$disabled\$top"){
+            $portable=Get-EccSptDisabled $policy.EccRoot $root "Spt$kind"
+            $state=Get-EccSptToggleState $policy.EccRoot $root "Spt$kind" $top $portable
+            if($state -and [IO.File]::Exists($state)){Refuse 'Resolve the disabled SPT mod in the selected library before installing.'}
+            foreach($candidate in "$target\$top","$disabled\$top","$portable\$top"){
                 $safe=Local $candidate
                 if([IO.Directory]::Exists($safe) -or [IO.File]::Exists($safe)){Refuse 'This mod or plugin already exists. Existing files and settings are protected.'}
             }
@@ -275,7 +279,7 @@ function Install-SptArchive($request,$cacheRoot,$roots,$Policy){
     if(!$Policy -or $Policy.Digest -notmatch '\A[a-f0-9]{64}\z'){Refuse 'Missing or invalid download receipt. Download the release again.'}
     $archive=Local "$cacheRoot\$id-$version.zip"
     $base=$Policy.EccRoot
-    $location="$base\Requirements\Downloads\ModStaging\$([guid]::NewGuid().ToString('N'))"
+    $location="$base\Requirements\GameWork\ModStaging\$([guid]::NewGuid().ToString('N'))"
     $copyProgress=$publishProgress=$null
     if($Policy.Progress){
         $copyProgress={param($done,$total) & $Policy.Progress 'Staging bytes' $done $total}
@@ -337,7 +341,7 @@ function Assert-SptCanDisable($roots,$policy,$scope,$folder){
         if($entry.Kind -ne $kind -or $entry.Status -ne 'Installed' -or
            !($entry.Packages|Where-Object {$required.ContainsKey([string]$_.ProjectId)})){continue}
         if($entry.Id -cnotmatch '\A[a-f0-9]{32}\z'){Refuse 'Invalid mod history ID. Check Downloads.'}
-        $bytes=Read-EccModBytes "$store\$($entry.Id)\receipt.json" 16MB
+        $bytes=Read-EccModBytes "$(Get-EccModReceiptFolder $store $entry.Id)\receipt.json" 16MB
         $sha=[Security.Cryptography.SHA256]::Create()
         try{$digest=[BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','')}finally{$sha.Dispose()}
         if($digest -ne $entry.ReceiptHash){Refuse 'The dependency receipt changed. Review Downloads before continuing.'}
@@ -368,7 +372,7 @@ function Set-SptReceiptLinks($installed,$roots,$policy){
             if($entry.Status -eq 'Interrupted'){return}
             if($entry.Status -ne 'Installed' -or !$scopes.ContainsKey($entry.Kind) -or $entry.Scope -ne $scopes[$entry.Kind]){continue}
             if($entry.Id -cnotmatch '\A[a-f0-9]{32}\z'){return}
-            $data=Read-EccModBytes "$store\$($entry.Id)\receipt.json" $remaining
+            $data=Read-EccModBytes "$(Get-EccModReceiptFolder $store $entry.Id)\receipt.json" $remaining
             $remaining-=$data.Length
             if([BitConverter]::ToString($sha.ComputeHash($data)).Replace('-','') -ne $entry.ReceiptHash){return}
             $record=ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString($data)) -ErrorAction Stop
@@ -432,11 +436,43 @@ function Set-SptReceiptLinks($installed,$roots,$policy){
         if($script:eccWork){Complete-EccSpan 'Set-SptReceiptLinks' $timer $failed}
     }
 }
+function Move-SptLibraryUnit($source,$target,$state,$disable,$policy){
+    # Only a hash and the expected path live in ECC. A single rename commits
+    # the change. After a crash, the original's location identifies the state.
+    $traits=@{}
+    $digest=Get-EccLocalModDigest $source $null $traits
+    if($traits.protected){Refuse 'SPT and Fika components are protected.'}
+    $parked=if($disable){$target}else{$source}
+    if([IO.File]::Exists($state)){
+        $record=ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString((Read-EccModBytes $state 8192)))
+        if($record.path -isnot [string] -or $record.path -ne $parked -or
+           $record.hash -isnot [string] -or $record.hash -cne $digest.hash -or
+           $record.isDirectory -isnot [bool] -or $record.isDirectory -ne $digest.isDirectory){
+            Refuse 'The disabled mod location or contents changed. Review the original before continuing.'
+        }
+    }elseif(!$disable){Refuse 'This library entry has no matching ECC record. Review it manually.'}
+    else{
+        $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($state))
+        $digest.path=$parked
+        Write-EccModBytes $state ([Text.Encoding]::UTF8.GetBytes(($digest|ConvertTo-Json -Compress)))
+    }
+    try{
+        Assert-EccModLease $policy.CanApply
+        Move-EccLocalModEntry $source $target $digest
+    }finally{
+        # Failed disable or successful enable. Keep the record if the two
+        # paths are ambiguous, or if either check cannot be completed.
+        $active=if($disable){$source}else{$target}
+        if((Test-EccLocalModEntry $active) -and !(Test-EccLocalModEntry $parked)){
+            [IO.File]::Delete((LocalPath $state))
+        }
+    }
+}
 function Invoke-SptMods($request,$profile,$cacheRoot,$Policy){
     $roots=Get-EccSptRoots $profile
-    $sets=@{Server=@{Active=$roots.ServerTarget;Disabled=(Local "$($roots.ServerRoot)\user\ECC-disabled-mods")}}
+    $sets=@{Server=@{Active=$roots.ServerTarget;Disabled=(Get-EccSptDisabled $Policy.EccRoot $roots.ServerRoot SptServer);Legacy=(Local "$($roots.ServerRoot)\user\ECC-disabled-mods")}}
     if($roots.ClientRoot){
-        $sets[$roots.ClientRole]=@{Active=$roots.ClientTarget;Disabled=(Local "$($roots.ClientRoot)\BepInEx\ECC-disabled-plugins")}
+        $sets[$roots.ClientRole]=@{Active=$roots.ClientTarget;Disabled=(Get-EccSptDisabled $Policy.EccRoot $roots.ClientRoot SptClient);Legacy=(Local "$($roots.ClientRoot)\BepInEx\ECC-disabled-plugins")}
     }
     $message=''
     $preview=$null
@@ -452,9 +488,21 @@ function Invoke-SptMods($request,$profile,$cacheRoot,$Policy){
             if(Test-SptProtected $folder){Refuse 'SPT and Fika components are protected.'}
             $from,$to=$sets[$scope].Active,$sets[$scope].Disabled
             $root=if($scope -eq 'Server'){$roots.ServerRoot}else{$roots.ClientRoot}
-            $claims=Get-EccLocalModClaims $Policy.EccRoot $root "Spt$scope"
+            $kind=if($scope -eq 'Server'){'SptServer'}else{'SptClient'}
+            $claims=Get-EccLocalModClaims $Policy.EccRoot $root $kind
             Assert-EccModDestination $claims $from $folder
+            $state=$null
+            if([IO.Path]::GetPathRoot($to) -ne [IO.Path]::GetPathRoot($Policy.EccRoot)){
+                $state=Get-EccSptToggleState $Policy.EccRoot $root $kind $folder $to
+            }
+            $legacy=Local "$($sets[$scope].Legacy)\$folder"
+            if([IO.File]::Exists($legacy) -or [IO.Directory]::Exists($legacy)){
+                if($request.op -ne 'Enable' -or ($state -and [IO.File]::Exists($state)) -or [IO.File]::Exists("$to\$folder") -or [IO.Directory]::Exists("$to\$folder")){Refuse 'A legacy disabled copy already exists. Review both locations.'}
+                $state=$null
+                $to=$sets[$scope].Legacy
+            }
             if($request.op -eq 'Enable'){$from,$to=$to,$from}
+            if([IO.Path]::GetPathRoot($from) -ne [IO.Path]::GetPathRoot($to)){Refuse 'Choose a disabled mod library on the same drive as the game. No backup or copy was made.'}
             $source=Local "$from\$folder"
             $target=Local "$to\$folder"
             if([IO.Directory]::Exists($target) -or [IO.File]::Exists($target)){Refuse 'Destination already exists.'}
@@ -472,19 +520,29 @@ function Invoke-SptMods($request,$profile,$cacheRoot,$Policy){
             Assert-EccSptStopped $roots
             if($request.reviewHash){[void](Get-ReviewedModContent $source $request.reviewHash)}
             [void][IO.Directory]::CreateDirectory($to)
-            if($dir){[IO.Directory]::Move($source,$target)}else{[IO.File]::Move($source,$target)}
+            if($state){Move-SptLibraryUnit $source $target $state ($request.op -eq 'Disable') $Policy}
+            elseif($dir){[IO.Directory]::Move($source,$target)}
+            else{[Ecc.ModStageIO]::MoveOriginal($source,$target)}
             $message="$($request.op)d $folder."
         }
         default {Refuse 'Unknown SPT mod operation.'}
     }
     $installed=@(foreach($scope in 'Server','Client','Headless'){
         if(!$sets[$scope]){continue}
-        foreach($base in $sets[$scope].Active,$sets[$scope].Disabled){
+        foreach($base in $sets[$scope].Active,$sets[$scope].Disabled,$sets[$scope].Legacy){
             if(![IO.Directory]::Exists($base)){continue}
             foreach($item in [IO.DirectoryInfo]::new($base).EnumerateFileSystemInfos()){
                 $dir=$item -is [IO.DirectoryInfo]
                 if(($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
                    (!$dir -and ($scope -eq 'Server' -or $item.Extension -ne '.dll'))){continue}
+                if($base -eq $sets[$scope].Disabled -and [IO.Path]::GetPathRoot($base) -ne [IO.Path]::GetPathRoot($Policy.EccRoot)){
+                    # The Owner may have added unrelated files. Only inspect
+                    # payloads for which this ECC root recorded a disable.
+                    $root=if($scope -eq 'Server'){$roots.ServerRoot}else{$roots.ClientRoot}
+                    $kind=if($scope -eq 'Server'){'SptServer'}else{'SptClient'}
+                    $state=Get-EccSptToggleState $Policy.EccRoot $root $kind $item.Name $base
+                    if(!$state -or ![IO.File]::Exists($state)){continue}
+                }
                 $warning=''
                 $metadata=Get-SptUnitMetadata $item
                 if($metadata.protected){$warning='Protected SPT or Fika component.'}

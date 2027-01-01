@@ -3,7 +3,7 @@ param([Parameter(Mandatory)][string]$Root)
 # A single desktop request. Keep Discord tokens, webhooks, unknown keys and
 # filenames in the existing store. Only explicitly approved settings cross the bridge.
 $ErrorActionPreference='Stop'
-. "$PSScriptRoot\WorkerTiming.ps1"
+. "$PSScriptRoot\WorkerTiming.ps1" -PortableRoot $Root
 $eccWorkerClock=[Diagnostics.Stopwatch]::StartNew()
 $eccSetupMs=$null
 # The host writes the journal. This worker returns only fixed stage names and
@@ -26,6 +26,7 @@ $defaults=@{
     DesktopReduceMotion=$false; DesktopLogsCollapsed=$false
     DesktopAiMonitoring=$true; DesktopProcessPriority='Default'
     DesktopNotifyFailures=$true; DesktopRecording=$false; DesktopMultiDayBudget=$false
+    DesktopDownloadFolder=''; DesktopDisabledFolder=''
 }
 $choices=@{
     Theme=@('ECC Original','Neon Black','Inferno','Discord','TeamSpeak','Mumble','Codex Dark')
@@ -34,6 +35,8 @@ $choices=@{
 }
 $limits=@{PollIntervalSeconds=2147483647;AutoSaveIntervalMinutes=2147483647}
 function Test-SettingValue($key,$value){
+    # Keep an offline drive visible so the operator can correct or clear it.
+    if($key -cin 'DesktopDownloadFolder','DesktopDisabledFolder'){return ($value -is [string])}
     if($choices.ContainsKey($key)){return ($value -is [string] -and $choices[$key] -ccontains $value)}
     if($limits.ContainsKey($key)){return (($value -is [int] -or $value -is [long]) -and $value -ge 1 -and $value -le $limits[$key])}
     if($key -eq 'ScheduledRestartHours'){
@@ -84,6 +87,11 @@ function Get-PublicValues([hashtable]$source){
     $view=$defaults.Clone()
     foreach($key in $defaults.Keys){
         if($source.ContainsKey($key) -and (Test-SettingValue $key $source[$key])){$view[$key]=$source[$key]}
+        elseif($source.ContainsKey($key) -and $key -ceq 'DesktopDisabledFolder'){
+            $script:settingsField=$key
+            $script:settingsReason='settings.invalid'
+            Refuse 'Check the saved disabled mods folder in Settings.json before continuing.'
+        }
         elseif($source.ContainsKey($key) -and $key -in 'PollIntervalSeconds','AutoSaveIntervalMinutes','ScheduledRestartHours','AutoSaveEnabled','ScheduledRestartEnabled'){
             $script:settingsField=$key
             $script:settingsReason='settings.invalid'
@@ -111,12 +119,24 @@ function Invoke-SettingsRequest {
     $revision=Get-Revision
     $source=Read-Settings
     $values=Get-PublicValues $source
+    if($request.op -cin 'ResolveDownloads','ResolveDisabledMods'){
+        # Open only the current saved location, never a path from a web message.
+        . (Join-Path $PSScriptRoot 'LocalGuards.ps1')
+        $destination=if($request.op -ceq 'ResolveDownloads'){
+            Assert-EccDownloadFolder -Root $Root -Path $values.DesktopDownloadFolder
+        }else{
+            Assert-EccDisabledFolder -Root $Root -Path $values.DesktopDisabledFolder -Previous $values.DesktopDisabledFolder
+        }
+        if((Get-Revision) -cne $revision){$script:settingsReason='settings.readRace';Refuse 'Settings changed during the read. Reload settings.'}
+        return @{path=$destination}
+    }
     if($request.op -ceq 'Save'){
         $script:settingsStage='validate'
         if($request.revision -isnot [string] -or $request.revision -cne $revision){
             $script:settingsReason='settings.conflict';Refuse 'Settings changed since this page opened. Reload settings and reapply your changes.'
         }
         if($request.values -isnot [pscustomobject]){$script:settingsReason='settings.invalid';Refuse 'Provide a settings object.'}
+        $changedFolder=$null
         foreach($entry in $request.values.PSObject.Properties){
             $key=$entry.Name
             if($defaults.Keys -cnotcontains $key -or !(Test-SettingValue $key $entry.Value)){
@@ -124,12 +144,42 @@ function Invoke-SettingsRequest {
                 if($defaults.Keys -ccontains $key){$script:settingsField=$key}
                 $script:settingsReason='settings.invalid';Refuse 'Check the setting name, selection and numeric limits.'
             }
-            $values[$key]=$entry.Value
+            $value=$entry.Value
+            if($key -cin 'DesktopDownloadFolder','DesktopDisabledFolder' -and $value -cne $values[$key]){
+                $changedFolder=$key
+                . (Join-Path $PSScriptRoot 'LocalGuards.ps1')
+                try{
+                    if($key -ceq 'DesktopDownloadFolder'){
+                        $value=Assert-EccDownloadFolder -Root $Root -Path $value
+                    }else{
+                        if($values[$key] -and ![IO.Directory]::Exists($values[$key])){
+                            Refuse 'Reconnect the disabled mods folder before changing it.'
+                        }
+                        $value=Assert-EccDisabledFolder -Root $Root -Path $value -Previous $values[$key]
+                    }
+                }
+                catch [IO.InvalidDataException]{
+                    $script:settingsField=$key
+                    $script:settingsReason='settings.invalid'
+                    throw
+                }
+            }
+            $values[$key]=$value
             if($key -ceq 'Theme'){
                 if(!$source.ContainsKey('DesktopThemes')){$source.DesktopThemes=[pscustomobject]@{}}
                 if($source.DesktopThemes -isnot [pscustomobject]){$script:settingsReason='settings.palette';Refuse 'Check DesktopThemes in Config/Settings.json before saving a palette.'}
                 $source.DesktopThemes | Add-Member -NotePropertyName $accountId -NotePropertyValue $entry.Value -Force
-            }else{$source[$key]=$entry.Value}
+            }else{$source[$key]=$value}
+        }
+        # Compare the final draft, including changes submitted in one Save.
+        if($changedFolder -and $values.DesktopDownloadFolder -and $values.DesktopDisabledFolder){
+            $downloads=[IO.Path]::GetFullPath($values.DesktopDownloadFolder).TrimEnd('\')+'\'
+            $library=[IO.Path]::GetFullPath($values.DesktopDisabledFolder).TrimEnd('\')+'\'
+            if($downloads.StartsWith($library,[StringComparison]::OrdinalIgnoreCase) -or $library.StartsWith($downloads,[StringComparison]::OrdinalIgnoreCase)){
+                $script:settingsField=$changedFolder
+                $script:settingsReason='settings.invalid'
+                Refuse 'Keep Downloads and Disabled mods in separate folders. Neither folder can contain the other.'
+            }
         }
         if($values.ScheduledRestartEnabled -and $values.ScheduledRestartHours -le 0){
             $script:settingsReason='settings.interval';Refuse 'Choose a restart interval greater than zero before enabling scheduled restarts.'
@@ -166,7 +216,7 @@ function Invoke-SettingsRequest {
 }
 try{
     $request=ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd())
-    if($request.op -cnotin 'Get','Save'){$script:settingsReason='settings.invalid';Refuse 'Unknown settings request.'}
+    if($request.op -cnotin 'Get','Save','ResolveDownloads','ResolveDisabledMods'){$script:settingsReason='settings.invalid';Refuse 'Unknown settings request.'}
     $path=LocalPath ([IO.Path]::Combine($Root,'Config','Settings.json'))
     $modules=Join-Path (Split-Path $PSScriptRoot) 'Modules'
     [void][Reflection.Assembly]::LoadFrom((Join-Path $PSScriptRoot 'Host\bin\Portable\Ecc.ProfileTypes.dll'))

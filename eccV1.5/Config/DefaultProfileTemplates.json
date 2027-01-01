@@ -65,9 +65,8 @@
     "GameName": "Hytale",
     "Prefix": "HY",
     "StopMethod": "stdin",
-    "SaveMethod": "stdin",
+    "SaveMethod": "none",
     "StdinStopCommand": "stop",
-    "StdinSaveCommand": "backup",
     "SaveWaitSeconds": 10,
     "ProcessName": "java",
     "MinRamGB": null,
@@ -80,7 +79,6 @@
     "ServerLogFile": "*_server.log",
     "AOTCache": "HytaleServer.aot",
     "AssetFile": "Assets.zip",
-    "BackupDir": "backup",
     "Commands": {
       "start": {
         "Type": "Start"
@@ -97,19 +95,11 @@
       "players": {
         "Command": "who",
         "Type": "SendCommand"
-      },
-      "save": {
-        "Command": "backup",
-        "Type": "SendCommand"
       }
     },
     "ExtraCommands": {
       "players": {
         "Command": "who",
-        "Type": "SendCommand"
-      },
-      "save": {
-        "Command": "backup",
         "Type": "SendCommand"
       }
     }
@@ -121,7 +111,7 @@
     "LaunchArgs": "-Port=7777 -ReliablePort=8888 -log -unattended",
     "StopMethod": "SatisfactoryApi",
     "ProcessName": "FactoryServer-Win64-Shipping",
-    "SaveMethod": "SatisfactoryApi",
+    "SaveMethod": "none",
     "SaveWaitSeconds": 20,
     "RconHost": "127.0.0.1",
     "RconPort": 0,
@@ -151,20 +141,12 @@
       "status": {
         "Type": "Status"
       },
-      "save": {
-        "Type": "SatisfactoryApi",
-        "Function": "SaveGame"
-      },
       "players": {
         "Type": "SatisfactoryApi",
         "Function": "QueryServerState"
       }
     },
     "ExtraCommands": {
-      "save": {
-        "Type": "SatisfactoryApi",
-        "Function": "SaveGame"
-      },
       "players": {
         "Type": "SatisfactoryApi",
         "Function": "QueryServerState"
@@ -358,7 +340,7 @@
     "StopMethod": "processKill",
     "Executable": "valheim_server.exe",
     "ProcessName": "valheim_server",
-    "LaunchArgs": "-nographics -batchmode -name \"My Valheim Server\" -port 2456 -world \"Dedicated\" -password \"change-me\" -public 1 -crossplay -saveinterval 900 -backups 4 -preset Normal -logFile \"logs\\valheim_output.log\"",
+    "LaunchArgs": "-nographics -batchmode -name \"My Valheim Server\" -port 2456 -world \"Dedicated\" -password \"change-me\" -public 1 -crossplay -saveinterval 900 -preset Normal -logFile \"logs\\valheim_output.log\"",
     "SaveMethod": "none",
     "SaveWaitSeconds": 10,
     "RconHost": "127.0.0.1",
@@ -431,3 +413,4 @@
     }
   }
 }
+

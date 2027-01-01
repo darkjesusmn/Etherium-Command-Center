@@ -7,11 +7,11 @@ $ErrorActionPreference='Stop'
 . "$PSScriptRoot\ModStaging.ps1"
 . "$PSScriptRoot\ModTransaction.ps1"
 . "$PSScriptRoot\SptMods.ps1"
-. "$PSScriptRoot\SptForge.ps1"
 function Local($path){LocalPath $path}
 $fixture=Join-Path $PSScriptRoot ('ecc-phase10-spt-'+[guid]::NewGuid().ToString('N'))
-$stageRoot="$fixture\Requirements\Downloads\ModStaging\$([guid]::NewGuid().ToString('N'))"
-$archive="$fixture\1343-14581.zip"
+$stageRoot="$fixture\Requirements\GameWork\ModStaging\$([guid]::NewGuid().ToString('N'))"
+$forgeCache="$fixture\Requirements\GameWork\SPT\FIXTURE"
+$archive="$forgeCache\$([guid]::NewGuid().ToString('N')).zip"
 function Test-SptForgeOffline{
     $entry=@{id=14581;version='1.1.5';spt_version_constraint='~4.1';fika_compatibility='unknown'
       link='https://sp-mod.com/mod/download/1343/skipper/1.1.5';builds=@(@{verification_status='passed'})
@@ -201,9 +201,16 @@ function Test-SptMixedDependencies {
     }
     $required=(Get-SptForgeRequirements 9003)['101']
     if(($required.id -join ',') -ne '9001,9002'){throw 'Wrong release dependencies.'}
+    foreach($kind in 'SptClient','SptServer'){
+        foreach($unsupported in 'Library\data\assets.bin','Assets\assets\example.txt'){
+            try{Assert-EccModFile $kind $unsupported;throw "Unexpectedly accepted $kind $unsupported"}
+            catch [IO.InvalidDataException]{if($_.Exception.Message -notlike '*outside supported plugin code and assets*'){throw}}
+        }
+    }
+    'PASS both SPT plugin policies refused .bin and .txt assets.'
     $packages=@(
-        @{id=9001;layout='Mixed';files=@('SPT_Runtime/user/mods/Library/Lib.dll','BepInEx/plugins/Library/Lib.Client.dll','BepInEx/plugins/Library/data/assets.bin')}
-        @{id=9002;layout='Server';files=@('user/mods/Assets/Assets.dll','user/mods/Assets/assets/example.txt')}
+        @{id=9001;layout='Mixed';files=@('SPT_Runtime/user/mods/Library/Lib.dll','BepInEx/plugins/Library/Lib.Client.dll','BepInEx/plugins/Library/data/assets.bundle')}
+        @{id=9002;layout='Server';files=@('user/mods/Assets/Assets.dll','user/mods/Assets/assets/example.png')}
         @{id=9003;layout='Server';files=@('SPT/user/mods/Consumer/Consumer.dll');required=$required.id}
     )
     foreach($package in $packages){
@@ -247,7 +254,7 @@ function Test-SptMixedDependencies {
         if(!$conflict.review -or $conflict.source -or $conflict.projectId -or $conflict.receiptVerified){throw 'Conflicting project trusted.'}
     }finally{[IO.File]::Delete("$mods\Consumer\package.json")}
     'PASS receipt links for server and client, modified DLL, altered receipt and conflicting package.'
-    if([IO.File]::ReadAllText("$plugins\Library\data\assets.bin") -ne 'fixture BepInEx/plugins/Library/data/assets.bin'){throw 'Client assets changed.'}
+    if([IO.File]::ReadAllText("$plugins\Library\data\assets.bundle") -ne 'fixture BepInEx/plugins/Library/data/assets.bundle'){throw 'Client assets changed.'}
     $history=(Invoke-ModHistoryAction @{op='History'} $policy SPT $game $profile).history
     $installed=@($history|Where-Object Status -eq 'Installed')
     $consumer=$installed|Where-Object {$_.Packages[0].ProjectId -eq '9003'}
@@ -300,7 +307,9 @@ function Test-SptUpgrade {
             $file=$project.versions|Where-Object id -eq $number
             if($file.version -ne $release.version -or $file.content_length -ne $release.bytes -or
                $file.builds.verification_status -notcontains 'passed'){throw 'Pinned release metadata changed.'}
-            $meta=Save-SptForgeArchive @{modId=$projectId;versionId=$number} $archivePath
+            $transfer="$forgeCache\$([guid]::NewGuid().ToString('N')).zip"
+            $meta=Save-SptForgeArchive @{modId=$projectId;versionId=$number} $transfer
+            [IO.File]::Move($transfer,$archivePath)
             if($meta.required.Count -ne 1 -or $meta.required[0] -ne 3135){throw 'Verify dependencies before running this fixture.'}
             if($meta.version -ne $release.version -or $meta.size -ne $release.bytes){throw 'Forge metadata changed during transfer.'}
             "FOV Fix $($meta.version), ID $number, $($meta.size) bytes, calculated SHA256 $($meta.hash), provider digest $([bool]$file.sha256)."
@@ -411,6 +420,11 @@ function Test-SptUpgrade {
 }
 try{
     [void][IO.Directory]::CreateDirectory($fixture)
+    [void][IO.Directory]::CreateDirectory("$fixture\Desktop")
+    [void][IO.Directory]::CreateDirectory($forgeCache)
+    foreach($part in 'WorkerTiming','SptForge'){Copy-Item -LiteralPath "$PSScriptRoot\$part.ps1" -Destination "$fixture\Desktop"}
+    . "$fixture\Desktop\WorkerTiming.ps1" -StorageOnly -PortableRoot $fixture
+    . "$fixture\Desktop\SptForge.ps1"
     if($PublicUpgrade){Test-SptUpgrade;return}
     if($PublicForge){
         $landing=Invoke-SptForge @{op='Search';page=1}
@@ -438,6 +452,7 @@ try{
         $metadata=Test-SptForgeOffline
         'Offline: description fallback, thumbnail filtering, dependency lookup, unsupported archive and checksum failures passed.'
     }
+    [IO.File]::Move($archive,"$fixture\1343-14581.zip")
     Test-SptClientLifecycle $metadata
     if(!$PublicForge){Test-SptUpgrade;Test-SptMixedDependencies}
 }finally{

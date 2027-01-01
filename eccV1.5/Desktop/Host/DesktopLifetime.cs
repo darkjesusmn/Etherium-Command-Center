@@ -8,19 +8,28 @@ namespace Ecc.Desktop;
 internal sealed class DesktopSession : IDisposable
 {
     private readonly FileStream lease;
+    private readonly string root;
     internal bool Interrupted {get;}
     internal DesktopSession(string root)
     {
         long start=Stopwatch.GetTimestamp();
         DesktopTrace.Log("DEBUG","Startup","Checking for an interrupted session and acquiring exclusive ownership.");
-        string dir=Directory.CreateDirectory(Path.Combine(root,"Desktop","Host","Data")).FullName;
+        this.root=root;
+        StorageInventory.CheckOwnership(root);
+        string dir=Path.Combine(root,"Desktop","Host","Data");
         string file=Path.Combine(dir,"Session.state");
-        if(new FileInfo(file).LinkTarget!=null)throw new IOException("Session state must be a local file.");
+        DiagnosticExports.Check(file);
+        Directory.CreateDirectory(dir);
+        DiagnosticExports.Check(file);
         try{lease=new FileStream(file,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);}
         catch(IOException ex){throw new IOException("Cannot acquire this desktop session. Restore ECC from the tray or check folder access.",ex);}
-        Interrupted=lease.Length!=0;
-        lease.WriteByte(1);
-        lease.Flush(true);
+        try{
+            // Never write through an existing hard link or redirected session handle.
+            DiagnosticExports.Verify(lease.SafeFileHandle,file);
+            Interrupted=lease.Length!=0;
+            lease.WriteByte(1);
+            lease.Flush(true);
+        }catch{lease.Dispose();throw;}
         DesktopTrace.Log(Interrupted?"WARN":"CONTEXT","Startup",Interrupted?
             "Previous desktop did not confirm a clean exit. Automatic starts paused for review.":"Acquired the desktop session.");
         DesktopTrace.Log("PERF","Startup","Acquired and marked the desktop session",Stopwatch.GetElapsedTime(start).TotalMilliseconds);
@@ -28,6 +37,9 @@ internal sealed class DesktopSession : IDisposable
     internal void Complete(){
         long start=Stopwatch.GetTimestamp();
         try{
+            // A new profile claim must not turn a shutdown receipt into a game write.
+            StorageInventory.CheckOwnership(root);
+            DiagnosticExports.Verify(lease.SafeFileHandle,lease.Name);
             lease.SetLength(0);lease.Flush(true);
             DesktopTrace.Log("CONTEXT","Shutdown","Recorded a clean desktop shutdown.");
         }catch(Exception ex){

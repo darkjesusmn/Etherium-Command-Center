@@ -62,6 +62,7 @@ public sealed class HistoryFixture(string root) {
     $bodies=foreach($name in 'DesktopTrace','DesktopRecording','DesktopPreferences','DiagnosticExports'){
         (Get-Content "$PSScriptRoot/Host/$name.cs" -Raw).Split('namespace Ecc.Desktop;')[1].Split('internal sealed partial class DesktopWindow')[0]
     }
+    $bodies += & "$PSScriptRoot/Test-StorageGuards.ps1"
     Add-Type -TypeDefinition ($code+[Environment]::NewLine+($bodies -join [Environment]::NewLine))
     $store=Join-Path $work 'Backups/EccUpdates'
     [void][IO.Directory]::CreateDirectory($store)

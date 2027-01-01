@@ -25,7 +25,11 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
             DesktopTrace.Log("ERROR","Discord","Skipped a command with missing message details or an unapproved sender or channel.");
             return null;
         }
-        var origin=new DiscordOrigin(key,stamp,action.TryGetProperty("requester",out var who)?who.GetString()??"":"");
+        var connection=session;
+        var policy=settingsRevision;
+        var origin=new DiscordOrigin(key,stamp,action.TryGetProperty("requester",out var who)?who.GetString()??"":""){
+            Current=()=>connected&&!disconnectRequested&&!disposed&&!draining&&session==connection&&settingsRevision==policy
+        };
         if(!origin.Fresh(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())){
             DesktopTrace.Log("ERROR","Discord","Skipped a command outside the allowed message time window. Check the system clock and server state.");
             return null;
@@ -96,7 +100,7 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
     private bool exportingReplies;
     private string? PickReplyPath(){
         using var picker=new SaveFileDialog{
-            Title="Export Discord replies to a new file",InitialDirectory=dataRoot,FileName="ECC-replies.json",
+            Title="Export Discord replies to ECC Exports",InitialDirectory=StorageInventory.ExportFolder(dataRoot),FileName="ECC-replies.json",
             Filter="Discord replies (*.json)|*.json",DefaultExt="json",AddToRecent=false,RestoreDirectory=true,
             DereferenceLinks=false,OverwritePrompt=false,CheckWriteAccess=false
         };
@@ -152,29 +156,13 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
         if(Current())post!(JsonSerializer.Serialize(new {requestId=id,error,result=new {saved}}));
     }
     private void WriteReplyExport(string path,Account source,Rule[] rules){
-        var directory=Path.GetDirectoryName(path)!;
-        if(!path.EndsWith(".json",StringComparison.OrdinalIgnoreCase)||!ProfileChannel.IsProfileFolder(directory)||
-           path.AsSpan(2).Contains(':')||new[]{"Profiles","Config"}.Any(name=>Path.GetFullPath(path)
-               .StartsWith(Path.Combine(dataRoot,name)+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase)))
-            throw new InvalidDataException();
         var json=JsonSerializer.SerializeToUtf8Bytes(new {format="ecc-replies-v1",rules});
         if(json.Length>MaxSettingsBytes)throw new Notice("Choose fewer replies to stay within 64 MiB.");
         foreach(var secret in new[]{source.token,source.webhook}){
             if(!string.IsNullOrEmpty(secret)&&json.AsSpan().IndexOf(Encoding.UTF8.GetBytes(secret))>=0)
                 throw new Notice("Remove bot credentials from reply content before exporting.");
         }
-        var temp=Path.Combine(directory,".ecc-export-"+Guid.NewGuid().ToString("N")+".tmp");
-        bool created=false;
-        try{
-            using(var file=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
-                created=true;
-                file.Write(json);
-                file.Flush(true);
-            }
-            shutdown.ThrowIfCancellationRequested();
-            File.Move(temp,path);
-            created=false;
-        }finally{if(created)File.Delete(temp);}
+        StorageInventory.PublishExport(dataRoot,path,".json",json,shutdown);
     }
     internal void ForwardServerUpdate(JsonElement packet){
         post?.Invoke(JsonSerializer.Serialize(new {type="discord.server",servers=packet.GetProperty("servers"),
@@ -252,6 +240,7 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
             catch(Exception ex){DesktopTrace.Log("ERROR","Discord","Polling interrupted ("+ex.GetType().Name+").");}
         }
     }
+    private static int deliveryAttempt;
     private async Task Handle(string op,JsonElement input,int id,int generation){
         bool poll=op is "Poll" or "Outbox";
         if(poll){if(!gate.Wait(0))return;}
@@ -262,7 +251,8 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
         }
         var watch=Stopwatch.StartNew();
         newRows.Clear();
-        var area=poll?"Discord · Poll":DesktopTrace.Context("Discord · "+op,id,default);
+        var area=op=="Outbox"?DesktopTrace.Context("Discord · Outbox",Interlocked.Increment(ref deliveryAttempt),default):
+            poll?"Discord · Poll":DesktopTrace.Context("Discord · "+op,id,default);
         var before=status;
         int pollingRoute=0;
         string? error=null;
@@ -293,12 +283,12 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
                     case "Save":
                         if(input.TryGetProperty("replyRules",out var rules)&&rules.ValueKind==JsonValueKind.True){
                             commandSettings=await Task.Run(()=>SaveReplyRules(input),shutdown);
-                            DesktopTrace.Log("CONTEXT",area,"Saved automated replies for the next Discord poll. Command approvals, chat and pending deliveries were preserved.");
+                            DesktopTrace.Log("CONTEXT",area,"Saved automated replies for the next Discord poll. Pending replies using older settings will be skipped.");
                             break;
                         }
                         if(input.TryGetProperty("commandPermissions",out var permissions)&&permissions.ValueKind==JsonValueKind.True){
                             commandSettings=await Task.Run(()=>SaveCommandPermissions(input),shutdown);
-                            DesktopTrace.Log("CONTEXT",area,"Saved remote command permissions. The next Discord poll uses the updated rules. Chat and pending deliveries were preserved.");
+                            DesktopTrace.Log("CONTEXT",area,"Saved remote command permissions. Pending replies using older settings will be skipped.");
                             break;
                         }
                         await ApplySettings(input);
@@ -465,8 +455,8 @@ internal sealed partial class DiscordChannel(string root,string dataRoot,Cancell
                     failedPolls[pollingRoute]=error;
                     status=ListenerStatus();
                 }
-                if(op=="Outbox")DesktopTrace.Log("ERROR",area,"Queued delivery unconfirmed. No automatic resend.");
-                if(!poll||before!=status)DesktopTrace.Log("ERROR",area,"Bot request failed. Review bot status and channel permissions.");
+                if(op=="Outbox")DesktopTrace.MonitorError(area,"The bot request failed. Queued delivery is unconfirmed and ECC will not resend it. Check the channel and bot permissions before sending again.");
+                else if(!poll||before!=status)DesktopTrace.Log("ERROR",area,"Bot request failed. Review bot status and channel permissions.");
                 if(!connected)CloseWorker();
             }
             if(before!=status)DesktopTrace.Log("CONTEXT",area,connected?"Bot status changed while connected.":"Bot status changed while disconnected.");

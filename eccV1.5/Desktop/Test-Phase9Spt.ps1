@@ -71,6 +71,8 @@ try{
     foreach($action in 'Disable','Enable'){
         $result=Invoke-SptMods @{op=$action;scope='Headless';folder='Plugin.dll'} $profile $fixture $policy
         if(($result.installed|Where-Object folder -eq 'Plugin.dll').enabled -ne ($action -eq 'Enable')){throw 'Client toggle'}
+        if(Test-Path "$game\BepInEx\ECC-disabled-plugins"){throw 'SPT created a disabled folder in the game.'}
+        if($action -eq 'Disable' -and ![IO.File]::Exists("$(Get-EccSptDisabled $policy.EccRoot $game SptClient)\Plugin.dll")){throw 'Disabled plugin missing from ECC.'}
         Assert-SptBlocked {Read-SptFixture 1} 'already exists'
     }
     Assert-SptBlocked {Invoke-SptMods @{op='Disable';scope='Headless';folder='spt'} $profile $fixture $policy} 'protected'

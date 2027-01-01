@@ -371,7 +371,11 @@ function Invoke-DesktopVerification($p,$row,$mode){
         if($p.EditionId -in 'bed','terraria','rust','ase','asa'){
             Add-VerificationResult untested verify 'Edition checks cover local launch settings only. Confirm the actual game listener and a matching client before sharing the server. Startup output alone does not confirm a player can join.'
         }
-        try{[void](Test-ProfileSafety -Profile $p)}catch{Add-VerificationResult blocked commands 'Review unsafe profile command definitions.'}
+        if($p.ProcessPriority -and ($p.ProcessPriority -isnot [string] -or $p.ProcessPriority -notin 'Default','Idle','BelowNormal','Normal','AboveNormal','High','RealTime')){
+            Add-VerificationResult blocked launcher 'Select a supported process priority under Launcher, then run Verify again.'
+        }else{
+            try{[void](Test-ProfileSafety -Profile $p)}catch{Add-VerificationResult blocked commands 'Review unsafe profile command definitions.'}
+        }
         foreach($field in $limits.Keys){
             if(!$row.ContainsKey($field) -or $field -eq 'remote'){continue}
             $min=if($field -in 'warning','idleFirst','idleEmpty','restartDelay','retries'){0}else{1}
@@ -384,7 +388,12 @@ function Invoke-DesktopVerification($p,$row,$mode){
            [long]$row.restart -gt 0 -and [long]$row.warning -le 1440 -and [long]$row.warning -ge [long]$row.restart){
             Add-VerificationResult mismatch automation 'Automation: shorten the restart warning.'
         }
-        if($row.ram -and [int]$row.minRam -gt [int]$row.ram){Add-VerificationResult blocked launcher 'Launcher: minimum RAM exceeds maximum.'}
+        $memory=Get-EccProfileMemoryPlan $p
+        if($memory.Error){Add-VerificationResult blocked launcher $memory.Error}
+        elseif($memory.Mode -eq 'Unsupported' -and ($p.MinRamGB -or $p.MaxRamGB) -and
+               !($p.Executable -match '\.bat$' -and $p.EccDesktop.launch -eq 'Managed copy')){
+            Add-VerificationResult mismatch launcher 'This launcher cannot apply the saved Java heap. Clear the RAM fields or choose a supported launcher.'
+        }
         if(!$p.FolderPath){Add-PathFinding blocked folder missing 'Server folder'}
         elseif(!$p.Executable){Add-PathFinding blocked launcher missing 'Launch file'}
         if($p.LaunchArgs -match '\\\\|[\x00\r\n]' -or ([regex]::Matches([string]$p.LaunchArgs,'"').Count % 2)){Add-VerificationResult blocked launcher 'Launcher: review quoting, network paths and line breaks.'}
@@ -415,31 +424,78 @@ function Invoke-DesktopVerification($p,$row,$mode){
             $exe=[string]$p.Executable
             if($exe -notin 'java','java.exe'){
                 if($exe -notmatch '\.(exe|bat|jar|lnk)$'){Add-VerificationResult blocked launcher 'Select a supported EXE, BAT, JAR or shortcut.' 'profile_launcher_unsafe'}
-                else{$targets['Launch file']=$exe}
+                elseif($exe -notmatch '\.jar$'){$targets['Launch file']=$exe}
             }
             if($exe -in 'java','java.exe' -or $exe -match '\.jar$'){
-                $java=$discovery.javaOnPath
-                $javaIssue='missing'
-                if($p.DesktopJavaPath){
-                    $java=$false
-                    try{
-                        $localJava=LocalPath $p.DesktopJavaPath
-                        if([IO.Path]::GetFileName($localJava) -ne 'java.exe'){$javaIssue='unsafe'}
-                        else{$java=Test-EccLocalEntry $localJava}
-                    }catch{$javaIssue=Get-EccLocalFailureKind $_.Exception}
+                # Discovery deliberately skips archive folders. Resolve the actual
+                # launch selection there too, without trusting a pack suggestion.
+                if(!$discovery.javaSource){
+                    $runtime=Get-EccLaunchJava $p
+                    if($runtime){
+                        $discovery.java=$runtime.path
+                        $discovery.javaSource=$runtime.source
+                        $discovery.javaIssue=$runtime.issue
+                        $discovery.javaOnPath=$runtime.source -eq 'PATH'
+                    }
                 }
-                if(!$java){
-                    $hint=if($discovery.java){'Review and select the detected Java runtime in Launcher before starting.'}
-                    Add-PathFinding blocked java $javaIssue 'Java runtime' $hint
+                if($discovery.javaIssue -or !$discovery.java -or $discovery.javaSource -notin 'selected','PATH','JAVA_HOME'){
+                    if($discovery.javaSource -eq 'selected'){
+                        Add-PathFinding blocked java $discovery.javaIssue 'Selected Java executable' 'Correct the saved java.exe in Launcher, or clear it to use PATH or JAVA_HOME. Run Verify again.'
+                    }elseif($discovery.java){
+                        Add-VerificationResult blocked java 'Java is missing from PATH and JAVA_HOME. Review the detected runtime and select a trusted java.exe in Launcher, then run Verify again.' 'profile_java_review_missing'
+                    }else{
+                        Add-VerificationResult blocked java 'ECC found no usable java.exe on PATH or under JAVA_HOME. Install compatible Java or select its java.exe in Launcher. Restart ECC after changing the environment and run Verify again.' 'profile_java_auto_missing'
+                    }
                 }
-                if($p.LaunchArgs -match '(?:^|\s)-jar\s+("[^"]+"|\S+)'){$targets['Java archive']=$Matches[1].Trim('"')}
-                elseif($exe -in 'java','java.exe'){Add-VerificationResult untested launcher 'No -jar argument. Check the Java entry point manually.'}
+                $working=Get-EccJavaWorkingDirectory $p
+                if($working.issue){
+                    Add-PathFinding blocked launcher $working.issue 'Java working directory' 'Correct the working directory under Launcher and run Verify again.'
+                }else{
+                    $jar=Get-EccLaunchJar $p
+                    if($jar.issue){
+                        Add-PathFinding blocked launcher $jar.issue 'Java archive' 'Check the selected JAR and its path from the working directory. Use only one entry point.'
+                    }elseif(!$jar){Add-VerificationResult untested launcher 'No -jar argument. Check the Java entry point manually.'}
+                    if($row.id -eq 'hy'){
+                        $assets=Get-EccHytaleAssets $p
+                        if($assets.issue){Add-PathFinding blocked launcher $assets.issue 'Hytale assets' 'Check the assets path from the Java working directory.'}
+                    }
+                }
             }
-            if($row.id -eq 'hy'){
+            elseif($row.id -eq 'hy'){
                 if($exe -notmatch '\.jar$' -and !$targets['Java archive']){$targets['HytaleServer.jar']='HytaleServer.jar'}
                 $targets['Hytale assets']=if($p.AssetFile){$p.AssetFile}elseif($p.LaunchArgs -match '(?:^|\s)--assets(?:\s+|=)("[^"]+"|\S+)'){$Matches[1].Trim('"')}else{'Assets.zip'}
             }
             if($row.id -eq 'spt'){
+                # Join and Verify inspect the same active backend. A loopback
+                # bind is normal for solo play and is not a startup error.
+                if(!(Test-Path Function:Read-SptJoinConfig)){
+                    Add-VerificationResult untested config 'SPT http.json check unavailable here. Run Verify from Profiles.'
+                }else{
+                    try{
+                        $http=Read-SptJoinConfig $p
+                        if($http.localOnly){
+                            Add-VerificationResult untested config 'SPT http.json allows local connections only. Keep loopback for solo play. Review the bind address (ip) before LAN use.'
+                        }elseif(!$http.ip){
+                            Add-VerificationResult untested config 'SPT http.json specifies the API port only. Confirm the bind address (ip) before LAN use.'
+                        }else{
+                            Add-VerificationResult untested config 'SPT http.json contains an API port and bind address. Check player access separately with the multiplayer mod.'
+                        }
+                    }catch{
+                        $reason=$_.Exception.Data['profileReason']
+                        if($reason -eq 'profile_join_config_invalid'){
+                            Add-VerificationResult blocked config 'Invalid SPT http.json. Check JSON syntax, the bind address (ip) and API port (1-65535), then run Verify again.' 'profile_spt_http_invalid'
+                        }elseif($reason -eq 'profile_join_config_missing'){
+                            if($row.waiting){
+                                Add-VerificationResult pending config 'SPT http.json is missing. Check whether first launch must generate it, then verify again.'
+                            }else{
+                                Add-VerificationResult mismatch config 'SPT http.json was not found. Check the selected server and config folder, then verify again after first launch.'
+                            }
+                        }else{
+                            $kind=if($reason -match '_(unsafe|denied)$'){$Matches[1]}else{'unreadable'}
+                            Add-PathFinding blocked config $kind 'SPT http.json' 'Check the active server settings and verify again.'
+                        }
+                    }
+                }
                 $fika=if($folder -notmatch '%'){(Get-EccFikaInstallation $p).Status}else{'Unknown'}
                 if($fika -ne 'Detected'){
                     if($p.EnableFikaHeadlessManager){Add-VerificationResult optional files 'Optional Fika manager unavailable. Check installation or disable Fika auto-start.'}
@@ -457,6 +513,17 @@ function Invoke-DesktopVerification($p,$row,$mode){
                     $stream=[IO.File]::Open($file,'Open','Read','ReadWrite')
                     try{if(!$stream.Length){Add-VerificationResult blocked launcher "$label is empty. Check the installed server files and verify again." 'profile_launcher_unreadable'}}finally{$stream.Dispose()}
                 }catch{Add-PathFinding blocked launcher (Get-EccLocalFailureKind $_.Exception) $label}
+            }
+            if($p.KnownGame -eq 'ProjectZomboid' -and $p.EccDesktop.launch -ne 'Managed copy'){
+                . "$PSScriptRoot\ManagedLauncher.ps1"
+                try{Assert-DesktopPzLaunch -Profile ($p.Clone())}
+                catch{Add-VerificationResult blocked launcher 'Check the Project Zomboid server BAT and heap bounds. Clear both RAM fields to use vendor defaults or choose a supported server BAT.'}
+            }
+            if($p.KnownGame -ne 'ProjectZomboid' -and ($exe -match '\.bat$' -or $p.KnownGame -in '7DaysToDie','Valheim')){
+                . "$PSScriptRoot\ManagedLauncher.ps1"
+                try{Assert-DesktopSpecialLaunch -Profile ($p.Clone())}
+                catch [IO.InvalidDataException]{Add-VerificationResult blocked launcher $_.Exception.Message}
+                catch{Add-VerificationResult blocked launcher 'Review the vendor launcher, active configuration and server arguments before starting.'}
             }
             if($exe -match '\.bat$'){
                 . "$PSScriptRoot\ManagedLauncher.ps1"

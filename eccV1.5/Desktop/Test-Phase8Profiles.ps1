@@ -78,6 +78,7 @@ try{
             auto=$false;boot=$false;backup=$false;drain=$false;monitor=$false;readback=$false;waiting=$false
             capacity=12;port=25565;save=10;restart=100;warning=3;poll=10;cpu=80;memory=80;retries=3
         }
+        if($id -eq 'hy'){$draft.backup=$true} # Retired legacy preference must stay inert.
         $drafts[$id]=$draft
         $row=(Invoke-ProfileWorker Create $draft).profile
         Assert-ProfileTest ($row.id -ceq $id -and $row.prefix -ceq $draft.prefix -and $row.directory -eq $folder -and $row.executable -ceq $games[$id] -and $row.revision) "$id folder import"
@@ -85,17 +86,29 @@ try{
     }
     $hyFile=Join-Path $profiles 'Fixture_hy.json'
     $hy=[IO.File]::ReadAllText($hyFile)|ConvertFrom-Json
-    Assert-ProfileTest ($hy.StopMethod -eq 'stdin' -and $hy.StdinStopCommand -eq 'stop' -and $hy.StdinSaveCommand -eq 'backup') 'Hytale default console shutdown'
+    Assert-ProfileTest ($hy.StopMethod -eq 'stdin' -and $hy.StdinStopCommand -eq 'stop' -and !$hy.StdinSaveCommand -and
+        $hy.SaveMethod -eq 'none' -and !$hy.Commands.save -and !$hy.ExtraCommands.save -and !$hy.BackupDir -and
+        !$hy.EccDesktop.backup) 'Hytale default console shutdown without backup'
     $hy.StopMethod='processKill'
+    $hy.SaveMethod='stdin'
+    $hy.StdinSaveCommand='backup'
     $hy.StdinPreferWindow=$true
     $hy.SaveWaitSeconds=10
     [IO.File]::WriteAllText($hyFile,($hy|ConvertTo-Json -Depth 32))
     $before=(Get-FileHash -LiteralPath $hyFile).Hash
     $current.hy=@(Get-ProfileLibrary 8).Where({$_.id -eq 'hy'})[0]
     Assert-ProfileTest ($current.hy.StopMethod -eq 'stdin' -and !$current.hy.StdinPreferWindow -and $current.hy.SaveWaitSeconds -eq 10 -and
-        $current.hy.StdinSaveCommand -eq 'backup' -and $current.hy.StdinStopCommand -eq 'stop' -and
-        (Get-FileHash -LiteralPath $hyFile).Hash -eq $before) 'Legacy Hytale graceful shutdown projection changed the saved file or backup settings'
-    'PASS Hytale default and legacy shutdown projection, backup preservation and unchanged source'
+        !$current.hy.StdinSaveCommand -and $current.hy.SaveMethod -eq 'none' -and $current.hy.StdinStopCommand -eq 'stop' -and
+        (Get-FileHash -LiteralPath $hyFile).Hash -eq $before) 'Legacy Hytale shutdown projection did not retire backup safely'
+    $blocked=Get-ProfileRequest $current.hy
+    $blocked.changes=@{StdinSaveCommand='backup'}
+    $null=Invoke-ProfileWorker Update $blocked 'native stop command'
+    $blocked.changes=@{backup=$true}
+    $null=Invoke-ProfileWorker Update $blocked 'no longer creates game backups'
+    $blocked=Get-ProfileRequest $current.mc
+    $blocked.changes=@{StdinSaveCommand=' /BACKUP world'}
+    $null=Invoke-ProfileWorker Update $blocked 'native save or stop command'
+    'PASS Hytale native stop without ECC backup, retired switches and unchanged legacy source'
     $clientDir=Join-Path $root 'Valheim'
     Write-InertFile (Join-Path $clientDir 'valheim.exe')
     $client=$drafts.vh.Clone()

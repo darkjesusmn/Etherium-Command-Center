@@ -19,16 +19,34 @@ internal sealed partial class ServerChannel
            hash.GetString() is not string revision || !Regex.IsMatch(revision,@"\A[A-F0-9]{64}\z") ||
            row.GetProperty("prefix").GetString() is not string prefix || !Regex.IsMatch(prefix,@"\A[A-Z0-9_-]{1,32}\z") ||
            !row.GetProperty("pid").TryGetInt32(out int pid) || pid<=0 ||
-           !row.GetProperty("started").TryGetInt64(out long started) || started<=0)
+           !row.GetProperty("started").TryGetInt64(out long started) || started<=0 ||
+           !row.TryGetProperty("gameIdentity",out var identity) || identity.GetString() is not string gameIdentity ||
+           !Regex.IsMatch(gameIdentity,@"\A[1-9][0-9]{0,9}:[1-9][0-9]{0,18}\z") ||
+           !int.TryParse(gameIdentity.AsSpan(0,gameIdentity.IndexOf(':')),out var gamePid) ||
+           (row.TryGetProperty("gamePids",out var games)?
+              games.ValueKind!=JsonValueKind.Array||games.GetArrayLength()!=1||!games[0].TryGetInt32(out var child)||child!=gamePid:
+              gamePid!=pid))
             throw new MaintenanceRefusal("Check ownership, pending shutdown and launch revisions before scheduling maintenance.");
-        return new(prefix,revision,pid,started);
+        return new(prefix,revision,pid,started,gameIdentity);
     }
 
     internal async Task<MaintenanceTarget[]> MaintenanceTargets(CancellationToken token,string prefix="*")
     {
         var rows=await MaintenanceRequest(new {action="Status"},token);
         return rows.EnumerateArray().Where(row=>prefix=="*"||row.GetProperty("prefix").GetString()==prefix)
-            .Select(MaintenanceIdentity).ToArray();
+            .Select(row=>ExclusiveTarget(rows,row)).ToArray();
+    }
+
+    private static MaintenanceTarget ExclusiveTarget(JsonElement rows,JsonElement row)
+    {
+        var target=MaintenanceIdentity(row);
+        foreach(var other in rows.EnumerateArray()){
+            if(other.GetProperty("prefix").ValueEquals(target.Prefix))continue;
+            if(other.TryGetProperty("pid",out var pid)&&target.Owns(pid.GetInt32())||
+               other.TryGetProperty("gamePids",out var games)&&games.EnumerateArray().Any(child=>target.Owns(child.GetInt32())))
+                throw new MaintenanceRefusal("Two profiles share a process. Review process ownership before maintenance.");
+        }
+        return target;
     }
 
     private async Task<JsonElement> MaintenanceRequest(object request,CancellationToken token,Action<JsonElement>? backup=null,
@@ -71,7 +89,7 @@ internal sealed partial class ServerChannel
                         "No new backup ZIP with data was confirmed. Inspect the game backup folder.",
                     "Backup checks require a configured local Hytale backup directory." or "The configured backup folder is missing." =>
                         "Backup checks need an existing local Hytale backup folder.",
-                    "Automatic game updates are only supported for Hytale." => "Select Hytale for automatic game updates.",
+                    MaintenanceStep.ManualUpdate or "Use the official game installer outside ECC, then refresh the existing server files." => MaintenanceStep.ManualUpdate,
                     "No supported startup readiness check for this game." => "This game has no supported joinability check.",
                     "Enable a supported player notice command or turn off player notices before scheduling." =>
                         "Player notices are unavailable for this server.",
@@ -123,13 +141,18 @@ internal sealed partial class ServerChannel
         var names=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var invalidChars=Path.GetInvalidFileNameChars();
         long remaining=128L<<30;
-        bool data=false;
+        bool worldData=false;
         var buffer=new byte[65536];
         foreach(var entry in zip.Entries){
             token.ThrowIfCancellationRequested();
             string name=entry.FullName.Replace('\\','/');
             bool directory=name.EndsWith('/');
             if(directory)name=name[..^1];
+            // Distribution archives can include bundled default worlds too.
+            if(name.Equals("Assets.zip",StringComparison.OrdinalIgnoreCase)||
+               name.Equals("HytaleServer.jar",StringComparison.OrdinalIgnoreCase)||
+               name.Equals("Server/HytaleServer.jar",StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException();
             if(name.Length>4096||!names.Add(name)||name.Split('/').Any(part=>part.Length==0||part.EndsWith('.')||
                part.EndsWith(' ')||part.IndexOfAny(invalidChars)>=0)||
                (entry.ExternalAttributes&0x400)!=0||((entry.ExternalAttributes>>28)&15) is not (0 or 4 or 8)||
@@ -145,17 +168,21 @@ internal sealed partial class ServerChannel
             }
             if(actual!=entry.Length||~crc!=entry.Crc32)throw new InvalidDataException();
             remaining-=actual;
-            data|=actual!=0;
+            // A configured directory may also contain packages, assets and unrelated ZIPs.
+            // Recognize world trees, never infer who created an archive or whether it restores.
+            if(actual!=0&&!worldData)
+                worldData=Regex.IsMatch(name,@"\A(?:(?:Server/)?universe/)?worlds/[^/]+/.+\z",
+                    RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
         }
-        if(!data||DiagnosticExports.Verify(file.SafeFileHandle,path)!=identity)throw new InvalidDataException();
+        if(!worldData||DiagnosticExports.Verify(file.SafeFileHandle,path)!=identity)throw new InvalidDataException();
     }
 
     internal static MaintenanceTarget ConfirmMaintenanceTarget(JsonElement rows,MaintenanceStep step,bool launched=false)
     {
         var matches=rows.EnumerateArray().Where(r=>r.GetProperty("prefix").GetString()==step.Prefix).ToArray();
         if(matches.Length!=1)throw new MaintenanceRefusal("Expected one managed server for this profile.");
-        var target=MaintenanceIdentity(matches[0]);
-        if(target.Revision!=step.Revision||!launched&&(target.Pid!=step.Pid||target.Started!=step.Started))
+        var target=ExclusiveTarget(rows,matches[0]);
+        if(target.Revision!=step.Revision||!launched&&(target.Pid!=step.Pid||target.Started!=step.Started||target.GameIdentity!=step.GameIdentity))
             throw new MaintenanceRefusal("Server identity changed during maintenance.");
         return target;
     }
@@ -166,13 +193,14 @@ internal sealed partial class ServerChannel
         long start=Stopwatch.GetTimestamp();
         try{
             token.ThrowIfCancellationRequested();
+            if(step.Update||step.Kind=="Update")return new(false,MaintenanceStep.ManualUpdate);
             var prefix=step.Prefix;
             var profileRevision=step.Revision;
             bool noSaveCommand=false;
             string message=$"Scheduled maintenance in {step.Minutes} minute(s). Please log out safely.";
             DesktopTrace.Log("DEBUG",area,"Checking the pinned launch and saved profile.");
             Task<JsonElement> Check(string action,Action<JsonElement>? backup=null)=>MaintenanceRequest(new {
-                action,prefix,profileRevision,maintenance=true,kind=step.Kind,pid=step.Pid,started=step.Started,
+                action,prefix,profileRevision,maintenance=true,kind=step.Kind,pid=step.Pid,started=step.Started,gameIdentity=step.GameIdentity,
                 backup=step.Backup,update=step.Update,players=step.Players,mode="chat",text=message
             },token,backup,reply=>{
                 if(step.Kind=="Preflight"&&reply.TryGetProperty("noSaveCommand",out var skipped))
@@ -183,7 +211,6 @@ internal sealed partial class ServerChannel
                 case "Announce":
                 case "Save":
                     ConfirmMaintenanceTarget(await Check("Maintenance"),step);
-                    if(step.Kind=="Preflight"&&step.Update)await MaintenanceHytale(step,false,area,token);
                     if(step.Discord && step.Kind is "Preflight" or "Announce"){
                         if(discord==null)return new(false,"Connect the Discord bot before maintenance.");
                         await discord.MaintenanceEmbed(step,message,token);
@@ -208,21 +235,34 @@ internal sealed partial class ServerChannel
                     if(InUse(prefix))return new(false,"A server or recovery is still active.");
                     try{await Task.Run(()=>VerifyMaintenanceBackup(archive,token),token);}
                     catch(Exception ex) when(ex is IOException or InvalidDataException or UnauthorizedAccessException){
-                        throw new MaintenanceRefusal("Backup verification failed. Check the new archive before proceeding.");
+                        throw new MaintenanceRefusal("Backup verification failed. Review the ZIP for damage or an unrecognized world layout. ECC left it unchanged.");
                     }
-                    DesktopTrace.Log("CONTEXT",area,"Verified fresh backup ZIP entry lengths and checksums. Game restore remains unconfirmed.");
-                    return new(true,"Backup archive verified. Game restore remains unconfirmed.");
-                case "Update":
-                    await Check("Preflight");
-                    await MaintenanceHytale(step,true,area,token);
-                    break;
+                    DesktopTrace.Log("CONTEXT",area,"Verified fresh world ZIP entry lengths and checksums. Origin and restore remain unconfirmed.");
+                    return new(true,"Fresh world ZIP verified. Origin and restore remain unconfirmed.");
                 case "Verify":
                     await Check("Preflight");
                     break;
                 case "Start":
                     if(InUse(prefix))return new(false,"A server or recovery is still active.");
-                    var launch=ConfirmMaintenanceTarget(await Check("Start"),step,true);
-                    return new(true,"New launch confirmed. Waiting for gameplay readiness.",launch.Pid,launch.Started);
+                    var launchRows=await Check("Start");
+                    long? session=null;
+                    // A verified wrapper can precede its child. Poll only the session that
+                    // acknowledged this single start, without issuing another launch.
+                    while(true){
+                        var candidate=launchRows.EnumerateArray().Single(r=>r.GetProperty("prefix").ValueEquals(prefix));
+                        if(!candidate.TryGetProperty("launcherStarting",out var waiting)||waiting.ValueKind!=JsonValueKind.True)break;
+                        if(!candidate.GetProperty("profileRevision").ValueEquals(profileRevision)||
+                           !candidate.GetProperty("launchStarted").TryGetInt64(out var since)||since<=step.Started||
+                           session.HasValue&&session!=since||Stopwatch.GetElapsedTime(start)>=TimeSpan.FromSeconds(30))
+                            throw new MaintenanceRefusal("The new game process was not confirmed. Check the launcher before restarting.");
+                        session=since;
+                        await Task.Delay(500,token);
+                        launchRows=await Check("Status");
+                    }
+                    var launch=ConfirmMaintenanceTarget(launchRows,step,true);
+                    if(session.HasValue&&launch.Started!=session)
+                        throw new MaintenanceRefusal("The launch changed while waiting for the game.");
+                    return new(true,"New launch confirmed. Waiting for gameplay readiness.",launch.Pid,launch.Started,GameIdentity:launch.GameIdentity);
                 case "Joinable":
                 case "Complete":
                     while(true){
@@ -248,47 +288,6 @@ internal sealed partial class ServerChannel
             DesktopTrace.Log("ERROR",area,ex.Message);
             return new(false,ex.Message);
         }finally{DesktopTrace.Log("PERF",area,"Maintenance adapter",Stopwatch.GetElapsedTime(start).TotalMilliseconds);}
-    }
-
-    // Device prompts are interactive. Signal cancellation on the reader thread before it can
-    // outlive the job handle. This path never forwards approval codes to a view or receipt.
-    private sealed class MaintenanceProgress(EventWaitHandle cancel):IProgress<string>
-    {
-        public void Report(string json){if(json.Contains("\"url\"",StringComparison.Ordinal))cancel.Set();}
-    }
-
-    private async Task<string?> MaintenanceHytale(MaintenanceStep step,bool install,string area,CancellationToken token,string? downloaderReview=null)
-    {
-        if(install&&InUse(step.Prefix)||!updating.Add(step.Prefix))throw new MaintenanceRefusal("The game files are busy.");
-        try{
-            var job=Guid.NewGuid().ToString();
-            using var cancel=new EventWaitHandle(false,EventResetMode.ManualReset,@"Local\ECC-Hytale-"+job);
-            using var registration=token.Register(()=>cancel.Set());
-            var input=JsonSerializer.Serialize(new{operation="Hytale",op=install?"ServerUpdate":"Files",
-                prefix=step.Prefix,profileRevision=step.Revision,maintenance=true,job,downloaderReview});
-            var progress=new MaintenanceProgress(cancel);
-            await toolSlots.WaitAsync(token);
-            try{
-                return await Task.Run(async ()=>{
-                    using var reply=JsonDocument.Parse(await RunTool(false,false,"Hytale",input,0,area,progress));
-                    var packet=reply.RootElement;
-                    if(!packet.GetProperty("ok").GetBoolean()&&downloaderReview!=null&&packet.TryGetProperty("error",out var error)&&
-                       error.GetString()==ChangedDownloader)throw new InvalidDataException(ChangedDownloader);
-                    if(!packet.GetProperty("ok").GetBoolean())throw new MaintenanceRefusal(
-                        downloaderReview!=null?"Hytale could not verify or run the reviewed downloader. Check the installation and request a fresh review.":
-                        "Hytale game tools refused the action. Check the downloader and installed files.");
-                    var result=packet.GetProperty("result");
-                    var files=result.GetProperty("hytale");
-                    if(result.GetProperty("profileRevision").GetString()!=step.Revision||
-                       !files.GetProperty("downloader").GetBoolean()||!files.GetProperty("login").GetBoolean()||
-                       install&&(!result.TryGetProperty("serverUpdated",out var done)||!done.GetBoolean()||
-                           !result.TryGetProperty("installVerified",out var verified)||!verified.GetBoolean()||
-                           !files.GetProperty("server").GetBoolean()||!files.GetProperty("assets").GetBoolean()))
-                        throw new MaintenanceRefusal("Check the Hytale downloader login, server and assets before continuing.");
-                    return result.TryGetProperty("downloaderHash",out var hash)?hash.GetString():null;
-                },token);
-            }finally{toolSlots.Release();}
-        }finally{updating.Remove(step.Prefix);}
     }
 }
 

@@ -25,7 +25,8 @@ namespace Ecc {
         // Reflection avoids a second compiled dependency on PowerShell's in-memory Operations assembly.
         public static void Report(object operation,string stage,long completed=-1,long total=0) {
             if(operation==null)return;
-            operation.GetType().GetMethod("Report",new[]{typeof(string),typeof(long),typeof(long)}).Invoke(operation,new object[]{stage,completed,total});
+            try{operation.GetType().GetMethod("Report",new[]{typeof(string),typeof(long),typeof(long)}).Invoke(operation,new object[]{stage,completed,total});}
+            catch(TargetInvocationException ex){ExceptionDispatchInfo.Capture(ex.InnerException).Throw();}
         }
         public static void Check(object operation) {
             if(operation==null)return;
@@ -121,12 +122,26 @@ namespace Ecc {
                 if(method!=null)method.Invoke(null,new object[]{receipt});break;
             }}catch{}
         }
+        // Keep the downloader's scratch files alongside its ECC-owned work or state.
+        // Do not change the parent environment or the game server process.
+        static void SetDownloaderTemp(ProcessStartInfo info){
+            var path=Path.GetFullPath(info.WorkingDirectory);
+            CheckWork(path);
+            info.WorkingDirectory=path;
+            info.EnvironmentVariables["TEMP"]=path;
+            info.EnvironmentVariables["TMP"]=path;
+            info.EnvironmentVariables["TMPDIR"]=path;
+        }
         public static Hashtable Run(string executable,string arguments,string directory,int seconds,object operation,ConcurrentQueue<string> logs) {
+            arguments=(arguments??"").Trim().ToLowerInvariant();
+            if(arguments!="-version" && arguments!="-check-update")
+                throw new IOException("Use the managed version checks. Install server updates manually with the vendor installer.");
             Trace(operation,"hytale-process-run-start");
             var queue=new ConcurrentQueue<string>();var stdout=new StringBuilder();var stderr=new StringBuilder();var guard=new object();
             var health=new OutputCaptureHealth(false);string outcome="failed";Exception primary=null;Hashtable result=null;
             using(var process=new Process()){
                 process.StartInfo=new ProcessStartInfo(executable,arguments??""){WorkingDirectory=directory,UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true,CreateNoWindow=true};
+                SetDownloaderTemp(process.StartInfo);
                 DataReceivedEventHandler output=delegate(object sender,DataReceivedEventArgs e){string line=health.Observe(false,e.Data);if(line==null)return;health.Enqueue(queue,line,false);lock(guard){health.Append(false,stdout,line);}};
                 DataReceivedEventHandler error=delegate(object sender,DataReceivedEventArgs e){string line=health.Observe(true,e.Data);if(line==null)return;health.Enqueue(queue,"[stderr] "+line,false);lock(guard){health.Append(true,stderr,line);}};
                 process.OutputDataReceived+=output;process.ErrorDataReceived+=error;
@@ -168,7 +183,9 @@ namespace Ecc {
             return RunDeviceCommand(executable,"-print-version -skip-update-check",directory,seconds,operation,prompt);
         }
         public static Hashtable RunDeviceCommand(string executable,string arguments,string directory,int seconds,object operation,IDictionary prompt) {
-            bool download=arguments.StartsWith("-download-path ",StringComparison.Ordinal);
+            arguments=(arguments??"").Trim().ToLowerInvariant();
+            if(arguments!="-print-version" && arguments!="-print-version -skip-update-check")
+                throw new IOException("Use the managed login or version check. Install server updates manually with the vendor installer.");
             string failureKind="exit";
             Trace(operation,"hytale-process-auth-start");
             var queue=new ConcurrentQueue<string>();
@@ -176,13 +193,14 @@ namespace Ecc {
             string version=null;bool urlObserved=false,codeObserved=false,versionObserved=false,loginConfirmed=false;
             using(var process=new Process()){
                 process.StartInfo=new ProcessStartInfo(executable,arguments){WorkingDirectory=directory,UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true,CreateNoWindow=true};
+                SetDownloaderTemp(process.StartInfo);
                 DataReceivedEventHandler receive=delegate(object sender,DataReceivedEventArgs e){string line=health.Observe(false,e.Data);if(line!=null)health.Enqueue(queue,line,false);};
                 DataReceivedEventHandler receiveError=delegate(object sender,DataReceivedEventArgs e){string line=health.Observe(true,e.Data);if(line!=null)health.Enqueue(queue,line,false);};
                 process.OutputDataReceived+=receive;process.ErrorDataReceived+=receiveError;
                 var clock=Stopwatch.StartNew();
                 bool started=false;
                 try{
-                    Report(operation,download?"Downloading server package":arguments=="-print-version"?"Checking server version":"Checking downloader login");
+                    Report(operation,arguments=="-print-version"?"Checking server version":"Checking downloader login");
                     process.Start();started=true;Trace(operation,"hytale-process-started");process.BeginOutputReadLine();process.BeginErrorReadLine();
                     bool exited=false;
                     do{
@@ -205,28 +223,13 @@ namespace Ecc {
                                 loginConfirmed=true;
                                 Report(operation,"Downloader login confirmed");
                             }
-                            if(download){
-                                var progress=System.Text.RegularExpressions.Regex.Match(line,@"(?<!\d)(100|[0-9]{1,2})(?:\.\d+)?%");
-                                if(progress.Success){
-                                    // Some builds have no explicit login message. The protected
-                                    // package transfer itself confirms access once bytes arrive.
-                                    if(urlObserved && !loginConfirmed && arguments.StartsWith("-download-path \"",StringComparison.Ordinal) && arguments.EndsWith("\"",StringComparison.Ordinal)){
-                                        var package=new FileInfo(arguments.Substring(16,arguments.Length-17));
-                                        if(package.Exists && package.Length>0){
-                                            loginConfirmed=true;
-                                            Report(operation,"Downloader login confirmed");
-                                        }
-                                    }
-                                    Report(operation,"Downloader progress",Int64.Parse(progress.Groups[1].Value),100);
-                                }
-                            }
                             var v=System.Text.RegularExpressions.Regex.Match(line,@"^\s*(?:Version:\s*)?(\d{4}\.\d{2}\.\d{2}-[A-Za-z0-9._-]+|\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?)\s*$");
                             if(v.Success){version=v.Groups[1].Value;if(!versionObserved){versionObserved=true;Trace(operation,"hytale-auth-version-observed");}}
                         }
                         if(clock.Elapsed.TotalSeconds>seconds)throw new TimeoutException("Downloader authorization timed out; retry to obtain a new device code.");
                     }while(!exited);
                     Trace(operation,process.ExitCode==0?"hytale-process-exit-zero":"hytale-process-exit-nonzero");
-                    if(process.ExitCode==0 && (download || version!=null) && urlObserved && !loginConfirmed)Report(operation,"Downloader login confirmed");
+                    if(process.ExitCode==0 && version!=null && urlObserved && !loginConfirmed)Report(operation,"Downloader login confirmed");
                     outcome="completed";result=new Hashtable{{"ExitCode",process.ExitCode},{"Version",version},{"FailureKind",failureKind}};return result;
                 }catch(Exception failure){
                     primary=failure;outcome=failure is OperationCanceledException?"cancelled":failure is TimeoutException?"timeout":"failed";
@@ -304,7 +307,7 @@ namespace Ecc {
                 var responseTask=start();Wait(responseTask,timeoutSeconds,operation,"Connecting to download service",ref outstanding);
                 response=responseTask.Result;Trace(operation,"hytale-download-response");
                 var finalUri=response.ResponseUri;if(finalUri.Scheme!="https"&&!finalUri.IsLoopback)throw new IOException("Download redirected away from HTTPS.");
-                long total=response.ContentLength;Directory.CreateDirectory(Path.GetDirectoryName(destination));
+                long total=response.ContentLength;
                 input=response.GetResponseStream();output=create(destination);
                 outcome["Partial"]="created";
                 byte[] buffer=new byte[131072];
@@ -349,11 +352,13 @@ namespace Ecc {
         public static long Download(string url,string destination,IDictionary headers,object operation,int timeoutSeconds=60){
             var diagnosticClock=Stopwatch.StartNew();Trace(operation,"hytale-download-start");
             try{
+            CheckDownloadPath(destination);Check(operation);
             var uri=new Uri(url);if(uri.Scheme!="https" && !(uri.Scheme=="http"&&uri.IsLoopback))throw new IOException("Downloads require HTTPS.");
             var request=(HttpWebRequest)WebRequest.Create(uri);request.AllowAutoRedirect=true;request.UserAgent="EtheriumCommandCenter/0.9";request.ReadWriteTimeout=timeoutSeconds*1000;
             if(headers!=null)foreach(DictionaryEntry entry in headers){if((string)entry.Key=="Accept")request.Accept=Convert.ToString(entry.Value);else request.Headers[(string)entry.Key]=Convert.ToString(entry.Value);}
             return ReceiveDownload(request.GetResponseAsync,request.Abort,
-                path=>new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.None),File.Delete,destination,operation,timeoutSeconds);
+                path=>{CheckDownloadPath(path);return new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.None);},
+                path=>{CheckDownloadPath(path);File.Delete(path);},destination,operation,timeoutSeconds);
             }catch(OperationCanceledException){Trace(operation,"hytale-download-cancelled");throw;}
             catch(Exception error){
                 try{
@@ -371,11 +376,23 @@ namespace Ecc {
             finally{Trace(operation,"hytale-download-ms",diagnosticClock.ElapsedMilliseconds);}
         }
         public static void ValidateZip(string path){using(var zip=ZipFile.OpenRead(path)){if(zip.Entries.Count==0)throw new IOException("Archive is empty: "+Path.GetFileName(path));}}
+        public static void ValidateMod(string path){
+            RegularParents(path);
+            using(var zip=ZipFile.OpenRead(path)){
+                ValidateEntries(zip,Path.GetDirectoryName(path));
+                var manifest=zip.GetEntry("manifest.json");
+                if(manifest==null||manifest.Length==0||manifest.Length>1048576)
+                    throw new IOException("Choose a Hytale mod JAR containing its root manifest.json.");
+            }
+        }
         static void ValidateEntries(ZipArchive zip,string destination){
             var names=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach(var entry in zip.Entries){
                 string name=entry.FullName.Replace('\\','/');if(name.StartsWith("/")||name.Split('/').Length==0)throw new IOException("Archive contains an absolute path.");
-                foreach(string part in name.Split('/'))if(part==".."||part==".")throw new IOException("Archive contains path traversal.");
+                foreach(string part in name.TrimEnd('/').Split('/'))
+                    if(part.Length==0||part.EndsWith(".")||part.EndsWith(" ")||part.IndexOfAny(Path.GetInvalidFileNameChars())>=0||
+                       System.Text.RegularExpressions.Regex.IsMatch(part,@"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)",System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                        throw new IOException("Archive contains path traversal or an invalid name.");
                 Child(destination,name);if(((entry.ExternalAttributes>>16)&0xF000)==0xA000)throw new IOException("Archive contains a symbolic link.");
                 if(!names.Add(name.TrimEnd('/')))throw new IOException("Archive contains duplicate destination paths: "+name);
             }
@@ -385,18 +402,24 @@ namespace Ecc {
             string outcome="failed";
             var diagnosticClock=Stopwatch.StartNew();Trace(operation,"hytale-stage-start");
             try{
-            Directory.CreateDirectory(destination);var staged=new List<string>();
+            if(server)throw new IOException("Install Hytale server files manually with the vendor installer, then refresh.");
+            string work=Path.GetDirectoryName(destination);
+            CheckWork(work);
+            if(destination!=Child(work,"stage") || zipPath!=Child(work,"downloader.zip"))
+                throw new IOException("Extract only the downloaded tool in its own ECC staging directory.");
+            Check(operation);
+            var staged=new List<string>();
             using(var zip=ZipFile.OpenRead(zipPath)){
                 ValidateEntries(zip,destination);long total=zip.Entries.Count;long index=0;
                 Trace(operation,"hytale-stage-entries-validated",total);
                 foreach(var entry in zip.Entries){Check(operation);index++;Report(operation,"Extracting verified package",index,total);if(entry.FullName.EndsWith("/")||entry.FullName.EndsWith("\\"))continue;
                     string name=entry.FullName.Replace('\\','/');
-                    if(server){if(name.Equals("Assets.zip",StringComparison.OrdinalIgnoreCase))name="Assets.zip";else if(name.StartsWith("Server/",StringComparison.OrdinalIgnoreCase))name=name.Substring(7);else continue;}
+                    if(!Path.GetFileName(name).Equals("hytale-downloader-windows-amd64.exe",StringComparison.OrdinalIgnoreCase))continue;
+                    Check(operation);RegularParents(destination);
                     string path=Child(destination,name);Directory.CreateDirectory(Path.GetDirectoryName(path));using(var input=entry.Open())using(var output=new FileStream(path,FileMode.CreateNew)){input.CopyTo(output);}
                     staged.Add(name);
                 }
             }
-            if(server){ValidateZip(Child(destination,"HytaleServer.jar"));ValidateZip(Child(destination,"Assets.zip"));}
             Trace(operation,"hytale-stage-files",staged.Count);Trace(operation,"hytale-stage-success");
             var files=staged.ToArray();outcome="completed";return files;
             }catch(OperationCanceledException){outcome="cancelled";Trace(operation,"hytale-stage-cancelled");throw;}
@@ -412,7 +435,7 @@ namespace Ecc {
         }
         public static bool Persistent(string relative){
             string first=relative.Replace('\\','/').Split('/')[0].ToLowerInvariant();
-            return new HashSet<string>{"universe","worlds","mods","mods_disabled","logs","backups","config","configs","config.json","permissions.json","whitelist.json","bans.json","auth.json","credentials.json","cf_mod_metadata.json","mod_notes.json"}.Contains(first);
+            return first.StartsWith(".",StringComparison.Ordinal)||first=="installed.json"||new HashSet<string>{"universe","worlds","mods","mods_disabled","logs","backup","backups","config","configs","config.json","permissions.json","whitelist.json","bans.json","auth.json","credentials.json","cf_mod_metadata.json","mod_notes.json"}.Contains(first);
         }
         static Hashtable PersistenceOutcome(string kind){return new Hashtable{
             {"Id",Guid.NewGuid().ToString("N")},{"Kind",kind},{"StartedUtc",DateTime.UtcNow},{"EndedUtc",null},{"ElapsedMs",null},
@@ -421,84 +444,211 @@ namespace Ecc {
             {"RollbackAttempts",0},{"RollbackReturns",0},{"RollbackFailures",0},{"RollbackUnobserved",0},{"UnconfirmedCommits",0},{"Rollback","not_requested"}
         };}
         static void PersistenceIncrement(Hashtable outcome,string key){outcome[key]=(int)outcome[key]+1;}
-        static Exception CleanupPersistenceTemp(string temporary,bool committed,Hashtable outcome){
-            // Move/Replace consumed this invocation's temp on returned commit.
-            // Do not inspect/delete a later arrival at that now-unowned name.
-            if(committed){outcome["Temporary"]="consumed_by_commit";return null;}
-            try{
-                if(File.Exists(temporary)){
-                    PersistenceIncrement(outcome,"CleanupAttempts");File.Delete(temporary);
-                    PersistenceIncrement(outcome,"CleanupReturns");outcome["Temporary"]="delete_returned";
-                }else outcome["Temporary"]="not_observed"; // Exists=false can also mean unavailable.
-                return null;
-            }catch(Exception error){PersistenceIncrement(outcome,"CleanupFailures");outcome["Temporary"]="unconfirmed";return error;}
-        }
-        static void AttachPersistenceOutcome(Exception error,Hashtable outcome,Exception cleanup){
-            try{error.Data["Ecc.HytalePersistenceOutcome"]=outcome;if(cleanup!=null)error.Data["Ecc.HytalePersistenceCleanupError"]=cleanup;}catch{}
-        }
-        public static Hashtable Apply(string stage,string root,string[] files,string backup,object operation){
-            var diagnosticClock=Stopwatch.StartNew();Trace(operation,"hytale-install-start");
-            var outcome=PersistenceOutcome("install");
-            try{
-            outcome["Phase"]="backup_directory";
-            Directory.CreateDirectory(backup);var touched=new List<KeyValuePair<string,bool>>(files==null?0:files.Length);int created=0,updated=0;string current="";
-            try{
-                for(int i=0;i<files.Length;i++){
-                    outcome["Phase"]="prepare_file";outcome["Temporary"]="not_created";
-                    string relative=files[i],source=Child(stage,relative),target=Child(root,relative),saved=Child(backup,relative);current=relative;
-                    Report(operation,"Installing verified files",i,files.Length);
-                    Directory.CreateDirectory(Path.GetDirectoryName(target));bool existing=File.Exists(target);
-                    if(existing){Directory.CreateDirectory(Path.GetDirectoryName(saved));PersistenceIncrement(outcome,"BackupAttempts");File.Copy(target,saved,false);PersistenceIncrement(outcome,"BackupReturns");}
-                    string temporary=Child(root,relative+".ecc-"+Guid.NewGuid().ToString("N")+".tmp");
-                    Exception primary=null;Exception cleanup=null;bool committed=false;
-                    try{
-                        outcome["Phase"]="stage_file";outcome["Temporary"]="copy_attempted";File.Copy(source,temporary,false);outcome["Temporary"]="created";
-                        outcome["Phase"]="commit";PersistenceIncrement(outcome,"CommitAttempts");
-                        if(existing)File.Replace(temporary,target,null,true);else File.Move(temporary,target);
-                        committed=true;PersistenceIncrement(outcome,"CommitReturns");
-                        // Capacity was reserved before IO. Record returned commit
-                        // before any subsequent completion/reporting can fail.
-                        touched.Add(new KeyValuePair<string,bool>(relative,existing));if(existing)updated++;else created++;
-                    }catch(Exception error){primary=error;}
-                    finally{cleanup=CleanupPersistenceTemp(temporary,committed,outcome);}
-                    if(primary!=null || cleanup!=null){
-                        var failure=primary??cleanup;AttachPersistenceOutcome(failure,outcome,primary!=null?cleanup:null);
-                        ExceptionDispatchInfo.Capture(failure).Throw();
-                    }
-                }
-                outcome["Phase"]="completion";
-                Report(operation,"Verified files installed",files.Length,files.Length);
-                Trace(operation,"hytale-install-created",created);Trace(operation,"hytale-install-updated",updated);Trace(operation,"hytale-install-success");
-                outcome["Outcome"]="returned";
-                return new Hashtable{{"FilesCopied",created},{"FilesUpdated",updated},{"PersistenceOutcome",outcome}};
-            }catch(Exception original){
-                Trace(operation,"hytale-install-rollback-start");Trace(operation,"hytale-install-rollback-files",touched.Count);
-                outcome["UnconfirmedCommits"]=(int)outcome["CommitAttempts"]-(int)outcome["CommitReturns"];
-                // An unreturned commit may have effects; do not destructively
-                // "restore" that unknown target or assert it was rolled back.
-                var errors=new List<Exception>();touched.Reverse();foreach(var change in touched){try{
-                    PersistenceIncrement(outcome,"RollbackAttempts");
-                    string target=Child(root,change.Key),saved=Child(backup,change.Key);
-                    // A missing/unavailable original backup is not permission
-                    // to delete an updated preexisting file. Retain uncertainty.
-                    if(change.Value){if(File.Exists(saved))File.Copy(saved,target,true);else{PersistenceIncrement(outcome,"RollbackUnobserved");continue;}}
-                    else if(File.Exists(target))File.Delete(target);
-                    else{PersistenceIncrement(outcome,"RollbackUnobserved");continue;}
-                    PersistenceIncrement(outcome,"RollbackReturns");
-                }catch(Exception ex){errors.Add(ex);PersistenceIncrement(outcome,"RollbackFailures");}}
-                Trace(operation,"hytale-install-rollback-errors",errors.Count);
-                bool uncertain=errors.Count>0 || (int)outcome["RollbackUnobserved"]>0 || (int)outcome["UnconfirmedCommits"]>0 || touched.Count!=(int)outcome["CommitReturns"];
-                outcome["Rollback"]=uncertain?"unconfirmed":"calls_returned";outcome["Outcome"]=uncertain?"failed_rollback_unconfirmed":"failed_rollback_calls_returned";
-                if(!uncertain)Trace(operation,"hytale-install-rollback-finished");
-                var failure=new IOException("Install failed at "+current+". Rollback calls returned="+outcome["RollbackReturns"]+"/"+outcome["RollbackAttempts"]+"; unobserved rollback inputs="+outcome["RollbackUnobserved"]+"; unconfirmed commits="+outcome["UnconfirmedCommits"]+"; cleanup failures="+outcome["CleanupFailures"]+". Inspect recovery files: "+backup+". "+original.Message,original);
-                AttachPersistenceOutcome(failure,outcome,null);failure.Data["Ecc.HytalePersistenceRollbackErrors"]=errors.ToArray();throw failure;
+        static void RegularParents(string path) {
+            for(string dir=Path.GetFullPath(path);dir!=null;dir=Path.GetDirectoryName(dir)){
+                try{if((File.GetAttributes(dir)&FileAttributes.ReparsePoint)!=0)throw new IOException("Hytale paths must not use links.");}
+                catch(FileNotFoundException){}catch(DirectoryNotFoundException){}
             }
-            }catch(Exception failure){if((string)outcome["Outcome"]=="running")outcome["Outcome"]="failed";AttachPersistenceOutcome(failure,outcome,null);Trace(operation,"hytale-install-failed");throw;}
-            finally{outcome["EndedUtc"]=DateTime.UtcNow;outcome["ElapsedMs"]=diagnosticClock.Elapsed.TotalMilliseconds;Trace(operation,"hytale-install-ms",diagnosticClock.ElapsedMilliseconds);}
+        }
+        static string LocalPath(string path) {
+            if(String.IsNullOrWhiteSpace(path)||!System.Text.RegularExpressions.Regex.IsMatch(path,@"\A[A-Za-z]:[\\/]")||
+               path.IndexOf(':',2)>=0)
+                throw new IOException("Select an absolute local path for ECC and Hytale.");
+            foreach(string part in path.Substring(3).Split('\\','/'))
+                if(part.EndsWith(".")||part.EndsWith(" "))throw new IOException("Select a canonical local path without traversal.");
+            string full=Path.GetFullPath(path);
+            if(new DriveInfo(Path.GetPathRoot(full)).DriveType==DriveType.Network)
+                throw new IOException("Select an absolute local path for ECC and Hytale.");
+            RegularParents(full);
+            return full;
+        }
+        public static string StateRoot(string ecc,string game) {
+            // The bridge also uses a downloader executable as the lock identity.
+            // Only the portable root must already exist as a directory here.
+            string app=LocalPath(ecc),server=LocalPath(game).TrimEnd('\\');
+            if(!Directory.Exists(app))throw new IOException("Select an existing portable ECC directory.");
+            if(app.StartsWith(server+"\\",StringComparison.OrdinalIgnoreCase)||app.Equals(server,StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Use a server folder separate from ECC.");
+            string id;
+            using(var hash=SHA256.Create())id=BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(server.ToUpperInvariant()))).Replace("-","");
+            string state=Child(app,"Requirements/Hytale/"+id);
+            string work=Child(app,"Requirements/GameWork");
+            foreach(string path in new[]{state,work}){
+                RegularParents(path);
+                if((path+"\\").StartsWith(server+"\\",StringComparison.OrdinalIgnoreCase)||(server+"\\").StartsWith(path+"\\",StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("Hytale cannot run inside ECC's work or state folder.");
+            }
+            return state;
+        }
+        public static string ManagedDownloader(string ecc,string game) {
+            return Child(StateRoot(ecc,game),"hytale-downloader-windows-amd64.exe");
+        }
+        public static string DownloaderPath(string ecc,string game,string selected) {
+            string managed=ManagedDownloader(ecc,game);
+            if(File.Exists(managed))return managed;
+            // Legacy or manually selected tools are inputs. Updates never replace those originals.
+            string path=String.IsNullOrWhiteSpace(selected)?Child(game,"hytale-downloader-windows-amd64.exe"):
+                LocalPath(Environment.ExpandEnvironmentVariables(selected));
+            RegularParents(path);
+            return path;
+        }
+        public static string NewWork(string ecc,string game,bool removed) {
+            string state=StateRoot(ecc,game);
+            if(removed)throw new IOException("ECC does not retain copies of removed server mods.");
+            string path=Child(ecc,"Requirements/GameWork/Hytale-"+Guid.NewGuid().ToString("N"));
+            RegularParents(path);
+            Directory.CreateDirectory(path);
+            if(!ActiveWork.TryAdd(path,state))throw new IOException("Hytale work directory already in use.");
+            return path;
+        }
+        // Only use scratch folders allocated by this process. Never
+        // adopt a lookalike or stale folder after a crash. Durable state is separate.
+        static readonly ConcurrentDictionary<string,string> ActiveWork=new ConcurrentDictionary<string,string>(StringComparer.Ordinal);
+        static string CheckWork(string path) {
+            string state;
+            if(String.IsNullOrEmpty(path)||!ActiveWork.TryGetValue(path,out state)||!Directory.Exists(path))
+                throw new IOException("Use the current ECC Hytale work directory.");
+            RegularParents(path);
+            return state;
+        }
+        static void CheckDownloadPath(string path) {
+            string work=Path.GetDirectoryName(path);
+            CheckWork(work);
+            if(path!=Child(work,"downloader.zip") && path!=Child(work,"download.jar"))
+                throw new IOException("Download only the managed tool or mod into ECC staging.");
+        }
+        public static void ValidateSingleLink(FileStream stream) {
+            ModChange.Identity(stream);
+        }
+        public static void ReleaseServerPackage(string work) {
+            CheckWork(work);
+            string package=Child(work,"package.zip");
+            RegularParents(package);
+            File.Delete(package);
+        }
+        public static void ClearWork(string path) {
+            CheckWork(path);
+            // Do not recurse through a junction introduced by an external process.
+            try{ClearDirectory(path);}
+            finally{string unused;ActiveWork.TryRemove(path,out unused);}
+        }
+        static void ClearDirectory(string path) {
+            foreach(string item in Directory.GetFileSystemEntries(path)){
+                var attributes=File.GetAttributes(item);
+                if((attributes&FileAttributes.ReparsePoint)!=0)throw new IOException("Unexpected link in Hytale work folder.");
+                if((attributes&FileAttributes.Directory)!=0)ClearDirectory(item);else File.Delete(item);
+            }
+            Directory.Delete(path,false);
+        }
+        public static Hashtable Apply(string stage,string root,string[] files,string state,object operation){
+            throw new IOException("Install Hytale server files manually with the vendor installer, then refresh.");
+        }
+        public static Hashtable InstallDownloader(string ecc,string game,string work,object operation){
+            if(CheckWork(work)!=StateRoot(ecc,game))
+                throw new IOException("Downloader staging must belong to this ECC installation.");
+            const string name="hytale-downloader-windows-amd64.exe";
+            var change=new ModChange(Child(work,"flat/"+name),ManagedDownloader(ecc,game),null,null);
+            return Commit(new List<ModChange>{change},operation,null);
+        }
+
+        public static void WriteText(string work,string target,string text){
+            string state=CheckWork(work);
+            if(target!=Child(state,"mod_notes.json") && target!=Child(state,"cf_mod_metadata.json"))
+                throw new IOException("Save Hytale metadata only in the associated ECC state directory.");
+            string source=Child(work,Guid.NewGuid().ToString("N")+".json");
+            using(var writer=new StreamWriter(new FileStream(source,FileMode.CreateNew,FileAccess.Write,FileShare.None),new UTF8Encoding(true)))writer.Write(text);
+            Commit(new List<ModChange>{new ModChange(source,target,null,null)},null,null);
+        }
+        public static void InstallLogin(string work,string root,string expected,object operation){
+            if(CheckWork(work)!=root)throw new IOException("Save the downloader login only in the associated ECC state directory.");
+            const string login=".hytale-downloader-credentials.json";
+            Commit(new List<ModChange>{new ModChange(Child(work,login),Child(root,login),null,expected)},operation,null);
+        }
+        public static void InstallMod(string state,string source,string original,string destination,string review,
+                                      string work,IDictionary versions,object operation){
+            if(CheckWork(work)!=state || source!=Child(work,"download.jar"))
+                throw new IOException("Use the staged Hytale mod and its associated ECC state directory.");
+            bool same=String.Equals(original,destination,StringComparison.OrdinalIgnoreCase);
+            if(same)throw new IOException("This mod update would replace a loaded filename. Install it manually with the server stopped.");
+            if(String.IsNullOrEmpty(review))throw new IOException("Review the installed mod before updating.");
+            ModChange.CheckModPaths(original,destination,false);
+            // Identical JARs can be installed in several profiles. Bind the
+            // reviewed mod pair to the game for which NewWork issued this state.
+            string app=Directory.GetParent(state).Parent.Parent.FullName;
+            if(StateRoot(app,new FileInfo(original).Directory.Parent.FullName)!=state)
+                throw new IOException("Update mods only in the associated Hytale server directory.");
+            ValidateMod(source);
+            var changes=new List<ModChange>{new ModChange(source,destination,null,"missing")};
+            foreach(string file in new[]{"cf_mod_metadata.json","mod_notes.json"})
+                changes.Add(new ModChange(Child(work,file),Child(state,file),null,versions==null?null:(string)versions[file]));
+            using(var retired=ModChange.HoldReviewed(original,review)){
+                Commit(changes,operation,retired);
+            }
+        }
+        static Hashtable Commit(List<ModChange> changes,object operation,FileStream retire){
+            var clock=Stopwatch.StartNew();Trace(operation,"hytale-install-start");
+            var outcome=PersistenceOutcome("install");
+            int created=0,updated=0;
+            try{
+                var paths=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                long memory=0;
+                outcome["Phase"]="prepare_file";
+                foreach(var change in changes){
+                    Check(operation);
+                    if(!paths.Add(change.Target))throw new IOException("Duplicate Hytale destination.");
+                    change.Prepare(ref memory);
+                    if(change.Existing)updated++;else created++;
+                }
+                outcome["Phase"]="commit";
+                for(int i=0;i<changes.Count;i++){
+                    Report(operation,"Installing verified files",i,changes.Count);Check(operation);
+                    PersistenceIncrement(outcome,"CommitAttempts");
+                    changes[i].Install();
+                    PersistenceIncrement(outcome,"CommitReturns");
+                }
+                outcome["Phase"]="verify";
+                foreach(var change in changes){Check(operation);change.Verify();}
+                Report(operation,"Verified files installed",changes.Count,changes.Count);
+                Check(operation);
+                var result=new Hashtable{{"FilesCopied",created},{"FilesUpdated",updated},{"PersistenceOutcome",outcome}};
+                // This is the final mutation. A renamed mod's reviewed original
+                // remains in its load folder until all three replacements verify.
+                if(retire!=null)ModChange.DeleteHeld(retire);
+                outcome["Outcome"]="returned";
+                Trace(operation,"hytale-install-created",created);Trace(operation,"hytale-install-updated",updated);Trace(operation,"hytale-install-success");
+                return result;
+            }catch(Exception error){
+                var failures=new List<Exception>();
+                Trace(operation,"hytale-install-rollback-start");
+                for(int i=changes.Count-1;i>=0;i--){
+                    try{
+                        if(!changes[i].Changed)continue;
+                        PersistenceIncrement(outcome,"RollbackAttempts");
+                        changes[i].Rollback();
+                        PersistenceIncrement(outcome,"RollbackReturns");
+                    }catch(Exception ex){failures.Add(ex);}
+                }
+                outcome["RollbackFailures"]=failures.Count;
+                outcome["Rollback"]=failures.Count==0?"calls_returned":"unconfirmed";
+                outcome["Outcome"]=failures.Count==0?"failed_rollback_calls_returned":"failed_rollback_unconfirmed";
+                Trace(operation,"hytale-install-rollback-files",(int)outcome["RollbackAttempts"]);
+                Trace(operation,"hytale-install-rollback-errors",failures.Count);
+                if(failures.Count==0)Trace(operation,"hytale-install-rollback-finished");
+                Trace(operation,"hytale-install-failed");
+                var failure=failures.Count==0?error:new IOException("Hytale rollback incomplete. Keep the server stopped and verify the installation before restarting.",error);
+                failure.Data["Ecc.HytalePersistenceOutcome"]=outcome;
+                failure.Data["Ecc.HytalePersistenceRollbackErrors"]=failures.ToArray();
+                if(failure==error)throw;
+                throw failure;
+            }finally{
+                foreach(var change in changes)change.Dispose();
+                outcome["EndedUtc"]=DateTime.UtcNow;outcome["ElapsedMs"]=clock.Elapsed.TotalMilliseconds;
+                Trace(operation,"hytale-install-ms",clock.ElapsedMilliseconds);
+            }
         }
         // One mod-update target. A pathname (or even the expected bytes alone) is
         // not proof that we still own a file. Inspect and mutate the same handle.
-        public sealed class ModChange {
+        public sealed class ModChange : IDisposable {
             [StructLayout(LayoutKind.Sequential)] struct FileInfoNative {
                 public uint Attributes;
                 public System.Runtime.InteropServices.ComTypes.FILETIME Created,Accessed,Written;
@@ -511,10 +661,6 @@ namespace Ecc {
             [DllImport("kernel32.dll",SetLastError=true)]
             static extern bool SetFileInformationByHandle(SafeFileHandle handle,int kind,byte[] data,uint length);
 
-            readonly string path,backup,before;
-            string installed;
-            bool removed;
-            public bool Changed { get { return removed || installed!=null; } }
             static FileStream Open(string path,bool create) {
                 // DELETE access, no sharing, OPEN_REPARSE_POINT. A busy or
                 // unverifiable file stays in place and recovery is unconfirmed.
@@ -527,11 +673,15 @@ namespace Ecc {
                 stream.Position=0;
                 using(var sha=SHA256.Create())return BitConverter.ToString(sha.ComputeHash(stream));
             }
-            static string Stamp(FileStream stream,string review) {
+            internal static string Identity(FileStream stream) {
                 FileInfoNative info;
                 if(!GetFileInformationByHandle(stream.SafeFileHandle,out info) || info.Links!=1 ||
                     (info.Attributes&(uint)FileAttributes.ReparsePoint)!=0 || (info.IndexHigh|info.IndexLow)==0)
-                    throw new IOException("Cannot verify mod file ownership.");
+                    throw new IOException("Cannot verify Hytale file ownership.");
+                return info.Volume+":"+info.IndexHigh+":"+info.IndexLow;
+            }
+            static string Stamp(FileStream stream,string review) {
+                var id=Identity(stream);
                 string digest=Digest(stream);
                 if(!String.IsNullOrEmpty(review)){
                     // Match Get-ReviewedModContent's single-file row.
@@ -539,7 +689,7 @@ namespace Ecc {
                         if(BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes("F||"+digest))).Replace("-","")!=review)
                             throw new IOException("Mod contents changed after review. Refresh before retrying.");
                 }
-                return info.Volume+":"+info.IndexHigh+":"+info.IndexLow+":"+digest;
+                return id+":"+digest;
             }
             static void Move(FileStream stream,string destination) {
                 // FILE_RENAME_INFO. ReplaceIfExists=false, RootDirectory=NULL.
@@ -551,90 +701,178 @@ namespace Ecc {
                 if(!SetFileInformationByHandle(stream.SafeFileHandle,3,data,(uint)data.Length))
                     throw new IOException("Mod destination unavailable or already exists. Refresh before retrying.");
             }
+            internal static void CheckModPaths(string path,string destination,bool toggle){
+                RegularParents(path);RegularParents(destination);
+                var source=new FileInfo(path);var target=new FileInfo(destination);
+                foreach(var file in new[]{source,target}){
+                    if(!file.Extension.Equals(".jar",StringComparison.OrdinalIgnoreCase)||
+                       !(file.Directory.Name=="mods"||file.Directory.Name=="mods_disabled")||file.Directory.Parent==null)
+                        throw new IOException("Only mod JARs in Hytale mod directories are supported.");
+                }
+                if(!source.Directory.Parent.FullName.Equals(target.Directory.Parent.FullName,StringComparison.OrdinalIgnoreCase)||
+                   toggle!=(source.Directory.Name!=target.Directory.Name)||
+                   (toggle&&!source.Name.Equals(target.Name,StringComparison.OrdinalIgnoreCase)))
+                    throw new IOException("Mod destination does not match this action.");
+            }
+            // Hold inputs and new outputs until the batch verifies. On failure,
+            // retire only files created by these exact handles, never by name.
+            public static void AddMods(string root,string[] sources,object operation){
+                if(sources==null||sources.Length==0||!Directory.Exists(root))throw new IOException("Select an existing Hytale server and mod files.");
+                var inputs=new List<FileStream>();var outputs=new List<FileStream>();
+                var paths=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                try{
+                    foreach(string source in sources){
+                        Check(operation);RegularParents(source);
+                        if(Path.GetFullPath(source).StartsWith(Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar)+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase))
+                            throw new IOException("Choose a separate mod package. Use Toggle to change an installed mod.");
+                        string name=Path.GetFileName(source);
+                        if(!Path.IsPathRooted(source)||!Path.GetExtension(name).Equals(".jar",StringComparison.OrdinalIgnoreCase))
+                            throw new IOException("Select a mod JAR.");
+                        string path=Child(root,"mods/"+name);RegularParents(path);
+                        if(!paths.Add(path)||File.Exists(path)||Directory.Exists(path))throw new IOException("A mod already exists at this destination.");
+                        var input=File.OpenRead(source);inputs.Add(input);
+                        Identity(input);ValidateMod(source);
+                    }
+                    for(int i=0;i<inputs.Count;i++){
+                        Check(operation);
+                        string target=Child(root,"mods/"+Path.GetFileName(sources[i]));
+                        RegularParents(target);Directory.CreateDirectory(Path.GetDirectoryName(target));RegularParents(target);
+                        var output=OpenWritable(target,true);outputs.Add(output);
+                        var input=inputs[i];input.CopyTo(output);output.Flush(true);
+                        if(Digest(output)!=Digest(input))throw new IOException("The new mod did not verify.");
+                    }
+                }catch(Exception failure){
+                    int removed=0;
+                    foreach(var output in outputs){
+                        try{DeleteHeld(output);removed++;}catch(Exception cleanup){failure.Data["Ecc.HytaleAddCleanup"]=cleanup;}
+                    }
+                    failure.Data["Ecc.HytaleAddOutcome"]=new Hashtable{{"CopiesReturned",outputs.Count},{"DeleteReturned",removed},{"DeleteUnconfirmed",outputs.Count-removed}};
+                    if(removed!=outputs.Count)throw new IOException("Could not remove every new mod. Inspect the mod folder before retrying.",failure);
+                    throw;
+                }finally{
+                    foreach(var output in outputs)output.Dispose();
+                    foreach(var input in inputs)input.Dispose();
+                }
+            }
             public static void MoveReviewed(string path,string destination,string review) {
+                CheckModPaths(path,destination,true);
                 using(var stream=Open(path,false)){
                     Stamp(stream,review);
+                    Directory.CreateDirectory(Path.GetDirectoryName(destination));
+                    CheckModPaths(path,destination,true);
                     Move(stream,destination);
                 }
             }
-            public ModChange(string path,string backup,string review) {
-                this.path=path;this.backup=backup;
-                if(!String.IsNullOrEmpty(backup) && File.Exists(path)){
-                    using(var original=File.OpenRead(path)){
-                        before=Stamp(original,review);
-                        Directory.CreateDirectory(Path.GetDirectoryName(backup));
-                        File.Copy(path,backup,false);
+
+            readonly string source,review,expected;
+            public readonly string Target;
+            FileStream incoming,previous,writer;
+            string prior,next,installed;
+            bool local;
+            List<byte[]> undo;
+            public bool Existing {get{return prior!=null;}}
+            public bool Changed {get;private set;}
+            internal ModChange(string stage,string target,string reviewed,string version){
+                source=stage;Target=target;review=reviewed;expected=version;
+            }
+            public static FileStream HoldReviewed(string path,string review){
+                RegularParents(path);
+                var stream=Open(path,false);
+                try{Stamp(stream,review);return stream;}catch{stream.Dispose();throw;}
+            }
+            public static void DeleteHeld(FileStream stream){
+                if(!SetFileInformationByHandle(stream.SafeFileHandle,4,new byte[]{1,0,0,0},4))
+                    throw new IOException("Could not retire the reviewed file.");
+            }
+            static FileStream OpenWritable(string path,bool create){
+                var handle=CreateFile(path,0xC0010000u,0,IntPtr.Zero,create?1u:3u,0x00200000,IntPtr.Zero);
+                if(handle.IsInvalid){handle.Dispose();throw new IOException("Cannot exclusively write the Hytale file. Check permissions and stop any process using it.");}
+                try{return new FileStream(handle,FileAccess.ReadWrite);}
+                catch{handle.Dispose();throw;}
+            }
+            [StructLayout(LayoutKind.Sequential)] struct MemoryStatus {
+                public uint Size,Load;
+                public ulong Physical,Available,Commit,CommitAvailable,Virtual,VirtualAvailable,Extended;
+            }
+            [DllImport("kernel32.dll")]static extern bool GlobalMemoryStatusEx(ref MemoryStatus info);
+            static string HashPart(string stamp){return stamp.Substring(stamp.LastIndexOf(':')+1);}
+            public void Prepare(ref long memory){
+                RegularParents(source);RegularParents(Target);
+                local=String.Equals(Path.GetPathRoot(source),Path.GetPathRoot(Target),StringComparison.OrdinalIgnoreCase);
+                incoming=File.OpenRead(source);
+                next=Stamp(incoming,null);
+                if(Directory.Exists(Target))throw new IOException("A folder blocks a Hytale installation file.");
+                if(!File.Exists(Target)){
+                    if(!String.IsNullOrEmpty(review)||(!String.IsNullOrEmpty(expected)&&expected!="missing"))throw new IOException("Reviewed file is missing. Refresh and try again.");
+                    return;
+                }
+                if(expected=="missing"||(File.GetAttributes(Target)&FileAttributes.ReadOnly)!=0)
+                    throw new IOException("Hytale destination already exists or is read-only. Refresh and try again.");
+                // Let ReplaceFile unlink the old name while this read handle
+                // keeps its original contents accessible until the operation ends.
+                if(local)previous=File.Open(Target,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete);
+                else writer=OpenWritable(Target,false);
+                prior=Stamp(previous??writer,review);
+                if(!String.IsNullOrEmpty(expected)&&expected!="exists"&&HashPart(prior).Replace("-","")!=expected)
+                    throw new IOException("Hytale file changed during this action. Refresh and try again.");
+                if(!local){
+                    // A rename cannot span volumes. Reserve bounded, process-only
+                    // rollback data before touching any installed file.
+                    var status=new MemoryStatus();status.Size=(uint)Marshal.SizeOf(status);
+                    memory=checked(memory+writer.Length);
+                    if(!GlobalMemoryStatusEx(ref status)||(ulong)memory>Math.Min(status.Available,status.CommitAvailable)/3)
+                        throw new IOException("Not enough free memory to update Hytale safely across drives. Free memory or use the same drive as ECC.");
+                    undo=new List<byte[]>();writer.Position=0;
+                    while(writer.Position<writer.Length){
+                        var block=new byte[(int)Math.Min(4194304,writer.Length-writer.Position)];
+                        for(int n=0;n<block.Length;){int read=writer.Read(block,n,block.Length-n);if(read==0)throw new EndOfStreamException();n+=read;}
+                        undo.Add(block);
                     }
                 }
             }
-            public void CheckMap(string expected) {
-                if((before==null?"missing":before.Substring(before.LastIndexOf(':')+1).Replace("-",""))!=expected)
-                    throw new IOException("Mod metadata changed during update. Refresh before retrying.");
-            }
-            void Remove(string expected) {
-                using(var stream=Open(path,false)){
-                    if(expected==null || Stamp(stream,null)!=expected)
-                        throw new IOException("Mod file changed during replacement. Inspect the recovery files before retrying.");
-                    if(!SetFileInformationByHandle(stream.SafeFileHandle,4,new byte[]{1,0,0,0},4))
-                        throw new IOException("Could not retire the verified mod file.");
-                }
-            }
-            public void Retire() {
-                Remove(before);
-                removed=true;
-            }
-            void Install(Stream source,string stage) {
-                using(var stream=Open(stage,true)){
-                    source.CopyTo(stream);
-                    stream.Flush(true);
-                    string stamp=Stamp(stream,null);
-                    if(before!=null)Retire();
-                    Move(stream,path);
-                    installed=stamp;
-                }
-            }
-            public void InstallJar(string source,string stage) {
-                using(var input=File.OpenRead(source))Install(input,stage);
-            }
-            public void InstallMap(string text) {
-                using(var source=new MemoryStream()){
-                    using(var writer=new StreamWriter(source,new UTF8Encoding(true),1024,true))writer.Write(text);
-                    source.Position=0;
-                    Install(source,backup+".pending");
-                }
-            }
-            public void VerifyInstalled() {
-                using(var stream=File.OpenRead(path)){
-                    if(Stamp(stream,null)!=installed)throw new IOException("Mod file changed before the update finished. Refresh before retrying.");
-                }
-            }
-            public void Rollback() {
-                if(installed!=null)Remove(installed);
-                if(removed){
-                    using(var stream=File.OpenRead(backup)){
-                        if(!before.EndsWith(":"+Digest(stream),StringComparison.Ordinal))
-                            throw new IOException("Mod recovery bytes changed.");
-                        File.Copy(backup,path,false);
+            public void Install(){
+                RegularParents(Target);Directory.CreateDirectory(Path.GetDirectoryName(Target));
+                if(local){
+                    if(Existing){
+                        using(var current=File.Open(Target,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete))
+                            if(Identity(current)!=Identity(previous))throw new IOException("Hytale destination changed during installation.");
                     }
+                    incoming.Dispose();incoming=null;
+                    if(Existing)File.Replace(source,Target,null,true);else File.Move(source,Target);
+                    installed=next;Changed=true;
+                }else{
+                    if(!Existing)writer=OpenWritable(Target,true);
+                    Changed=true;
+                    incoming.Position=0;writer.Position=0;incoming.CopyTo(writer);writer.SetLength(incoming.Length);writer.Flush(true);
+                    installed=Stamp(writer,null);
+                    if(HashPart(installed)!=HashPart(next))throw new IOException("Cross-drive Hytale transfer did not verify.");
                 }
             }
-        }
-        public static void WriteAtomic(string path,string text){
-            var clock=Stopwatch.StartNew();var outcome=PersistenceOutcome("atomic");
-            string temp=path+".ecc-"+Guid.NewGuid().ToString("N")+".tmp";Exception primary=null,cleanup=null;bool committed=false;
-            try{
-                try{
-                    outcome["Phase"]="stage_file";outcome["Temporary"]="write_attempted";File.WriteAllText(temp,text,new UTF8Encoding(true));outcome["Temporary"]="created";
-                    outcome["Phase"]="commit";PersistenceIncrement(outcome,"CommitAttempts");
-                    if(File.Exists(path))File.Replace(temp,path,null,true);else File.Move(temp,path);
-                    committed=true;PersistenceIncrement(outcome,"CommitReturns");outcome["Outcome"]="returned";
-                }catch(Exception error){primary=error;}
-                finally{cleanup=CleanupPersistenceTemp(temp,committed,outcome);}
-                if(primary!=null || cleanup!=null){
-                    outcome["Outcome"]="failed";outcome["UnconfirmedCommits"]=(int)outcome["CommitAttempts"]-(int)outcome["CommitReturns"];
-                    var failure=primary??cleanup;AttachPersistenceOutcome(failure,outcome,primary!=null?cleanup:null);ExceptionDispatchInfo.Capture(failure).Throw();
+            public void Verify(){
+                if(writer!=null)return; // Cross-volume targets remain exclusively held after readback.
+                using(var current=File.OpenRead(Target)){
+                    if(Stamp(current,null)!=installed)throw new IOException("Hytale installation changed before verification.");
                 }
-            }finally{outcome["EndedUtc"]=DateTime.UtcNow;outcome["ElapsedMs"]=clock.Elapsed.TotalMilliseconds;}
+            }
+            public void Rollback(){
+                RegularParents(Target);
+                if(writer==null){
+                    writer=OpenWritable(Target,false);
+                    if(Stamp(writer,null)!=installed)throw new IOException("Refusing to undo changes made by another process.");
+                }
+                if(!Existing){DeleteHeld(writer);return;}
+                writer.Position=0;
+                if(previous!=null){previous.Position=0;previous.CopyTo(writer);}
+                else foreach(byte[] block in undo)writer.Write(block,0,block.Length);
+                writer.SetLength(writer.Position);writer.Flush(true);
+                if(Digest(writer)!=HashPart(prior))throw new IOException("Hytale file rollback did not verify.");
+            }
+            public void Dispose(){
+                if(incoming!=null)incoming.Dispose();
+                if(previous!=null)previous.Dispose();
+                if(writer!=null)writer.Dispose();
+                if(undo!=null)undo.Clear();
+            }
         }
     }
 }

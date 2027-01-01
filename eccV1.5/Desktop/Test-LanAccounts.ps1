@@ -160,5 +160,11 @@ namespace Ecc.Desktop {
     }
 }
 '@ | Set-Content "$test\Program.cs"
-dotnet run --project "$test\Fixture.csproj" -- "$test\Fixture"
-if($LASTEXITCODE){throw "LAN accounts fixture failed at $test"}
+$previousAddGlobalTools=$env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH
+try {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH='false'
+    dotnet run --project "$test\Fixture.csproj" -- "$test\Fixture"
+    if($LASTEXITCODE){throw "LAN accounts fixture failed at $test"}
+} finally {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=$previousAddGlobalTools
+}

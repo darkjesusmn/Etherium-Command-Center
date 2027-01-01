@@ -127,6 +127,14 @@ function Set-EccVerifiedDescendantPriority {
                     -not $binding.Owner.VerifyMember([int]$Candidate.Pid,[long]$Candidate.StartedUtc)){
                     $outcome.DeferredCode='job_changed';$outcome.DeferredReason='Native job ownership changed.';return [pscustomobject]$outcome
                 }
+                if($root.Source -eq 'Server' -and ($SharedState.DesktopTrackLaunch -or $binding.RuntimeEntry)){
+                    $games=@(Get-EccPriorityServerMembers $SharedState $root.Prefix $binding @($binding.Owner.Snapshot()))
+                    if($games.Count -ne 1 -or $games[0].Pid -ne $Candidate.Pid -or $games[0].StartedUtc -ne $Candidate.StartedUtc){
+                        $outcome.DeferredCode='owner_changed';$outcome.DeferredReason='No unique verified game matches the reviewed child.';return [pscustomobject]$outcome
+                    }
+                }
+            }elseif($SharedState.DesktopTrackLaunch -or ($SharedState.PriorityLaunchJobs -and $SharedState.PriorityLaunchJobs[$Candidate.OwnerKey])){
+                $outcome.DeferredCode='job_changed';$outcome.DeferredReason='Expected native job proof is missing.';return [pscustomobject]$outcome
             }
             $outcome.Attempted=$true
             # A call that throws before returning its receipt leaves write effects unknown.
@@ -194,7 +202,11 @@ function Invoke-EccPriorityDescendantCycle {
                     if($binding){
                         if($binding.Generation -cne $root.Generation -or $binding.Pid -ne $root.Pid -or $binding.StartedUtc -ne $root.StartedUtc -or
                             $binding.Owner.GetType().FullName -cne 'Ecc.PriorityLaunchJob') {throw 'Native job ownership binding is invalid.'}
-                        $verifiedJobs[$key]=@{Generation=$root.Generation;Pid=$root.Pid;StartedUtc=$root.StartedUtc;NativeGeneration=$binding.Owner.Generation;Members=@($binding.Owner.Snapshot())}
+                        $members=@($binding.Owner.Snapshot())
+                        if($root.Source -eq 'Server' -and ($SharedState.DesktopTrackLaunch -or $binding.RuntimeEntry)){
+                            $members=@(Get-EccPriorityServerMembers $SharedState $root.Prefix $binding $members)
+                        }
+                        $verifiedJobs[$key]=@{Generation=$root.Generation;Pid=$root.Pid;StartedUtc=$root.StartedUtc;NativeGeneration=$binding.Owner.Generation;Members=$members}
                     }
                 }
             }

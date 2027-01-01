@@ -17,7 +17,14 @@ Copy-Item "$root/Modules/PerformanceCounterReader.cs","$root/Modules/BoundedLogR
 $manifest=Get-Content "$root/Requirements/Windows-x64.json" -Raw | ConvertFrom-Json
 $runtime=@($manifest.Groups.Folder | Where-Object { $_ -match '^WebView2/Runtime/[0-9.]+$' })
 if($runtime.Count -ne 1){throw 'Expected one portable WebView2 runtime'}
-dotnet build "$dir/Ecc.Desktop.csproj" "-p:WebViewSdk=$root/Requirements/WebView2/SDK/1.0.4402.50" -p:StartupObject=Ecc.Desktop.ServerChannel -p:OutputType=Exe -clp:ErrorsOnly
-if($LASTEXITCODE){throw 'Native agent tools probe build failed'}
-dotnet "$dir/bin/Debug/net10.0-windows/Ecc.Desktop.dll" "$test/Fixture" (Join-Path "$root/Requirements" $runtime[0])
-if($LASTEXITCODE){throw 'Native agent tools probe failed'}
+$previousToolsPath=$env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH
+try {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH='false'
+    dotnet build "$dir/Ecc.Desktop.csproj" "-p:WebViewSdk=$root/Requirements/WebView2/SDK/1.0.4402.50" -p:StartupObject=Ecc.Desktop.ServerChannel -p:OutputType=Exe -clp:ErrorsOnly
+    if($LASTEXITCODE){throw 'Native agent tools probe build failed'}
+    dotnet "$dir/bin/Debug/net10.0-windows/Ecc.Desktop.dll" "$test/Fixture" (Join-Path "$root/Requirements" $runtime[0])
+    if($LASTEXITCODE){throw 'Native agent tools probe failed'}
+} finally {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=$previousToolsPath
+}
+

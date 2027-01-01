@@ -1,9 +1,30 @@
+param([switch]$SptOnly)
 $ErrorActionPreference='Stop'
 $OutputEncoding=[Text.UTF8Encoding]::new($false)
-$root=Join-Path "$PSScriptRoot\Host\obj" ('ecc-join-'+[guid]::NewGuid().ToString('N'))
-$folder=New-Item -ItemType Directory -Path "$root\Profiles"
+$base=Split-Path $PSScriptRoot
+if($base -notmatch '^[A-Z]:\\' -or [IO.DriveInfo]::new($base.Substring(0,3)).DriveType -ne 'Fixed'){throw 'Local checkout required'}
+function Assert-JoinFixturePath($path){
+    for($item=$path;$item;$item=Split-Path $item){
+        if((Test-Path -LiteralPath $item) -and ((Get-Item -LiteralPath $item -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Linked test path'}
+    }
+}
+$parent="$PSScriptRoot\Host\obj"
+Assert-JoinFixturePath $parent
+$scratch=(New-Item -ItemType Directory -Path "$parent\ecc-join-$([guid]::NewGuid().ToString('N').Substring(0,10))").FullName
 try{
-    foreach($game in 'Minecraft','ProjectZomboid','Palworld','7DaysToDie','Hytale','Valheim','SPT','Satisfactory'){
+    # The real worker requires an adjacent portable root and separate game storage.
+    $app="$scratch\ECC"
+    $root=[IO.Directory]::CreateDirectory("$scratch\Game").FullName
+    $folder=[IO.Directory]::CreateDirectory("$app\Profiles")
+    foreach($rel in 'Desktop\ProfileBridge.ps1','Desktop\WorkerTiming.ps1','Desktop\LocalGuards.ps1','Desktop\Credentials.ps1',
+        'Desktop\ProfileVerification.ps1','Desktop\ManagedLauncher.ps1','Modules\ProfileManager.psm1','Modules\CatalogCache.psm1',
+        'Config\DefaultProfileTemplates.json','Desktop\Host\bin\Portable\Ecc.ProfileTypes.dll'){
+        Assert-JoinFixturePath "$base\$rel"
+        [void][IO.Directory]::CreateDirectory((Split-Path "$app\$rel"))
+        [IO.File]::Copy("$base\$rel","$app\$rel")
+    }
+    $games=if($SptOnly){'SPT'}else{'Minecraft','ProjectZomboid','Palworld','7DaysToDie','Hytale','Valheim','SPT','Satisfactory'}
+    foreach($game in $games){
         $fixture=@{GameName=$game;KnownGame=$game;Prefix='TEST';FolderPath=$root;ConfigRoot=$root;RconPassword='private-admin';AdminPassword='private-admin';RconPort=40000;LaunchArgs=''}
         $expected='friends'
         $port=12345
@@ -18,15 +39,15 @@ try{
             Satisfactory { $expected='Unknown';$fixture.LaunchArgs='-Port=12345' }
         }
         $fixture|ConvertTo-Json|Set-Content "$($folder.FullName)\test.json"
-        $worker="$PSScriptRoot\ProfileBridge.ps1"
-        $list=(& powershell.exe -NoProfile -File $worker -Action List -Root $root)|ConvertFrom-Json
+        $worker="$app\Desktop\ProfileBridge.ps1"
+        $list=(& powershell.exe -NoProfile -NonInteractive -File $worker -Action List -Root $app)|ConvertFrom-Json
         if(!$list.profiles){throw "Fixture unavailable $($list.error) $($list.issues)"}
         $row=@($list.profiles)[0]
         $req=@{id=[string]$row.id;prefix=[string]$row.prefix;revision=[string]$row.revision}|ConvertTo-Json -Compress
         function Invoke-JoinFixture {
         $proc=[Diagnostics.Process]::new()
         $proc.StartInfo.FileName='powershell.exe'
-        $proc.StartInfo.Arguments='-NoProfile -ExecutionPolicy Bypass -File "'+$worker+'" -Action Join -Root "'+$root+'"'
+        $proc.StartInfo.Arguments='-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+$worker+'" -Action Join -Root "'+$app+'"'
         $proc.StartInfo.UseShellExecute=$false
         $proc.StartInfo.CreateNoWindow=$true
         $proc.StartInfo.RedirectStandardInput=$true
@@ -70,5 +91,8 @@ try{
         "PASS $game"
     }
 }finally{
-    if((Resolve-Path $root).Path -eq $root -and (Split-Path $root -Leaf) -match '^ecc-join-[a-f0-9]{32}$'){Remove-Item -LiteralPath $root -Recurse -Force}
+    Assert-JoinFixturePath $scratch
+    if((Resolve-Path -LiteralPath $scratch).Path -ne $scratch -or (Split-Path $scratch) -ne $parent -or
+        (Split-Path $scratch -Leaf) -notmatch '^ecc-join-[a-f0-9]{10}$' -or (Get-ChildItem -LiteralPath $scratch -Recurse -Force -Attributes ReparsePoint)){throw 'Unsafe test cleanup'}
+    Remove-Item -LiteralPath $scratch -Recurse -Force
 }

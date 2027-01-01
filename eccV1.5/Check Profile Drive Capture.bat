@@ -20,25 +20,34 @@ try{
     $sha=[Security.Cryptography.SHA256]::Create()
     try{$digest=([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-','')}finally{$sha.Dispose()}
     if($digest -ne 'EED3C424C74A3FAAEA227BB3D1E586A99DA914FFB9F7934401BFF4DB9E068B12'){throw 'Embedded diagnostic payload is damaged. Copy the complete BAT file again.'}
+    $captureStage='storage'
+    $app=[IO.Path]::GetDirectoryName($env:ECC_PROFILE_CAPTURE_BAT)
+    . (Join-Path $app 'Desktop\WorkerTiming.ps1') -StorageOnly -PortableRoot $app
+    $captureRoot=Join-Path $app ('Logs\DriveCapture\'+[guid]::NewGuid().ToString('N'))
+    Assert-EccStoragePath $captureRoot
     $captureStage='extract'
     Add-Type -AssemblyName System.IO.Compression
-    $captureRoot=Join-Path ([IO.Path]::GetDirectoryName($env:ECC_PROFILE_CAPTURE_BAT)) ('Logs\DriveCapture\'+[guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($captureRoot)
+    $compiler=Join-Path $captureRoot 'Temp'
+    Assert-EccStoragePath $compiler
+    [void][IO.Directory]::CreateDirectory($compiler)
+    $env:TEMP=$env:TMP=$compiler
     $memory=[IO.MemoryStream]::new([byte[]]$bytes)
     $zip=[IO.Compression.ZipArchive]::new($memory,[IO.Compression.ZipArchiveMode]::Read)
     try{
         foreach($entry in $zip.Entries){
             $target=[IO.Path]::GetFullPath((Join-Path $captureRoot $entry.FullName))
             if(-not $target.StartsWith($captureRoot+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)){throw 'Diagnostic entry escapes its temporary directory.'}
+            Assert-EccStoragePath $target
             [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
             $inputFile=$entry.Open()
             try{
-                $output=[IO.File]::Create($target)
+                $output=[IO.File]::Open($target,'CreateNew','Write','None')
                 try{$inputFile.CopyTo($output)}finally{$output.Dispose()}
             }finally{$inputFile.Dispose()}
         }
     }finally{$zip.Dispose();$memory.Dispose()}
-    Write-Host 'ECC profile drive capture: standalone diagnostic; no installed ECC files required.'
+    Write-Host 'ECC profile drive capture uses this portable installation for diagnostic files.'
     Write-Host ('Diagnostic files and results: '+$captureRoot)
     $captureStage='diagnostic'
     $summary=& (Join-Path $captureRoot 'Tools/TestDiskCapture.ps1') -RequestId $captureId -PassThru
@@ -50,6 +59,7 @@ try{
     Write-Host "[CONTEXT] Drive capture request=$captureId verified the finite sample. Continuous server monitoring still needs its own check."
 }catch{
     $reason=switch($captureStage){
+        'storage' {'Use the diagnostic in its complete ECC folder. Keep game paths separate from ECC storage and check Desktop\WorkerTiming.ps1.'}
         'payload' {'The embedded diagnostic could not be verified. No files were extracted. Restore the complete BAT from a verified ECC copy.'}
         'extract' {'The verified archive could not be unpacked. The diagnostic did not start. Check free space and write access to Logs\DriveCapture.'}
         default {'The diagnostic did not confirm capture. Check failure.json and cleanup status before retrying. If no report exists, verify write access and Windows PowerShell compiler availability.'}

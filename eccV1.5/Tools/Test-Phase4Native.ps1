@@ -353,6 +353,7 @@ internal sealed partial class DesktopWindow {
 "@
 $env:DOTNET_CLI_HOME="$run/cli"
 $env:DOTNET_GENERATE_ASPNET_CERTIFICATE='false'
+$env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH='false'
 $env:DOTNET_CLI_TELEMETRY_OPTOUT='1'
 $env:ECC_SOURCE=$root
 $env:ECC_ACCOUNT_TEST=if($Accounts){'1'}else{'0'}

@@ -21,43 +21,70 @@ internal sealed class DiagnosticExports(string root)
     private static readonly Regex DriveMetric=new(@"^disk\.[A-Z]\.(read|write|busy|free|total|missing|ecc)\z");
     private sealed record Preview(string Ticket,DateTime Expires,Dictionary<string,Identity> Targets);
     private Preview? pending;
-    internal async Task<object> RunAsync(string op,string? ticket,CancellationToken token,Action<long,int,int>? progress=null)
+    internal async Task<object> RunAsync(string op,string? ticket,CancellationToken token,Action<long,int,int>? progress=null,
+        int requestId=0,Action<string,string>? notify=null)
     {
-        if(!await gate.WaitAsync(0))return Reply(false,"A diagnostics operation is already running.");
         var sw=Stopwatch.StartNew();
         string label=op switch{
             "JournalExport"=>"Journal summary",
             "Private"=>"Private REC archive","Sanitized"=>"Sanitized REC summary","Replay"=>"Desktop REC replay",
             "Preview"=>"Preview export cleanup","Cleanup"=>"Clean export staging",_=>"Unknown diagnostics operation"};
+        if(requestId>0)label+=" · request "+requestId;
+        // Own the terminal notice here. Only fixed descriptions and reviewed
+        // counts reach the alert, never the returned local path or cleanup ticket.
+        void Failure(string message){
+            if(notify!=null)notify(label,message);
+            else DesktopTrace.Log("ERROR",label,message);
+        }
+        if(!await gate.WaitAsync(0)){
+            const string busy="Another diagnostics operation is running. No changes made. Wait for it to finish and retry.";
+            Failure(busy);
+            return Reply(false,busy);
+        }
         try{
             DesktopTrace.Log("DEBUG",label,"Checking desktop storage and file ownership on a background worker.");
-            return await Task.Run(()=>op switch{
-                "JournalExport"=>ExportJournal(token),
-                "Private" or "Sanitized"=>Export(op=="Private",token,progress),
-                "Replay"=>Replay(token),
-                "Preview"=>Inspect(token),
-                "Cleanup"=>Clean(ticket,token),
-                _=>Reply(false,"Unknown diagnostics operation.")
+            var result=await Task.Run(()=>{
+                // Saved profiles can change after startup or a cleanup preview.
+                // Even replay creates a recording lease, so validate before dispatch.
+                StorageInventory.CheckOwnership(root);
+                return op switch{
+                    "JournalExport"=>ExportJournal(token),
+                    "Private" or "Sanitized"=>Export(op=="Private",token,progress),
+                    "Replay"=>Replay(token),
+                    "Preview"=>Inspect(token),
+                    "Cleanup"=>Clean(ticket,token),
+                    _=>Reply(false,"Unknown diagnostics operation. Refresh settings before retrying.")
+                };
             },token);
+            if(result is Response {Alert: {} alert})Failure(alert);
+            else DesktopTrace.Log("CONTEXT",label,result is Response done&&op!="JournalExport"?done.message:"Diagnostics request completed.");
+            return result;
         }catch(OperationCanceledException){
+            DesktopTrace.Log("CONTEXT",label,"Operation cancelled. No recording was removed.");
             return Reply(false,"Operation cancelled. No recording was removed.");
         }catch(Exception ex){
-            DesktopTrace.Log("ERROR",label,"Storage operation stopped ("+ex.GetType().Name+"). Originals retained.");
-            if(op=="JournalExport")return Reply(false,"Could not save the Journal summary. Check Exports permissions and free space.");
-            return Reply(false,ex is JsonException or InvalidDataException?
-                "Incomplete or invalid capture. No shared summary was published.":
-                "Check recording ownership, local disk space and permissions. Originals are retained.");
+            if(op is "Cleanup" or "Preview")pending=null;
+            string message=op=="JournalExport"?"Could not save the Journal summary. Check Exports permissions and free space.":
+                ex is JsonException or InvalidDataException or DecoderFallbackException?
+                (op=="Replay"?"Incomplete or invalid capture. Replay stopped. Check the newest recording before retrying.":
+                    "Incomplete or invalid capture. No shared summary was published. Check the original recording before retrying."):
+                "Storage access failed. Originals retained. Check recording ownership, local disk space and permissions.";
+            Failure(message);
+            return Reply(false,message);
         }finally{
             gate.Release();
             DesktopTrace.Log("PERF",label,"Finished the desktop storage request.",sw.Elapsed.TotalMilliseconds);
         }
     }
 
-    private static object Reply(bool ok,string message,int files=0,long bytes=0,string? path=null,string? ticket=null)
-    {
-        DesktopTrace.Log(ok?"CONTEXT":"WARN","Desktop diagnostics",message);
-        return new {ok,message,files,bytes,path,ticket};
+    // A read with no samples is a normal empty result. Keep alert policy out
+    // of the serialized reply and independent of the text displayed by the UI.
+    private sealed record Response(bool ok,string message,int files,long bytes,string? path,string? ticket){
+        internal string? Alert {get;init;}
     }
+    private static object Reply(bool ok,string message,int files=0,long bytes=0,string? path=null,string? ticket=null,
+        bool quiet=false,string? alert=null)
+        =>new Response(ok,message,files,bytes,path,ticket){Alert=ok||quiet?null:alert??message};
 
     internal static void Check(string path)
     {
@@ -105,7 +132,7 @@ internal sealed class DiagnosticExports(string root)
     private object Replay(CancellationToken token)
     {
         Check(source);
-        if(!Directory.Exists(source))return Reply(false,"No desktop recordings found.");
+        if(!Directory.Exists(source))return Reply(false,"No desktop recordings found.",quiet:true);
         string lockPath=Path.Combine(source,".ecc-recording.lock");
         Check(lockPath);
         using var lease=new FileStream(lockPath,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
@@ -114,15 +141,23 @@ internal sealed class DiagnosticExports(string root)
             token.ThrowIfCancellationRequested();
             if(Segment.IsMatch(Path.GetFileName(file))&&string.CompareOrdinal(file,latest)>0)latest=file;
         }
-        if(latest==null)return Reply(false,"No desktop recordings found.");
+        if(latest==null)return Reply(false,"No desktop recordings found.",quiet:true);
         Check(latest);
         using var input=new FileStream(latest,FileMode.Open,FileAccess.Read,FileShare.Read);
         var identity=Verify(input.SafeFileHandle,latest);
-        if(input.Length>2097152){
-            input.Seek(-2097152,SeekOrigin.End);
+        // The writer and crash recovery commit rows only through the LF.
+        // A parseable object at EOF may still be an interrupted append.
+        if(input.Length==0)throw new InvalidDataException();
+        input.Seek(-1,SeekOrigin.End);
+        if(input.ReadByte()!='\n')throw new InvalidDataException();
+        const int window=2*1024*1024;
+        if(input.Length>window){
+            // Include the preceding byte when checking for a partial first row.
+            // If it is LF, the first row in the window is already complete.
+            input.Seek(-window-1,SeekOrigin.End);
             int b;
             while((b=input.ReadByte())!=-1&&b!=10)token.ThrowIfCancellationRequested();
-        }
+        }else input.Position=0;
         using var reader=new StreamReader(input,new UTF8Encoding(false,true));
         var frames=new Queue<Dictionary<string,object>>();
         while(reader.ReadLine() is string line){
@@ -141,29 +176,29 @@ internal sealed class DiagnosticExports(string root)
             frames.Enqueue(frame);
         }
         if(identity!=Verify(input.SafeFileHandle,latest))throw new IOException();
-        if(frames.Count==0)return Reply(false,"No complete samples in the newest segment.");
+        if(frames.Count==0)return Reply(false,"No complete samples in the newest segment.",quiet:true);
         return new {ok=true,message="Recorded samples from the newest segment. Drive and profile rates in MiB/s. Missing readings are unknown.",frames};
     }
 
     private object Export(bool original,CancellationToken token,Action<long,int,int>? progress)
     {
         Check(source);
-        if(!Directory.Exists(source))return Reply(false,"No desktop recordings found.");
+        if(!Directory.Exists(source))return Reply(false,"No desktop recordings found.",quiet:true);
         string lockPath=Path.Combine(source,".ecc-recording.lock");
         Check(lockPath);
         FileStream recordingLock;
         try{recordingLock=new FileStream(lockPath,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);}
         catch(IOException ex) when(original && (ex.HResult&0xffff) is 32 or 33){
             // Only a sharing violation on this lock proves the recording store is busy.
-            DesktopTrace.Log("ERROR","Private REC archive","Recording lock in use (IOException). No archive created. Originals retained. Retry after recording and other exports finish.");
-            return Reply(false,"Stop REC, save settings and wait for other recording operations to finish before retrying the private archive.");
+            return Reply(false,"Stop REC, save settings and wait for other recording operations to finish before retrying the private archive.",
+                alert:"Recording lock in use (IOException). No archive created. Originals retained. Retry after recording and other exports finish.");
         }
         using var lease=recordingLock;
         var segments=Directory.EnumerateFiles(source).Where(file=>{
             token.ThrowIfCancellationRequested();
             return Segment.IsMatch(Path.GetFileName(file));
         }).Order().ToArray();
-        if(segments.Length==0)return Reply(false,"No desktop recordings found.");
+        if(segments.Length==0)return Reply(false,"No desktop recordings found.",quiet:true);
         Check(destination);
         Directory.CreateDirectory(destination);
         Check(destination);
@@ -185,6 +220,8 @@ internal sealed class DiagnosticExports(string root)
         }
         try{
         progress?.Invoke(0,0,segments.Length);
+        token.ThrowIfCancellationRequested();
+        StorageInventory.CheckOwnership(root);
         using(var output=new FileStream(stage,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
             staged=true;
             using(var archive=original?new ZipArchive(output,ZipArchiveMode.Create,true):null){
@@ -206,6 +243,7 @@ internal sealed class DiagnosticExports(string root)
             }
             progress?.Invoke(consumed,done,segments.Length);
             token.ThrowIfCancellationRequested();
+            StorageInventory.CheckOwnership(root);
             if(!original)summary.Save(output,segments.Length);
             output.Flush(true);
             bytes=output.Length;
@@ -233,6 +271,7 @@ internal sealed class DiagnosticExports(string root)
             using var reader=new StreamReader(input,new UTF8Encoding(false,true),leaveOpen:true);
             var buffer=new char[8192];
             var line=new StringBuilder();
+            bool completeRow=false;
             int n;
             while((n=reader.Read(buffer,0,buffer.Length))!=0){
                 token.ThrowIfCancellationRequested();
@@ -242,13 +281,16 @@ internal sealed class DiagnosticExports(string root)
                     if(buffer[i]!='\n')continue;
                     line.Append(buffer,start,i-start);
                     Parse(line.ToString().TrimEnd('\r'));
+                    completeRow=true;
                     line.Clear();
                     start=i+1;
                 }
                 line.Append(buffer,start,n-start);
                 if(line.Length>1048576)throw new InvalidDataException();
             }
-            if(line.Length>0)Parse(line.ToString());
+            // Validate each segment, even when earlier segments already
+            // yielded usable counts. The private archive preserves raw bytes.
+            if(!completeRow||line.Length>0)throw new InvalidDataException();
             void Parse(string row){
                 if(row.Length>1048576)throw new InvalidDataException();
                 using var document=JsonDocument.Parse(row);
@@ -324,6 +366,7 @@ internal sealed class DiagnosticExports(string root)
         long bytes=0;
         foreach(var (file,expected) in review.Targets){
             if(token.IsCancellationRequested)break;
+            StorageInventory.CheckOwnership(root);
             try{
                 Check(file);
                 using var handle=CreateFile(file,0x80010000,0,IntPtr.Zero,3,0x00200000,IntPtr.Zero);
@@ -335,7 +378,8 @@ internal sealed class DiagnosticExports(string root)
             }catch(Exception ex) when(ex is IOException or UnauthorizedAccessException){}
         }
         var total=review.Targets.Count;
-        return Reply(count==total,$"Removed {count} of {total} reviewed export stages. Changed, locked or unprocessed files retained.",count,bytes);
+        return Reply(count==total,$"Removed {count} of {total} reviewed export stages. Changed, locked or unprocessed files retained.",count,bytes,
+            quiet:token.IsCancellationRequested,alert:"Some export stages changed or could not be removed. Unprocessed files retained. Preview cleanup again before retrying.");
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -350,12 +394,19 @@ internal sealed class DiagnosticExports(string root)
     {
         if(!GetFileInformationByHandle(handle,out var data)||data.Links!=1||
           (data.Attributes&(uint)(FileAttributes.Directory|FileAttributes.ReparsePoint))!=0)throw new IOException();
-        var buffer=new StringBuilder(32768);
-        var count=GetFinalPathNameByHandle(handle,buffer,(uint)buffer.Capacity,0);
-        if(count==0||count>=buffer.Capacity||!string.Equals(buffer.ToString(),@"\\?\"+Path.GetFullPath(file),StringComparison.OrdinalIgnoreCase))
-            throw new IOException();
+        VerifyFinalPath(handle,file);
         static long Time(System.Runtime.InteropServices.ComTypes.FILETIME time)=>((long)time.dwHighDateTime<<32)|(uint)time.dwLowDateTime;
         return new Identity(data.Volume,((long)data.IndexHigh<<32)|data.IndexLow,Time(data.Created),Time(data.Written),((long)data.High<<32)|data.Low);
+    }
+    internal static void VerifyFinalPath(SafeFileHandle handle,string file)
+    {
+        // Compare the opened handle to the expected local name, including
+        // the extended prefix and space for the terminating NUL.
+        var expected=@"\\?\"+Path.GetFullPath(file);
+        var buffer=new StringBuilder(expected.Length+1);
+        var count=GetFinalPathNameByHandle(handle,buffer,(uint)buffer.Capacity,0);
+        if(count==0||count>=buffer.Capacity||!string.Equals(buffer.ToString(),expected,StringComparison.OrdinalIgnoreCase))
+            throw new IOException();
     }
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode)] internal static extern SafeFileHandle CreateFile(string path,uint access,uint share,IntPtr security,uint creation,uint flags,IntPtr template);
     [DllImport("kernel32.dll")] private static extern bool GetFileInformationByHandle(SafeFileHandle handle,out Info info);

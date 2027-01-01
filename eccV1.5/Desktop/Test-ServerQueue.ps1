@@ -25,8 +25,14 @@ Copy-Item "$PSScriptRoot/Test-PhaseATransport.cs" $hostPath
 Copy-Item "$PSScriptRoot\Ecc.Version.props" (Split-Path $hostPath)
 Copy-Item "$root\Modules\PerformanceCounterReader.cs","$root\Modules\BoundedLogReader.cs" "$test\Modules"
 $sdk=Join-Path $root 'Requirements\WebView2\SDK\1.0.4402.50'
-dotnet build "$hostPath\Ecc.Desktop.csproj" "-p:WebViewSdk=$sdk" -p:StartupObject=Ecc.Desktop.ServerChannel -p:OutputType=Exe --verbosity quiet
-if($LASTEXITCODE){throw 'Queue test build failed'}
+$previousAddGlobalTools=$env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH
+try {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH='false'
+    dotnet build "$hostPath\Ecc.Desktop.csproj" "-p:WebViewSdk=$sdk" -p:StartupObject=Ecc.Desktop.ServerChannel -p:OutputType=Exe --verbosity quiet
+    if($LASTEXITCODE){throw 'Queue test build failed'}
+} finally {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=$previousAddGlobalTools
+}
 if($Transport){
     # The real channel launches this disposable peer instead of a game worker.
     # It cannot read profiles or execute commands. Only action names leave it.

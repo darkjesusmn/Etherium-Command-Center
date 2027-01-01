@@ -28,10 +28,10 @@ internal sealed class DesktopTrace : IDisposable
     private sealed record Notice(long id,long time,string level,string area,string detail,double? ms);
     private readonly Queue<Notice> notices=new(),recording=new(),journal=new();
     private long skipped;
-    private void Remember(string level,string area,string detail,double? ms=null,bool alert=false){
+    private void Remember(string level,string area,string detail,double? ms=null,bool alert=false,bool historyOnly=false){
         lock(notices){
             bool capture=DesktopPreferences.Recording&&!captureClosed;
-            bool visible=alert||capture;
+            bool visible=!historyOnly&&(alert||capture);
             var row=new Notice(visible?++noticeId:0,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),level,area,detail,
                 ms is double value && double.IsFinite(value)?Math.Round(value,1):null);
             if(journal.Count>=384)journal.Dequeue();
@@ -121,19 +121,19 @@ internal sealed class DesktopTrace : IDisposable
         area=area[..request];
         return valid?id:null;
     }
-    private bool ObserveIncident(string level,string area,string reason,int? correlation=null){
+    private void ObserveIncident(string level,string area,string reason,int? correlation=null,bool sameAction=false){
         var request=StripRequest(ref area)??correlation;
         if(reason.Length>1024||reason.Any(char.IsControl)||Sensitive(reason))reason="Sensitive diagnostic data withheld.";
         if(!area.All(c=>char.IsAsciiLetterOrDigit(c)||" ·_[]-.".Contains(c)))area="Desktop";
         var key=(level,area,reason);
         lock(notices){
             long now=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            bool related=false;
             if(level!="CONTEXT"&&!incidents.ContainsKey(key)){
                 var match=incidents.FirstOrDefault(p=>p.Value.area==area&&p.Value.level==level&&p.Value.timeline.Any(c=>c.detail==reason));
-                if(match.Value==null&&request is >0)
-                    match=incidents.FirstOrDefault(p=>p.Value.Request==request&&p.Value.area==area&&p.Value.level==level&&!p.Value.resolved);
-                if(match.Value!=null){key=match.Key;related=request is >0&&match.Value.Request==request&&!match.Value.resolved;}
+                if(match.Value==null&&sameAction&&request is >0)
+                    match=incidents.FirstOrDefault(p=>p.Value.area==area&&p.Value.level==level&&!p.Value.resolved&&
+                        p.Value.timeline.Any(c=>c.request==request||c.earlierRequests.Contains(request.Value)));
+                if(match.Value!=null)key=match.Key;
             }
             var cause=new Cause(now,now,level,reason,request);
             if(incidents.TryGetValue(key,out var current)){
@@ -142,12 +142,12 @@ internal sealed class DesktopTrace : IDisposable
                 incidents[key]=current with {count=current.count+1,time=now,resolvedAt=level=="CONTEXT"?now:0,Request=request,
                     revision=NextRevision(),timeline=[..current.timeline.Where(c=>c.detail!=reason).TakeLast(HistoryLimit-1),cause]};
                 InvalidateReads(current.id);
-                return related;
+                return;
             }
             if(incidents.Count>=IncidentLimit){
                 // Retain open issues ahead of old resolutions and routine successes.
                 var oldest=incidents.MinBy(pair=>(pair.Value.resolved?0:1,pair.Value.time,pair.Value.id));
-                if(level=="CONTEXT"&&!oldest.Value.resolved)return false;
+                if(level=="CONTEXT"&&!oldest.Value.resolved)return;
                 incidents.Remove(oldest.Key);
                 InvalidateReads(oldest.Value.id);
                 if(restoredLogins.TryGetValue(oldest.Value.profile,out var restored)&&restored==oldest.Value.detail)
@@ -161,7 +161,6 @@ internal sealed class DesktopTrace : IDisposable
             if(profile.Length>32||!profile.All(c=>char.IsAsciiLetterOrDigit(c)||c is '_' or '-'))profile="";
             incidents[key]=new(++incidentId,level,area,profile,reason,now,now,1,0,level=="CONTEXT"?now:0,[]){Request=request,timeline=[cause]};
             QueueSnapshot();
-            return false;
         }
     }
     internal static void LaunchPressure(string prefix,string headline,bool combined=false){
@@ -175,6 +174,8 @@ internal sealed class DesktopTrace : IDisposable
             reason+". Review Performance or start fewer servers. Launch remains available.");
     }
     internal static object[] Incidents()=>Rows("desktop");
+    internal static HashSet<int> IncidentRequestIds()=>Rows("desktop").SelectMany(i=>i.timeline)
+        .SelectMany(c=>c.request is int id ? c.earlierRequests.Append(id) : c.earlierRequests).ToHashSet();
     internal static object JournalSummary(){
         var rows=Rows("desktop");
         return new {
@@ -387,6 +388,7 @@ internal sealed class DesktopTrace : IDisposable
     private sealed record Snapshot(int version,Incident[] rows,Dictionary<string,long[]> marks);
     private const int SnapshotLimit=2*1024*1024;
     private readonly string notificationPath;
+    private readonly string storageRoot;
     private volatile string notificationState="Ready";
     private readonly Channel<bool> dirty=Channel.CreateBounded<bool>(new BoundedChannelOptions(1){
         SingleReader=true,FullMode=BoundedChannelFullMode.DropWrite,AllowSynchronousContinuations=false});
@@ -474,6 +476,7 @@ internal sealed class DesktopTrace : IDisposable
         }
     }
     private void SaveSnapshot(){
+        StorageInventory.CheckOwnership(storageRoot);
         Snapshot snapshot;
         lock(notices)snapshot=new(1,incidents.Values.ToArray(),reads.ToDictionary(p=>p.Key,p=>p.Value.ToArray()));
         var bytes=SnapshotProtection.Transform(JsonSerializer.SerializeToUtf8Bytes(snapshot),true);
@@ -489,10 +492,11 @@ internal sealed class DesktopTrace : IDisposable
                 output.Flush(true);
             }
             GuardJournalPath(notificationPath);
+            StorageInventory.CheckOwnership(storageRoot);
             GuardJournalPath(temporary);
             File.Move(temporary,notificationPath,true);
             created=false;
-        }finally{if(created){GuardJournalPath(temporary);File.Delete(temporary);}}
+        }finally{if(created){StorageInventory.CheckOwnership(storageRoot);GuardJournalPath(temporary);File.Delete(temporary);}}
     }
     private async Task SaveLoop(){
         // The main writer already reports storage outages. Never feed a second
@@ -526,10 +530,11 @@ internal sealed class DesktopTrace : IDisposable
     private static long pollCount,lines,slowest,lastReport=Environment.TickCount64;
     public DesktopTrace(string root,bool smoke)
     {
-        notificationPath=Path.GetFullPath(Path.Combine(root,"Logs","Desktop","Notifications.dat"));
+        storageRoot=Path.GetFullPath(root);
+        notificationPath=Path.Combine(storageRoot,"Logs","Desktop","Notifications.dat");
         LoadSnapshot();
         Volatile.Write(ref current,this);
-        writer=Task.Run(()=>WriteLoop(Path.Combine(root,"Logs","Desktop")));
+        writer=Task.Run(()=>WriteLoop(Path.Combine(storageRoot,"Logs","Desktop")));
         saver=Task.Run(SaveLoop);
         if(notificationState=="Unavailable")
             Enqueue("ERROR","Notifications","Previous notification history could not be opened. Changes are in memory only. Check the original Windows account and journal folder.",null,fileOnly:true);
@@ -588,21 +593,27 @@ internal sealed class DesktopTrace : IDisposable
     private void Notify(string level,string detail,string area="Diagnostics",bool coalesce=false,int? correlation=null)
     {
         lock(notices){
-            bool related=ObserveIncident(level,area,area=="Diagnostics"&&detail.StartsWith("Queue full.",StringComparison.Ordinal)
-                ?"Journal capacity was reached. Review dropped entries and check available disk space.":detail,correlation);
-            if(coalesce && !DesktopPreferences.Recording){
-                // A request link can reveal additional causes in Activity. For
-                // unlinked worker alerts keep each distinct remediation in Live Logs.
-                if(related&&area.Contains(" · request ",StringComparison.Ordinal)){
-                    Remember(level,area,detail);
-                    return;
-                }
-                // Collapse polling retries only in Program. The journal and counters retain every event.
-                var key=(level,area,detail);
-                long now=Environment.TickCount64;
-                if(recentAlerts.TryGetValue(key,out var previous)&&now-previous<120000)return;
+            // UI request numbers are scoped to a route. Never merge separate
+            // manual attempts just because they have the same explanation.
+            string route=area;
+            bool linked=coalesce && StripRequest(ref route) is >0;
+            var key=(level,area,detail);
+            long now=Environment.TickCount64;
+            bool repeated=coalesce && recentAlerts.TryGetValue(key,out var previous)&&now-previous<120000;
+            // The same refusal may reach us from both the worker and its
+            // caller. The private trace retains both source locations.
+            if(linked && repeated)return;
+            // Another caller may have updated the same incident since our
+            // first cause. Check this request's own bounded in-session history.
+            bool sameAction=linked&&recentAlerts.Any(p=>p.Key.Level==level&&p.Key.Area==area&&now-p.Value<120000);
+            ObserveIncident(level,area,area=="Diagnostics"&&detail.StartsWith("Queue full.",StringComparison.Ordinal)
+                ?"Journal capacity was reached. Review dropped entries and check available disk space.":detail,correlation,sameAction);
+            if(coalesce){
+                // Keep independent background occurrences in Journal and REC.
+                if(repeated){Remember(level,area,detail,historyOnly:true);return;}
                 if(recentAlerts.Count>=128)recentAlerts.Remove(recentAlerts.MinBy(p=>p.Value).Key);
                 recentAlerts[key]=now;
+                if(sameAction){Remember("CONTEXT",area,detail,historyOnly:true);return;}
             }
             Remember(level,area,detail,alert:true);
         }
@@ -622,9 +633,28 @@ internal sealed class DesktopTrace : IDisposable
     // here. The caller never gets to supply arbitrary prose to the public journal.
     private static string? ProfileReason(string code)
     {
+        if(code=="profile_spt_http_invalid")
+            return "SPT could not verify http.json. Check JSON syntax, the bind address and the API port (1–65535), then run Verify again.";
+        if(code=="profile_java_auto_missing")
+            return "ECC found no usable java.exe on PATH or under JAVA_HOME. Install compatible Java or select java.exe in Launcher. Restart ECC after changing the environment, then run Verify.";
+        if(code=="profile_java_review_missing")
+            return "ECC found a Java candidate outside PATH and JAVA_HOME. Review it and select a trusted java.exe in Launcher, then run Verify.";
+        if(code=="profile_java_missing")
+            return "ECC could not find the selected Java executable. Correct java.exe in Launcher or clear the selection to use PATH or JAVA_HOME, then run Verify.";
         if (!code.StartsWith("profile_", StringComparison.Ordinal)) return null;
         var split = code.LastIndexOf('_');
         if (split <= 8) return null;
+        if(code[8..split]=="join_config"){
+            var problem=code[(split+1)..] switch {
+                "unsafe"=>"ECC refused the selected path. Select a local file without links.",
+                "missing"=>"The file is missing. Check the selected server folder.",
+                "denied"=>"Windows denied access. Check the ECC account's read permission.",
+                "unreadable"=>"ECC could not read the file. Check file locks and drive access.",
+                "invalid"=>"The format is invalid. Check JSON syntax, the bind address and the configured port.",
+                _=>null
+            };
+            return problem==null?null:"Join could not verify the connection settings file (http.json for SPT). "+problem+" Retry Join after correcting it.";
+        }
         var target = code[8..split] switch
         {
             "folder" => "dedicated server folder",
@@ -632,7 +662,6 @@ internal sealed class DesktopTrace : IDisposable
             "java" => "Java executable selected under Launcher",
             "logs" => "game log selected under Logs",
             "config" => "active configuration file",
-            "join_config" => "player connection file (http.json)",
             _ => null
         };
         if (target == null) return null;
@@ -687,9 +716,16 @@ internal sealed class DesktopTrace : IDisposable
             "tool.curseKey" => "ECC found no usable CurseForge API key before contacting the catalog. On the server PC, open Settings > CurseForge, save the key and refresh Discover.",
             "tool.version" => "The Hytale downloader returned no recognizable server version. Update the downloader in Hytale Manager, then check the server version again.",
             "tool.network" => "The Hytale downloader reported a network failure. Check host connectivity and system time, then refresh the server version in Hytale Manager.",
-            "tool.storage" => "The Hytale downloader reported a storage failure. Check game drive space and write permissions, then verify the installed files before another update.",
+            "tool.storage" => "The Hytale downloader reported a storage failure. Check free space and write permissions under ECC Requirements, then retry the downloader check.",
             "tool.login" => "The Hytale downloader rejected its saved login. Renew downloader authorization in Hytale Manager and check the server version again. The game's separate login does not authorize downloads.",
             "tool.exit" => "The Hytale downloader stopped without a confirmed result. Check its installed version, saved login and connectivity in Hytale Manager before another download.",
+            "tool.modAuth" => "The mod provider rejected authentication. No new files were installed. Check the configured provider key before retrying.",
+            "tool.modDenied" => "Mod access was denied. No new files were installed. Check provider permissions and the Windows account running ECC before retrying.",
+            "tool.modRate" => "The mod provider limited requests. No new files were installed. Wait before retrying the lookup.",
+            "tool.modTimeout" => "The mod provider did not respond in time. No new files were installed. Check the connection and retry the lookup.",
+            "tool.modUnavailable" => "ECC could not read the mod provider response. No new files were installed. Check service availability and retry the lookup.",
+            "tool.modTransfer" => "The mod transfer failed. No new files were installed. Check the connection and free space in ECC before retrying.",
+            "tool.modIntegrity" => "The mod download did not match its approved size, checksum or source. No new files were installed. Refresh the published release and review it again before retrying.",
             "tool.timeout" => "The Hytale downloader timed out waiting for a result. Check the current login and installed files in Hytale Manager before requesting fresh authorization.",
             "tool.spawn" => "Windows could not launch the Hytale downloader. Check its selected executable and run permissions in Hytale Manager before retrying.",
             "tool.cleanup" => "Hytale mod replacement finished, but cleanup failed. Keep the recovery files, refresh Installed and verify the active version before any further changes.",
@@ -704,7 +740,7 @@ internal sealed class DesktopTrace : IDisposable
             "server.delivery" => "Writing to the server worker was interrupted before ECC could confirm delivery." + uncertain,
             "server.response" => "ECC could not process the server response. Check the worker and desktop package versions." + uncertain,
             "profile_changed" => "The selected profile changed during the check. Refresh Profiles and select the current revision before trying again.",
-            "profile_busy" => "The profile reader is busy. Wait for the current profile operation to finish and refresh Server Control.",
+            "profile_busy" => "The profile reader is busy. ECC could not confirm this request. Wait for the current profile operation to finish, then retry the check.",
             "profile_timeout" => "The profile worker did not answer before the deadline. The displayed connection or health data may be stale. Recheck the profile folder and retry the lookup.",
             "profile_unavailable" => "The profile reader did not return usable data. Check that the profile still exists and that ECC can read its folder. Refresh Profiles before retrying.",
             "profile.ram" => "Minimum RAM exceeds maximum RAM. Open Profile Editor, set the minimum at or below the maximum and save the draft again.",
@@ -933,6 +969,23 @@ internal sealed class DesktopTrace : IDisposable
         Known("CONTEXT",area,"A subsequent collection completed. Check individual readings for unavailable sensors.");
     }
 
+    // Only host-generated terminal outcomes belong in Activity with recording off.
+    // The agent identifier here is a non-authorizing audit ID, never an approval.
+    private static bool SharedOutcome(string area,string detail){
+        if(detail.Length>240||area.Length>160)return false;
+        if(area=="Agent delegation")
+            return System.Text.RegularExpressions.Regex.IsMatch(detail,
+                @"\ADesktopOwner/(hermes|local|codex|chatgpt|claude|grok)/(Assistant|Operator|Autonomous|Administrator) \[[A-Z0-9_-]{1,32}\] (finish Stop|approve Stop|Stop) [a-f0-9]{32} (last-player-out )?(confirmed|failed|stale|revoked|denied|expired)\z");
+        if(area=="Operations · Tick"||area.StartsWith("Operations · Run",StringComparison.Ordinal))
+            return System.Text.RegularExpressions.Regex.IsMatch(detail,
+                @"\AScheduled (Start|Stop|Restart) for \[[A-Z0-9_-]{1,32}\] ended as (Succeeded\. Server Control confirmed the operation\.|Failed\. Server Control could not confirm the action\. Check server status and Live Logs\.)\z");
+        if(area.StartsWith("LAN maintenance · ",StringComparison.Ordinal))
+            return detail=="Project Zomboid exit confirmed."&&System.Text.RegularExpressions.Regex.IsMatch(area,
+                @"\ALAN maintenance · [A-Za-z0-9_.-]{1,48} device [A-Za-z0-9_-]{1,32} · empty \[[A-Z0-9_-]{1,32}\]\z");
+        return detail=="Server Control confirmed the bot request."&&System.Text.RegularExpressions.Regex.IsMatch(area,
+            @"\ADiscord · (Start|Stop|Restart|Save) \[[A-Z0-9_-]{1,32}\] · request [0-9]+\z");
+    }
+
     private void Alert(string level,string area,string detail)
     {
         // Opening the dialog reports a UI event, not a second underlying failure.
@@ -949,17 +1002,14 @@ internal sealed class DesktopTrace : IDisposable
             detail.StartsWith("ContinuousProfileDiskCapture.cs · Sampler.ContinuousProfileDiskCapture raised ",StringComparison.Ordinal)))
             return; // The corresponding Performance sample carries the disk failure category.
         var request=area.LastIndexOf(" · request ",StringComparison.Ordinal);
-        // A manual refusal needs the same Journal link with recording off.
-        // Leave repetitive background polls on their existing coalescing key.
-        var keepId=request>=0 && (DesktopPreferences.Recording||
-            area.StartsWith("Profiles · Join",StringComparison.Ordinal)||
-            area.StartsWith("AI Agents",StringComparison.Ordinal)||
-            area.AsSpan(0,request) is "Resource planning" or "Browser access" or "Browser update admission" or "ECC Updates");
-        var suffix=keepId && long.TryParse(area.AsSpan(request+11),out var id)?$" · request {id}":"";
+        var suffix=request>=0 && long.TryParse(area.AsSpan(request+11),out var id)&&id>0?$" · request {id}":"";
         int? correlation=request>=0&&int.TryParse(area.AsSpan(request+11),out var number)?number:null;
         if(request>=0)area=area[..request];
         var safeArea=area.All(c=>char.IsAsciiLetterOrDigit(c)||" ·_[]-.".Contains(c))?area:"Desktop";
         var message=safeArea switch {
+            _ when SharedOutcome(safeArea,detail)=>detail,
+            _ when safeArea.StartsWith("LAN maintenance · ",StringComparison.Ordinal)&&detail.StartsWith("Shutdown unconfirmed.",StringComparison.Ordinal)=>
+                "Shutdown unconfirmed. Check the current launch, roster, session and server logs before retrying.",
             // Only the writer's fixed health messages may enter the recording.
             // Arbitrary exception strings can contain private storage paths.
             "Desktop recording" when detail is
@@ -1064,7 +1114,7 @@ internal sealed class DesktopTrace : IDisposable
                 "Unreadable worker reply. ECC is checking server ownership. Wait for status before retrying.",
             _ when detail is "The game under this launcher changed. Refresh Server Control and confirm the new game before stopping it." or
                 "Server identity changed before dispatch. No command was sent. Review the schedule and Server Control again." or
-                "The Hytale downloader changed after approval. No update started. Request a new review."=>detail,
+                "Stop Hytale and run the official downloader yourself on the server PC. Verify files in Hytale Manager before starting."=>detail,
             "Server Control"=>"ECC could not confirm server status. Check the server process before retrying.",
             _ when detail is "Run now refused because the reviewed server changed or its identity is missing. Close this dialog and review the running server again." or
                 "Run now refused. The reviewed schedule target changed. Refresh Operations and review it again."=>detail,
@@ -1248,7 +1298,9 @@ internal sealed class DesktopTrace : IDisposable
                 ObserveIncident("WARN",area,approval);
         }
         if(!fileOnly&&!updateHistory && level is "DEBUG" or "PERF" or "CONTEXT"){
-            if(known && (DesktopPreferences.Recording || level=="CONTEXT" && area.Contains(" · request ",StringComparison.Ordinal))){
+            if(level=="CONTEXT"&&SharedOutcome(area,detail)){
+                Remember(level,area,detail,ms);
+            }else if(known && (DesktopPreferences.Recording || area.Contains(" · request ",StringComparison.Ordinal))){
                 Remember(level,area,detail,ms);
             }else if(area.StartsWith("Server monitor · [",StringComparison.Ordinal) &&
                area.All(c=>char.IsAsciiLetterOrDigit(c)||" ·_[]-".Contains(c)) &&
@@ -1490,7 +1542,8 @@ internal sealed class DesktopTrace : IDisposable
         _=>("","")
     };
     private static readonly Dictionary<string,(long start,long calls,double ms,double peak)> totals=new();
-    internal static void Spans(JsonElement reply,string area,bool background,bool parentFailed=false){
+    internal static void Spans(JsonElement reply,string area,bool background,bool parentFailed=false,
+        bool handledTool=false,bool optionalLookup=false){
         if(!reply.TryGetProperty("work",out var spans)||spans.ValueKind!=JsonValueKind.Object)return;
         foreach(var entry in spans.EnumerateObject()){
             var (file,label)=DescribeSpan(entry.Name);
@@ -1539,7 +1592,13 @@ internal sealed class DesktopTrace : IDisposable
                     line.TryGetInt32(out int n)&&n is >0 and <1000000)
                     reason+=$" PowerShell reported line {n} in the failing call.";
             }
-            ReportSpan(area,entry.Name,count,errors,ms,peak,parentFailed,reason);
+            if(errors>0 && (handledTool || optionalLookup && entry.Name=="Read-ModApi")){
+                // The parent result owns the disposition. Preserve the failed
+                // step and timing without declaring a second failed request.
+                Known("DEBUG",area,$"{file} · {entry.Name} ran {count} time(s).");
+                Known("CONTEXT",area,$"{file} · {entry.Name} did not finish {errors} of {count} calls. {reason}");
+                Known("PERF",area,$"{file} · {entry.Name} · {count} call(s), slowest batch {peak:F1} ms. Inclusive time",ms);
+            }else ReportSpan(area,entry.Name,count,errors,ms,peak,parentFailed,reason);
         }
     }
     private static void ReportSpan(string area,string name,long count,int errors,double ms,double peak,bool parentFailed=false,string? reason=null){
@@ -1613,7 +1672,18 @@ internal sealed class DesktopTrace : IDisposable
             area.StartsWith("Profiles · Join",StringComparison.Ordinal);
         if(!ok && failure==null && !profileCheck && script is ("ConfigBridge.ps1" or "ProfileBridge.ps1"))
             failure=DocumentReason(reply,script=="ConfigBridge.ps1");
-        Spans(reply,area,false,!ok || failure!=null || profileCheck);
+        bool toolRequest=script=="GameToolsBridge.ps1";
+        bool cancelled=toolRequest&&ok&&reply.TryGetProperty("result",out var outcome)&&outcome.ValueKind==JsonValueKind.Object&&
+            outcome.TryGetProperty("cancelled",out var stopped)&&stopped.ValueKind==JsonValueKind.True;
+        Spans(reply,area,false,!ok || failure!=null || profileCheck,
+            cancelled||failure?.StartsWith("tool.mod",StringComparison.Ordinal)==true,toolRequest&&ok);
+        if(cancelled){
+            Known("CONTEXT",area,"The tool request was cancelled. Check the current state before trying again.");
+            Known("PERF",area,"Tool request ended without confirming completion.",
+                reply.TryGetProperty("workerMs",out var duration)&&duration.ValueKind==JsonValueKind.Number&&
+                duration.TryGetDouble(out double time)&&double.IsFinite(time)&&time>=0?time:null);
+            return null;
+        }
         if(!reply.TryGetProperty("workerMs",out var total)||total.ValueKind!=JsonValueKind.Number||
            !total.TryGetDouble(out var elapsed)||!double.IsFinite(elapsed)||elapsed<0){
             if(failure!=null){
@@ -1697,6 +1767,7 @@ internal sealed class DesktopTrace : IDisposable
         try{
             while(count>0||await events.Reader.WaitToReadAsync()){
                 try{
+                    StorageInventory.CheckOwnership(storageRoot);
                     GuardJournalPath(dir);
                     Directory.CreateDirectory(dir);
                     GuardJournalPath(dir);
@@ -1715,6 +1786,9 @@ internal sealed class DesktopTrace : IDisposable
                                 if(!entry.Critical)normal++;
                             }
                         }
+                        // The segment may have stayed open across a profile change.
+                        StorageInventory.CheckOwnership(storageRoot);
+                        DiagnosticExports.Verify(stream.SafeFileHandle,path);
                         bool recovering=state=="Retrying";
                         long lost=Interlocked.Read(ref dropped), errors=Interlocked.Read(ref droppedErrors);
                         string? warning=lost>reported?$"Queue full. Skipped {lost-reported} records including {errors-reportedErrors} errors. Total skipped this session: {lost}.":null;
@@ -1738,7 +1812,7 @@ internal sealed class DesktopTrace : IDisposable
                     }while(stream.Position<4*1024*1024 && await events.Reader.WaitToReadAsync());
                     // Retention belongs to the reviewed cleanup flow. Rotation
                     // never removes a segment from this or an earlier session.
-                }catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or NotSupportedException or ArgumentException){
+                }catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or NotSupportedException or ArgumentException or InvalidDataException or JsonException or InvalidOperationException or System.ComponentModel.Win32Exception){
                     Interlocked.Increment(ref failures);
                     if(state!="Retrying"){
                         state="Retrying";

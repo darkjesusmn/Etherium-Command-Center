@@ -21,6 +21,8 @@ class EccFixture {
             while((line=Console.ReadLine())!=null){
                 File.AppendAllText(file,line+Environment.NewLine);
                 Console.WriteLine("Fixture received "+line);
+                if(line=="list" && File.Exists("maintenance.fixture") && File.Exists("smoke-roster.fixture"))
+                    File.AppendAllText("logs/latest.log","[Server thread/INFO]: There are 0 of a max of 20 players online:"+Environment.NewLine);
                 if(line=="burst-test"){
                     for(int i=0;i<240;i++)Console.WriteLine("Burst row "+i.ToString("D3"));
                 }

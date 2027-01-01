@@ -3,6 +3,8 @@ param([switch]$PublicSteam,[switch]$LinkFixtures)
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot\WorkerTiming.ps1"
 . "$PSScriptRoot\LocalGuards.ps1"
+. "$PSScriptRoot\ModStaging.ps1"
+. "$PSScriptRoot\ModTransaction.ps1"
 . "$PSScriptRoot\PzMarket.ps1"
 if($PublicSteam){
     $search=Search-PzMarket @{query='Tsar';page=1}
@@ -41,6 +43,7 @@ Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [void][Reflection.Assembly]::Load([IO.File]::ReadAllBytes("$PSScriptRoot\Host\bin\Portable\Ecc.ProfileTypes.dll"))
 $fixture=LocalPath "$PSScriptRoot\pz10-$([guid]::NewGuid().ToString('N'))"
+$Root=$fixture
 $game="$fixture\G"
 $cache="$game\cache"
 $workshop="$game\steamapps\workshop\content\108600"
@@ -132,7 +135,7 @@ try{
     Assert-PzRejected {Set-PzMod $inv $single} 'requires'
     $enable=@{operation='PzMod';op='Enable';configHash=$inv.configHash;selection=$selection}
     $changed=Invoke-PzWorker $enable
-    if([IO.File]::ReadAllText("$cache\Server\$($changed.backupName)") -cne $initial){throw 'INI backup mismatch.'}
+    if($changed.backupName -or [IO.Directory]::GetFiles("$cache\Server").Count -ne 1){throw 'Unexpected INI backup.'}
     $after=[IO.File]::ReadAllText($ini)
     if(([regex]::Matches($after,'\\Fixture\d+')).Count -ne 450 -or $after -notmatch '8100000450' -or
        !$after.EndsWith("MaxPlayers=17`r`nPublicName=FixturePlayer`r`n")){throw 'Bulk or settings mismatch.'}
@@ -148,18 +151,18 @@ try{
     if($LinkFixtures){
         $alias="$fixture\linked.zip"
         $null=New-Item -ItemType HardLink -Path $alias -Target $preview.importPath
-        try{Assert-PzRejected {Import-PzLocal $profile $game $inv $preview} 'Linked archives'}
+        try{Assert-PzRejected {Import-PzLocal $profile $game $inv $preview -EccRoot $fixture} 'Linked archives'}
         finally{[IO.File]::Delete($alias)}
     }
-    $review=Import-PzLocal $profile $game $inv $preview
+    $review=Import-PzLocal $profile $game $inv $preview -EccRoot $fixture
     $import=@{op='Import';importPath=$preview.importPath;importHash=$review.importHash;modIds=@('LocalMod');configHash=$inv.configHash}
-    Assert-PzRejected {Import-PzLocal $profile $game $inv $import} 'required mod'
+    Assert-PzRejected {Import-PzLocal $profile $game $inv $import -EccRoot $fixture} 'required mod'
     if([IO.Directory]::Exists("$cache\mods\Local")){throw 'Failed import left its target.'}
     New-PzArchive 'Fixture1'
-    Assert-PzRejected {Import-PzLocal $profile $game $inv $import} 'changed'
-    $import.importHash=(Import-PzLocal $profile $game $inv $preview).importHash
-    $localChange=Import-PzLocal $profile $game $inv $import
-    if([IO.File]::ReadAllText("$cache\Server\$($localChange.backupName)") -cne $after){throw 'Import backup mismatch.'}
+    Assert-PzRejected {Import-PzLocal $profile $game $inv $import -EccRoot $fixture} 'changed'
+    $import.importHash=(Import-PzLocal $profile $game $inv $preview -EccRoot $fixture).importHash
+    $localChange=Import-PzLocal $profile $game $inv $import -EccRoot $fixture
+    if($localChange.backupName -or [IO.Directory]::GetFiles("$cache\Server").Count -ne 1){throw 'Unexpected import backup.'}
     $inv=Get-PzInventory $profile $game
     if(!($inv.mods|Where-Object {$_.id -eq 'LocalMod' -and $_.installed -and $_.enabled -and !$_.workshopId})){throw 'Local import absent.'}
     $disable=@{op='Disable';configHash=$inv.configHash;selection=$selection}
@@ -187,7 +190,7 @@ try{
     Write-PzFixture $ini $beforeInvalid
     if($profileHash -ne (Get-FileHash -LiteralPath $saved).Hash -or [IO.Directory]::GetDirectories($cache,'.ecc-pz-*').Length){throw 'Profile changed or staging left behind.'}
     if(!$script:eccWork['Set-PzMod'].calls -or !$script:eccWork['Import-PzLocal'].errors -or !$script:eccWork['Get-PzInventory'].calls){throw 'Worker diagnostics missing.'}
-    "PASS 450 Workshop IDs, bulk enable/451 disable, cold worker settings, local ZIP import and rollback, two spawner templates, INI backups, configured-only subscription, $script:blocked negative checks. No Steam or game started."
+    "PASS 450 Workshop IDs, bulk enable/451 disable, cold worker settings, local ZIP import and rollback, two spawner templates, no INI backups, configured-only subscription, $script:blocked negative checks. No Steam or game started."
 }finally{
     if([IO.Path]::GetDirectoryName($fixture) -eq $PSScriptRoot -and [IO.Path]::GetFileName($fixture) -match '^pz10-[a-f0-9]{32}$' -and
        [IO.Directory]::Exists($fixture)){[IO.Directory]::Delete((LocalPath $fixture),$true)}

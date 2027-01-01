@@ -8,14 +8,19 @@ internal sealed partial class ServerChannel
 {
     private volatile bool watching;
     internal PerformanceHistory? History { get; set; }
-    private string monitorLine = "{\"action\":\"Monitor\"}";
+    private volatile string monitorLine = "{\"action\":\"Monitor\"}";
+    private (bool Enabled,double Hours)? restartPolicy;
+    private long restartVersion;
+    private long routineDue;
     internal void ApplyAutomation(JsonElement values)
     {
+        var policy=(Enabled:values.GetProperty("ScheduledRestartEnabled").GetBoolean(),
+                    Hours:values.GetProperty("ScheduledRestartHours").GetDouble());
+        if(restartPolicy!=policy){restartPolicy=policy;restartVersion++;}
         monitorLine=JsonSerializer.Serialize(new { action="Monitor",settings=new {
             save=values.GetProperty("AutoSaveEnabled").GetBoolean(),
             minutes=values.GetProperty("AutoSaveIntervalMinutes").GetInt32(),
-            restart=values.GetProperty("ScheduledRestartEnabled").GetBoolean(),
-            hours=values.GetProperty("ScheduledRestartHours").GetDouble()
+            restart=policy.Enabled,hours=policy.Hours,restartVersion
         }});
     }
 
@@ -41,11 +46,15 @@ internal sealed partial class ServerChannel
         long last=0;
         DesktopTrace.Log("DEBUG","Server monitor","Monitoring is ready. ECC skips checks during recovery, shutdown or a conflicting operation.");
         while(!shutdown.IsCancellationRequested){
-            try{await Task.Delay(3000,shutdown);}catch(OperationCanceledException){return;}
+            // Wake for the next PZ warning without a blocking countdown on the
+            // serialized worker. Never catch up missed seconds in a burst.
+            long until=routineDue-DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            int delay=until is >= -1000 and < 3000?(int)Math.Max(150,until):3000;
+            try{await Task.Delay(delay,shutdown);}catch(OperationCanceledException){return;}
             if(failed)return;
             if(!watching||Exiting||PausedForRecovery||MaintenanceHeld||DispatchBusy||
                 nextDue<=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()+3000||!gate.Wait(0))continue;
-            _=RunMonitor();
+            await RunMonitor();
         }
         async Task RunMonitor(){
             pending++;
@@ -60,8 +69,10 @@ internal sealed partial class ServerChannel
                     var json=JsonSerializer.Serialize(new {type="monitor.result",servers=rows,
                         logs=r.GetProperty("logs"),recoveries=r.GetProperty("recoveries")});
                     return (online,json,ok:r.GetProperty("ok").GetBoolean(),
+                        due:r.TryGetProperty("routineDue",out var due)&&due.TryGetInt64(out long at)?at:0L,
                         events:r.TryGetProperty("discordEvents",out var events)?events.Clone():default);
                 },shutdown);
+                routineDue=packet.ok?packet.due:0;
                 running.Clear();running.UnionWith(packet.online);active=running.Count>0;
                 if(!packet.ok)DesktopTrace.Log("ERROR","Server monitor","An unattended check failed. Verify profile settings and server ownership.");
                 discord?.RouteEvents(packet.events);

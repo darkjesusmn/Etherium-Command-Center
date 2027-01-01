@@ -129,6 +129,7 @@ internal sealed partial class DiscordChannel
         if(Environment.TickCount64<webhookRetry)throw new Notice("Webhook rate limited. Wait before retrying.");
         long start=Stopwatch.GetTimestamp();
         DesktopTrace.Log("DEBUG","Discord","Submitting one webhook message.");
+        string destination=webhookChannelId;
         try{
             using var result=await (fixture??webhookClient).PostAsJsonAsync(account.webhook+"?wait=true",new {content=text,allowed_mentions=new {parse=Array.Empty<string>()}},shutdown);
             if(result.StatusCode==HttpStatusCode.TooManyRequests){
@@ -138,6 +139,7 @@ internal sealed partial class DiscordChannel
             if(result.StatusCode!=HttpStatusCode.OK)throw new Notice("Webhook rejected the message. Check destination and permissions.");
             using var receipt=JsonDocument.Parse(await result.Content.ReadAsByteArrayAsync(shutdown));
             if(!Snowflake.IsMatch(receipt.RootElement.GetProperty("id").GetString()!))throw new JsonException();
+            if(destination.Length>0&&receipt.RootElement.GetProperty("channel_id").GetString()!=destination)throw new JsonException();
             DesktopTrace.Log("CONTEXT","Discord","Discord confirmed webhook delivery.");
         }catch(Notice){
             DesktopTrace.Log("ERROR","Discord","Discord rejected or rate limited the webhook. Check the delivery status before retrying.");

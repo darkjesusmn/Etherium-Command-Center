@@ -10,7 +10,9 @@ if((Compare-Object $web $overlay -CaseSensitive) -or (Compare-Object $web $packa
 }
 $test=Join-Path $PSScriptRoot ("Host\obj\update-verifier-"+[guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $test | Out-Null
+$previousAddGlobalTools=$env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH
 try {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH='false'
     Copy-Item "$PSScriptRoot/Host/EccUpdateVerifier.cs" $test
     @"
 <Project Sdk="Microsoft.NET.Sdk">
@@ -131,6 +133,7 @@ static class Helpers { public static void DisposeWithByte(this Stream s) { using
     dotnet run --project "$test/Test.csproj" -p:NoKey=true -- $test noKey
     if($LASTEXITCODE){throw 'Missing key test failed'}
 } finally {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=$previousAddGlobalTools
     if((Split-Path $test -Parent) -eq (Join-Path $PSScriptRoot 'Host\obj') -and (Split-Path $test -Leaf) -match '^update-verifier-[0-9a-f]{32}$'){
         Remove-Item -LiteralPath $test -Recurse -Force
     }

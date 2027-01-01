@@ -11,13 +11,12 @@
 .cfgHistory .cfgVersions{overflow:auto;max-height:36vh;min-height:4em;display:grid;gap:.45em;padding:.75em 1em}
 .cfgHistory .cfgVersions:empty{display:none}
 .cfgHistory .cfgRevision{display:grid;gap:.35em;text-align:left;padding:.7em;white-space:normal;overflow-wrap:anywhere}
-.cfgHistory .cfgRevision[aria-pressed=true]{border-color:var(--cyan);background:color-mix(in srgb,var(--cyan) 12%,var(--editor-bg))}
+.cfgHistory .cfgRevision{border:1px solid var(--editor-edge);border-radius:7px;background:var(--editor-bg)}
 .cfgHistory .cfgReview{padding:1em;background:var(--editor-bg)}
 .cfgHistory p{color:var(--cyan);margin:.5em 0;white-space:normal}
 .cfgHistory p[data-error]{color:var(--red,#ff949f)}
 .cfgHistory .cfgReview,.cfgHistory .cfgRevision{overflow-wrap:anywhere}
 .cfgHistory .cfgVersions{grid-auto-rows:max-content;grid-template-columns:minmax(0,1fr)}
-.cfgHistory [aria-pressed=true]{scroll-margin:.4em}
 .cfgHistory[aria-busy=true] .cfgReview p{color:var(--muted,#bcd0e2)}
 .cfgHistory small,.cfgHistory header span{color:var(--muted,#bcd0e2);line-height:1.45}
 .eccEditor .edheading{justify-content:space-between;padding:0 .2rem .5rem;border-bottom:1px solid var(--line)}

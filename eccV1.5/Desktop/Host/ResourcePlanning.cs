@@ -102,14 +102,19 @@ internal static class ResourcePlanning
             return new("Insufficient","Current host load unavailable","Check Performance for fresh CPU and memory readings.",
                 false,cpu,ram,null,samples,hours,last,profiles);
         string confidence=continuousHours<2||profiles.Any(p=>p.limited||p.stale)?"Low":continuousHours<12?"Moderate":"Higher";
-        double free=capacity-used-ram,load=currentCpu+cpu;
-        bool memory=free<Math.Max(1,capacity*.1),processor=load>=90;
+        // Preserve equality at the decimal warning boundary (e.g. 32 - 24.8 - 4 = 3.2 GiB).
+        decimal free=(decimal)capacity-(decimal)used-(decimal)ram;
+        double load=currentCpu+cpu;
+        bool memory=free<Math.Max(1m,(decimal)capacity*.1m),processor=load>=90;
+        bool fullDrive=profiles.Any(p=>p.freeGiB==0);
         string summary=free<0?"Projected memory exceeds host capacity":
+            fullDrive?"A selected game drive is full":
             memory&&processor?"Limited CPU and memory after launch":memory?"Limited memory after launch":
             processor?"High CPU demand after launch":"Within estimated capacity";
         string detail=FormattableString.Invariant($"Estimated host load · {load:0.#}% CPU · {ram+used:0.#} of {capacity:0.#} GiB RAM. ")+
             (free<0?FormattableString.Invariant($"Short by {Math.Abs(free):0.#} GiB."):FormattableString.Invariant($"About {free:0.#} GiB free."))+
-            (memory||processor?" Consider running fewer servers.":"");
-        return new(confidence,summary,detail,memory||processor,cpu,ram,host,samples,hours,last,profiles);
+            (memory||processor?" Consider running fewer servers.":"")+
+            (fullDrive?" A selected game drive has no free space. Check storage before launching.":"");
+        return new(confidence,summary,detail,memory||processor||fullDrive,cpu,ram,host,samples,hours,last,profiles);
     }
 }

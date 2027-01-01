@@ -1,3 +1,7 @@
+> **Historical Classic v0.9 source.** This folder and the guide below preserve Classic. Its launchers and game update routines can write to game directories. Do not run them to install, update or test the Beta 6 desktop candidate.
+>
+> The [eccV1.5 source](eccV1.5/BUILD.md) builds separately. For published packages and installation requirements, see the [release notes](https://github.com/darkjesusmn/Etherium-Command-Center/releases). The Beta 6 update does not replace Classic or include any Classic parent files.
+
 # Etherium Command Center (ECC)
 
 > ECC is an unofficial, independent tool for Minecraft and other dedicated servers. Mojang and Microsoft have no affiliation with ECC and have not approved it. Discord does not sponsor or endorse ECC.

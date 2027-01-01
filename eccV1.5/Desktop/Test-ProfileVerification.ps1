@@ -41,9 +41,10 @@ try {
         }
         @($profile,$row,$tree)|ConvertTo-Json -Depth 16 -Compress
     }
-    function Test-Fixture($severity,$action,$mode='offline',$discovered=''){
+    function Test-Fixture($severity,$action,$mode='offline',$discovered='',$reason=''){
         $before=Get-FixtureState
         $result=Invoke-DesktopVerification $profile $row $mode
+        if($reason -and $reason -notin $result.findings.reason){throw "Expected $reason, got $($result.findings.reason)"}
         if($before -cne (Get-FixtureState)){throw "$($row.id) mutated profile or files"}
         $json=$result|ConvertTo-Json -Depth 16 -Compress
         if($json -match 'fixture-private'){throw "$($row.id) leaked a secret"}
@@ -100,7 +101,7 @@ try {
     Test-Fixture blocked connections
 
     New-Fixture pz ProjectZomboid StartServer64.bat RCON 27015
-    Write-Fixture StartServer64.bat '".\jre64\bin\java.exe" -Xmx2G zombie.network.GameServer %1 %2'
+    Write-Fixture StartServer64.bat '".\jre64\bin\java.exe" -Xms1G -Xmx2G zombie.network.GameServer %1 %2'
     $profile.ConfigRoot=$profile.FolderPath
     $profile.LaunchArgs='-servername TestWorld'
     Test-Fixture pending
@@ -112,12 +113,31 @@ try {
 
     New-Fixture hy Hytale HytaleServer.jar
     Write-Fixture Assets.zip 'inert assets'
-    Test-Fixture blocked java
+    Test-Fixture blocked java -reason profile_java_auto_missing
     Write-Fixture 'jre\bin\java.exe' 'inert java'
-    Test-Fixture blocked java offline java
+    Test-Fixture blocked java offline java profile_java_review_missing
+    try{Assert-EccLaunchJava ($profile.Clone());throw 'Automatically trusted bundled Java'}catch [IO.InvalidDataException]{}
     $profile.DesktopJavaPath=Join-Path $profile.FolderPath 'jre\bin\java.exe'
     Test-Fixture ready
     $profile.Remove('DesktopJavaPath')
+    $env:JAVA_HOME=Join-Path $profile.FolderPath 'jre'
+    $env:PATH='.;relative'
+    Test-Fixture ready
+    $copy=$profile.Clone()
+    Assert-EccLaunchJava $copy
+    if($copy.DesktopJavaPath -ne "$env:JAVA_HOME\bin\java.exe"){throw 'JAVA_HOME was not pinned'}
+    $profile.DesktopJavaPath=Join-Path $root 'missing\java.exe'
+    Test-Fixture blocked java -reason profile_java_missing
+    try{Assert-EccLaunchJava ($profile.Clone());throw 'Ignored broken override'}catch [IO.InvalidDataException]{}
+    $profile.Remove('DesktopJavaPath')
+    Write-Fixture 'other\bin\java.exe' 'inert path'
+    $env:PATH=Join-Path $profile.FolderPath 'other\bin'
+    $copy=$profile.Clone()
+    $copy.Executable='java'
+    $copy.LaunchArgs='-jar HytaleServer.jar'
+    Assert-EccLaunchJava $copy
+    if($copy.DesktopJavaPath -ne "$env:PATH\java.exe"){throw 'PATH did not win'}
+    $env:JAVA_HOME=$root
     $env:PATH=Join-Path $profile.FolderPath 'jre\bin'
     Test-Fixture ready
     $env:PATH=$root

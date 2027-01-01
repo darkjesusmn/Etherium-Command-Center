@@ -155,3 +155,4 @@ try{
 }finally{
     if((Resolve-Path -LiteralPath $Root).Path -eq $Root -and (Split-Path $Root -Leaf) -match '^ecc-preview-[0-9a-f]{32}$'){Remove-Item -LiteralPath $Root -Recurse -Force}
 }
+

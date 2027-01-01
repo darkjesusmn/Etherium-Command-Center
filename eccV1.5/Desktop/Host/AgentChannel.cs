@@ -27,7 +27,7 @@ internal sealed partial class ServerChannel
     internal async Task<object> AdminTask(string agent,string prefix,string operation,string kind,string id,string destination,
         Func<string,CancellationToken,Task<string>> ask,string revision="")
     {
-        if(delegated is not {Role:"Administrator"} scope||scope.Agent!=agent||scope.Profile!=prefix||updateGrant!=null)
+        if(delegated is not {Role:"Administrator"} scope||scope.Agent!=agent||scope.Profile!=prefix)
             throw new InvalidDataException("Grant Administrator access for this profile first.");
         string area=$"DesktopOwner/{scope.Agent}/Administrator [{prefix}]";
         var current=taskReview;
@@ -45,14 +45,14 @@ internal sealed partial class ServerChannel
         void Dispatch()=>Check(true);
         void Check(bool dispatch=false){
             if(!ReferenceEquals(scope,delegated)||MaintenanceHeld||PausedForRecovery||LostWorker||Exiting||UpdateClosing||
-                planningClosed||recoveryKeys.Length>0||stagedUpdates.Count>0||analyzing||shutdown.IsCancellationRequested||
+                planningClosed||recoveryKeys.Length>0||analyzing||shutdown.IsCancellationRequested||
                 (dispatch?pending!=1:Working||CheckMaintenanceAccess()!=MaintenanceReadiness.Ready))
                 throw new InvalidDataException("Resolve current server operations first.");
             Require(delegation.Read(scope));
         }
         if(operation=="DismissTask"&&current!=null&&ReferenceEquals(current.Owner,scope)&&current.Id==id){
             taskReview=null;
-            DesktopTrace.Log("CONTEXT",area,"Owner dismissed "+current.Kind+" "+id);
+            DesktopTrace.Log("CONTEXT",area,"Owner dismissed "+current.Kind);
             return new{status="cancelled"};
         }
         Check();
@@ -94,7 +94,7 @@ internal sealed partial class ServerChannel
             if(before==null)throw new InvalidDataException("Review the current server again.");
             var pendingTask=new AdminReview(scope,before,Guid.NewGuid().ToString("N"),kind,updateClock.GetTimestamp(),destination);
             taskReview=pendingTask;
-            DesktopTrace.Log("CONTEXT",area,"Owner review required for "+kind+" "+pendingTask.Id);
+            DesktopTrace.Log("CONTEXT",area,"Owner review required for "+kind);
             return new{status="pending",id=pendingTask.Id,prefix,kind,destination,expiresInSeconds=60};
         }
         if(operation!="ApproveTask"||current==null||id!=current.Id||!ReferenceEquals(scope,current.Owner))
@@ -108,9 +108,9 @@ internal sealed partial class ServerChannel
             (TimeSpan.FromSeconds(60)-updateClock.GetElapsedTime(current.At)).TotalMilliseconds);
         if(latest!=current.Target||remaining<=0)
             throw new InvalidDataException("The target changed or approval expired.");
-        DesktopTrace.Log("CONTEXT",area,"Owner authorized one "+current.Kind+" "+id+". Awaiting desktop result.");
+        DesktopTrace.Log("CONTEXT",area,"Owner authorized one "+current.Kind+". Awaiting desktop result.");
         return new{status="authorized",prefix,id,kind=current.Kind,destination=current.Destination,revision=latest.Revision,
-            pid=latest.Pid,started=latest.Started,expires=utc+remaining};
+            pid=latest.Pid,started=latest.Started,gameIdentity=latest.GameIdentity,expires=utc+remaining};
     }
 
     // A review can open an editor only after the owner chooses to follow up.
@@ -164,6 +164,8 @@ internal sealed partial class DesktopWindow
 
     private static AgentConfig[] AgentStorage(string path,AgentConfig? update=null)
     {
+        var root=Path.GetDirectoryName(Path.GetDirectoryName(path))??throw new InvalidDataException();
+        if(update!=null||!Directory.Exists(Path.GetDirectoryName(path)))StorageInventory.CheckOwnership(root);
         var dir=Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         if(dir.Attributes.HasFlag(FileAttributes.ReparsePoint)||new FileInfo(path).LinkTarget!=null)
             throw new InvalidDataException("Use a local ECC Config folder without links.");
@@ -180,6 +182,7 @@ internal sealed partial class DesktopWindow
         var temp=path+"."+Guid.NewGuid().ToString("N");
         try{
             File.WriteAllBytes(temp,ProtectedData.Protect(plain,null,DataProtectionScope.CurrentUser));
+            StorageInventory.CheckOwnership(root);
             File.Move(temp,path,true);
         }finally{
             CryptographicOperations.ZeroMemory(plain);
@@ -237,7 +240,7 @@ internal sealed partial class DesktopWindow
                         area+=" · DesktopOwner ["+prefix+"]";
                     area=DesktopTrace.Context(area,requestId,default);
                     DesktopTrace.Log("DEBUG",area,"Checking the provider grant and profile before dispatch. Attempt 1.");
-                    DesktopTrace.Log("CONTEXT",area,"ECC is checking whether this desktop request is allowed. No action has run yet.");
+                    DesktopTrace.Known("CONTEXT",area,"ECC is checking whether this desktop request is allowed. No action has run yet.");
                     if(op is not ("CancelStop" or "CancelUpdate")){
                         if(!busy.Add(id))throw new InvalidDataException("Wait for this provider's current request.");
                         locked=id;
@@ -352,7 +355,12 @@ internal sealed partial class DesktopWindow
                 DesktopTrace.Log("CONTEXT",area,"Completed desktop request. Message content and credentials excluded.");
             }catch(Exception ex)when(!token.IsCancellationRequested){
                 var error=ex is InvalidDataException?ex.Message:"Could not complete the agent request. Check the connection and Windows account.";
-                if(!AgentProviders.Reported(ex))DesktopTrace.Log("ERROR",area,$"Request failed ({ex.GetType().Name}). "+error);
+                if(!AgentProviders.Reported(ex)){
+                    if(ex is InvalidDataException && error is AgentObservation.InvalidSnapshot or AgentObservation.DuplicateProfile){
+                        DesktopTrace.Known("CONTEXT",area,"ECC could not prepare the profile summary. No provider request was sent.");
+                        DesktopTrace.MonitorError(area,error+" No profile summary was sent.");
+                    }else DesktopTrace.Log("ERROR",area,$"Request failed ({ex.GetType().Name}). "+error);
+                }
                 Reply(new{requestId,ok=false,error,reported=true});
             }catch(Exception)when(token.IsCancellationRequested){}
             finally{

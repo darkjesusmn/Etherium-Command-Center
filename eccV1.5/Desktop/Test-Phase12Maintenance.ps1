@@ -3,6 +3,15 @@ $ErrorActionPreference='Stop'
 $test=Join-Path $PSScriptRoot ('Host/obj/phase12-maintenance-'+[guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $test | Out-Null
 Copy-Item "$PSScriptRoot/Host/MaintenancePlan.cs","$PSScriptRoot/Host/DesktopTrace.cs","$PSScriptRoot/Host/DiagnosticExports.cs","$PSScriptRoot/Test-Phase12Maintenance.cs" $test
+$guards=& "$PSScriptRoot/Test-StorageGuards.ps1"
+@"
+using Microsoft.Win32.SafeHandles;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+namespace Ecc.Desktop;
+$guards
+"@ | Set-Content -LiteralPath "$test/StorageGuards.cs"
 @'
 <Project Sdk="Microsoft.NET.Sdk">
 <PropertyGroup>
@@ -15,7 +24,13 @@ Copy-Item "$PSScriptRoot/Host/MaintenancePlan.cs","$PSScriptRoot/Host/DesktopTra
 </PropertyGroup>
 </Project>
 '@ | Set-Content -LiteralPath "$test/Maintenance.csproj"
-dotnet build "$test/Maintenance.csproj" -clp:ErrorsOnly
-if($LASTEXITCODE){throw "Maintenance build failed in $test"}
-dotnet "$test/bin/Debug/net10.0/Maintenance.dll" "$test/Fixture"
-if($LASTEXITCODE){throw "Maintenance fixture failed in $test"}
+$previousToolsPath=$env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH
+try {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH='false'
+    dotnet build "$test/Maintenance.csproj" --disable-build-servers -clp:ErrorsOnly
+    if($LASTEXITCODE){throw "Maintenance build failed in $test"}
+    dotnet "$test/bin/Debug/net10.0/Maintenance.dll" "$test/Fixture"
+    if($LASTEXITCODE){throw "Maintenance fixture failed in $test"}
+} finally {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=$previousToolsPath
+}

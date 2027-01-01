@@ -24,6 +24,7 @@ try {
     }
     Write-Host '[CONTEXT] Building the desktop host from source without personal profiles or game assets.'
     $project="$root/Desktop/Host/Ecc.Desktop.csproj"
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH='false'
     & dotnet build $project -c Release "-p:WebViewSdk=$sdk" -o "$scratch/host" --nologo -v:q
     if ($LASTEXITCODE){throw 'Host build failed.'}
     $automation=Get-ChildItem -LiteralPath "$env:windir\Microsoft.NET\assembly\GAC_MSIL\System.Management.Automation" -Filter System.Management.Automation.dll -File -Recurse | Select-Object -First 1

@@ -29,11 +29,11 @@ internal sealed partial class ServerChannel
         using(var server=new ServerChannel(fixture,fixture,cts.Token)){
             var revision=new string('A',64);
             long now=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            var target=new MaintenanceTarget("ABC",revision,54,now-60000);
-            var input=Json(new{prefix="*",minutes=5,due=now,targets=new[]{new{prefix="ABC",revision,pid=54,started=target.Started}}});
+            var target=new MaintenanceTarget("ABC",revision,54,now-60000,"54:500");
+            var input=Json(new{prefix="*",minutes=5,due=now,targets=new[]{new{prefix="ABC",revision,pid=54,started=target.Started,gameIdentity=target.GameIdentity}}});
             CheckReview(input,[target]);
             foreach(var t in new MaintenanceTarget[][]{[],[target with {Pid=55}],[target with {Started=now}],
-                    [target with {Revision=new string('B',64)}],[target,target with {Prefix="NEW"}]}){
+                    [target with {Revision=new string('B',64)}],[target with {GameIdentity="54:510"}],[target,target with {Prefix="NEW"}]}){
                 bool rejected=false;
                 try{CheckReview(input,t);}catch(InvalidOperationException){rejected=true;}
                 Check(rejected,"Changed launch accepted");

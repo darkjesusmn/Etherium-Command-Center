@@ -31,7 +31,7 @@ internal sealed partial class DesktopWindow
                 if(Screen.FromHandle(Handle).DeviceName!=screen.DeviceName || doc.RootElement.GetProperty("errors").GetInt32()!=0 ||
                     Math.Abs(doc.RootElement.GetProperty("ratio").GetDouble()-DeviceDpi/96d)>.02)
                     throw new InvalidOperationException("Display placement, scaling or page failed.");
-                await using var file=File.Create(Path.Combine(folder,$"Display-{n}.png"));
+                await using var file=StorageInventory.OpenCapture(root,Path.Combine(folder,$"Display-{n}.png"));
                 await core.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png,file).WaitAsync(token);
             }
             await core.ExecuteScriptAsync("""

@@ -18,6 +18,7 @@ internal sealed partial class ServerChannel
     // the existing per-profile and global settings to take effect.
     private string CurseKey(string action,string? value=null){
         lock(curseKeyLock){
+            if(action!="Read"||!Directory.Exists(Path.Combine(dataRoot,"Config")))StorageInventory.CheckOwnership(dataRoot);
             var dir=Directory.CreateDirectory(Path.Combine(dataRoot,"Config"));
             var path=Path.Combine(dir.FullName,"DesktopCurseForge.dat");
             var file=new FileInfo(path);
@@ -34,6 +35,7 @@ internal sealed partial class ServerChannel
                     var verify=ProtectedData.Unprotect(File.ReadAllBytes(temp),null,DataProtectionScope.CurrentUser);
                     try{if(!CryptographicOperations.FixedTimeEquals(plain,verify))throw new InvalidDataException();}
                     finally{CryptographicOperations.ZeroMemory(verify);}
+                    StorageInventory.CheckOwnership(dataRoot);
                     File.Move(temp,path,true);
                     return value;
                 }finally{
@@ -56,7 +58,6 @@ internal sealed partial class ServerChannel
         @"\Ahttps://(?:oauth\.accounts\.hytale\.com/oauth2/device/verify|accounts\.hytale\.com/device)(?:\?user_code=[A-Za-z0-9-]{4,32})?\z");
 
     private readonly Dictionary<string,EventWaitHandle> hytaleJobs=new();
-    private readonly Dictionary<string,(string Prefix,EventWaitHandle Ready)> stagedUpdates=new();
     private async Task HandleTool(CoreWebView2 core, JsonElement body, int generation, IEnumerable<object>? additionalObjects=null)
     {
         var clock=Stopwatch.StartNew();
@@ -69,15 +70,7 @@ internal sealed partial class ServerChannel
         try
         {
             string type=body.GetProperty("type").GetString()!;
-            if(type=="tools.staged"){
-                var key=body.GetProperty("job").GetString()??"";
-                if(stagedUpdates.TryGetValue(key,out var update)&&!running.Contains(update.Prefix)&&
-                   !LostWorker&&!Exiting&&!PausedForRecovery&&updating.Contains(update.Prefix)){
-                    update.Ready.Set();
-                    DesktopTrace.Log("CONTEXT","Hytale","Server shutdown confirmed. The installer will recheck the local process before applying staged files.");
-                }else if(hytaleJobs.TryGetValue(key,out var interrupted))interrupted.Set();
-                return;
-            }
+            if(type=="tools.staged")return; // Ignore obsolete installer callbacks.
             if(type=="tools.cancel"){
                 if(hytaleJobs.TryGetValue(body.GetProperty("job").GetString()??"",out var handle)){
                     handle.Set();
@@ -148,6 +141,10 @@ internal sealed partial class ServerChannel
             string op=catalog?"Catalog":payload.GetProperty("operation").GetString()!;
             if(op is not ("Catalog" or "Inspect" or "Hytale" or "FikaPreference" or "PzMod" or "SptMod" or "Mod" or "LocalMods"))throw new InvalidDataException();
             string part=op is "Hytale" or "PzMod" or "SptMod" or "Mod" or "LocalMods"?payload.GetProperty("op").GetString()!:"";
+            if(op=="Hytale"&&string.Equals(part,"ServerUpdate",StringComparison.OrdinalIgnoreCase)){
+                core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId=id,ok=false,error=HytaleManualUpdate}));
+                return;
+            }
             if(op=="LocalMods"){
                 if(part is not ("List" or "Adopt" or "Disable" or "Enable" or "Remove" or "Restore") ||
                     payload.EnumerateObject().Any(k=>k.Name is not ("prefix" or "profileRevision" or "operation" or "op" or "keys" or "confirmed")) ||
@@ -256,7 +253,6 @@ internal sealed partial class ServerChannel
                 input=args.ToJsonString();
             }
             area=DesktopTrace.Context(("Game tools · "+op+" "+part).TrimEnd(),id,payload);
-            bool stageRunning=part=="ServerUpdate" && payload.TryGetProperty("stageRunning",out var stage) && stage.ValueKind==JsonValueKind.True;
             sharedLease=op=="LocalMods"&&part!="List" || op=="Mod"&&part is "Apply" or "Restore" or "Manage" ||
                 op=="SptMod"&&part is "Install" or "Enable" or "Disable" ||
                 op=="PzMod"&&part is "Enable" or "Disable" or "Uninstall" or "Add" or "Import" ||
@@ -276,13 +272,12 @@ internal sealed partial class ServerChannel
                 command["activeProfiles"]=JsonSerializer.SerializeToNode(ConfigOwners());
                 input=command.ToJsonString();
             }else if(write){
-                if(MaintenanceBusy || pending!=0 || running.Contains(prefix)!=stageRunning || failed || (stageRunning&&(job==null||Exiting||PausedForRecovery)) || !updating.Add(prefix)){
+                if(MaintenanceBusy || pending!=0 || running.Contains(prefix) || failed || !updating.Add(prefix)){
                     DesktopTrace.Log("WARN",area,"Refused a change while the server or another operation was active.");
                     core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId=id,ok=false,error="Stop the server and wait for pending operations before changing files."}));
                     return;
                 }
                 locked=true;
-                if(stageRunning)stagedUpdates.Add(job!, (prefix,new EventWaitHandle(false,EventResetMode.ManualReset,@"Local\ECC-Staged-"+job)));
             }
             DesktopTrace.Log("DEBUG",area,"Queued a local tool worker. Server output remains on its own channel.");
             await toolSlots.WaitAsync(shutdown);
@@ -359,7 +354,6 @@ internal sealed partial class ServerChannel
             response=JsonSerializer.Serialize(new {requestId=id,ok=false,error="Tool interrupted. Check local files and the profile before retrying."});
         }finally{
             if(cancel!=null){
-                if(stagedUpdates.Remove(job!,out var update))update.Ready.Dispose();
                 hytaleJobs.Remove(job!);cancel.Dispose();
             }
             if(locked){
@@ -404,7 +398,7 @@ internal sealed partial class ServerChannel
                 }else if(op=="Hytale" && line.StartsWith("ECC-STAGE:",StringComparison.Ordinal)){
                     var stage=line.Substring(10);
                     // Live Logs receive only known worker labels and bounded counters.
-                    if(!Regex.IsMatch(stage,@"\A(?:Starting Hytale downloader|Extracting verified package|Installing verified files|Verified files installed|Reading installed mods|Reading Hytale mod metadata|Checking linked mods|Downloading package|Downloader progress|Checking downloader login|Downloader login confirmed|Checking server version|Downloading server package|Checking downloader version|Package staged\. Waiting for managed shutdown)(?: [0-9]{1,19}/[0-9]{1,19})?\z"))continue;
+                    if(!Regex.IsMatch(stage,@"\A(?:Starting Hytale downloader|Extracting verified package|Installing verified files|Verified files installed|Reading installed mods|Reading Hytale mod metadata|Checking linked mods|Downloading package|Downloader progress|Checking downloader login|Downloader login confirmed|Checking server version|Checking downloader version)(?: [0-9]{1,19}/[0-9]{1,19})?\z"))continue;
                     cutoff.CancelAfter(idleLimit);
                     progress.Report(JsonSerializer.Serialize(new {requestId=id,progress=new{stage}}));
                     DesktopTrace.Log("DEBUG",area,stage);
@@ -447,8 +441,10 @@ internal sealed partial class ServerChannel
                 return JsonSerializer.Serialize(new {requestId=id,ok=false,error,reported=true});
             }
             if(process.ExitCode!=0)throw new IOException();
-            DesktopTrace.Log("CONTEXT",area,"The local game tool completed.");
-            return JsonSerializer.Serialize(new {requestId=id,ok=true,result=result.GetProperty("result")});
+            var value=result.GetProperty("result");
+            if(value.ValueKind!=JsonValueKind.Object || !value.TryGetProperty("cancelled",out var cancelled) || cancelled.ValueKind!=JsonValueKind.True)
+                DesktopTrace.Log("CONTEXT",area,"The local game tool completed.");
+            return JsonSerializer.Serialize(new {requestId=id,ok=true,result=value});
         }finally{if(!process.HasExited)process.Kill(true);}
     }
 }

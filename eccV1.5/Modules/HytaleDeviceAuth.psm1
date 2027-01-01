@@ -69,7 +69,8 @@ function Test-EccHytaleJoinable {
     param([hashtable]$SharedState,[string]$Prefix)
     if($SharedState.AppClosing -or $SharedState.StopMonitor -or $SharedState.Profiles[$Prefix].KnownGame -ne 'Hytale'){return $false}
     $record=$null;if($SharedState.HytaleReadiness){$record=$SharedState.HytaleReadiness[$Prefix]}
-    return [bool]($record -and (_TestEccHytaleAuthSource $SharedState $record) -and $record.Booted -and $record.Authenticated)
+    return [bool]($record -and (_TestEccHytaleAuthSource $SharedState $record) -and $record.Booted -and $record.Authenticated -and
+        (Get-EccHytaleServerLoginSummary $SharedState $Prefix).State -eq 'Succeeded')
 }
 function _UpdateEccHytaleReadiness($SharedState,$Entry,[datetime]$Now){
     # Called only after the common session/source/replay/logger checks.

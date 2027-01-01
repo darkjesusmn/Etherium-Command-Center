@@ -25,6 +25,13 @@ internal sealed partial class DesktopWindow
     [DllImport("shell32.dll")]
     private static extern nuint SHAppBarMessage(uint message,ref AppBarQuery query);
 
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(nint hwnd);
+    [DllImport("user32.dll")]
+    private static extern bool IsZoomed(nint hwnd);
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(nint hwnd,int command);
+
     internal static Rectangle MaximizeArea(Rectangle monitor,Rectangle work,int hiddenEdge)
     {
         // Leave Explorer's reveal strip exposed without doubling a visible taskbar inset.
@@ -38,8 +45,38 @@ internal sealed partial class DesktopWindow
 
     private Rectangle? lastMonitor,lastWork;
     private Rectangle maximizeArea;
+    private int topGrip;
     protected override void WndProc(ref Message m)
     {
+        const int WM_NCCALCSIZE=0x83, WM_NCHITTEST=0x84;
+        // Default nonclient painting draws a light bevel over our client-side
+        // resize grip. Keep activation bookkeeping without repainting the frame.
+        if(topGrip>0 && m.Msg==0x85) { m.Result=0; return; } // WM_NCPAINT
+        if(topGrip>0 && m.Msg==0x86) m.LParam=-1; // WM_NCACTIVATE
+        if(m.Msg==WM_NCCALCSIZE && m.LParam!=0){
+            // Both forms of NCCALCSIZE start with a RECT. Preserve the native sides,
+            // bottom and maximized work area. Paint the captionless top grip ourselves.
+            int outerTop=Marshal.ReadInt32(m.LParam,4);
+            base.WndProc(ref m);
+            topGrip=0;
+            if(!IsZoomed(m.HWnd) && !IsIconic(m.HWnd)){
+                int inset=Marshal.ReadInt32(m.LParam,4)-outerTop;
+                if(inset>0){
+                    topGrip=inset;
+                    Marshal.WriteInt32(m.LParam,4,outerTop);
+                    m.Result=0;
+                }
+            }
+            return;
+        }
+        if(m.Msg==WM_NCHITTEST && topGrip>0){
+            int packed=unchecked((int)m.LParam);
+            var p=PointToClient(new Point((short)packed,(short)(packed>>16)));
+            if(p.Y>=0 && p.Y<topGrip && p.X>=0 && p.X<ClientSize.Width){
+                m.Result=p.X<topGrip?13:p.X>=ClientSize.Width-topGrip?14:12; // HTTOPLEFT, HTTOPRIGHT, HTTOP
+                return;
+            }
+        }
         const int WM_GETMINMAXINFO=0x24, WM_SETTINGCHANGE=0x1a, WM_DISPLAYCHANGE=0x7e, WM_DPICHANGED=0x02E0;
         if(m.Msg is WM_SETTINGCHANGE or WM_DISPLAYCHANGE or WM_DPICHANGED)lastMonitor=null;
         base.WndProc(ref m);

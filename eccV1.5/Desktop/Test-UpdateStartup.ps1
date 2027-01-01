@@ -1,8 +1,19 @@
 $ErrorActionPreference='Stop'
 $test=Join-Path $PSScriptRoot ("Host\obj\update-startup-"+[guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $test | Out-Null
+$previousAddGlobalTools=$env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH
 try {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH='false'
     Copy-Item "$PSScriptRoot/Host/EccUpdates.cs" $test
+    $guards=& "$PSScriptRoot/Test-StorageGuards.ps1" -IncludeDiagnostics
+    @"
+using Microsoft.Win32.SafeHandles;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+namespace Ecc.Desktop;
+$guards
+"@ | Set-Content "$test/StorageGuards.cs"
     @'
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
@@ -180,6 +191,7 @@ namespace Ecc.Desktop {
     dotnet run --project "$test/Test.csproj" -- $test
     if($LASTEXITCODE){throw 'Update startup tests failed'}
 } finally {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=$previousAddGlobalTools
     if((Split-Path $test -Parent) -eq (Join-Path $PSScriptRoot 'Host\obj') -and (Split-Path $test -Leaf) -match '^update-startup-[0-9a-f]{32}$'){
         Remove-Item -LiteralPath $test -Recurse -Force
     }

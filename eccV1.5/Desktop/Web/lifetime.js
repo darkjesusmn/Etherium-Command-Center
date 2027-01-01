@@ -67,8 +67,10 @@
       return e && ([...(e.workspace?.tabs.values()||[]),...e.docs].some(d=>d.draft!==d.text||!!d.changes?.size)||
         Object.values(e.drafts).some(d=>Object.keys(d).length))
     })
-    const unsent=message.value.trim()||[...drafts.values()].some(t=>t.trim())||profiles.some(p=>p.tools?.['Server Commands']?.draft?.trim())
+    const unsent=message.value.trim()||[...drafts.values()].some(t=>t.trim())
+    const commands=profiles.some(p=>p.tools?.['Server Commands']?.draft?.trim())
     return [config?'Unsaved editor changes will be lost.':'',unsent?'Unsent Live Logs messages will be lost.':'',
+      commands?'Unsent drafts in Server Commands will be lost.':'',
       'Other unsaved drafts will be discarded.'].filter(Boolean).join(' ')
   }
   const grip=document.getElementById('logGrip'),drawer=document.getElementById('logs')

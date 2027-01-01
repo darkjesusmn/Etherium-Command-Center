@@ -13,14 +13,26 @@ using Microsoft.AspNetCore.Http;
 namespace Ecc.Desktop;
 
 // Separate opt-in listener. No general filesystem, WebView messages or script execution.
-internal sealed class LanConsole(string root, LanAccounts accounts, LanEndpoint endpoint, Func<string,string,string,LanGrant,Func<bool>,Task<string>> dispatch) : IAsyncDisposable
+internal sealed partial class LanConsole(string root, LanAccounts accounts, LanEndpoint endpoint, Func<string,string,string,LanGrant,Func<bool>,Task<string>> dispatch) : IAsyncDisposable
 {
     private const string Area="LAN console";
     internal Func<object[]>? ProgramNotices {get;set;}
     internal Func<object?>? HostSettings {get;set;}
     internal Func<string,JsonElement?,Func<bool>,object?>? JournalView {get;set;}
     internal Func<string,int>? JournalUnread {get;set;}
-    private int journalSequence;
+    // Share one sequence across listener lifetimes and the desktop LAN bridge.
+    // Keep IDs positive and above the updater's local range. A desktop with
+    // retained notifications must also skip the IDs still linked after restart.
+    private static int journalSequence=Random.Shared.Next(1<<26);
+    static partial void CheckRetainedRequest(int id,ref bool used);
+    internal static int NextBrowserRequest(){
+        while(true){
+            var id=0x7c00_0000|(Interlocked.Increment(ref journalSequence)&0x03ff_ffff);
+            bool used=false;
+            CheckRetainedRequest(id,ref used);
+            if(!used)return id;
+        }
+    }
     internal Func<JsonElement,Func<bool>,CancellationToken,Task<object>>? AccessWorker,UpdateWorker;
     // Keep sessions alive throughout idle and REC checks. Account changes can
     // revoke approval until the last instant, so serialize admission with it.
@@ -133,6 +145,8 @@ internal sealed class LanConsole(string root, LanAccounts accounts, LanEndpoint 
     private readonly SemaphoreSlim taskSlots=new(6);
     private const string Cookie="__Host-ECC";
     private int disposed;
+    partial void PublishNames(IPAddress address,string id);
+    partial void WithdrawNames();
     public string Url {get;private set;}="";
 
     public string Fingerprint {get;private set;}="";
@@ -196,6 +210,7 @@ internal sealed class LanConsole(string root, LanAccounts accounts, LanEndpoint 
             await host.StartAsync(token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
             commitCertificate();
+            PublishNames(nic.Address,adapterId);
             DesktopTrace.Log("CONTEXT",Area,"Browser control started on the selected private subnet with individual sign-in.");
         }catch(Exception e){
             DesktopTrace.Log("ERROR",Area,"Could not start browser control ("+e.GetType().Name+"). Check the network adapter, HTTPS and port.");
@@ -214,6 +229,14 @@ internal sealed class LanConsole(string root, LanAccounts accounts, LanEndpoint 
         if(c.Request.Method!="HEAD")await stream.CopyToAsync(c.Response.Body,c.RequestAborted);
         return true;
     }
+    // Only top-level page routes get human-readable errors. Never echo request data
+    // or turn a denied API or script request into a document.
+    private static Task PageRefusal(HttpContext c,int status,string message){
+        c.Response.StatusCode=status;
+        if(c.Request.Method!="GET"||c.Request.Path.Value is not ("/" or "/ecc" or "/desktop"))return Task.CompletedTask;
+        c.Response.ContentType="text/plain; charset=utf-8";
+        return c.Response.WriteAsync(message,c.RequestAborted);
+    }
     private async Task Handle(HttpContext c)
     {
         var q=c.Request;
@@ -224,12 +247,18 @@ internal sealed class LanConsole(string root, LanAccounts accounts, LanEndpoint 
         r.Headers.XContentTypeOptions="nosniff";
         r.Headers["Referrer-Policy"]="no-referrer";
         if(disposed!=0||lifetime.IsCancellationRequested||!q.IsHttps||!IsPrivate(peer)||!subnet.Contains(peer!)||
-           !endpoint.Urls.Contains("https://"+q.Host.Value,StringComparer.OrdinalIgnoreCase)||q.QueryString.HasValue){r.StatusCode=403;return;}
+           !endpoint.Urls.Contains("https://"+q.Host.Value,StringComparer.OrdinalIgnoreCase)||q.QueryString.HasValue){
+            await PageRefusal(c,403,"Address rejected. Copy the full active HTTPS link from ECC Browser access, including the port and no query string. Connect on the selected private network.");
+            return;
+        }
         var path=q.Path.Value;
         var access=q.Method=="GET"&&q.Cookies[Cookie] is {Length:64} session?accounts.Resolve(session):null;
         using var lease=(q.Method=="GET"?(access?.Ecc==true?desktopAssets:assets):q.Method=="POST"&&path=="/api/status"?statusReads:requests).AttemptAcquire();
-        if(!lease.IsAcquired){r.StatusCode=429;return;}
-        if(!StillLocal(c.Connection.LocalIpAddress)){r.StatusCode=403;return;}
+        if(!lease.IsAcquired){await PageRefusal(c,429,"Too many requests. Wait 10 seconds and reload the page.");return;}
+        if(!StillLocal(c.Connection.LocalIpAddress)){
+            await PageRefusal(c,403,"Network address changed. Check the selected adapter and restart Browser access in ECC.");
+            return;
+        }
         if(q.Method=="GET"){
             if(await PanelAsset(c))return;
             if(path is "/patch.png" or "/branding/patch.png" or "/branding/logo.png"){
@@ -248,7 +277,7 @@ internal sealed class LanConsole(string root, LanAccounts accounts, LanEndpoint 
                     else r.StatusCode=401;
                     return;
                 }
-                if(!access.Ecc){r.StatusCode=403;return;}
+                if(!access.Ecc){await PageRefusal(c,403,"This account cannot open ECC. Return to /ecc or ask the Owner to review browser permissions.");return;}
                 if(path=="/desktop"){
                     r.Headers.ContentSecurityPolicy=Policy.Replace("style-src 'self'","style-src 'self'"+WindowStyle);
                     r.ContentType="text/html; charset=utf-8";
@@ -331,7 +360,7 @@ internal sealed class LanConsole(string root, LanAccounts accounts, LanEndpoint 
             // Keep account names, cookies and untrusted payloads out of links.
             int feedbackId=0;
             void Track(string family,string op,string target){
-                feedbackId=1+(Interlocked.Increment(ref journalSequence)&0x3fff_ffff);
+                feedbackId=NextBrowserRequest();
                 var profile=target.Length==0?"":$" for [{target}]";
                 requestArea=$"Browser tools · {family} {op}{profile} · request {feedbackId}";
             }
@@ -376,7 +405,7 @@ internal sealed class LanConsole(string root, LanAccounts accounts, LanEndpoint 
                 // Only the authenticated host can issue this number. Never accept an
                 // ID from request JSON or send a password to the deferred worker.
                 if(op=="InstallUpdate"){
-                    feedbackId=1+(Interlocked.Increment(ref journalSequence)&0x3fff_ffff);
+                    feedbackId=NextBrowserRequest();
                     requestArea=$"Browser update admission · request {feedbackId}";
                     LinkFailure();
                     DesktopTrace.Log("DEBUG",requestArea,"Checking the Owner confirmation before reviewing the staged version.");
@@ -442,7 +471,7 @@ internal sealed class LanConsole(string root, LanAccounts accounts, LanEndpoint 
             }
             if(path=="/api/journal"){
                 action="journal";
-                requestArea="Browser Journal · request "+Interlocked.Increment(ref journalSequence);
+                requestArea="Browser Journal · request "+NextBrowserRequest();
                 DesktopTrace.Log("DEBUG",requestArea,"Checking current Owner access and Journal request fields.");
                 if(accounts.JournalReader(token,grant) is not {} reader){
                     DesktopTrace.Log("CONTEXT",requestArea,"Journal access requires an active Owner with logs permission.");
@@ -951,6 +980,7 @@ internal sealed class LanConsole(string root, LanAccounts accounts, LanEndpoint 
     public async ValueTask DisposeAsync()
     {
         if(Interlocked.Exchange(ref disposed,1)!=0)return;
+        WithdrawNames();
         stop.Cancel();
 
         try{
