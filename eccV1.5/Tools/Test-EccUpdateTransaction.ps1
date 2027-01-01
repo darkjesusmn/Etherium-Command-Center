@@ -106,6 +106,11 @@ try{
     $payload=@(foreach($path in $managed){"$($next[$path]) $path"})
     $apply={Copy-EccBackupTree $payload $candidate $app -ApplyPayload}
     $options=@{Root=$app;ApplyVerified=$apply;RequiredBytes=4096L;VerifiedTargets=$managed;PreviousVersion='1.0.0';VerifiedReaderDigest=$next[$reader]}
+    # Finish setup writes explicitly before measuring the read-only control.
+    # Pin directory timestamps to known values so a subsequent write is observable.
+    $dirs='Games\Dedicated\backups','Games\Dedicated','Games','Profiles','Logs'
+    $stamp=[datetime]::new(2020,1,1,0,0,0,[DateTimeKind]::Utc)
+    foreach($relative in $dirs){[IO.Directory]::SetLastWriteTimeUtc("$app\$relative",$stamp)}
     # A directory's first timestamp lookup after fixture creation can deliver
     # Changed on the parent watcher. Measure that read alone before ECC starts.
     $control=[HyWatch]::new($app)
@@ -227,7 +232,9 @@ try{
     foreach($relative in $beforeTimes.Keys){
         Check "unchanged-$relative" ($beforeTimes[$relative] -eq [IO.Directory]::GetLastWriteTimeUtc("$app\$relative").Ticks)
     }
-    Check 'zero-protected-events' (!($events -match '\|(Games|Profiles|Logs)(\\|$)|\|(Modules\\Unrelated\.psm1|Customer\.txt|Config\\access\.bin)$'))
+    $unexpected=@($events -match '\|(Games|Profiles|Logs)(\\|$)|\|(Modules\\Unrelated\.psm1|Customer\.txt|Config\\access\.bin)$')
+    if($unexpected.Count){throw "Failed zero-protected-events $($unexpected -join ', ')"}
+    Check 'zero-protected-events' ($unexpected.Count -eq 0)
     Check 'zero-transient-protected-payloads' (!($events -match '\\(Files|Probe)\\(Games|Profiles|Config|Logs|Requirements|Customer\.txt|Modules\\Unrelated\.psm1)(\\|$)'))
     foreach($file in $inputs.Keys){if((Hash "$repo\$file") -ne $inputs[$file]){throw "Refresh changed input $file"}}
 }finally{
