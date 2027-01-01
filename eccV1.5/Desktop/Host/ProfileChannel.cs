@@ -11,7 +11,7 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
     private readonly SemaphoreSlim gate = new(1);
     private int generation;
     private bool picking;
-    // Only portable defaults can leave ECC through the template picker.
+    // Only portable defaults may enter the exported template.
     internal static string ExportTemplate(JsonElement options){
         var text=options.GetProperty("template").GetString()??"";
         if(text.Length==0||Encoding.UTF8.GetByteCount(text)>16384)throw new InvalidDataException();
@@ -55,7 +55,7 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
             var name=options.GetProperty("filename").GetString()!;
             if(!System.Text.RegularExpressions.Regex.IsMatch(name,@"\A[a-zA-Z0-9_-]{1,32}\.ecc-profile\.json\z"))throw new InvalidDataException();
             await Task.Yield();
-            using var picker=new SaveFileDialog{Title="Export profile template to a new file",InitialDirectory=dataRoot,
+            using var picker=new SaveFileDialog{Title="Export profile template to ECC Exports",InitialDirectory=StorageInventory.ExportFolder(dataRoot),
                 FileName=name,Filter="ECC profile template (*.ecc-profile.json)|*.ecc-profile.json",DefaultExt="ecc-profile.json",
                 AddToRecent=false,RestoreDirectory=true,DereferenceLinks=false,OverwritePrompt=false,CheckWriteAccess=false};
             if(page!=generation||token.IsCancellationRequested||picker.ShowDialog(Form.ActiveForm)!=DialogResult.OK||page!=generation){
@@ -63,29 +63,11 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
                 return JsonSerializer.Serialize(new{requestId,ok=true,cancelled=true});
             }
             var path=picker.FileName;
-            await Task.Run(()=>{
-                var directory=Path.GetDirectoryName(path)!;
-                if(!path.EndsWith(".ecc-profile.json",StringComparison.OrdinalIgnoreCase)||!AccessibleFolder(directory)||
-                    path.AsSpan(2).Contains(':')||Path.GetFullPath(path).StartsWith(Path.Combine(dataRoot,"Profiles")+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException();
-                // Publish only a fully flushed template. A collision must never replace another file.
-                var temp=Path.Combine(directory,".ecc-export-"+Guid.NewGuid().ToString("N")+".tmp");
-                bool created=false;
-                try{
-                    using(var stream=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
-                        created=true;
-                        stream.Write(Encoding.UTF8.GetBytes(text));
-                        stream.Flush(true);
-                    }
-                    token.ThrowIfCancellationRequested();
-                    File.Move(temp,path);
-                    created=false;
-                }finally{if(created)File.Delete(temp);}
-            },token);
+            await Task.Run(()=>StorageInventory.PublishExport(dataRoot,path,".ecc-profile.json",Encoding.UTF8.GetBytes(text),token),token);
             DesktopTrace.Log("CONTEXT",area,"Saved portable profile settings. Paths and credentials were excluded.");
             return JsonSerializer.Serialize(new{requestId,ok=true,cancelled=false});
-        }catch(InvalidDataException){return Fail("Check the profile template and select a new .ecc-profile.json file outside Profiles.");}
-        catch(Exception){return Fail("Could not export. Choose a new filename in a writable local folder.");}
+        }catch(InvalidDataException){return Fail("Check the profile template and select a new .ecc-profile.json file in ECC Exports.");}
+        catch(Exception){return Fail("Could not export. Choose a new filename directly in ECC Exports.");}
         finally{picking=false;DesktopTrace.Log("PERF",area,"Template export including file selection",elapsed.Elapsed.TotalMilliseconds);}
     }
     internal static bool IsProfileFolder(string path)
@@ -223,7 +205,9 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
 
     private string LayoutRequest(string type,JsonElement body,int requestId)
     {
-        var dir=Directory.CreateDirectory(Path.Combine(dataRoot,"Config"));
+        var folder=Path.Combine(dataRoot,"Config");
+        if(type!="layout.load"||!Directory.Exists(folder))StorageInventory.CheckOwnership(dataRoot);
+        var dir=Directory.CreateDirectory(folder);
         var file=Path.Combine(dir.FullName,"DesktopLayouts.json");
         var info=new FileInfo(file);
         if(dir.Attributes.HasFlag(FileAttributes.ReparsePoint)||info.LinkTarget!=null||
@@ -241,7 +225,11 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
         if(bytes.Length>2*1024*1024)throw new InvalidDataException();
         var temp=file+"."+Guid.NewGuid().ToString("N");
         try{
-            File.WriteAllBytes(temp,bytes);
+            using(var output=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
+                output.Write(bytes);
+                output.Flush(true);
+            }
+            StorageInventory.CheckOwnership(dataRoot);
             File.Move(temp,file,true);
         }finally{if(File.Exists(temp))File.Delete(temp);}
         return JsonSerializer.Serialize(new{requestId,ok=true});
@@ -565,13 +553,13 @@ internal sealed class ProfileChannel(string root, string dataRoot, CancellationT
     private ProcessStartInfo WorkerInfo(bool config,string action){
         var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
         {
-            WorkingDirectory=root, UseShellExecute=false, CreateNoWindow=true,
+            WorkingDirectory=dataRoot, UseShellExecute=false, CreateNoWindow=true,
             RedirectStandardInput=true, RedirectStandardOutput=true, RedirectStandardError=true,
             StandardInputEncoding=new UTF8Encoding(false), StandardOutputEncoding=Encoding.UTF8
         };
         info.Environment.Remove("PSModulePath");
         foreach (string arg in new[]{"-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass",
-            "-File",Path.Combine(root,"Desktop",config ? "ConfigBridge.ps1" : "ProfileBridge.ps1"),"-Action",action,"-Root",dataRoot})
+            "-File",Path.Combine(dataRoot,"Desktop",config ? "ConfigBridge.ps1" : "ProfileBridge.ps1"),"-Action",action,"-Root",dataRoot})
             info.ArgumentList.Add(arg);
         return info;
     }

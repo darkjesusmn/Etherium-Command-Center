@@ -1,8 +1,15 @@
 #requires -Version 7.2
 $ErrorActionPreference='Stop'
 $test=Join-Path $PSScriptRoot ("Host/obj/update-download-"+[guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $test | Out-Null
+$base=[IO.Path]::GetFullPath("$PSScriptRoot/Host/obj")
+foreach($dir in $PSScriptRoot,"$PSScriptRoot/Host",$base){
+    if((Test-Path -LiteralPath $dir) -and ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Linked fixture directory'}
+}
+$test=(New-Item -ItemType Directory -Path $test).FullName
+try {
 Copy-Item "$PSScriptRoot/Host/EccUpdateDownload.cs","$PSScriptRoot/Host/EccUpdateVerifier.cs" $test
+$guards=& "$PSScriptRoot/Test-StorageGuards.ps1" -IncludeDiagnostics
+"using System.Runtime.InteropServices;using Microsoft.Win32.SafeHandles;using System.Text.Json;using System.Text;namespace Ecc.Desktop;$guards" | Set-Content "$test/Guards.cs"
 @"
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup><EmbeddedResource Include="$PSScriptRoot/Host/Ecc.UpdateFiles.txt" LogicalName="Ecc.UpdateFiles.txt" /></ItemGroup>
@@ -17,9 +24,10 @@ Copy-Item "$PSScriptRoot/Host/EccUpdateDownload.cs","$PSScriptRoot/Host/EccUpdat
   <ItemGroup><EmbeddedResource Include="test.pem" LogicalName="Ecc.UpdatePublicKey.pem" /></ItemGroup>
 </Project>
 "@ | Set-Content "$test/Test.csproj"
+$inventory=Get-Content "$PSScriptRoot/Host/Ecc.UpdateFiles.txt"
 $zip=[IO.Compression.ZipFile]::Open("$test/test.zip",'Create')
 try {
-    foreach ($path in Get-Content "$PSScriptRoot/Host/Ecc.UpdateFiles.txt") {
+    foreach ($path in $inventory) {
         $entry=$zip.CreateEntry($path).Open()
         try { $entry.WriteByte(42) } finally { $entry.Dispose() }
     }
@@ -41,6 +49,7 @@ using Ecc.Desktop;
 using System.Net;
 
 var fixture = new Fixture(args[0]);
+long expanded = long.Parse(args[1]); // One fixture byte per manifest entry.
 using var client = new HttpClient(fixture);
 var progress = new Reporter();
 Task<string> Stage(string name, string version = "2.0.0", Func<string,long>? available = null) =>
@@ -48,7 +57,7 @@ Task<string> Stage(string name, string version = "2.0.0", Func<string,long>? ava
 var path = await Stage("valid");
 if(EccUpdateDownload.VerifyOffline(path,"Stable",CancellationToken.None)!="2.0.0")throw new Exception("Offline check");
 var length = new FileInfo(path).Length;
-if(progress.Measured!=(length,176L))throw new Exception("Verified sizes were not reported");
+if(progress.Measured!=(length,expanded))throw new Exception("Verified sizes were not reported");
 // Completion includes the public release filename. Intermediate samples may
 // include a rate and ETA, but the final sample must never report time left.
 var complete = $"Downloading ECC update (100%, {length} of {length} bytes) · ECC-2.0.0-win-x64.zip";
@@ -59,7 +68,7 @@ if (!progress.Messages.Contains("Downloading ECC update") ||
     throw new Exception("Expected one complete byte count and release filename before verification.");
 Console.WriteLine("PASS download completion includes the exact byte count and public filename before verification");
 progress.Measured=default;
-if (fixture.Requests != 6 || await Stage("valid",available:_=>throw new Exception("Cache probed")) != path || fixture.Requests != 6 || progress.Measured!=(length,176L))
+if (fixture.Requests != 6 || await Stage("valid",available:_=>throw new Exception("Cache probed")) != path || fixture.Requests != 6 || progress.Measured!=(length,expanded))
     throw new Exception("Cache miss");
 File.WriteAllBytes(path,new byte[checked((int)new FileInfo(path).Length)]);
 try { EccUpdateDownload.VerifyOffline(path,"Stable",CancellationToken.None); throw new Exception("Offline tamper accepted"); }
@@ -209,5 +218,17 @@ sealed class UnknownLength(byte[] bytes) : MemoryStream(bytes)
     public override bool CanSeek => false;
 }
 '@ | Set-Content "$test/Program.cs"
-dotnet run --project "$test/Test.csproj" -- $test
-if($LASTEXITCODE){throw 'Update download fixtures failed'}
+$previousAddGlobalTools=$env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH
+try {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH='false'
+    dotnet run --project "$test/Test.csproj" --disable-build-servers -- $test $inventory.Count
+    if($LASTEXITCODE){throw 'Update download fixtures failed'}
+} finally {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=$previousAddGlobalTools
+}
+} finally {
+    if((Split-Path (Resolve-Path -LiteralPath $test).Path) -ne $base -or (Split-Path $test -Leaf) -notmatch '^update-download-[a-f0-9]{32}$' -or
+       ((Get-Item -LiteralPath $test -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+       (Get-ChildItem -LiteralPath $test -Force -Recurse -Attributes ReparsePoint)){throw 'Unsafe download fixture path'}
+    Remove-Item -LiteralPath $test -Recurse -Force
+}

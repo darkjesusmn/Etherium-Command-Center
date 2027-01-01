@@ -27,7 +27,7 @@ function Set-PzMod {
         $name=[IO.Path]::GetFileName($path)
         if($path -cne $Inventory.configPath -or [IO.Path]::GetExtension($path) -ne '.ini' -or
            [Ecc.ConfigFiles]::PathFor($dir,$name) -cne $path){Refuse 'Select a local server INI file.'}
-        $source=[Ecc.ConfigFiles]::Read($path,$null)
+        $source=[Ecc.ConfigFiles]::ReadExistingConfig($path,$null)
         if($source.Hash -cne $Inventory.configHash){Refuse 'The server INI changed. Refresh Mods & Workshop first.'}
         if($batch){
             $lookup=@{};$selected=@{};$enabled=@{}
@@ -58,10 +58,9 @@ function Set-PzMod {
             }
             $text=Edit-PzKeys $source.Text $source.NewLine $op '' '' $null $false $rows
             if($text -ceq $source.Text){Refuse 'No matching changes. Refresh the inventory.'}
-            $saved=[Ecc.ConfigFiles]::Save($dir,$name,$text,$source.Hash,$source.CodePage,$source.Bom,$null)
-            $backup=[IO.Path]::GetFileName($saved.Backup)
+            $saved=[Ecc.ConfigFiles]::SaveExistingConfig($Root,$dir,$name,$text,$source.Hash,$source.CodePage,$source.Bom,$null)
             $failed=$false
-            return @{message="$($op)d $($rows.Count) mods for the next start. INI backup: $backup";configHash=$saved.Hash;backupName=$backup}
+            return @{message="$($op)d $($rows.Count) mods for the next start.";configHash=$saved.Hash}
         }
         $targets=@($Inventory.mods | Where-Object { [string]$_.id -ceq $id -and [string]$_.workshopId -ceq $workshop })
         if($targets.Count -ne 1 -or $targets[0].ambiguous){Refuse 'The mod is missing or ambiguous. Refresh and check duplicate IDs.'}
@@ -89,7 +88,7 @@ function Set-PzMod {
         $removeWorkshop=$op -eq 'Uninstall' -and $target.subscribed -and !$shared
         $text=Edit-PzKeys $source.Text $source.NewLine $op $id $workshop $target $removeWorkshop
         if($text -ceq $source.Text){Refuse 'No matching change was found. Refresh Mods & Workshop.'}
-        $saved=[Ecc.ConfigFiles]::Save($dir,$name,$text,$source.Hash,$source.CodePage,$source.Bom,$null)
+        $saved=[Ecc.ConfigFiles]::SaveExistingConfig($Root,$dir,$name,$text,$source.Hash,$source.CodePage,$source.Bom,$null)
         $message=switch($op){
             Enable {'Enabled in the server INI. Changes apply on the next start.'}
             Disable {'Disabled in the server INI. Workshop subscriptions and files were kept.'}
@@ -99,7 +98,7 @@ function Set-PzMod {
             }
         }
         $failed=$false
-        return @{message=$message;configHash=$saved.Hash;backupName=[IO.Path]::GetFileName($saved.Backup)}
+        return @{message=$message;configHash=$saved.Hash}
     }catch{$failed=$_;throw}
     finally{
         if($script:eccWork){Complete-EccSpan 'Set-PzMod' $watch $failed}
@@ -178,7 +177,7 @@ function Add-PzSelection($Inventory,$Request,$Rows,[string]$WorkshopId){
         $dir=[IO.Path]::GetDirectoryName($path)
         $name=[IO.Path]::GetFileName($path)
         if($name -notmatch '\.ini$' -or [Ecc.ConfigFiles]::PathFor($dir,$name) -cne $path){Refuse 'Invalid server INI.'}
-        $source=[Ecc.ConfigFiles]::Read($path,$null)
+        $source=[Ecc.ConfigFiles]::ReadExistingConfig($path,$null)
         if($source.Hash -cne $Inventory.configHash){Refuse 'The server INI changed. Refresh before adding mods.'}
         $text=$source.Text
         $ids=@($Request.modIds)
@@ -208,11 +207,11 @@ function Add-PzSelection($Inventory,$Request,$Rows,[string]$WorkshopId){
         $text=Edit-PzKeys $text $source.NewLine 'Enable' '' '' $null $false $selection.ToArray()
         $saved=$null
         if($text -cne $source.Text){
-            $saved=[Ecc.ConfigFiles]::Save($dir,$name,$text,$source.Hash,$source.CodePage,$source.Bom,$null)
+            $saved=[Ecc.ConfigFiles]::SaveExistingConfig($Root,$dir,$name,$text,$source.Hash,$source.CodePage,$source.Bom,$null)
         }
         $failed=$false
         $message=if(!$saved){'Selected IDs are already configured.'}elseif($WorkshopId){'Added to the server INI. Project Zomboid will request the Workshop files on the next Steam-enabled start.'}else{'Added local mods to the server INI.'}
-        return @{message=$message;backupName=[IO.Path]::GetFileName($saved.Backup)}
+        return @{message=$message}
     }catch{$failed=$_;throw}
     finally{
         if($script:eccWork){Complete-EccSpan 'Add-PzSelection' $watch $failed}

@@ -1,10 +1,15 @@
 # Desktop worker only. Never return file text, parsed secrets, launch arguments
 # or raw exceptions to the web UI. Changes run under the profile revision lock.
-function Get-ConfigLaunchArguments($p,$game,$folder){
+function Get-ConfigLaunchArguments($p,$game,$folder,$PortableRoot=$script:Root){
     $line=[string]$p.LaunchArgs
     $exe=[string]$p.Executable
     if($line -match '[\r\n\x00]|\\\"' -or $exe -match '\.lnk$'){
         Fail 'Review the server launcher and quoting before choosing the active config.'
+    }
+    if($game -eq '7DaysToDie' -and $exe -eq '7DaysToDieServer.exe'){
+        . "$PSScriptRoot\ManagedLauncher.ps1"
+        try{return Get-DesktopSevenArguments $line}
+        catch{Fail 'Check the dedicated server options. Remove duplicate switches and review the config path.'}
     }
     if($exe -notmatch '\.(bat|cmd)$'){return $line}
     # Read only one literal server invocation. Never execute or expand a script.
@@ -12,15 +17,22 @@ function Get-ConfigLaunchArguments($p,$game,$folder){
     $plan=$null
     if($p.EccDesktop.launch -eq 'Managed copy'){
         . "$PSScriptRoot\ManagedLauncher.ps1"
-        $plan=Invoke-DesktopLauncher -Profile $p -Operation Inspect
+        $plan=Invoke-DesktopLauncher -Profile $p -Operation Inspect -PortableRoot $PortableRoot
         if($plan.state -ne 'Ready'){Fail $ambiguous}
-        $exe=$plan.managedFile
+        $path=Get-DesktopManagedBatchPath $plan.managedFile -PortableRoot $PortableRoot
+    }else{
+        $path=LocalPath ([IO.Path]::Combine($folder,$exe))
+        if(!$path.StartsWith($folder.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)){Fail $ambiguous}
     }
-    $path=LocalPath ([IO.Path]::Combine($folder,$exe))
-    if(!$path.StartsWith($folder.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)){Fail $ambiguous}
     $batch=[Ecc.ConfigFiles]::Read($path,$null)
     if($batch.Text.Length -gt 65536 -or $batch.Text -match '[^\x09\x0a\x0d\x20-\x7e]' -or
        ($plan -and $batch.Hash -cne $p.EccDesktop.managedLauncher.copyHash)){Fail $ambiguous}
+    if($game -eq '7DaysToDie'){
+        . "$PSScriptRoot\ManagedLauncher.ps1"
+        if(($plan -and $plan.sevenDefault) -or (!$plan -and (Test-DesktopSevenDefault $batch))){
+            try{return Get-DesktopSevenArguments $line}catch{Fail $ambiguous}
+        }
+    }
     $command=if($game -eq 'ProjectZomboid'){
         '^(?:"\.\\jre(?:32|64)\\bin\\java\.exe"|java(?:\.exe)?)\s+(?:[^\r\n]*?\s+)?zombie\.network\.GameServer(?=\s|$)'
     }else{
@@ -29,6 +41,7 @@ function Get-ConfigLaunchArguments($p,$game,$folder){
     $tail=$null
     foreach($raw in (($batch.Text -replace '[ \t]+\^\r?\n[ \t]*',' ') -split '\r?\n')){
         $entry=$raw.Trim() -replace '^@',''
+        if($game -eq 'ProjectZomboid' -and $exe -eq 'ProjectZomboidServer.bat' -and $entry -eq 'SET _JAVA_OPTIONS='){continue}
         if(!$entry -or $entry -match '^(?:echo off|pause|setlocal(?: enableextensions)?|cd /d "%~dp0"|set (?:"?SteamAppId=\d+"?|PZ_CLASSPATH=[^%&|<>^!"]+)|(?:rem |::)[^&|<>^]*)$'){continue}
         if($null -ne $tail -or $entry -notmatch $command){Fail $ambiguous}
         $prefix=$Matches[0]
@@ -49,8 +62,8 @@ function Get-ConfigLaunchArguments($p,$game,$folder){
     return $tail
 }
 
-function Resolve-ActiveGameConfig($p,$game,$folder,$inactive,[ref]$Launch){
-    $line=Get-ConfigLaunchArguments $p $game $folder
+function Resolve-ActiveGameConfig($p,$game,$folder,$inactive,[ref]$Launch,$PortableRoot=$script:Root){
+    $line=Get-ConfigLaunchArguments $p $game $folder $PortableRoot
     if($null -ne $Launch){$Launch.Value=$line}
     $pz=$game -eq 'ProjectZomboid'
     $conflict='Review Config path, ConfigRoot and the effective server command. Keep one matching target and remove duplicate switches.'
@@ -105,7 +118,7 @@ function Resolve-ActiveGameConfig($p,$game,$folder,$inactive,[ref]$Launch){
         else{$target=[IO.Path]::Combine($root,'servertest.ini')}
     }elseif($options.configfile){
         $target=LocalPath ([IO.Path]::Combine($working,$options.configfile))
-    }elseif($selected){$target=$selected}
+    }elseif($selected -and !$p.Executable){$target=$selected}
     else{$target=[IO.Path]::Combine($working,'serverconfig.xml')}
     $parent=[IO.Path]::GetDirectoryName($target)
     $name=[IO.Path]::GetFileName($target)
@@ -115,18 +128,18 @@ function Resolve-ActiveGameConfig($p,$game,$folder,$inactive,[ref]$Launch){
     [Ecc.ConfigFiles]::PathFor($parent,$name)
 }
 
-function Resolve-CredentialConfig($p,$game,[ref]$Launch){
+function Resolve-CredentialConfig($p,$game,[ref]$Launch,$PortableRoot=$script:Root){
     $folder=LocalPath $p.FolderPath
     # Imported profiles can bypass discovery. Reject inactive directory segments
     # before choosing a default file, including a separate Zomboid config root.
-    $inactive='(?:^|[\\/])(?:backups?|archives?|archived|old|\.bak)(?:[ _.-][^\\/]*)?(?:[\\/]|$)'
+    $inactive='(?:^|[\\/])(?:old(?:[ _.-][^\\/]*)?|\.ecc-(?:server-update-|[^\\/]*staging)[^\\/]*|(?:[^\\/]*[ _.-])?(?:backups?|archives?|archived|bak|rollback)(?:[ _.-][^\\/]*)?)(?:[\\/]|$)'
     if($folder -match $inactive -or ($p.Executable -and [IO.Path]::GetDirectoryName([string]$p.Executable) -match $inactive) -or
        ($p.EccDesktop.config -and [IO.Path]::GetDirectoryName([string]$p.EccDesktop.config) -match $inactive)){
         Fail 'Select the active server installation and config outside backup or archive folders.'
     }
     switch($game){
         Minecraft { $name='server.properties' }
-        {$_ -in 'ProjectZomboid','7DaysToDie'} {return Resolve-ActiveGameConfig $p $game $folder $inactive $Launch}
+        {$_ -in 'ProjectZomboid','7DaysToDie'} {return Resolve-ActiveGameConfig $p $game $folder $inactive $Launch $PortableRoot}
         Palworld {
             $name='PalWorldSettings.ini'
             $folder=LocalPath ([IO.Path]::Combine($folder,'Pal\Saved\Config\WindowsServer'))
@@ -142,6 +155,57 @@ function Resolve-CredentialConfig($p,$game,[ref]$Launch){
     [Ecc.ConfigFiles]::PathFor($folder,$name)
 }
 
+function Edit-EccTelnetXml([string]$Text,$Settings,[bool]$Write){
+    # XML identifies the actual attributes, including their source positions.
+    # Serializing the whole document would rewrite unrelated entities, spacing,
+    # quote styles and line endings. Apply only the matched spans, last first.
+    $values=@{}
+    $edits=[Collections.Generic.List[object]]::new()
+    $reader=[Xml.XmlTextReader]::new([IO.StringReader]::new($Text))
+    $reader.XmlResolver=$null
+    $reader.DtdProcessing=[Xml.DtdProcessing]::Prohibit
+    $reader.Normalization=$true
+    $line=1
+    $offset=0
+    $breaks=[char[]]@(13,10)
+    $attribute=[regex]'\Gvalue\s*=\s*(["''])'
+    try{
+        while($reader.Read()){
+            if($reader.NodeType -ne [Xml.XmlNodeType]::Element){continue}
+            if($reader.Depth -eq 0 -and ($reader.Name -cne 'ServerSettings' -or $reader.NamespaceURI)){throw 'root'}
+            if($reader.Depth -ne 1 -or $reader.LocalName -ine 'property'){continue}
+            $key=$reader.GetAttribute('name')
+            if(!$key -or $Settings.Keys -notcontains $key){continue}
+            if($reader.Name -cne 'property' -or $reader.NamespaceURI -or $key -cnotin 'TelnetPassword','TelnetPort','TelnetEnabled' -or
+               $values.ContainsKey($key) -or !$reader.MoveToAttribute('value')){throw 'ambiguous'}
+            $values[$key]=$reader.Value
+            if(!$Write -or [string]::Equals($reader.Value,[string]$Settings[$key],[StringComparison]::Ordinal)){continue}
+            while($line -lt $reader.LineNumber){
+                $pos=$Text.IndexOfAny($breaks,$offset)
+                if($pos -lt 0){throw 'position'}
+                $offset=$pos+1
+                if($Text[$pos] -eq [char]13 -and $Text[$offset] -eq [char]10){$offset++}
+                $line++
+            }
+            $match=$attribute.Match($Text,($offset+$reader.LinePosition-1))
+            if(!$match.Success){throw 'attribute'}
+            $start=$match.Index+$match.Length
+            $end=$Text.IndexOf($match.Groups[1].Value,$start,[StringComparison]::Ordinal)
+            if($end -lt $start){throw 'position'}
+            $value=[Security.SecurityElement]::Escape([Xml.XmlConvert]::VerifyXmlChars([string]$Settings[$key]))
+            $edits.Add(@{start=$start;length=($end-$start);value=$value})
+        }
+        if($values.Count -ne $Settings.Count){throw 'missing'}
+    }catch{
+        Fail 'Expected one valid entry per Telnet setting in serverconfig.xml. Review the selected XML in Config Editor.'
+    }finally{$reader.Dispose()}
+    for($i=$edits.Count-1;$i -ge 0;$i--){
+        $edit=$edits[$i]
+        $Text=$Text.Remove($edit.start,$edit.length).Insert($edit.start,$edit.value)
+    }
+    return @{text=$Text;values=$values}
+}
+
 function Edit-CredentialSettings($source,$game,$settings,$write){
     $text=$source.Text
     if([string]::IsNullOrWhiteSpace($text) -or $text.Contains([char]0)){
@@ -150,13 +214,7 @@ function Edit-CredentialSettings($source,$game,$settings,$write){
     if($game -eq 'Minecraft' -and $text -match '(?m)(?<!\\)(?:\\\\)*\\\r?$'){
         Fail 'Review multiline properties in Config Editor before syncing.'
     }
-    if($game -eq '7DaysToDie'){
-        $xml=[Xml.XmlDocument]::new()
-        $xml.PreserveWhitespace=$true
-        $xml.XmlResolver=$null
-        if($text -match '<!DOCTYPE'){Fail 'Unsupported server XML. Review it in Config Editor.'}
-        $xml.LoadXml($text)
-    }
+    if($game -eq '7DaysToDie'){return Edit-EccTelnetXml $text $settings $write}
     if($game -eq 'Palworld'){
         $rows=[regex]::Matches($text,'(?im)^[ \t]*OptionSettings[ \t]*=[ \t]*\(([^\r\n]*)\)[ \t]*\r?$')
         if($rows.Count -ne 1){Fail 'Expected one Palworld OptionSettings row. Review the INI in Config Editor.'}
@@ -170,13 +228,6 @@ function Edit-CredentialSettings($source,$game,$settings,$write){
     }
     $values=@{}
     foreach($key in $settings.Keys){
-        if($game -eq '7DaysToDie'){
-            $nodes=$xml.SelectNodes("/ServerSettings/property[@name='$key']/@value")
-            if($nodes.Count -ne 1){Fail 'Expected one entry per Telnet setting in serverconfig.xml.'}
-            $values[$key]=$nodes[0].Value
-            if($write){$nodes[0].Value=$settings[$key]}
-            continue
-        }
         $escaped=[regex]::Escape($key)
         $pattern=if($game -eq 'Palworld'){'(?i)(?:^|,)[ \t]*'+$escaped+'[ \t]*=[ \t]*("[^"]*"|[^,"]*)(?=,|$)'}
                  else{'(?m)^[ \t]*'+$escaped+'[ \t]*[=:][ \t]*([^\r\n]*)'}
@@ -209,7 +260,6 @@ function Edit-CredentialSettings($source,$game,$settings,$write){
         if($write){$text=$text.Remove($capture.Index,$capture.Length).Insert($capture.Index,$value)}
         if($write -and $game -eq 'Palworld'){$quoted=[regex]::Matches($text,'"([^"\\]|\\.)*"')}
     }
-    if($game -eq '7DaysToDie'){$text=$xml.OuterXml}
     if($game -eq 'Palworld'){$text=$source.Text.Remove($row.Index,$row.Length).Insert($row.Index,$text)}
     @{text=$text;values=$values}
 }
@@ -285,15 +335,15 @@ function Invoke-DesktopCredentials($p,$request){
         $settings[$keys[0]]=$secret
         $settings[$keys[1]]=[string]$port
         if($keys.Count -gt 2){$settings[$keys[2]]=if($game -eq 'Palworld'){'True'}else{'true'}}
-        $source=[Ecc.ConfigFiles]::Read($path,$null)
+        $source=[Ecc.ConfigFiles]::ReadExistingConfig($path,$null)
         $parsed=Edit-CredentialSettings $source $game $settings $write
         if($write){
             if($parsed.text -cne $source.Text){
                 if($game -in 'ProjectZomboid','7DaysToDie' -and (Resolve-CredentialConfig $p $game) -ne $path){
                     Fail 'The launch target changed. Verify the active config before applying credentials.'
                 }
-                $saved=[Ecc.ConfigFiles]::Save([IO.Path]::GetDirectoryName($path),[IO.Path]::GetFileName($path),$parsed.text,$source.Hash,$source.CodePage,$source.Bom,$null)
-                $source=[Ecc.ConfigFiles]::Read($path,$null)
+                $saved=[Ecc.ConfigFiles]::SaveExistingConfig($Root,[IO.Path]::GetDirectoryName($path),[IO.Path]::GetFileName($path),$parsed.text,$source.Hash,$source.CodePage,$source.Bom,$null)
+                $source=[Ecc.ConfigFiles]::ReadExistingConfig($path,$null)
                 if($source.Hash -cne $saved.Hash){Fail 'Config changed during verification. Rescan before continuing.'}
             }
             $parsed=Edit-CredentialSettings $source $game $settings $false

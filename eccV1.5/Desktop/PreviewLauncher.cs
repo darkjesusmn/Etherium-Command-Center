@@ -4,29 +4,27 @@ using System.Diagnostics;
 using System.Windows.Forms;
 
 internal static class PreviewLauncher {
-    private static string log;
+
     private static readonly string request = Guid.NewGuid().ToString("N");
+    private static readonly string parent = ParentRequest();
+    private static string ParentRequest() {
+        string value = Environment.GetEnvironmentVariable("ECC_UPDATE_REQUEST");
+        return value != null && System.Text.RegularExpressions.Regex.IsMatch(value, @"\A[a-f0-9]{32}\z") ? value : "none";
+    }
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern void OutputDebugString(string text);
     private static string stage = "package";
     private static string outcome = "failed";
     private static void WriteStartup(string level, string text) {
-        if (log == null) return;
-        try {
-            // This bootstrap runs before PowerShell has loaded ECC's local path guard.
-            string drive = Path.GetPathRoot(log);
-            if (drive.Length != 3 || new DriveInfo(drive).DriveType != DriveType.Fixed) return;
-            string part = drive;
-            foreach (string name in log.Substring(3).Split('\\')) {
-                part = Path.Combine(part, name);
-                if ((Directory.Exists(part) || File.Exists(part)) &&
-                    (File.GetAttributes(part) & FileAttributes.ReparsePoint) != 0) return;
-            }
-            Directory.CreateDirectory(Path.GetDirectoryName(log));
-            Guid parent;
-            string origin = Guid.TryParseExact(Environment.GetEnvironmentVariable("ECC_UPDATE_REQUEST"),"N",out parent)
-                ? parent.ToString("N") : "none";
-            File.AppendAllText(log, DateTime.Now.ToString("s")+"  ["+level+"] PreviewLauncher.cs | request="+request+
-                " parent="+origin+" stage="+stage+" attempt=1 target=Start-Preview.ps1 "+text+Environment.NewLine);
-        } catch (Exception) { Console.Error.WriteLine("ECC bootstrap log unavailable."); }
+        // The worker verifies game ownership before opening the startup journal.
+        // The native bootstrap must have no disk fallback if that check fails.
+        string line = "["+level+"] PreviewLauncher.cs | request="+request+" parent="+parent+" stage="+stage+
+            " attempt=1 target=Start-Preview.ps1 "+text;
+        // A windowed release build may have no console. Preserve a diagnostic
+        // stream for the debugger without requiring DEBUG or a writable folder.
+        try { Console.Error.WriteLine(line); } catch (IOException) { }
+        catch (ObjectDisposedException) { }
+        OutputDebugString(line+Environment.NewLine);
     }
     [STAThread]
     private static int Main(string[] args) {
@@ -42,7 +40,7 @@ internal static class PreviewLauncher {
                 script = Path.Combine(folder, "Start-Preview.ps1");
                 folder = location.Parent.FullName;
             }
-            log = Path.Combine(folder, "Logs", "Startup", "Preview.log");
+
             WriteStartup("DEBUG", "Checking the startup script before launching Windows PowerShell.");
             WriteStartup("CONTEXT", smoke ? "Starting local desktop checks." : "Starting the portable desktop.");
             if (args.Length != 0 && !smoke) {
@@ -71,10 +69,9 @@ internal static class PreviewLauncher {
                 outcome = process.ExitCode == 0 ? "completed" : "failed";
                 string status = "Startup worker exited with code "+process.ExitCode+".";
                 if (process.ExitCode != 0) {
-                    status += " Open Logs\\Startup\\Preview.log and check the last startup attempt before reopening ECC.";
+                    status += " Check that game folders are separate from ECC storage. If a startup log was created, review Logs\\Startup\\Preview.log.";
                     WriteStartup("ERROR",status);
-                    if (smoke) Console.Error.WriteLine(status);
-                    else if (hasWorkerError && String.IsNullOrEmpty(Environment.GetEnvironmentVariable("ECC_UPDATE_TOKEN")))
+                    if (!smoke && hasWorkerError && String.IsNullOrEmpty(Environment.GetEnvironmentVariable("ECC_UPDATE_TOKEN")))
                         MessageBox.Show(status, "Starting ECC", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
                 return process.ExitCode;
@@ -87,8 +84,7 @@ internal static class PreviewLauncher {
                 stage=="spawn" ? "Windows PowerShell did not start. Check Windows PowerShell access." :
                 "Windows PowerShell started but its exit is unconfirmed. Check Task Manager before reopening ECC.";
             WriteStartup("ERROR",reason);
-            if (smoke) Console.Error.WriteLine(reason);
-            else if (String.IsNullOrEmpty(Environment.GetEnvironmentVariable("ECC_UPDATE_TOKEN")))
+            if (!smoke && String.IsNullOrEmpty(Environment.GetEnvironmentVariable("ECC_UPDATE_TOKEN")))
                 MessageBox.Show(reason, "Starting ECC", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         } finally {

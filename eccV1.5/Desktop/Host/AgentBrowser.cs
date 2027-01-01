@@ -112,11 +112,12 @@ internal sealed partial class DesktopWindow
             var runtime = Path.Combine(requirements, "WebView2", "Runtime", version);
             var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(provider + "|" + origin)));
             var data = Path.Combine(root, "Desktop", "Host", "Data", "Agents", key);
-            var environment = await CoreWebView2Environment.CreateAsync(runtime, data).WaitAsync(token);
+            var environment = await PortableBrowser(runtime,data,null,token);
             if (!Active()) return;
             await browser.EnsureCoreWebView2Async(environment).WaitAsync(token);
             if (!Active()) return;
             var core = browser.CoreWebView2;
+            BindBrowserStorage(core,root,data);
             core.Settings.AreHostObjectsAllowed = false;
             core.Settings.IsWebMessageEnabled = false;
             core.Settings.AreDevToolsEnabled = false;
@@ -127,7 +128,6 @@ internal sealed partial class DesktopWindow
             core.Settings.AreDefaultScriptDialogsEnabled = false;
             core.NewWindowRequested += (_, e) => e.Handled = true;
             core.PermissionRequested += (_, e) => e.State = CoreWebView2PermissionState.Deny;
-            core.DownloadStarting += (_, e) => e.Cancel = true;
             core.LaunchingExternalUriScheme += (_, e) => e.Cancel = true;
             core.FrameNavigationStarting += (_, e) => e.Cancel = !Allowed(e.Uri);
             core.NavigationStarting += (_, e) => {

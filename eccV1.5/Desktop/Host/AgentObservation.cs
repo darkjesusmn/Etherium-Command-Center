@@ -8,7 +8,7 @@ internal static class AgentObservation
 {
     // The caller resolves the authorized profile. Never serialize a worker row,
     // including its roster, paths, login prompts, errors or console text.
-    internal static object Project(JsonElement packet,string prefix,string? dataRoot=null,object? recordingStatus=null)
+    internal static object Project(JsonElement packet,string prefix,string? dataRoot=null,object? recordingStatus=null,bool reportFailure=true)
     {
         const string area="Agent observation";
         var timer=Stopwatch.StartNew();
@@ -82,7 +82,9 @@ internal static class AgentObservation
             return new {prefix,state,uptimeSeconds,players,cpuPercent,ramGiB,logs=counts,
                 logReview,profile,queue,recording};
         } catch(InvalidDataException ex){
-            DesktopTrace.Log("ERROR",area,ex.Message==DuplicateProfile?DuplicateProfile:InvalidSnapshot);
+            // An attached agent request reports the refusal with its request ID.
+            // Standalone readers keep their existing local diagnostic.
+            if(reportFailure)DesktopTrace.Log("ERROR",area,ex.Message==DuplicateProfile?DuplicateProfile:InvalidSnapshot);
             throw;
         } finally {
             DesktopTrace.Log("PERF",area,"Scoped server projection duration",timer.Elapsed.TotalMilliseconds);
@@ -165,8 +167,8 @@ internal static class AgentObservation
     private static bool? Flag(JsonElement row,string name)=>Field(row,name).ValueKind switch {
         JsonValueKind.True=>true,JsonValueKind.False=>false,_=>null
     };
-    private const string DuplicateProfile="Server status lists this profile more than once. Refresh server status and verify the profile appears only once before retrying.";
-    private const string InvalidSnapshot="Server status is incomplete or invalid. Refresh server status and verify the selected profile before retrying.";
+    internal const string DuplicateProfile="Server status lists this profile more than once. Refresh server status and verify the profile appears only once before retrying.";
+    internal const string InvalidSnapshot="Server status is incomplete or invalid. Refresh server status and verify the selected profile before retrying.";
     private static InvalidDataException Invalid()=>new("Scoped server snapshot unavailable.");
     private static JsonElement Field(JsonElement row,string name)=>
         row.ValueKind==JsonValueKind.Object && row.TryGetProperty(name,out var value)?value:default;

@@ -116,7 +116,8 @@ async function run(){
     await click('.eo-tabs','Maintenance')
     const scope='.eo-maintenance'
     await page.selectOption(scope+' [name=prefix]','MC')
-    assert.equal(await page.isDisabled(scope+' [name=update]'),true)
+    assert.equal(await page.locator(scope+' [name=update]').count(),0)
+    assert.equal(await page.isDisabled(scope+' [name=backup]'),true)
     await click(scope,'Review maintenance')
     await page.evaluate(()=>{window.fixturePid={MC:++profiles.find(p=>p.prefix==='MC').pid}})
     await click('.eo-editor','Schedule maintenance')

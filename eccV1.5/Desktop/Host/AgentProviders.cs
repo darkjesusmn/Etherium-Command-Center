@@ -11,6 +11,7 @@ internal static class AgentProviders
     // The request handler also catches storage and permission failures. Mark only
     // exceptions already reported by this adapter so REC gets one operator alert.
     private static readonly object AlertSent = new();
+    private static readonly object HttpStatus = new();
     internal static bool Reported(Exception error) => error.Data.Contains(AlertSent);
     private const int ResponseLimit = 2 * 1024 * 1024;
     private static readonly HttpClient Client = new(new SocketsHttpHandler
@@ -31,25 +32,29 @@ internal static class AgentProviders
         DesktopTrace.Log("DEBUG",area,test?"Checking provider access with a model list request.":"Preparing a single provider chat request.");
         try{
             var result=await Query(provider,endpoint,model,key,prompt,test,token,handler).ConfigureAwait(false);
-            DesktopTrace.Log("CONTEXT",area,test?"The provider returned a readable model list.":"The provider returned a text response. Message contents were excluded.");
+            token.ThrowIfCancellationRequested();
+            DesktopTrace.Known("CONTEXT",area,test?"The provider returned a readable model list.":"The provider returned a text response. Message contents were excluded.");
             return result;
         }catch(OperationCanceledException) when(token.IsCancellationRequested){
-            DesktopTrace.Log("CONTEXT",area,"Provider request cancelled.");
+            DesktopTrace.Known("CONTEXT",area,"Provider request cancelled. ECC will not resend it.");
             throw;
         }catch(Exception ex){
             var reason=ex.Message switch {
                 "Choose a model and enter a message." or
+                "Messages are limited to 8000 characters." or
                 "Configure an API key before connecting." or
                 "The API key contains invalid characters." or
-                "The provider returned no text for this message." or
                 "Access denied. Check your API key and model permissions." or
                 "The API route or model was not found. Check the endpoint and model name." or
                 "Provider limit reached. Check your quota or try again later." or
                 "Could not complete the API request. Check connectivity and the 2 MB response limit." or
                 "Unexpected API format. Check the provider and API endpoint." => ex.Message,
+                "The provider returned no text for this message." => "The provider returned no text. Check model support and response format before retrying.",
                 "The provider took too long to respond." => "Provider timeout. Check the model service and its load before retrying.",
+                _ when ex.Data[HttpStatus] is int code => $"The provider returned HTTP {code}. Check service availability before retrying.",
                 _ => "No usable provider response. Check the selected API address, model and credentials before retrying."
             };
+            DesktopTrace.Known("CONTEXT",area,test?"The connection remains unverified.":"No usable reply was received. ECC will not resend this request.");
             DesktopTrace.MonitorError(area,reason+" No automatic resend.");
             ex.Data[AlertSent]=true;
             throw;
@@ -60,6 +65,7 @@ internal static class AgentProviders
     private static async Task<string> Query(string provider,string endpoint,string model,
         string key,string prompt,bool test,CancellationToken token,HttpMessageHandler? handler)
     {
+        token.ThrowIfCancellationRequested();
         var origin = provider switch
         {
             "local" or "hermes" => endpoint.TrimEnd('/'),
@@ -74,6 +80,8 @@ internal static class AgentProviders
             throw new InvalidDataException("The API key contains invalid characters.");
         if (!test && (string.IsNullOrWhiteSpace(model) || string.IsNullOrWhiteSpace(prompt)))
             throw new InvalidDataException("Choose a model and enter a message.");
+        if (!test && prompt.Length > 8000)
+            throw new InvalidDataException("Messages are limited to 8000 characters.");
 
         var path = test ? (provider == "local" ? "/api/tags" : "/v1/models") : provider switch
         {
@@ -106,16 +114,25 @@ internal static class AgentProviders
                     _ => JsonContent.Create(new { model, input = prompt, store = false, max_output_tokens = 2048 })
                 };
             }
+            deadline.Token.ThrowIfCancellationRequested();
             using var response = await (fixture ?? Client).SendAsync(request, deadline.Token).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
-                throw new InvalidDataException((int)response.StatusCode switch
+            deadline.Token.ThrowIfCancellationRequested();
+            if (!response.IsSuccessStatusCode) {
+                var failure=new InvalidDataException((int)response.StatusCode switch
                 {
                     401 or 403 => "Access denied. Check your API key and model permissions.",
                     404 => "The API route or model was not found. Check the endpoint and model name.",
                     429 => "Provider limit reached. Check your quota or try again later.",
                     _ => $"The provider returned HTTP {(int)response.StatusCode}."
                 });
-            using var document = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(deadline.Token).ConfigureAwait(false));
+                // The numeric HTTP status is safe to report. The reason phrase
+                // and response body can contain private provider data.
+                failure.Data[HttpStatus]=(int)response.StatusCode;
+                throw failure;
+            }
+            // Ambiguous content must never turn a refusal into a proposal.
+            using var document = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(deadline.Token).ConfigureAwait(false),
+                new JsonDocumentOptions { AllowDuplicateProperties = false });
             var root = document.RootElement;
             if (test)
             {

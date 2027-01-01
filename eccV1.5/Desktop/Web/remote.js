@@ -29,6 +29,7 @@
   if(!desktopSession){
     const id=name=>document.getElementById(name)
     const login=id('login'),connect=id('connect'),failure=id('failure')
+    id('link').textContent='Checking session…'
     id('host').textContent=location.host
     const enter=()=>location.replace('/desktop')
     id('openEcc').onclick=enter
@@ -41,9 +42,9 @@
       try{
         if(payload){await post('login',payload);channel?.postMessage('login')}
         const data=await post('status')
-        if(!data.ecc&&data.ecc!==undefined){id('noAccess').hidden=false;login.hidden=false;report('CONTEXT','Access refused. Sign-in remains available.');return}
+        if(!data.ecc&&data.ecc!==undefined){id('link').textContent='Access denied';id('noAccess').hidden=false;login.hidden=false;report('CONTEXT','Access refused. Sign-in remains available.');return}
         report('CONTEXT','Session confirmed. Opening the authorized view.')
-        if(location.pathname==='/'){login.hidden=true;id('chooser').hidden=false}
+        if(location.pathname==='/'){id('link').textContent='Signed in';login.hidden=true;id('chooser').hidden=false}
         else enter()
       }catch(e){
         report('CONTEXT','Session unconfirmed. The sign-in form remains available.')
@@ -374,32 +375,49 @@
     dialog.onclose=()=>{close();dialog.remove()}
     dialog.showModal()
   }
-  let providers=[]
+  let providers=[],providerScope,providerRead,providerRevision=0
   async function agentRequest(op,args={}){
-    if(!isOwner)throw Error('Owner access required.')
+    const session=scope
+    const authorized=()=>isOwner&&!expired&&session===scope&&account&&ownerDevice&&goodUntil>Date.now()
+    if(!authorized())throw Error('Owner access required.')
     if(op==='Chat')return browserTask('social','agents-chat','',{id:args.provider,text:args.prompt})
     if(op==='Save'){
       const p=providers.find(item=>item.provider===args.provider)
-      if(!p?.revision)throw Object.assign(Error('Refresh provider settings before saving.'),{stale:true})
+      if(providerScope!==session||!p?.revision)throw Object.assign(Error('Refresh provider settings before saving.'),{stale:true})
       const {provider,model,endpoint,clearKey,key=''}=args
       if(p.hasKey&&endpoint!==p.endpoint&&!clearKey&&!key)throw Error('Changing the API server requires clearing or replacing the saved key.')
       const summary='Save '+provider+' for all ECC users?\nModel · '+(model||'None')+
         (endpoint?'\nAPI server · '+endpoint:'')+'\n'+(clearKey?'Remove the saved key.':key?'Store the new key.':'Keep current credentials.')
       if(!await reviewTool(summary))throw Object.assign(Error('Save cancelled. Your changes are still in this form.'),{interrupted:true,reported:true})
+      if(!authorized())throw Error('Owner access required.')
       const result=await browserTask('integration','provider-save','',{revision:p.revision,provider,model,endpoint,key,clearKey,confirmed:true})
       if(!result.saved)throw Error('Save unconfirmed. Check the provider settings before retrying.')
+      // A read started before this commit cannot supply its new revision.
+      providerRevision++
+      providerRead=null
+      providers=[]
     }else if(op!=='Get')throw Error('Use ECC on the server PC for this operation.')
+    let read
     try{
-      const [config,chat]=await Promise.all([browserTask('integration','providers'),browserTask('social','agents-list')])
-      providers=config.providers.map(p=>{
-        const chatReady=chat.targets.some(t=>t.id===p.provider)
-        return {...p,chatReady,status:chatReady?'Configured':'Not configured'}
+      if(!authorized())throw Error('Owner access required.')
+      // The owner projection already contains the model and availability flags
+      // used by socialTask. Chat still checks authorization at dispatch.
+      if(!providerRead||providerRead.session!==session){
+        providerRead={session,revision:providerRevision,request:browserTask('integration','providers')}
+      }
+      read=providerRead
+      const config=await read.request
+      if(!authorized()||read.revision!==providerRevision)throw Object.assign(Error('Refresh provider settings before continuing.'),{stale:true})
+      providers=config.providers.map(({provider,model,endpoint,revision,hasKey})=>{
+        const chatReady=!!model&&!!(['local','hermes'].includes(provider)?endpoint:hasKey)
+        return {provider,model,endpoint,revision,hasKey,chatReady,status:chatReady?'Configured':'Not configured'}
       })
-      return {providers}
+      providerScope=session
+      return {providers:structuredClone(providers)}
     }catch(error){
       if(op==='Save')throw Object.assign(Error('Saved. Reload before making another change.'),{partial:true,reported:!!(error?.reported||error?.hostReported)})
       throw error
-    }
+    }finally{if(read&&providerRead===read)providerRead=null}
   }
   lan.socialSection=(body,name)=>{
     if(!isOwner){body.replaceChildren();add('p',body,'Owner access required.');return}
@@ -631,7 +649,6 @@
       if(device!==ownerDevice)throw Error()
       if(response.status===401||response.status===403)disconnect('Access changed. Sign in again.')
       if(response.status===409&&((family==='integration'&&['providers','provider-save'].includes(op))||(family==='social'&&['agents-list','agents-chat'].includes(op)))){
-        trace('CONTEXT','The host declined '+label+'. Check the host Journal.')
         throw Object.assign(Error(op==='agents-chat'?'Chat was not confirmed. Check the host Journal and provider connection before retrying.':'Refresh AI Agents and check the host Journal for provider settings errors.'),{hostReported:true,journal:feedbackLink(response,family,op,prefix,args.provider)})
       }
       if(!response.ok)throw Object.assign(Error('Host request interrupted. Check the Journal before retrying.'),{journal:feedbackLink(response,family,op,prefix),hostReported:[503,504].includes(response.status)&&response.headers?.get('X-ECC-Reported')==='1'})
@@ -640,8 +657,13 @@
       trace('CONTEXT',label+' completed.')
       return data.view
     }catch(error){
-      if(error.hostReported)throw error
-      trace('ERROR',label+' unconfirmed.')
+      if(error.hostReported){
+        trace('CONTEXT','The host declined '+label+'. Check the host Journal.')
+        throw error
+      }
+      trace('CONTEXT',label+' returned no confirmed result. No automatic retry was issued.')
+      trace('ERROR',lan.ending?'Access ended during '+label+'. Sign in again and check the current state.':
+        label+' interrupted. Refresh and check the current state before retrying.')
       throw Object.assign(Error('Operation unconfirmed. Refresh and check the current state before retrying.'),{reported:true,interrupted:true,journal:error.journal})
     }finally{
       activeTasks.delete(controller)
@@ -936,6 +958,7 @@
     const start=performance.now()
     flight=post('status').then(data=>{
       if(!expired){
+        if(performance.now()-start>=6000)throw Error('Server status expired in transit.')
         snapshot(data)
         if(awaitingUpdate&&!expired)note('Reconnected to ECC. Check the installed version in Updates & files.')
         awaitingUpdate=false

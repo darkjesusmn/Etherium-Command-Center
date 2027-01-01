@@ -89,7 +89,7 @@
       add(body,'p','API chat, websites and installed apps have no automatic ECC permissions. On the desktop, use ECC tools to grant access to one running profile for 15 minutes. Refresh snapshot reads locally. Analyze and Review stop ask before sending summary counts and metrics to the configured API.')
       add(body,'p','Observer can inspect and analyze. Other roles can review tasks and open the existing editors for manual changes. Operator, Autonomous and Administrator can refresh a player roster. Immediate stops require explicit approval within 60 seconds. Operator and Autonomous can authorize one five-minute last-player watch. It requires an occupied roster followed by a fresh empty roster. Disable all tools or leave AI Agents to revoke access. An action already underway may still finish.')
       add(body,'p','Administrator can request a proposal to change automatic restarts, schedule a single restart in 30 minutes or send a fixed notice to a configured Discord channel. Review the exact effect in Requests and approve once within 60 seconds. Other edits stay in their original tools. Never paste passwords or keys into prompts.')
-      add(body,'p','For an offline Hytale server, select Administrator and enable reviewed updates. Preview the installation and approve once. Verify files and downloader login in Hytale Manager before retrying. The installer backs up replaced files only. Keep a separate world backup.')
+      add(body,'p','Agents cannot install or update Hytale. Stop Hytale and use its official downloader on the server PC. Verify files in Hytale Manager before starting.')
       add(body,'p','For offline Minecraft, Project Zomboid, Hytale or SPT, select Administrator and enable offline changes. Read the saved profile. Select an existing Minecraft setting or installed server mod, request a proposal and review the exact target. Only the game and action type go to the model. If the file changes, read it again before retrying.')
       add(body,'p','Discord commands have separate permissions under Discord → Commands. Discord AI replies use local Ollama on the ECC host. Selecting this provider does not change either feature.')
       if(!settings&&ready&&!pending)add(dialog,'button','Open API connection').onclick=()=>{dialog.close();mode='api';settings=true;render()}
@@ -383,7 +383,9 @@
           error.interrupted||error.name==='AbortError'?'interrupted':'failed';
         a.saveFeedback.journal=error.journal;
       }
-      if (op==='Test' || op==='Chat') {
+      // Revocation already ended the session. A follow-up read would only
+      // repeat the access failure and obscure the original request.
+      if ((op==='Test'||op==='Chat')&&!window.eccLan?.ending) {
         try { applyConnections((await (lanRequest||window.agentRequest)('Get')).providers); }
         catch(refreshError){diagnostic(refreshError?.reported||refreshError?.hostReported?'CONTEXT':'ERROR','The provider status could not refresh. Check AI Agents before retrying.')}
       }
@@ -415,3 +417,4 @@
 })();
 
 ;globalThis.eccScriptTrace?.('finish','agents.js');
+

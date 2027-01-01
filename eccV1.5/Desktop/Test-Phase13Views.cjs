@@ -17,7 +17,7 @@ function bridge(){
     let result
     switch(p.op){
       case 'Get':result={providers:[{provider:'hermes',status:'Verified',endpoint:'http://localhost:1234',model:'fixture'}]};break
-      case 'GrantTools':result={status:'granted',prefix:p.prefix,role:p.role,canPropose:p.allowStop,canUpdate:p.allowUpdate,canEditFiles:p.allowFiles,canReadRecording:p.allowRecording,minutes:15};break
+      case 'GrantTools':result={status:'granted',prefix:p.prefix,role:p.role,canPropose:p.allowStop,canUpdate:false,canEditFiles:p.allowFiles,canReadRecording:p.allowRecording,minutes:15};break
       case 'InspectRecording':result={status:'observed',frames:[{utc:'2025-01-01T00:00:00Z',cpu:p.id?22:33,ram:2,read:1}],next:p.id?null:hostId};break
       case 'RefreshPlayers':result={status:'observed',players:1};break
       case 'StopWhenEmpty':result={status:'waiting',id:hostId,seenPlayers:false,expiresInSeconds:300};break
@@ -29,8 +29,6 @@ function bridge(){
         result={...window.task,status:'authorized',revision:'B'.repeat(64),expires:Date.now()+60000,pid:target.pid||0,started:target.started||0}
         break
       }
-      case 'PreviewUpdate':result={status:'pending',prefix:p.prefix,id:hostId,expiresInSeconds:60};break
-      case 'ApproveUpdate':result={status:'confirmed'};break
       case 'Inspect':result={status:'observed',snapshot};break
       case 'InspectActivity':result={status:'observed',activity:{page:p.page,manual:true,sessions:[],queue:{history:[],more:p.page===1}}};break
       case 'Analyze':result={status:'analyzed',snapshot,text:attack};break
@@ -86,6 +84,11 @@ async function run(){
     }),[1,true])
     const click=id=>page.click('#at-'+id)
     const ops=()=>page.evaluate(()=>requests.map(p=>p.op))
+    await page.click('.ea-help')
+    const guide=await page.innerText('.ea-guide')
+    assert.match(guide,/Agents cannot install or update Hytale\. Stop Hytale and use its official downloader on the server PC\./)
+    assert.doesNotMatch(guide,/enable reviewed updates|approving the installation/)
+    await page.click('.ea-guide .ea-actions button')
     await page.click('.ea-modes [data-mode=tools]')
     assert(await page.isDisabled('#at-allow'))
     await page.selectOption('#at-prefix','MC')
@@ -204,13 +207,16 @@ async function run(){
     await page.selectOption('#at-prefix','HYFIX')
     assert(await page.isDisabled('#at-grant'))
     await page.selectOption('#at-role','Administrator')
-    await page.check('#at-update')
-    await click('grant')
-    await click('preview')
-    assert.equal((await ops()).at(-1),'PreviewUpdate')
-    await click('approve')
-    assert.match(await page.innerText('.at-review'),/Installation verified/)
-    await click('disable')
+    assert(await page.isDisabled('#at-grant'))
+    assert.equal(await page.locator('#at-update,#at-preview,#at-approve').count(),0)
+    assert.match(await page.innerText('.at-review'),/Stop Hytale and use its official downloader on the server PC\. Verify files in Hytale Manager before starting\./)
+    await page.check('#at-files')
+    assert(await page.isEnabled('#at-grant'))
+    await page.selectOption('#at-role','Observer')
+    assert(await page.isDisabled('#at-grant'))
+    assert(!await page.isChecked('#at-files'))
+    await page.selectOption('#at-prefix','MC')
+    assert.doesNotMatch(await page.innerText('.at-review'),/Hytale server updates/)
     await page.evaluate(()=>{
       profiles.push(...['mc','pz','hy','spt'].map(id=>({id,prefix:'OFF'+id.toUpperCase(),profile:'Offline',checked:true,observedAt:Date.now(),online:false,setup:{revision:'B'.repeat(64)}})))
       window.settingsText='pvp=true\r\nforce-gamemode=false\r\nallow-flight=false\r\nallow-nether=true\r\nlevel-name=unchanged\r\n'
@@ -242,13 +248,11 @@ async function run(){
       await page.selectOption('#at-prefix',key)
       await page.selectOption('#at-role','Administrator')
       await page.check('#at-files')
-      if(key==='OFFHY'){
-        await page.check('#at-update')
-        assert.equal(await page.isChecked('#at-files'),false)
-        await page.check('#at-files')
-        assert.equal(await page.isChecked('#at-update'),false)
-      }
       await click('grant')
+      if(key==='OFFHY'){
+        assert.equal(await page.locator('#at-update,#at-preview,#at-approve').count(),0)
+        assert(await page.evaluate(()=>requests.at(-1).allowFiles===true))
+      }
       await click('scan')
       await page.locator('.at-line button').nth(index).click()
       await click('send')
@@ -303,8 +307,10 @@ async function run(){
       await denied(()=>agentFileChoices('OFFMC'))
       if(writes.length!==before)throw Error('Stale or duplicate action wrote files')
     })
+    assert(await page.evaluate(()=>requests.every(p=>!('allowUpdate' in p)&&!['PreviewUpdate','ApproveUpdate','CancelUpdate'].includes(p.op))))
     assert.deepEqual(errors,[])
     console.log(JSON.stringify({pass:true,operations:await ops(),timing}))
   } finally {await browser.close()}
 }
 run().catch(e=>{console.error(e);process.exitCode=1})
+

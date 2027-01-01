@@ -2,6 +2,7 @@
 if($script:eccModuleProbe){$script:eccImportClock=[Diagnostics.Stopwatch]::StartNew()}
 Import-Module (Join-Path $PSScriptRoot Operations.psm1)
 Import-Module (Join-Path $PSScriptRoot TranscriptCapture.psm1)
+Import-Module (Join-Path $PSScriptRoot DiagnosticPolicy.psm1)
 
 function Get-EccTranscriptPlan {
     param([string]$Path,[long]$MaxBytes)
@@ -18,6 +19,8 @@ function Get-EccTranscriptPlan {
 function Move-EccTranscriptArchive {
     param([string]$Path,[string]$Archive)
     if([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path)) -ine [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Archive)) -or [IO.Path]::GetFileName($Archive) -notmatch '^console_\d{8}_\d{6}_[a-f0-9]{32}\.log$'){throw 'Transcript archive ownership could not be verified.'}
+    Assert-EccPortableWrite $Path
+    Assert-EccPortableWrite $Archive
     [IO.File]::Move($Path,$Archive)
     return @{Success=$true;Archive=$Archive;Message='Console transcript archived.'}
 }
@@ -27,7 +30,8 @@ function Resume-EccConsoleTranscript {
     # to the existing worker. A returned resume does not verify earlier output.
     $started=[datetime]::UtcNow;$watch=[Diagnostics.Stopwatch]::StartNew()
     try{
-        Start-Transcript -Path $Slot.Path -Append -ErrorAction Stop|Out-Null
+        Assert-EccPortableWrite $Slot.Path
+        Start-Transcript -LiteralPath $Slot.Path -Append -ErrorAction Stop|Out-Null
         $Slot.Paused=$false
         if($Slot.Capture){Set-EccTranscriptCaptureOutcome $Slot.Capture resume returned $started $watch.Elapsed.TotalMilliseconds -SharedState $SharedState}
     }catch{

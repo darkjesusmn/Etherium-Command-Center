@@ -69,19 +69,25 @@ $verify=@'
 $source=$source.Insert($end,$verify+"`n").Replace('$req = [System.Net.HttpWebRequest]::Create($url)',$fake)
 Set-Content -LiteralPath "$fixture\Modules\DiscordListener.psm1" -Value $source -Encoding utf8BOM
 $sdk=Join-Path $root 'Requirements\WebView2\SDK\1.0.4402.50'
-if($Native){
-    Copy-Item "$PSScriptRoot/Test-DiscordNative.cs" $hostPath
-    Copy-Item "$PSScriptRoot/Web/embed-editor.*" $fixture
-    $manifest=Get-Content -LiteralPath "$root/Requirements/Windows-x64.json" -Raw | ConvertFrom-Json
-    $runtime=@($manifest.Groups.Folder | Where-Object { $_ -match '^WebView2/Runtime/[0-9.]+$' })
-    if($runtime.Count -ne 1){throw 'Expected one portable WebView2 runtime'}
-    dotnet build "$hostPath/Ecc.Desktop.csproj" "-p:WebViewSdk=$sdk" -p:StartupObject=Ecc.Desktop.NativeDiscordProbe -p:OutputType=Exe --verbosity quiet
-    if($LASTEXITCODE){throw 'Native Discord test build failed'}
-    dotnet "$hostPath/bin/Debug/net10.0-windows/Ecc.Desktop.dll" $fixture (Join-Path "$root/Requirements" $runtime[0])
-    if($LASTEXITCODE){throw 'Native Discord test failed'}
-    return
+$previousAddGlobalTools=$env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH
+try {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH='false'
+    if($Native){
+        Copy-Item "$PSScriptRoot/Test-DiscordNative.cs" $hostPath
+        Copy-Item "$PSScriptRoot/Web/embed-editor.*" $fixture
+        $manifest=Get-Content -LiteralPath "$root/Requirements/Windows-x64.json" -Raw | ConvertFrom-Json
+        $runtime=@($manifest.Groups.Folder | Where-Object { $_ -match '^WebView2/Runtime/[0-9.]+$' })
+        if($runtime.Count -ne 1){throw 'Expected one portable WebView2 runtime'}
+        dotnet build "$hostPath/Ecc.Desktop.csproj" "-p:WebViewSdk=$sdk" -p:StartupObject=Ecc.Desktop.NativeDiscordProbe -p:OutputType=Exe --verbosity quiet
+        if($LASTEXITCODE){throw 'Native Discord test build failed'}
+        dotnet "$hostPath/bin/Debug/net10.0-windows/Ecc.Desktop.dll" $fixture (Join-Path "$root/Requirements" $runtime[0])
+        if($LASTEXITCODE){throw 'Native Discord test failed'}
+        return
+    }
+    dotnet build "$hostPath\Ecc.Desktop.csproj" "-p:WebViewSdk=$sdk" -p:StartupObject=Ecc.Desktop.DiscordChannel -p:OutputType=Exe --verbosity quiet
+    if($LASTEXITCODE){throw 'Discord test build failed'}
+    dotnet "$hostPath\bin\Debug\net10.0-windows\Ecc.Desktop.dll" $fixture
+    if($LASTEXITCODE){throw "Discord media test failed. Fixture retained at $test"}
+} finally {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=$previousAddGlobalTools
 }
-dotnet build "$hostPath\Ecc.Desktop.csproj" "-p:WebViewSdk=$sdk" -p:StartupObject=Ecc.Desktop.DiscordChannel -p:OutputType=Exe --verbosity quiet
-if($LASTEXITCODE){throw 'Discord test build failed'}
-dotnet "$hostPath\bin\Debug\net10.0-windows\Ecc.Desktop.dll" $fixture
-if($LASTEXITCODE){throw "Discord media test failed. Fixture retained at $test"}

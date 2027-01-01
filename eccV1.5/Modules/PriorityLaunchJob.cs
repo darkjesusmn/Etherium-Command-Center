@@ -82,6 +82,10 @@ namespace Ecc {
         readonly object outputGate = new object();
         StreamReader standardOutput,standardError;
         StreamWriter captureWriter;
+        Action<string,string> portableGuard;
+        string applicationRoot,capturePath;
+        long checkedAt;
+        int remaining;
         Thread outputReader,errorReader;
         string captureFailure;
         PriorityCaptureFault captureFault;
@@ -149,6 +153,40 @@ namespace Ecc {
             return handle;
         }
 
+        // ECC stages its own temporary files under Requirements\Temp. Native games
+        // must see the original user temp paths, without changing the host process.
+        private static string OriginalTemp(string name) {
+            string current=Environment.GetEnvironmentVariable(name);
+            if(String.IsNullOrEmpty(current) || !current.TrimEnd('\\','/').Replace('/','\\').EndsWith("\\Requirements\\Temp",StringComparison.OrdinalIgnoreCase))return null;
+            string original=Environment.GetEnvironmentVariable("ECC_ORIGINAL_"+name);
+            return String.IsNullOrWhiteSpace(original)?null:original;
+        }
+        public static bool HasPortableTemp {
+            get {return OriginalTemp("TEMP")!=null || OriginalTemp("TMP")!=null;}
+        }
+        public static void PrepareGameEnvironment(ProcessStartInfo info) {
+            if(!HasPortableTemp || info.UseShellExecute)return;
+            foreach(string name in new[]{"TEMP","TMP"}){
+                string original=OriginalTemp(name);
+                if(original!=null)info.EnvironmentVariables[name]=original;
+                info.EnvironmentVariables.Remove("ECC_ORIGINAL_"+name);
+            }
+        }
+        private static IntPtr GameEnvironment() {
+            if(!HasPortableTemp)return IntPtr.Zero;
+            var variables=new SortedDictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+            foreach(System.Collections.DictionaryEntry pair in Environment.GetEnvironmentVariables())
+                variables[(string)pair.Key]=(string)pair.Value;
+            foreach(string name in new[]{"TEMP","TMP"}){
+                string original=OriginalTemp(name);
+                if(original!=null)variables[name]=original;
+                variables.Remove("ECC_ORIGINAL_"+name);
+            }
+            var block=new StringBuilder();
+            foreach(var pair in variables)block.Append(pair.Key).Append('=').Append(pair.Value).Append('\0');
+            // StringToHGlobalUni appends the second terminating NUL.
+            return Marshal.StringToHGlobalUni(block.ToString());
+        }
         public static PriorityLaunchJob StartSuspended(string executable,string arguments,string directory,bool redirectInput,bool hideWindow) {
             return StartSuspended(executable,arguments,directory,redirectInput,hideWindow,false,null);
         }
@@ -235,7 +273,11 @@ namespace Ecc {
                 uint flags=0x00000004|0x00080000; // CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT
                 if(hideWindow) flags|=0x08000000; // CREATE_NO_WINDOW
                 else if(preserveConsole && !redirectOutput && startup.Info.Output==IntPtr.Zero)flags|=0x00000010; // CREATE_NEW_CONSOLE initializes missing standard handles
-                Check(CreateProcess(executable,new StringBuilder("\""+executable+"\" "+(arguments??"")),IntPtr.Zero,IntPtr.Zero,handleCount!=0,flags,IntPtr.Zero,directory,ref startup,out created),"Create suspended owned launcher");
+                IntPtr environment=GameEnvironment();
+                try {
+                    if(environment!=IntPtr.Zero)flags|=0x400; // CREATE_UNICODE_ENVIRONMENT
+                    Check(CreateProcess(executable,new StringBuilder("\""+executable+"\" "+(arguments??"")),IntPtr.Zero,IntPtr.Zero,handleCount!=0,flags,environment,directory,ref startup,out created),"Create suspended owned launcher");
+                } finally {if(environment!=IntPtr.Zero)Marshal.FreeHGlobal(environment);}
                 owner.nativeProcessCreated=true;
                 owner.CreatedProcessId=created.Pid;
                 processHandle=new SafeFileHandle(created.Process,true);owner.thread=new SafeFileHandle(created.Thread,true);
@@ -357,7 +399,18 @@ namespace Ecc {
                     count-=carry;
                     if(count>0) {
                         lock(outputGate) {
-                            phase="write";captureWriter.Write(buffer,0,count);
+                            phase="write";
+                            // A saved profile may claim the capture directory
+                            // after launch. Check on first output and periodically
+                            // thereafter, using the managed capture budget.
+                            if(portableGuard!=null) {
+                                if(remaining==0 || Stopwatch.GetTimestamp()-checkedAt>=Stopwatch.Frequency/4) {
+                                    portableGuard(applicationRoot,capturePath);
+                                    checkedAt=Stopwatch.GetTimestamp();remaining=32;
+                                }
+                                remaining--;
+                            }
+                            captureWriter.Write(buffer,0,count);
                             phase="flush";captureWriter.Flush();
                         }
                     }
@@ -383,15 +436,34 @@ namespace Ecc {
                 }
             }
         }
+        // This helper also compiles independently of the diagnostics module.
+        public void BindPortableGuard(string root,Type diagnostics) {
+            if(diagnostics==null)throw new InvalidOperationException("Capture storage policy unavailable.");
+            var method=diagnostics.GetMethod("AssertPortableWrite",new[]{typeof(string),typeof(string)});
+            lock(gate) {
+                if(resumed || captureWriter!=null)throw new InvalidOperationException("Capture guard must be set before startup.");
+                portableGuard=(Action<string,string>)Delegate.CreateDelegate(typeof(Action<string,string>),method);
+                applicationRoot=root;
+            }
+        }
         public void BeginCapture(string path) {
             lock(gate) {
                 if(job==null)throw new ObjectDisposedException("PriorityLaunchJob");
                 if(rollback!=null)throw new InvalidOperationException("A failed launch cannot attach a new capture.");
                 if(resumed || captureWriter!=null || standardOutput==null || standardError==null)throw new InvalidOperationException("Capture must start once before the redirected launcher resumes.");
+                if(!Path.IsPathRooted(path) || path.IndexOf(':',2)>=0)throw new IOException("Invalid capture path.");
+                capturePath=Path.GetFullPath(path);
+                if(portableGuard!=null)portableGuard(applicationRoot,capturePath);
+                for(string item=Path.GetDirectoryName(capturePath);!String.IsNullOrEmpty(item);item=Path.GetDirectoryName(item))
+                    if((File.GetAttributes(item)&FileAttributes.ReparsePoint)!=0)throw new IOException("Linked capture storage is excluded.");
+                // ServerManager allocates a fresh name for every launch.
+                // Refuse any intervening collision, including hard links.
                 // Keep one character buffer per shared writer. A second,
                 // buffered FileStream could resubmit a failed flush when the
                 // other reader next writes or the owner disposes the writer.
-                captureWriter=new StreamWriter(new FileStream(path,FileMode.Append,FileAccess.Write,FileShare.ReadWrite,1),new UTF8Encoding(false),4096);
+                var file=new FileStream(capturePath,FileMode.CreateNew,FileAccess.Write,FileShare.ReadWrite,1);
+                try{captureWriter=new StreamWriter(file,new UTF8Encoding(false),4096);}
+                catch{file.Dispose();throw;}
                 captureStartedUtc=DateTime.UtcNow;captureStartedTimestamp=Stopwatch.GetTimestamp();
                 outputReader=new Thread(delegate(){DrainOutput(standardOutput,"stdout");});errorReader=new Thread(delegate(){DrainOutput(standardError,"stderr");});
                 outputReader.IsBackground=true;errorReader.IsBackground=true;
@@ -462,6 +534,72 @@ namespace Ecc {
                     return member && WaitForSingleObject(candidate,0)==258 && Birth(candidate)==startedUtc;
                 }
             }
+        }
+        // Read only the creation-checked member. A generic java.exe helper is
+        // not a server. Never return, persist or log the process command line.
+        [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(SafeFileHandle process,int kind,IntPtr buffer,int length,out int used);
+        [DllImport("shell32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)]
+        static extern IntPtr CommandLineToArgvW(string line,out int count);
+        [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
+        public bool IsServerJvm(int pid,long startedUtc,string game,string folder,string expectedJar) {
+            lock(gate) {
+                if(job==null)return false;
+                using(var child=OpenProcess(0x1000|0x100000,false,pid)) {
+                    bool member;
+                    if(child.IsInvalid || !IsProcessInJob(child,job,out member) || !member ||
+                       WaitForSingleObject(child,0)!=258 || Birth(child)!=startedUtc)return false;
+                    const int size=65536+32;
+                    var block=Marshal.AllocHGlobal(size);
+                    try {
+                        int used,count;
+                        // ProcessCommandLineInformation supplies a UNICODE_STRING.
+                        if(NtQueryInformationProcess(child,60,block,size,out used)!=0 || used<IntPtr.Size*2 || used>size)return false;
+                        int bytes=(ushort)Marshal.ReadInt16(block);
+                        var data=Marshal.ReadIntPtr(block,IntPtr.Size);
+                        long offset=data.ToInt64()-block.ToInt64();
+                        if(bytes==0 || (bytes&1)!=0 || offset<IntPtr.Size*2 || offset>used-bytes)return false;
+                        string line=Marshal.PtrToStringUni(data,bytes/2);
+                        if(line.IndexOf('\0')>=0)return false;
+                        var args=CommandLineToArgvW(line,out count);
+                        if(args==IntPtr.Zero)return false;
+                        try {
+                            var parts=new string[count];
+                            for(int i=0;i<count;i++)parts[i]=Marshal.PtrToStringUni(Marshal.ReadIntPtr(args,i*IntPtr.Size));
+                            return MatchesServerJvm(parts,game,folder,expectedJar) && WaitForSingleObject(child,0)==258;
+                        } finally { LocalFree(args); }
+                    } finally { Marshal.FreeHGlobal(block); }
+                }
+            }
+        }
+        static bool MatchesServerJvm(string[] args,string game,string folder,string expectedJar) {
+            var compare=StringComparison.OrdinalIgnoreCase;
+            bool mc=String.Equals(game,"Minecraft",compare);
+            string root=Path.GetFullPath(folder).TrimEnd('\\')+"\\";
+            for(int i=1;i<args.Length;i++) {
+                string a=args[i];
+                if(a=="-cp" || a=="-classpath" || a=="--class-path" || a=="--add-opens" || a=="--add-exports" || a=="--module-path") {i++;continue;}
+                if(a=="-version" || a=="--version" || a=="-help" || a=="--help" || a=="--dry-run" || a=="-m" || a=="--module")return false;
+                if(a=="-jar") {
+                    if(++i==args.Length)return false;
+                    string jar=Path.GetFullPath(Path.Combine(root,args[i]));
+                    if(!jar.StartsWith(root,compare))return false;
+                    if(!String.IsNullOrEmpty(expectedJar))return jar.Equals(Path.GetFullPath(Path.Combine(root,expectedJar)),compare);
+                    var name=Path.GetFileName(jar);
+                    if(String.Equals(game,"Hytale",compare))return name.Equals("HytaleServer.jar",compare);
+                    return mc && System.Text.RegularExpressions.Regex.IsMatch(name,
+                        @"(?i)^(?!(?:.*[._ -])?(?:installer|sources?|javadoc)(?:[._ -]|$))(?:server|minecraft[_-]server|paper|spigot|purpur|fabric-server(?:-launch)?|(?:neo)?forge(?:-server)?)(?:[._-][\w.+ -]+)?\.jar\z");
+                }
+                if(a.StartsWith("@",StringComparison.Ordinal)) {
+                    if(!mc)return false;
+                    string file=Path.GetFullPath(Path.Combine(root,a.Substring(1)));
+                    if(file.Equals(root+"user_jvm_args.txt",compare))continue;
+                    return file.StartsWith(root+"libraries\\",compare) && Path.GetFileName(file).Equals("win_args.txt",compare);
+                }
+                if(a.StartsWith("-",StringComparison.Ordinal))continue;
+                if(mc)return a=="net.minecraft.server.Main" || a=="net.fabricmc.loader.impl.launch.server.FabricServerLauncher";
+                return String.Equals(game,"ProjectZomboid",compare) && a=="zombie.network.GameServer";
+            }
+            return false;
         }
         void Release() {
             var setupError=ReleaseSetupResources();if(setupError!=null)throw setupError;

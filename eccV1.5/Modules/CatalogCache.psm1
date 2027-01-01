@@ -104,6 +104,14 @@ function Read-EccCatalogCache {
     }catch{$eccFault=$true;throw}finally{if($script:eccModuleProbe){& $script:eccModuleProbe 'Read-EccCatalogCache' $eccCall $eccFault}}
 }
 
+function Assert-EccCachePath([string]$Path){
+    if(('Ecc.Diagnostics' -as [type]) -and [Ecc.Diagnostics].GetMethod('AssertPortableWrite')){
+        [Ecc.Diagnostics]::AssertPortableWrite((Split-Path -Parent $PSScriptRoot),$Path)
+    }else{
+        Import-Module (Join-Path $PSScriptRoot DiagnosticPolicy.psm1) -ErrorAction Stop
+        Assert-EccPortableWrite $Path
+    }
+}
 function Write-EccCatalogCache {
     param($State,[string]$Role,[scriptblock]$Locate,[object[]]$Arguments,$Document,[scriptblock]$Serialize,$Receipt)
     if($script:eccModuleProbe){$eccCall=[Diagnostics.Stopwatch]::StartNew();$eccFault=$false}
@@ -112,6 +120,7 @@ function Write-EccCatalogCache {
     try{
         $ErrorActionPreference='Stop'
         $path=& $Locate @Arguments
+        Assert-EccCachePath $path
         $json=if($Document -is [array] -and !$Document.Length){'[]'}else{& $Serialize $Document}
         if($json -isnot [string] -or [string]::IsNullOrWhiteSpace($json)){throw 'Empty serialization.'}
         # Publish from a sibling so a failed write cannot truncate a prior
@@ -142,6 +151,6 @@ function Write-EccCatalogCache {
 
     }catch{$eccFault=$true;throw}finally{if($script:eccModuleProbe){& $script:eccModuleProbe 'Write-EccCatalogCache' $eccCall $eccFault}}
 }
-Export-ModuleMember -Function New-EccCatalogCacheState,Read-EccCatalogCache,Write-EccCatalogCache,Set-EccCacheObservation
+Export-ModuleMember -Function New-EccCatalogCacheState,Read-EccCatalogCache,Write-EccCatalogCache,Set-EccCacheObservation,Assert-EccCachePath
 
 if($script:eccModuleProbe){& $script:eccModuleProbe 'Import.CatalogCache' $script:eccImportClock $false}

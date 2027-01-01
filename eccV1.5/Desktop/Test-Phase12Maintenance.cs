@@ -36,16 +36,17 @@ internal static class MaintenanceFixture
         Check(!lines.Any(s=>s.Contains("fixture-private")),"private content");
         Check(!Directory.EnumerateFiles(root,"DesktopMaintenance.json",SearchOption.AllDirectories)
             .Any(path=>File.ReadAllText(path).Contains("fixture-private")),"private checkpoint content");
-        Console.WriteLine($"PASS - {checks} checks. Two simulated targets, all 22 interrupted claims, scope changes, contention, countdown, cancellation, restart, storage and journal.");
+        Console.WriteLine($"PASS - {checks} checks. Two simulated targets, 20 interrupted claims, manual updates, legacy recovery, scope changes, contention, countdown, cancellation, restart, storage and journal.");
     }
 
     private static async Task Exercise(string root)
     {
         long now=1_800_000_000_000;
         MaintenanceTarget[] targets=[new("B",new string('B',64),2,102),new("A",new string('A',64),1,101)];
-        var all=Input(new{prefix="*",due=now+15_000,minutes=1,update=true,backup=true});
+        var all=Input(new{prefix="*",due=now+15_000,minutes=1,update=false,backup=true});
         var calls=new List<string>();
-        var home=Path.Combine(root,"full");
+        string FixtureRoot(string name)=>Directory.CreateDirectory(Path.Combine(root,name)).FullName;
+        var home=FixtureRoot("full");
         async Task CheckCold(string expected,int done)
         {
             var copy=Path.Combine(root,"copy"+checks);
@@ -75,13 +76,42 @@ internal static class MaintenanceFixture
         await Denied(()=>plan.HandleAsync("Schedule",all,[targets[0],targets[0]],default));
         await Denied(()=>plan.HandleAsync("Schedule",Input(new{prefix="B",due=now,minutes=0}),targets,default));
         await Denied(()=>plan.HandleAsync("Schedule",Input(new{prefix="A",due=now,minutes=1,discord=1}),targets,default));
+        foreach(string prefix in new[]{"A","*"}){
+            try{
+                await plan.HandleAsync("Schedule",Input(new{prefix,due=now,minutes=1,update=true,backup=true}),targets,default);
+                throw new Exception("Update scheduled");
+            }catch(InvalidOperationException ex) when(ex.Message.Contains("vendor installer outside ECC")){}
+            await plan.TickAsync(default);
+            Check(calls.Count==0&&!File.Exists(FileName(home))&&!plan.Busy,"refuse update before scheduling");
+        }
+        foreach(var (status,done) in new[]{("Scheduled",0),("Running",7),("Countdown",2),("Cancelling",6)}){
+            string dir=Path.Combine(root,"legacy-"+status);
+            Directory.CreateDirectory(Path.GetDirectoryName(FileName(dir))!);
+            string id=Guid.NewGuid().ToString("N");
+            File.WriteAllBytes(FileName(dir),JsonSerializer.SerializeToUtf8Bytes(new{
+                Id=id,Status=status,Prefix="*",Due=now,Minutes=1,Targets=targets,Discord=false,Players=false,
+                Update=true,Backup=false,Done=done,WaitUntil=status=="Countdown"?now+60_000:0,Message="legacy"}));
+            int attempts=0;
+            MaintenancePlan Reopen()=>new(dir,(_,_)=>{attempts++;throw new Exception("legacy replay");},()=>now);
+            var legacy=Reopen();
+            await legacy.TickAsync(default);
+            var review=await State(legacy);
+            Check(legacy.HoldAutomation&&review.status=="Review"&&review.completed==done&&review.update&&
+                review.total==14&&review.confirmedStops==(done>=6?2:0)&&review.confirmedStarts==0&&
+                review.message.Contains("vendor installer outside ECC"),"legacy review "+status);
+            await Denied(()=>legacy.HandleAsync("Recover",Input(new{id="stale"}),[],default));
+            await legacy.HandleAsync("Recover",Input(new{id}),[],default);
+            legacy=Reopen();
+            await legacy.TickAsync(default);
+            Check(attempts==0&&!legacy.HoldAutomation&&(await State(legacy)).status=="Recovered","legacy replay "+status);
+        }
         var scheduled=await plan.HandleAsync("Schedule",all,targets,default);
-        Check(scheduled is {status:"Scheduled",total:22}&&!plan.Busy,"scheduled");
+        Check(scheduled is {status:"Scheduled",total:20}&&!plan.Busy,"scheduled");
         await CheckCold("Preflight",0);
         await plan.TickAsync(default);
         Check(calls.Count==0,"early dispatch");
         now+=15_000;
-        for(int i=0;i<22;i++){
+        for(int i=0;i<20;i++){
             if(i==6){
                 Check((await State(plan)).status=="Countdown","countdown");
                 await CheckCold("Countdown",6);
@@ -93,7 +123,7 @@ internal static class MaintenanceFixture
             await plan.TickAsync(default);
             Check(calls.Count==i+1,"step "+i+" "+(await State(plan)).message);
         }
-        var expected=new[]{"Preflight","Announce","Notice","Save","Stop","Backup","Update","Verify","Start","Joinable","Complete"};
+        var expected=new[]{"Preflight","Announce","Notice","Save","Stop","Backup","Verify","Start","Joinable","Complete"};
         Check(calls.SequenceEqual(expected.SelectMany(k=>new[]{k+"A",k+"B"})),"order");
         Check((await State(plan)).status=="Completed"&&!plan.Busy,"completed");
         var reopened=new MaintenancePlan(home,(_,_)=>throw new Exception("replay"),()=>now);
@@ -101,21 +131,21 @@ internal static class MaintenanceFixture
         Check((await State(reopened)).status=="Completed","completed reopens");
 
         JsonElement Single()=>Input(new{prefix="A",due=now,minutes=1,discord=false,players=false});
-        foreach(var stopAt in new[]{"Scheduled","Preflight","Countdown","Stop","Verify","Backup","Update","Start","Joinable"}){
+        foreach(var stopAt in new[]{"Scheduled","Preflight","Countdown","Stop","Verify","Backup","Start","Joinable"}){
             var entered=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var release=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             int actions=0;
-            var paused=new MaintenancePlan(Path.Combine(root,"cancel"+stopAt),async (step,token)=>{
+            var paused=new MaintenancePlan(FixtureRoot("cancel"+stopAt),async (step,token)=>{
                 actions++;
                 if(step.Kind==stopAt){
                     entered.SetResult();
-                    if(stopAt is "Joinable" or "Update" or "Backup")await Task.Delay(Timeout.Infinite,token);
+                    if(stopAt is "Joinable" or "Backup")await Task.Delay(Timeout.Infinite,token);
                     else await release.Task;
                 }
                 return new(true,"ok",11,111);
             },()=>now);
-            bool optional=stopAt is "Update" or "Backup";
-            var input=Input(new{prefix="A",due=now,minutes=1,discord=false,players=false,update=stopAt=="Update",backup=stopAt=="Backup"});
+            bool optional=stopAt=="Backup";
+            var input=Input(new{prefix="A",due=now,minutes=1,discord=false,players=false,backup=optional});
             var job=(await paused.HandleAsync("Schedule",input,targets,default))!;
             Check(job.total==(optional?7:6)&&job.targets.SequenceEqual(["A"]),"options");
             var id=Input(new{job.id});
@@ -147,7 +177,7 @@ internal static class MaintenanceFixture
             var access=MaintenanceReadiness.Ready;
             var entered=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var release=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var scope=new MaintenancePlan(Path.Combine(root,change),(_,_)=>{
+            var scope=new MaintenancePlan(FixtureRoot(change),(_,_)=>{
                 callsMade++;
                 return Task.FromResult(new MaintenanceResult(true,"ok"));
             },()=>now,()=>access,async (_,prefix)=>{
@@ -175,7 +205,7 @@ internal static class MaintenanceFixture
         foreach(var cause in new[]{"worker loss","delayed restart","busy timeout","short wait","between steps"}){
             int dispatches=0;
             var access=MaintenanceReadiness.Ready;
-            var gated=new MaintenancePlan(Path.Combine(root,cause),(_,_)=>{
+            var gated=new MaintenancePlan(FixtureRoot(cause),(_,_)=>{
                 dispatches++;
                 return Task.FromResult(new MaintenanceResult(true,"ok"));
             },()=>now,()=>access);
@@ -199,7 +229,7 @@ internal static class MaintenanceFixture
         }
         foreach(var failure in new[]{"refused","exception","identity","overdue","storage","receipt"}){
             int actions=0;
-            string dir=Path.Combine(root,failure);
+            string dir=FixtureRoot(failure);
             var broken=new MaintenancePlan(dir,(step,_)=>{
                 actions++;
                 if(failure=="exception")throw new Exception("fixture-private");

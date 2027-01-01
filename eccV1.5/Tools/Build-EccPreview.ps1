@@ -10,6 +10,7 @@ $icon=Join-Path $root 'Config\Branding\ECC.ico'
 $env:DOTNET_CLI_HOME=Join-Path $desktop 'Host\obj\cli'
 $env:DOTNET_CLI_TELEMETRY_OPTOUT='1'
 $env:DOTNET_GENERATE_ASPNET_CERTIFICATE='false'
+$env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH='false'
 & dotnet build $hostProject -c Release --nologo -v:q -o (Join-Path $desktop 'Host\bin\Portable')
 if ($LASTEXITCODE) {throw 'Desktop host build failed.'}
 # Build existing Windows PowerShell types once instead of compiling on each profile request.

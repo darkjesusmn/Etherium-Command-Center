@@ -1,6 +1,19 @@
 # Worker-only. Load LocalGuards and ModStaging first. The host owns the
 # profile-change lease. Neither a browser plan nor a provider chooses a root.
 . "$PSScriptRoot\ModHistory.ps1"
+function Get-EccSptToggleState($EccRoot,$GameRoot,$Kind,$Leaf,$Disabled){
+    # A relocated installation may still have a disabled unit under ECC.
+    # Never allow its name to be reclaimed silently in another library.
+    $scope=(Get-EccModScope $EccRoot $GameRoot).Substring(0,16)
+    $portable=LocalPath "$EccRoot\Requirements\GameWork\DisabledMods\$scope\$Kind"
+    if($portable -eq $Disabled){return}
+    $old=LocalPath "$portable\$Leaf"
+    if([IO.File]::Exists($old) -or [IO.Directory]::Exists($old)){
+        Refuse 'A disabled mod already exists in portable storage. Resolve the conflict before using this library.'
+    }
+    $key=Get-EccModScope $EccRoot "$GameRoot\$Kind\$Leaf"
+    LocalPath "$EccRoot\Requirements\GameWork\SptToggle\$key.json"
+}
 function Get-EccModHash([string]$File){
     $reader=[IO.File]::OpenRead((LocalPath $File))
     $hash=[Security.Cryptography.SHA256]::Create()
@@ -30,8 +43,7 @@ function Get-EccModTarget([string]$EccRoot,[string]$GameRoot,[string]$Kind,[stri
         if($PackId -notmatch '\A[1-9][0-9]{0,18}\z'){Refuse 'Select a verified server pack project.'}
     }elseif($PackId){Refuse 'Only server packs use a project folder.'}
     $leaf=switch($Kind){
-        MinecraftPack {"ECC-ServerPacks\$PackId"}
-        HytalePack {"ECC-ServerPacks\$PackId"}
+        {$_ -in 'MinecraftPack','HytalePack'} {return Get-EccDetachedPack $base $game $PackId}
         Minecraft {'mods'}
         Hytale {'mods'}
         ProjectZomboid {'mods'}
@@ -53,19 +65,22 @@ function Assert-EccModLease([scriptblock]$CanApply){
 
 function Assert-EccModFile([string]$Kind,[string]$Path,[switch]$ManagedJar,[switch]$ActivePack){
     $relative=Resolve-EccModRelativePath $Path
-    if($ActivePack -and $Kind -eq 'HytalePack'){
-        if($relative -notmatch '\Amods\\[^\\]+\.(jar|zip)\z' -or $relative -match '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]'){
-            Refuse 'Only JAR and ZIP files directly in the Hytale pack mods folder can be updated.'
+    if($Kind -in 'Minecraft','Hytale','MinecraftPack','HytalePack' -and
+       [IO.Path]::GetFileName($relative) -match '^(?:\.|ECC[-_.]|(?:server|HytaleServer|minecraft_server.*)\.jar(?:\.disabled)?\z|Assets\.zip\z)'){
+        Refuse 'Choose a mod file separate from protected server components and ECC metadata.'
+    }
+    # Apply the same boundary to a new pack, an active pack and old receipts.
+    if($Kind -in 'HytalePack','MinecraftPack'){
+        if($relative -notmatch '\Amods\\[^\\]+\.(jar|zip)\z' -or ($Kind -eq 'MinecraftPack' -and $relative -notmatch '\.jar\z') -or
+           $relative -match '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|password|passwd|credential|token|secret|api[-_]?key|private[-_]?key|authorization|bearer|(^|\\)\.env(\.|\\|\z)'){
+            Refuse 'Only verified mod archives directly inside mods are supported. Use the publisher instructions for other pack files.'
         }
-    }elseif($ActivePack){
-        if($Kind -ne 'MinecraftPack' -or
-           $relative -notmatch '\A(ECC-Pack\.json|mods\\[^\\]+\.jar|(config|defaultconfigs|kubejs|scripts|resourcepacks|global_packs|patchouli_books)\\.+)\z' -or
-           $relative -match 'password|passwd|credential|token|secret|api[-_]?key|private[-_]?key|authorization|bearer|(^|\\)\.env(\.|\\|\z)' -or
-           $relative -match '\.(exe|dll|bat|cmd|com|msi|msp|scr|pif|ps1|psm1|psd1|vbs|vbe|jse|wsf|wsh|hta|sys|reg|cpl|sh|key|pem|pfx|p12|jks|kdbx)\z' -or
-           ($relative -match '\.jar\z' -and $relative -notmatch '^mods\\') -or
-           ($relative -match '\.js\z' -and $relative -notmatch '^kubejs\\')){
-            Refuse 'Unsupported or sensitive active Minecraft pack path.'
-        }
+    }elseif($ActivePack){Refuse 'Unsupported active pack type.'}
+    if($Kind -in 'SptServer','SptClient' -and (
+        $relative -match '(^|\\)(config(s|uration)?|settings|backups?|logs?|temp|cache|\.ecc[^\\]*)(\\|\.|\z)' -or
+        $relative -notmatch '\.(dll|json|bundle|png|jpe?g|ogg|wav|bank|js|ts)\z' -or
+        ($Kind -eq 'SptClient' -and $relative -match '\.(js|ts)\z'))){
+        Refuse 'This SPT package contains files outside supported plugin code and assets. Review the publisher installation instructions.'
     }
     if(($Kind -eq 'Minecraft' -and $relative -notmatch '^[^\\]+\.jar\z' -and
         !($ManagedJar -and $relative -match '^[^\\]+\.jar\.disabled\z')) -or
@@ -81,54 +96,63 @@ function Write-EccModEvent($Trace,$Level,$Message,$Elapsed=0){
     try{if($Trace){$null=& $Trace $Level $Message $Elapsed}else{Write-Verbose "$Level $Message"}}catch{}
 }
 
-# Stage beside the destination before publishing. Move never overwrites a new
-# file. Replace retains the displaced original until its hash is checked.
-function Set-EccModFile($SourceFile,$TargetFile,$Before,$After,$Journal,$Row){
-    $parent=[IO.Path]::GetDirectoryName((LocalPath $TargetFile))
-    $null=[IO.Directory]::CreateDirectory($parent)
-    $temp=LocalPath "$parent\.ecc-$([guid]::NewGuid().ToString('N')).tmp"
-    $owned=$false
+# No sibling temporaries or copies of displaced server files. Validate and
+# write through one exclusive handle. Previous bytes exist only during Apply.
+function Set-EccModFile($SourceFile,$TargetFile,$Before,$After,$Journal,$Row,$PriorBytes){
+    $target=LocalPath $TargetFile
+    $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+    $source=$output=$null
+    $hash=[Security.Cryptography.SHA256]::Create()
+    $created=$writing=$false
     try{
-        [IO.File]::Copy((LocalPath $SourceFile),$temp,$false)
-        $owned=$true
-        if((Get-EccModHash $temp) -ne $After){Refuse 'Mod contents changed during the copy.'}
-        if($Before){
-            if((Get-EccModHash $TargetFile) -ne $Before){Refuse 'A mod changed after review. Refresh and try again.'}
-            $previous="$temp.old"
-            [IO.File]::Replace($temp,$TargetFile,$previous)
-            $owned=$false
-            if($null -ne $Journal){$Journal.Add($Row)}
-            if((Get-EccModHash $previous) -ne $Before){
-                [IO.File]::Replace($previous,$TargetFile,$temp)
-                $owned=$true
-                Refuse 'A concurrent mod edit was preserved. Review the changes.'
-            }
-            [IO.File]::Delete($previous)
-        }else{
-            [IO.File]::Move($temp,$TargetFile)
-            $owned=$false
-            if($null -ne $Journal){$Journal.Add($Row)}
+        if($SourceFile -is [byte[]]){$source=[IO.MemoryStream]::new($SourceFile,$false)}
+        else{
+            $source=[IO.File]::OpenRead((LocalPath $SourceFile))
+            [Ecc.ModStageIO]::EnsureRegular($source)
         }
-    }finally{if($owned){[IO.File]::Delete((LocalPath $temp))}}
-}
-
-function Remove-EccVerifiedModFile($Target,$ExpectedHash,$Journal,$Row){
-    if((Get-EccModHash $Target) -ne $ExpectedHash){Refuse 'Mod changed during removal.'}
-    $parent=[IO.Path]::GetDirectoryName((LocalPath $Target))
-    $deferred=LocalPath "$parent\.ecc-$([guid]::NewGuid().ToString('N')).old"
-    [IO.File]::Move((LocalPath $Target),$deferred)
-    try{
-        if((Get-EccModHash $deferred) -ne $ExpectedHash){Refuse 'A concurrent mod edit was preserved. Review the changes.'}
-        [IO.File]::Delete($deferred)
+        if([BitConverter]::ToString($hash.ComputeHash($source)).Replace('-','') -ne $After){Refuse 'Mod contents changed before publication.'}
+        $source.Position=0
+        $mode=if($Before){'Open'}else{'CreateNew'}
+        $output=[IO.File]::Open($target,$mode,'ReadWrite','None')
+        $created=!$Before
+        [Ecc.ModStageIO]::EnsureRegular($output)
+        if($Before){
+            if([BitConverter]::ToString($hash.ComputeHash($output)).Replace('-','') -ne $Before){Refuse 'A mod changed after review. Refresh and try again.'}
+            if($Before -eq $After){return}
+            $output.Position=0
+        }
+        $writing=$true
+        $source.CopyTo($output)
+        $output.SetLength($output.Position)
+        $output.Flush($true)
+        $output.Position=0
+        if([BitConverter]::ToString($hash.ComputeHash($output)).Replace('-','') -ne $After){Refuse 'Mod verification failed after installation.'}
+        if($null -ne $Journal){$Journal.Add($Row)}
     }catch{
-        [IO.File]::Move($deferred,(LocalPath $Target))
+        if($writing -and $null -ne $PriorBytes){
+            $output.Position=0
+            $output.Write($PriorBytes,0,$PriorBytes.Length)
+            $output.SetLength($PriorBytes.Length)
+            $output.Flush($true)
+        }elseif($created){
+            $output.Dispose()
+            [IO.File]::Delete((LocalPath $target))
+        }
         throw
+    }finally{
+        if($output){$output.Dispose()}
+        if($source){$source.Dispose()}
+        $hash.Dispose()
     }
+}
+function Remove-EccVerifiedModFile($Target,$ExpectedHash,$Journal,$Row){
+    [Ecc.ModStageIO]::DeleteVerified((LocalPath $Target),$ExpectedHash)
     if($null -ne $Journal){$Journal.Add($Row)}
 }
 
-function Undo-EccModFiles($Destination,$Backup,$Entries,$Kind,[switch]$RequireInstalled,[scriptblock]$CanApply,[scriptblock]$BeforeUndo,[switch]$ManagedJar,[switch]$ActivePack){
+function Undo-EccModFiles($Destination,$Backup,$Entries,$Kind,[switch]$RequireInstalled,[scriptblock]$CanApply,[scriptblock]$BeforeUndo,[switch]$ManagedJar,[switch]$ActivePack,[hashtable]$Memory){
     # Preflight the entire restore. Never remove a user's subsequent edits.
+    $rename=$ManagedJar -and $Entries.Count -eq 2 -and $Entries[0].After -eq $Entries[1].Before
     $pending=[Collections.Generic.Stack[object]]::new()
     $seen=@{}
     foreach($item in $Entries){
@@ -142,16 +166,24 @@ function Undo-EccModFiles($Destination,$Backup,$Entries,$Kind,[switch]$RequireIn
         $current=if([IO.File]::Exists($target)){Get-EccModHash $target}else{''}
         if(!$RequireInstalled -and $current -eq [string]$item.Before){continue}
         if($current -ne $item.After){Refuse 'A mod changed after installation. Resolve the edit before restoring.'}
-        if($item.Before -and (Get-EccModHash "$Backup\files\$rel") -ne $item.Before){Refuse 'Backup verification failed. Restore stopped.'}
+        if($item.Before -eq $item.After){continue}
+        if($item.Before -and !$rename -and !$Memory){Refuse 'This change requires legacy backup files. Review those files manually.'}
         $pending.Push($item)
     }
     if($CanApply){Assert-EccModLease $CanApply}
+    if($rename -and $pending.Count -eq 1){Refuse 'The previous Minecraft rename needs manual review.'}
     if($BeforeUndo){$null=& $BeforeUndo}
+    if($rename -and $pending.Count -eq 2){
+        [IO.File]::Move((LocalPath "$Destination\$($Entries[0].Path)"),(LocalPath "$Destination\$($Entries[1].Path)"))
+        return
+    }
     while($pending.Count){
         if($CanApply -and $pending.Count%64 -eq 0){Assert-EccModLease $CanApply}
         $item=$pending.Pop()
         $target=LocalPath "$Destination\$($item.Path)"
-        if($item.Before){Set-EccModFile "$Backup\files\$($item.Path)" $target $item.After $item.Before}
+        if($item.Before){
+            Set-EccModFile $Memory[$item.Path] $target $item.After $item.Before
+        }
         else{Remove-EccVerifiedModFile $target $item.After}
     }
     if(!$ActivePack -and $Kind -in 'SptServer','SptClient','MinecraftPack','HytalePack'){
@@ -203,8 +235,10 @@ function Invoke-EccModTransaction {
           $ManagePackage,[string]$ManageAction,[string]$HytalePackReceipt,[switch]$AdoptHytalePack)
     $watch=[Diagnostics.Stopwatch]::StartNew()
     $failed=$true
-    $lease=$scratch=$null
+    $lease=$null
+    $memory=@{}
     $prepared=$false
+    $reservedUnit=$null
     $manage=$PSBoundParameters.ContainsKey('ManagePackage') -or $PSBoundParameters.ContainsKey('ManageAction')
     $applied=[Collections.Generic.List[object]]::new()
     $span=if($RestoreId){'Restore-EccModTransaction'}else{'Invoke-EccModTransaction'}
@@ -235,7 +269,8 @@ function Invoke-EccModTransaction {
                $selected.Kind -ne $Kind -or ($PackId -and $PackId -cne $selected.PackId)){Refuse 'Invalid mod recovery selection.'}
             $PackId=$selected.PackId
             $dest=Get-EccModTarget $EccRoot $GameRoot $Kind $PackId
-            $backup=LocalPath "$store\$RestoreId"
+            if($selected.NoRestore){Refuse 'No previous server files were retained for this transaction.'}
+            $backup=Get-EccModReceiptFolder $store $RestoreId
             $receipt=LocalPath "$backup\receipt.json"
             $data=Read-EccModBytes $receipt 16MB
             $hash=[Security.Cryptography.SHA256]::Create()
@@ -304,7 +339,6 @@ function Invoke-EccModTransaction {
         $rows=[Collections.Generic.List[object]]::new()
         $sources=@{}
         $needed=0L
-        $originals=0L
         $kept=0
         $folder=$null
         $packages=[Collections.Generic.List[object]]::new()
@@ -312,14 +346,16 @@ function Invoke-EccModTransaction {
             $current=Get-EccMinecraftPackageIndex $history $scope
             $change=Resolve-EccMinecraftChange $current $ManagePackage $ManageAction $dest
             $packages.Add($change.Record)
-            $originals=[IO.FileInfo]::new("$dest\$($change.From)").Length+4096
             if($ManageAction -ne 'Uninstall'){
                 $rows.Add(@{Path=$change.To;Before='';After=$change.Record.Sha256})
             }
             $rows.Add(@{Path=$change.From;Before=$change.Record.Sha256;After=''})
         }
         foreach($package in $Stage){
-            $from=Resolve-EccModStageRoot $EccRoot $package.StageRoot
+            if($package.IdentityOnly){
+                if($Kind -notin 'Minecraft','Hytale' -or $package.Files.Count -ne 1){Refuse 'Invalid adoption target.'}
+                $from=$dest
+            }else{$from=Resolve-EccModStageRoot $EccRoot $package.StageRoot}
             $metadata=Get-EccModPackageRecord $package $Kind
             if($metadata){
                 if($pack -and $metadata.ProjectId -cne $PackId){Refuse 'Server pack project mismatch.'}
@@ -356,8 +392,8 @@ function Invoke-EccModTransaction {
                     if(!$activePack -and (Test-EccModConfig $rel)){$kept++;continue}
                     $before=Get-EccModHash $target
                     if($before -ne $Expected[$rel]){Refuse 'Existing mod is unmanaged or changed. No overwrite allowed.'}
-                    $originals+=[IO.FileInfo]::new($target).Length+4096
                 }elseif($Expected.ContainsKey($rel)){Refuse 'A managed mod file disappeared. Refresh the inventory.'}
+                if($package.IdentityOnly -and (!$before -or $before -ne $file.Sha256)){Refuse 'The local JAR changed after review. Select it again.'}
                 if([IO.FileInfo]::new($sourceFile).Length -ne $file.Bytes -or (Get-EccModHash $sourceFile) -ne $file.Sha256){Refuse 'Staged mod verification failed.'}
                 $needed+=$file.Bytes+4096
                 $rows.Add(@{Path=$rel;Before=$before;After=$file.Sha256})
@@ -376,7 +412,6 @@ function Invoke-EccModTransaction {
             $target=LocalPath "$dest\$rel"
             if(![IO.File]::Exists($target) -or (Get-EccModHash $target) -ne $RemoveExpected[$old]){Refuse 'The managed mod changed before replacement.'}
             $sources[$rel]=$null
-            $originals+=[IO.FileInfo]::new($target).Length+4096
             $rows.Add(@{Path=$rel;Before=$RemoveExpected[$old];After=''})
         }
         # Re-read under the transaction lock after the download. Review may
@@ -400,25 +435,35 @@ function Invoke-EccModTransaction {
                 if(!($sources.Keys -match '\.dll\z')){Refuse 'No SPT client DLL found.'}
                 $disabled=LocalPath "$GameRoot\BepInEx\ECC-disabled-plugins\$leaf"
             }
-            if([IO.Directory]::Exists($disabled) -or [IO.File]::Exists($disabled) -or [IO.Directory]::Exists("$dest\$leaf")){
+            $library=Get-EccSptDisabled $EccRoot $GameRoot $Kind
+            $state=Get-EccSptToggleState $EccRoot $GameRoot $Kind $leaf $library
+            if($state -and [IO.File]::Exists($state)){Refuse 'Resolve the disabled SPT mod in the selected library before installing.'}
+            $portable=LocalPath "$library\$leaf"
+            if([IO.Directory]::Exists($portable) -or [IO.File]::Exists($portable) -or
+               [IO.Directory]::Exists($disabled) -or [IO.File]::Exists($disabled) -or [IO.Directory]::Exists("$dest\$leaf")){
                 Refuse 'This SPT folder already exists. Existing mods will not be overwritten.'
             }
         }
-        $originals+=8192+1024*$rows.Count
-        if($needed+$originals -gt $AvailableBytes -or $originals -gt [IO.DriveInfo]::new($store.Substring(0,1)).AvailableFreeSpace -or
+        $overhead=8192L+1024*$rows.Count
+        if($needed+$overhead -gt $AvailableBytes -or $overhead -gt [IO.DriveInfo]::new($store.Substring(0,1)).AvailableFreeSpace -or
            $needed -gt [IO.DriveInfo]::new($dest.Substring(0,1)).AvailableFreeSpace -or
-           ($dest[0] -eq $store[0] -and $needed+$originals -gt [IO.DriveInfo]::new($dest.Substring(0,1)).AvailableFreeSpace)){
-            Refuse 'Insufficient space for mod files and verified backups.'
+           ($dest[0] -eq $store[0] -and $needed+$overhead -gt [IO.DriveInfo]::new($dest.Substring(0,1)).AvailableFreeSpace)){
+            Refuse 'Insufficient space for mod files and transaction metadata.'
+        }
+        $remaining=256MB
+        foreach($item in $rows){
+            if(!$item.Before -or $item.Before -eq $item.After -or ($manage -and $ManageAction -ne 'Uninstall')){continue}
+            if($Cancelled -and (& $Cancelled)){throw [OperationCanceledException]::new()}
+            $target=LocalPath "$dest\$($item.Path)"
+            if([IO.FileInfo]::new($target).Length -gt $remaining){Refuse 'This update exceeds the 256 MiB in-memory rollback limit. Select fewer mods or update manually.'}
+            $bytes=Read-EccModBytes $target $remaining
+            $hash=[Security.Cryptography.SHA256]::Create()
+            try{$digest=[BitConverter]::ToString($hash.ComputeHash($bytes)).Replace('-','')}finally{$hash.Dispose()}
+            if($digest -ne $item.Before){Refuse 'A mod changed during review. Refresh the file list.'}
+            $memory[$item.Path]=$bytes
+            $remaining-=$bytes.Length
         }
         [Ecc.ModStageIO]::Reserve($backup)
-        foreach($item in $rows){
-            if($item.Before){
-                $saved=LocalPath "$backup\files\$($item.Path)"
-                $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($saved))
-                [IO.File]::Copy((LocalPath "$dest\$($item.Path)"),$saved,$false)
-                if((Get-EccModHash $saved) -ne $item.Before){Refuse 'Backup verification failed before installation.'}
-            }
-        }
         $receipt=LocalPath "$backup\receipt.json"
         $record=@{Id=$id;Kind=$Kind;Prefix=$Prefix;Revision=$Revision;Files=$rows.ToArray();Scope=$scope;PackId=$PackId;Packages=$packages.ToArray()}
         if($HytalePackReceipt){$record.HytalePackReceipt=$HytalePackReceipt}
@@ -432,19 +477,17 @@ function Invoke-EccModTransaction {
         if((Get-EccModHash $receipt) -ne $digest){Refuse 'Mod recovery record changed.'}
         Assert-EccModLease $CanApply
         $entry=@{Id=$id;ReceiptHash=$digest;Kind=$Kind;Revision=$Revision;Scope=$scope;PackId=$PackId
-            CreatedUtc=[DateTime]::UtcNow.ToString('o');Files=$rows.Count;Status='Interrupted';Packages=$packages.ToArray()}
+            CreatedUtc=[DateTime]::UtcNow.ToString('o');Files=$rows.Count;Status='Interrupted';NoRestore=($memory.Count -gt 0);Packages=$packages.ToArray()}
         $history.Rows.Add($entry)
         Save-EccModIndex $history
         $prepared=$true
-        $publish=$dest
         if($folder -or $pack){
-            # Publish complete SPT folders and server packs by one local rename.
-            $container=[IO.Path]::GetDirectoryName($dest)
-            if($pack){$null=[IO.Directory]::CreateDirectory($container)}
-            else{$null=[IO.Directory]::CreateDirectory($dest)}
-            $publish=LocalPath "$container\.ecc-stage-$id"
-            [Ecc.ModStageIO]::Reserve($publish)
-            $scratch=$publish
+            $unit=if($folder){LocalPath "$dest\$folder"}else{$dest}
+            $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($unit))
+            Assert-EccModLease $CanApply
+            if($Cancelled -and (& $Cancelled)){throw [OperationCanceledException]::new()}
+            [Ecc.ModStageIO]::Reserve($unit)
+            $reservedUnit=$unit
         }
         $count=0
         $checkedNew=$false
@@ -467,8 +510,7 @@ function Invoke-EccModTransaction {
             if($Progress){$null=& $Progress 1 1}
         }else{foreach($item in $rows){
             if($Cancelled -and (& $Cancelled)){throw [OperationCanceledException]::new()}
-            if($folder -or $pack){Set-EccModFile $sources[$item.Path] "$publish\$($item.Path)" $item.Before $item.After}
-            elseif(!$item.After){
+            if(!$item.After){
                 Assert-EccModLease $CanApply
                 if(!$checkedNew){
                     foreach($new in $rows){
@@ -480,25 +522,20 @@ function Invoke-EccModTransaction {
             }else{
                 if($count%16 -eq 0){Assert-EccModLease $CanApply}
                 if($disabled -and ([IO.Directory]::Exists((LocalPath $disabled)) -or [IO.File]::Exists($disabled))){Refuse 'A disabled plugin appeared during installation.'}
-                Set-EccModFile $sources[$item.Path] "$publish\$($item.Path)" $item.Before $item.After $applied $item
+                if($item.Before -and $item.Before -eq $item.After){
+                    if((Get-EccModHash "$dest\$($item.Path)") -ne $item.After){Refuse 'A mod changed after review. Refresh and try again.'}
+                }else{Set-EccModFile $sources[$item.Path] "$dest\$($item.Path)" $item.Before $item.After $applied $item $memory[$item.Path]}
             }
             $count++
             if($Progress){$null=& $Progress $count $rows.Count}
         }}
         if($Cancelled -and (& $Cancelled)){throw [OperationCanceledException]::new()}
-        if($folder -or $pack){
-            Assert-EccModFolder $publish $rows
-            if($Cancelled -and (& $Cancelled)){throw [OperationCanceledException]::new()}
-            Assert-EccModLease $CanApply
-            if($folder){
-                if([IO.Directory]::Exists((LocalPath $disabled)) -or [IO.File]::Exists($disabled)){Refuse 'A disabled version appeared during installation.'}
-                [IO.Directory]::Move((LocalPath "$publish\$folder"),(LocalPath "$dest\$folder"))
-            }else{
-                [IO.Directory]::Move((LocalPath $publish),(LocalPath $dest))
-                $scratch=$null
-            }
-            $applied.AddRange($rows)
+        if($pack){Assert-EccModFolder $dest $rows}
+        if($folder){
+            $inside=foreach($item in $rows){@{Path=$item.Path.Substring($folder.Length+1);After=$item.After}}
+            Assert-EccModFolder $unit $inside
         }
+        if($folder -and ([IO.Directory]::Exists((LocalPath $disabled)) -or [IO.File]::Exists($disabled))){Refuse 'A disabled version appeared during installation.'}
         # A short batch can lose its lease after the last periodic check.
         Assert-EccModLease $CanApply
         $entry.Status='Installed'
@@ -513,41 +550,24 @@ function Invoke-EccModTransaction {
         $failure=$_.Exception
         Write-EccModEvent $Trace ERROR 'Mod change stopped. Checking for changes to undo.'
         if($applied.Count){
-            try{Undo-EccModFiles $dest $backup $applied $Kind -ManagedJar:$manage -ActivePack:$activePack}
-            catch{Refuse 'Mod rollback needs manual review. Keep the backup and check for external edits.'}
+            try{Undo-EccModFiles $dest $backup $applied $Kind -ManagedJar:$manage -ActivePack:$activePack -Memory $memory}
+            catch{Refuse 'Mod rollback needs manual review. Check the installation and receipt for external edits.'}
             Write-EccModEvent $Trace CONTEXT 'Reverted files written by the interrupted operation.'
+        }
+        if($reservedUnit -and [IO.Directory]::Exists((LocalPath $reservedUnit)) -and ![IO.Directory]::GetFileSystemEntries($reservedUnit).Length){
+            [IO.Directory]::Delete($reservedUnit,$false)
         }
         if($prepared){
             $entry.Status='RolledBack'
-            try{Save-EccModIndex $history}catch{Refuse 'An interrupted mod operation needs recovery. Keep the backup and refresh history.'}
+            try{Save-EccModIndex $history}catch{Refuse 'An interrupted mod operation needs recovery. Refresh transaction history.'}
         }
         if($failure -is [OperationCanceledException] -or $failure -is [IO.InvalidDataException]){throw $failure}
         Refuse 'Mod file access failed. Check available space, file locks and permissions.'
     }finally{
         if($lease){$lease.Dispose()}
-        if($scratch){
-            try{Remove-EccModScratch $scratch $rows}
-            catch{Write-EccModEvent $Trace ERROR 'Inspect the temporary mod staging folder before retrying.'}
-        }
+        $memory.Clear()
         if($script:eccWork){Complete-EccSpan $span $watch $failed}
         Write-EccModEvent $Trace PERF $span $watch.Elapsed.TotalMilliseconds
     }
 }
 
-function Remove-EccModScratch($Scratch,$Rows){
-    # Delete only named files and empty directories from this operation.
-    $dirs=@{}
-    foreach($item in $Rows){
-        $path=LocalPath "$Scratch\$($item.Path)"
-        if([IO.File]::Exists($path)){
-            if((Get-EccModHash $path) -ne $item.After){Refuse 'Modified temporary files require review.'}
-            [IO.File]::Delete($path)
-        }
-        $dir=[IO.Path]::GetDirectoryName($path)
-        while($dir -and $dir -ne $Scratch){$dirs[$dir]=$true;$dir=[IO.Path]::GetDirectoryName($dir)}
-    }
-    foreach($dir in ($dirs.Keys|Sort-Object Length -Descending)){
-        if([IO.Directory]::Exists($dir)){[IO.Directory]::Delete((LocalPath $dir),$false)}
-    }
-    [IO.Directory]::Delete((LocalPath $Scratch),$false)
-}

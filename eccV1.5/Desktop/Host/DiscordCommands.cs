@@ -5,11 +5,13 @@ namespace Ecc.Desktop;
 
 internal sealed record DiscordOrigin(string MessageId,long SentAt,string Requester)
 {
+    internal Func<bool>? Current {get;init;}
     internal bool Fresh(long now)=>SentAt>=now-60000&&SentAt<=now+5000;
 }
 
 internal sealed partial class ServerChannel
 {
+    private int discordDispatchId;
     internal Task DrainDiscordAsync()=>discord?.DrainAsync()??Task.CompletedTask;
 
     // Only the Discord worker can reach this entry point. No console text, paths
@@ -20,7 +22,7 @@ internal sealed partial class ServerChannel
         var kind=command switch {"start"=>"Start","stop"=>"Stop","restart"=>"Restart",
             "save"=>"Save","status"=>"Status","players"=>"Players","info"=>"Info","version"=>"Version",_=>throw new InvalidDataException()};
         bool change=kind is "Save" or "Start" or "Stop" or "Restart";
-        string area=$"Discord · {kind} [{prefix}]";
+        string area=$"Discord · {kind} [{prefix}] · request {Interlocked.Increment(ref discordDispatchId)}";
         var clock=Stopwatch.StartNew();
         string Render(string key,string text)=>discord?.RenderReply(key,text,prefix,command,requester)??text;
         if(Exiting||PausedForRecovery)return Render("error","ECC is waiting for local recovery or shutdown.");
@@ -32,6 +34,10 @@ internal sealed partial class ServerChannel
             if(!acquired){
                 DesktopTrace.Log("WARN",area,"Another server operation is active. No bot command was dispatched.");
                 return Render("error","Server Control is busy. Try again shortly.");
+            }
+            if(Exiting||PausedForRecovery||shutdown.IsCancellationRequested||change&&MaintenanceHeld||origin.Current?.Invoke()==false){
+                DesktopTrace.Log("WARN",area,"Discord access or server availability changed while queued. No command was sent.");
+                return Render("error","Request cancelled. Check Discord and Server Control before retrying.");
             }
             if(failed || restoringConfig || updating.Contains(prefix) || worker is {HasExited:true})return Render("error","Server Control unavailable.");
             if(!origin.Fresh(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())){

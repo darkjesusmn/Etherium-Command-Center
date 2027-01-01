@@ -126,6 +126,62 @@ function Set-EccGuiLogRoute {
         }
     }catch{} # Optional routing evidence never changes the original log caller.
 }
-Export-ModuleMember -Function Test-EccHumanDebugEnabled,Set-EccDiagnosticPublication,Write-EccDiagnosticQueue,Write-EccShutdownProgressNotice,Set-EccGuiLogRoute
+# Transcript capture and startup logging run before the C# host is available.
+function Assert-EccPortableWrite {
+    param([string]$Path)
+    $root=[IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot)).TrimEnd('\')
+    if(('Ecc.Diagnostics' -as [type]) -and [Ecc.Diagnostics].GetMethod('AssertPortableWrite')){
+        [Ecc.Diagnostics]::AssertPortableWrite($root,$Path)
+        return
+    }
+    $full=[IO.Path]::GetFullPath($Path)
+    if(![IO.Path]::IsPathRooted($Path) -or !$full.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase) -or $full.Substring($root.Length).Contains(':')){
+        throw 'ECC files must stay under the portable root.'
+    }
+    $existingFile=$false
+    for($item=$full;$item;$item=[IO.Path]::GetDirectoryName($item)){
+        try{
+            $attributes=[IO.File]::GetAttributes($item)
+            if($attributes -band [IO.FileAttributes]::ReparsePoint){throw 'ECC files cannot use redirected paths.'}
+            if($item -eq $full -and !($attributes -band [IO.FileAttributes]::Directory)){$existingFile=$true}
+        }catch [IO.FileNotFoundException],[IO.DirectoryNotFoundException]{}
+    }
+    # Reuse the startup validator if a claim could have appeared since launch.
+    $profiles=Join-Path $root 'Profiles'
+    $present=$false
+    try{$null=[IO.File]::GetAttributes($profiles);$present=$true}
+    catch [IO.FileNotFoundException],[IO.DirectoryNotFoundException]{}
+    if($present){
+        $ErrorActionPreference='Stop'
+        & (Join-Path $root 'Desktop\WorkerTiming.ps1') -PortableRoot $root -StorageOnly
+    }
+    # Standalone workers can load this policy before Diagnostics. Query the
+    # file itself since hard links have no reparse flag or distinct target.
+    if($existingFile){
+        if(-not ('Ecc.PortableFileCheck' -as [type])){
+            Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+namespace Ecc {
+    public static class PortableFileCheck {
+        [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+        static extern SafeFileHandle CreateFile(string path,uint access,uint share,IntPtr security,uint creation,uint flags,IntPtr template);
+        [DllImport("kernel32.dll",SetLastError=true)]
+        static extern bool GetFileInformationByHandleEx(SafeFileHandle handle,int kind,[Out] byte[] data,uint length);
+        public static bool Single(string path) {
+            var info=new byte[24];
+            using(var file=CreateFile(path,0,7,IntPtr.Zero,3,0x00200000,IntPtr.Zero))
+                return !file.IsInvalid && GetFileInformationByHandleEx(file,1,info,24) && BitConverter.ToUInt32(info,16)==1 &&
+                       GetFileInformationByHandleEx(file,9,info,8) && (BitConverter.ToUInt32(info,0)&0x400)==0;
+        }
+    }
+}
+'@
+        }
+        if(![Ecc.PortableFileCheck]::Single($full)){throw 'ECC storage cannot use linked or unverified files.'}
+    }
+}
+Export-ModuleMember -Function Assert-EccPortableWrite,Test-EccHumanDebugEnabled,Set-EccDiagnosticPublication,Write-EccDiagnosticQueue,Write-EccShutdownProgressNotice,Set-EccGuiLogRoute
 
 if($script:eccModuleProbe){& $script:eccModuleProbe 'Import.DiagnosticPolicy' $script:eccImportClock $false}

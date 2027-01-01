@@ -44,5 +44,11 @@ Set-Content "$test/LanConsole.cs" $s
 </Project>
 "@ | Set-Content "$test/Probe.csproj"
 $runner=if($IndependentSessions){'Test-PhaseDSessions.cjs'}else{'Test-LanBrowser.cjs'}
-dotnet run --project "$test/Probe.csproj" -- "$test/data" "$PSScriptRoot/$runner" "$($Browser -or $IndependentSessions)"
-if($LASTEXITCODE){throw "HTTPS fixture failed in $test"}
+$previousAddGlobalTools=$env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH
+try {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH='false'
+    dotnet run --project "$test/Probe.csproj" -- "$test/data" "$PSScriptRoot/$runner" "$($Browser -or $IndependentSessions)"
+    if($LASTEXITCODE){throw "HTTPS fixture failed in $test"}
+} finally {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=$previousAddGlobalTools
+}

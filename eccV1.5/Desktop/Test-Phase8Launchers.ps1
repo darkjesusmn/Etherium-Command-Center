@@ -154,7 +154,7 @@ class Probe {
             [IO.File]::WriteAllText($original,$vendor)
             $view=Invoke-DesktopLauncher $p Apply
             Assert-Fixture ($view.state -eq 'Ready' -and $view.argumentForwarding -eq 'all') 'managed copy'
-            $copy=Join-Path $dir $view.managedFile
+            $copy=Get-DesktopManagedBatchPath $view.managedFile
             $javaPath=Join-Path $dir 'jre64\bin\java.exe'
             [void][IO.Directory]::CreateDirectory((Split-Path $javaPath))
             [IO.File]::Copy($probe,$javaPath)
@@ -167,7 +167,7 @@ class Probe {
             if($java){
                 $arguments=_GetEccJarLaunchArguments $p $arguments
                 $expected=if($game -eq 'Hytale'){
-                    '-Xms2G','-Xmx5G','-XX:AOTCache=HytaleServer.aot','-jar','HytaleServer.jar','--assets','Assets.zip','--backup-dir','backup'
+                    '-Xms2G','-Xmx5G','-XX:AOTCache=HytaleServer.aot','-jar','HytaleServer.jar','--assets','Assets.zip'
                 }else{'-Xms2G','-Xmx5G','-jar','server.jar','nogui'}
             }else{
                 Assert-Fixture (!(Get-EccProfileMemoryPlan $p).Supported) 'native heap unavailable'
@@ -194,7 +194,7 @@ class Probe {
             [IO.File]::WriteAllText($original,$vendor)
             $view=Invoke-DesktopLauncher $p Apply
             Assert-Fixture ($view.state -eq 'Ready' -and $view.argumentForwarding -eq 'all') 'native wrapper'
-            $copy=Join-Path $wrapper $view.managedFile
+            $copy=Get-DesktopManagedBatchPath $view.managedFile
             $program=Join-Path ([Environment]::SystemDirectory) 'cmd.exe'
             $command='/d /s /c ""'+$copy+'" '+$arguments+'"'
             Test-Probe $p $program $command (@('-retain','Two Words')+$expected) $true

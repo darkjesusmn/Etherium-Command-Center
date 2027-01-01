@@ -1,4 +1,4 @@
-﻿$script:eccModuleProbe=[AppDomain]::CurrentDomain.GetData('Ecc.ModuleTiming')
+$script:eccModuleProbe=[AppDomain]::CurrentDomain.GetData('Ecc.ModuleTiming')
 if($script:eccModuleProbe){$script:eccImportClock=[Diagnostics.Stopwatch]::StartNew()}
 # =============================================================================
 # ServerManager.psm1  -  Start / stop / monitor game server processes
@@ -282,6 +282,9 @@ function _TestGameCandidate($Game,$Profile,$Process,$Path,$CommandLine) {
 
 function _TestForeignServerPid($State,$Prefix,[int]$Number) {
     if($Number -le 0){return $true}
+    foreach($manager in @($State.FikaHeadlessManagers.Values)){
+        if($manager.Pid -eq $Number -or $Number -in $manager.StopProcessIdentities.Pid){return $true}
+    }
     foreach($key in @($State.RunningServers.Keys)){
         if($key -eq $Prefix){continue}
         $other=$State.RunningServers[$key]
@@ -301,6 +304,7 @@ function _TestTrackedServerProcess($State,$Prefix,$Entry,$Process) {
        (_TestForeignServerPid $State $Prefix $Process.Id)){return $false}
     $job=if($State.PriorityLaunchJobs){$State.PriorityLaunchJobs[$Prefix+':Server']}
     if($job){
+        if($job.RuntimeEntry -and ![object]::ReferenceEquals($job.RuntimeEntry,$Entry)){return $false}
         $ticks=$Process.StartTime.ToUniversalTime().Ticks
         if(!$job.Owner.VerifyMember($Process.Id,($ticks-$ticks%10L))){return $false}
     }
@@ -561,6 +565,11 @@ function _FindLiveProcessForProfile {
                 try {
                     $cim = Get-CimInstance Win32_Process -Filter "ProcessId = $($proc.Id)" -ErrorAction Stop
                     if ($cim) {
+                        if($cim.CreationDate -is [datetime]){
+                            $snapshot=$cim.CreationDate.ToUniversalTime().Ticks
+                            $started=$proc.StartTime.ToUniversalTime().Ticks
+                            if(($snapshot-$snapshot%10L) -ne ($started-$started%10L)){_DiscoveryCount identity_failed -Uncertain;continue}
+                        }
                         if (-not $procPath) { $procPath = "$($cim.ExecutablePath)" }
                         $cmdLine = "$($cim.CommandLine)"
                     }
@@ -573,6 +582,15 @@ function _FindLiveProcessForProfile {
                 # Never claim generic host processes unless they also point back to this profile.
                 if($game){
                     if(!(_TestGameCandidate $game $Profile $proc $procPath $cmdLine)){_DiscoveryCount weak_excluded;continue}
+                    if($game -in 'Minecraft','Hytale' -and $cmdLine -match '(?:^|\s)-jar\s+(?:"([^"]+)"|(\S+))'){
+                        # An explicit archive path is stronger than its shared
+                        # basename. A sibling installation is not this profile.
+                        $jar=if($Matches[1]){$Matches[1]}else{$Matches[2]}
+                        if(!$needleFolder -or $jar -match '(^|[\\/])\.\.([\\/]|$)' -or
+                            ([IO.Path]::IsPathRooted($jar) -and ![IO.Path]::GetFullPath($jar).StartsWith([IO.Path]::GetFullPath($needleFolder).TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase))){
+                            _DiscoveryCount weak_excluded;continue
+                        }
+                    }
                     if(!$proc.StartTime -or (_TestForeignServerPid $script:State $Profile.Prefix $proc.Id)){_DiscoveryCount conflict_excluded -Uncertain;continue}
                     foreach($peer in @($script:State.Profiles.Values)){
                         if($peer.Prefix -ne $Profile.Prefix -and (_GetIsolatedGame $peer) -eq $game -and
@@ -587,7 +605,7 @@ function _FindLiveProcessForProfile {
                     _DiscoveryCount weak_excluded
                     continue
                 }
-                if (_TestForeignServerPid $script:State $Profile.Prefix $proc.Id) {_DiscoveryCount conflict_excluded -Uncertain;continue}
+                if (!$proc.StartTime -or (_TestForeignServerPid $script:State $Profile.Prefix $proc.Id)) {_DiscoveryCount conflict_excluded -Uncertain;continue}
                 $matchesByPid[$proc.Id]=$proc
             }
         } catch { _DiscoveryCount enumeration_failed -Uncertain }
@@ -614,6 +632,11 @@ function _FindLiveProcessForProfile {
         try {
             $cim = Get-CimInstance Win32_Process -Filter "ProcessId = $($portProc.Id)" -ErrorAction Stop
             if ($cim) {
+                if($cim.CreationDate -is [datetime]){
+                    $snapshot=$cim.CreationDate.ToUniversalTime().Ticks
+                    $started=$portProc.StartTime.ToUniversalTime().Ticks
+                    if(($snapshot-$snapshot%10L) -ne ($started-$started%10L)){_DiscoveryCount identity_failed -Uncertain;return $null}
+                }
                 if (-not $portProcPath) { $portProcPath = "$($cim.ExecutablePath)" }
                 $portProcCmdLine = "$($cim.CommandLine)"
             }
@@ -634,7 +657,7 @@ function _FindLiveProcessForProfile {
             _DiscoveryCount weak_excluded
             return $null
         }
-        if(_TestForeignServerPid $script:State $Profile.Prefix $portProc.Id){_DiscoveryCount conflict_excluded -Uncertain;return $null}
+        if(!$portProc.StartTime -or (_TestForeignServerPid $script:State $Profile.Prefix $portProc.Id)){_DiscoveryCount conflict_excluded -Uncertain;return $null}
         $scope.Decision='observed_candidate';_DiscoveryCount accepted
         return $( $__eccDiagResult1 = $portProc; [Ecc.Diagnostics]::ResultObject($__eccDiagSpan1, $__eccDiagResult1); $__eccDiagResult1 )
     }
@@ -677,16 +700,19 @@ function _ClearPendingScheduledRestart {
 function _ClearServerSessionCaches {
     param(
         [string]$Prefix,
-        [hashtable]$SharedState = $script:State
+        [hashtable]$SharedState = $script:State,
+        [switch]$ObservationsOnly
     )
 
     if ([string]::IsNullOrWhiteSpace($Prefix) -or -not $SharedState) { return }
     Initialize-ServerManager -SharedState $SharedState
 
     $key = $Prefix.ToUpperInvariant()
-    try { Stop-FikaHeadlessManager -Prefix $key -SharedState $SharedState | Out-Null } catch { }
-    Remove-EccPzHeapLauncher -Prefix $key -SharedState $SharedState
-    Remove-EccDesktopLaunchCopies $key $SharedState
+    if (!$ObservationsOnly) {
+        try { Stop-FikaHeadlessManager -Prefix $key -SharedState $SharedState | Out-Null } catch { }
+        Remove-EccPzHeapLauncher -Prefix $key -SharedState $SharedState
+        Remove-EccDesktopLaunchCopies $key $SharedState
+    }
     $clearPalworldGlobals = $false
     foreach ($tableName in @(
         'LatestPlayers',
@@ -737,7 +763,7 @@ function _ClearServerSessionCaches {
     try {
         if ($SharedState.ContainsKey('SentWarnings') -and $SharedState.SentWarnings) {
             foreach ($warnKey in @($SharedState.SentWarnings.Keys)) {
-                if ("$warnKey" -like "${key}_*") {
+                if ("$warnKey" -match ('^'+[regex]::Escape($key)+'_\d+$')) {
                     $SharedState.SentWarnings.Remove($warnKey) | Out-Null
                 }
             }
@@ -795,6 +821,7 @@ function _SchedulePendingAutoRestart {
     )
     Initialize-ServerManager -SharedState $SharedState
     $pending = _NewPendingAutoRestart $DelaySeconds $Attempt $MaxAttempts $ShutdownState $OutcomeId
+    $pending.ProfileOwner=[WeakReference[object]]::new($Profile)
     $timers = $SharedState.PendingAutoRestarts
     [Threading.Monitor]::Enter($timers.SyncRoot)
     try {
@@ -824,11 +851,16 @@ function _CompleteMonitoredServerExit {
             ($null -ne $Profile.EnableAutoRestart -and -not $Profile.EnableAutoRestart)) { return }
 
         $now = Get-Date
-        $intentional = [bool]$Entry.IntentionalExitObserved
-        if (-not $intentional -and $SharedState.StopRequestedAt.ContainsKey($Prefix)) {
+        $intentional = $false
+        $intentOwner=$null
+        $intent=$Entry.StopIntent
+        if ($intent -and $SharedState.StopRequestedAt.ContainsKey($Prefix)) {
             try {
-                $age = ($now - [datetime]$SharedState.StopRequestedAt[$Prefix]).TotalSeconds
-                $intentional = ($age -ge 0 -and $age -le 120)
+                $requested = [datetime]$SharedState.StopRequestedAt[$Prefix]
+                $age = ($now - $requested).TotalSeconds
+                $intentional = ($intent.At -eq $requested -and $intent.Pid -eq $Entry.Pid -and $intent.Started -eq $Entry.StartTime -and
+                    $intent.Owner.TryGetTarget([ref]$intentOwner) -and [object]::ReferenceEquals($Entry,$intentOwner) -and
+                    $requested -ge [datetime]$Entry.StartTime -and $age -ge 0 -and ($age -le 120 -or $Entry.IntentionalExitObserved))
             } catch { }
         }
         $pending = $null
@@ -840,6 +872,7 @@ function _CompleteMonitoredServerExit {
             if ($count -lt $max) {
                 $delay = if ($null -eq $Profile.RestartDelaySeconds) { 10 } else { [int]$Profile.RestartDelaySeconds }
                 $pending = _NewPendingAutoRestart $delay ($count + 1) $max 'not_observed'
+                $pending.ProfileOwner=[WeakReference[object]]::new($Profile)
             }
         }
 
@@ -850,7 +883,9 @@ function _CompleteMonitoredServerExit {
         $running = $SharedState.RunningServers
         [Threading.Monitor]::Enter($running.SyncRoot)
         try {
-            if (-not [object]::ReferenceEquals($running[$Prefix],$Entry)) { return }
+            if (-not [object]::ReferenceEquals($running[$Prefix],$Entry) -or
+                -not [object]::ReferenceEquals($SharedState.Profiles[$Prefix],$Profile)) { return }
+            _ClearPendingScheduledRestart -Prefix $Prefix -SharedState $SharedState
             if ($pending) {
                 $SharedState.PendingAutoRestarts[$Prefix] = $pending
                 $SharedState.RestartCounters[$key] = $pending.Attempt
@@ -910,6 +945,21 @@ function _GetRecoveryEntryState {
     return 'unknown'
 }
 
+function _TestRestartAuthority($SharedState,$Prefix,$Profile,$Pending,[switch]$Scheduled){
+    if ($SharedState.AppClosing -or $SharedState.StopMonitor -or $SharedState.ShutdownFlags[$Prefix] -or
+        ![object]::ReferenceEquals($SharedState.Profiles[$Prefix],$Profile)){return $false}
+    if($null -ne $Pending -and ($Pending.DueAt -isnot [datetime] -or $Pending.Attempt -isnot [int] -or
+        $Pending.MaxAttempts -isnot [int] -or $Pending.Attempt -lt 1 -or $Pending.Attempt -gt $Pending.MaxAttempts)){return $false}
+    if($Pending.ProfileOwner){
+        $owner=$null
+        if(!$Pending.ProfileOwner.TryGetTarget([ref]$owner) -or ![object]::ReferenceEquals($owner,$Profile)){return $false}
+    }
+    if($Scheduled){
+        return ($SharedState.Settings.ScheduledRestartEnabled -ne $false -and $Profile.ScheduledRestartEnabled -ne $false)
+    }
+    return ($Profile.EnableAutoRestart -ne $false)
+}
+
 function _ProcessPendingAutoRestart {
     param(
         [string]$Prefix,
@@ -920,10 +970,17 @@ function _ProcessPendingAutoRestart {
     if (-not $SharedState -or -not $SharedState.ContainsKey('PendingAutoRestarts')) { return $false }
     if (-not $SharedState.PendingAutoRestarts.ContainsKey($Prefix)) { return $false }
 
+    $gate=_GetServerLifecycleGate $Prefix
+    if(![Threading.Monitor]::TryEnter($gate)){return $true}
+    try{
     $pending = $SharedState.PendingAutoRestarts[$Prefix]
     if ($null -eq $pending) {
         _ClearPendingAutoRestart -Prefix $Prefix -SharedState $SharedState
         return $false
+    }
+    if(!(_TestRestartAuthority $SharedState $Prefix $Profile $pending)){
+        if([object]::ReferenceEquals($SharedState.Profiles[$Prefix],$Profile)){_ClearPendingAutoRestart $Prefix $SharedState}
+        return $true
     }
     $originId=[guid]::Empty
     [void][guid]::TryParse([string]$pending.OriginId,[ref]$originId)
@@ -966,12 +1023,16 @@ function _ProcessPendingAutoRestart {
     try{
     $receipt.Phase='restart_call'
     Initialize-ServerManager -SharedState $SharedState
+    # Consume this exact timer before dispatch, even if Start throws or pumps a nested monitor tick.
+    if(![object]::ReferenceEquals($SharedState.PendingAutoRestarts[$Prefix],$pending) -or
+        !(_TestRestartAuthority $SharedState $Prefix $Profile $pending)){return $true}
+    _ClearPendingAutoRestart $Prefix $SharedState
+    if($SharedState.PendingScheduledRestarts[$Prefix] -or $SharedState.RunningServers[$Prefix]){return $true}
     $receipt.Launch='attempted'
     $startResult = Start-GameServer -Prefix $Prefix -IsAutoRestart
     $receipt.Launch=if($startResult -is [bool]){if($startResult){'reported_started'}else{'reported_failed'}}elseif($startResult -is [string] -and $startResult -eq 'already_running'){'already_running'}else{'unknown_return'}
     if ($receipt.Launch -in 'reported_started','already_running') {
         $receipt.Phase='recovery_cleanup';$receipt.Recovery='start_returned';$receipt.Outcome='recovery_handled'
-        _ClearPendingAutoRestart -Prefix $Prefix -SharedState $SharedState
         return $true
     }
 
@@ -979,10 +1040,17 @@ function _ProcessPendingAutoRestart {
         # Setup can fail after registration. The existing ownership gate would
         # refuse another launch. Preserve the setup result and end this wait.
         $receipt.Phase='ownership_gate';$receipt.Recovery='ownership_blocked';$receipt.Outcome='recovery_handled'
-        _ClearPendingAutoRestart -Prefix $Prefix -SharedState $SharedState
         return $true
     }
 
+    if($SharedState.PendingAutoRestarts[$Prefix] -or $SharedState.PendingScheduledRestarts[$Prefix] -or
+        !(_TestRestartAuthority $SharedState $Prefix $Profile $pending)){return $true}
+    if ($attempt -ge $maxAttempts) {
+        $receipt.Recovery='exhausted';$receipt.Outcome='recovery_handled'
+        Set-ServerRuntimeState -Prefix $Prefix -State failed -Detail "Automatic recovery exhausted after $attempt attempt(s). Check the server before retrying." -SharedState $SharedState
+        return $true
+    }
+    $attempt++
     $retryDelaySeconds = 15
     $receipt.Phase='retry_admission'
     $SharedState.PendingAutoRestarts[$Prefix] = @{
@@ -992,7 +1060,9 @@ function _ProcessPendingAutoRestart {
         MaxAttempts = $maxAttempts
         ShutdownState = $pending.ShutdownState
         OriginId = $pending.OriginId
+        ProfileOwner = [WeakReference[object]]::new($Profile)
     }
+    $SharedState.RestartCounters["${Prefix}_$((Get-Date).ToString('yyyyMMddHH'))"]=$attempt
     $receipt.Recovery='retry_queued'
     $receipt.RuntimePublication='attempted'
     Set-ServerRuntimeState -Prefix $Prefix -State 'waiting_restart' -Detail ("Restart attempt failed. Retrying in {0}s (attempt {1}/{2})." -f $retryDelaySeconds, $attempt, $maxAttempts) -SharedState $SharedState
@@ -1002,6 +1072,7 @@ function _ProcessPendingAutoRestart {
     return $true
     }catch{if($receipt.Launch -eq 'attempted'){$receipt.Launch='threw'};$receipt.Error=$_;$receipt.FailurePhase=$receipt.Phase;$receipt.Failure=Get-EccHttpFailureKind $_;$receipt.Outcome='interrupted';throw}
     finally{$receipt.After=_GetLifecyclePublishedOwnership $SharedState $Prefix;_PublishLifecycleOutcome $receipt $SharedState}
+    }finally{[Threading.Monitor]::Exit($gate)}
 }
 
 function _WriteScheduledRestartNotice {
@@ -1057,6 +1128,7 @@ function _SchedulePendingScheduledRestart {
     $delay = [Math]::Max(0, $DelaySeconds)
     $dueAt = (Get-Date).AddSeconds($delay)
     $SharedState.PendingScheduledRestarts[$Prefix] = @{
+        ProfileOwner = [WeakReference[object]]::new($Profile)
         DueAt       = $dueAt
         DelaySeconds= $delay
         Attempt     = $Attempt
@@ -1082,12 +1154,19 @@ function _ProcessPendingScheduledRestart {
     if (-not $SharedState -or -not $SharedState.ContainsKey('PendingScheduledRestarts')) { return $false }
     if (-not $SharedState.PendingScheduledRestarts.ContainsKey($Prefix)) { return $false }
 
+    $gate=_GetServerLifecycleGate $Prefix
+    if(![Threading.Monitor]::TryEnter($gate)){return $true}
+    try{
     $pending = $SharedState.PendingScheduledRestarts[$Prefix]
     if ($null -eq $pending) {
         _ClearPendingScheduledRestart -Prefix $Prefix -SharedState $SharedState
         return $false
     }
 
+    if(!(_TestRestartAuthority $SharedState $Prefix $Profile $pending -Scheduled)){
+        if([object]::ReferenceEquals($SharedState.Profiles[$Prefix],$Profile)){_ClearPendingScheduledRestart $Prefix $SharedState}
+        return $true
+    }
     if ($SharedState.RunningServers.ContainsKey($Prefix)) {
         _ClearPendingScheduledRestart -Prefix $Prefix -SharedState $SharedState
         if (-not ($SharedState.PendingAutoRestarts -and $SharedState.PendingAutoRestarts.ContainsKey($Prefix))) {
@@ -1113,13 +1192,15 @@ function _ProcessPendingScheduledRestart {
     try { $maxAttempts = [int]$pending.MaxAttempts } catch { }
 
     Initialize-ServerManager -SharedState $SharedState
-    if (_StartScheduledRestartProcess $Prefix $Profile $SharedState) {
-        _ClearPendingScheduledRestart -Prefix $Prefix -SharedState $SharedState
-        return $true
-    }
+    if(![object]::ReferenceEquals($SharedState.PendingScheduledRestarts[$Prefix],$pending) -or
+        !(_TestRestartAuthority $SharedState $Prefix $Profile $pending -Scheduled)){return $true}
+    _ClearPendingScheduledRestart $Prefix $SharedState
+    _ClearPendingAutoRestart $Prefix $SharedState
+    if ($SharedState.RunningServers[$Prefix] -or (_StartScheduledRestartProcess $Prefix $Profile $SharedState)){return $true}
+    if ($SharedState.PendingAutoRestarts[$Prefix] -or $SharedState.PendingScheduledRestarts[$Prefix] -or
+        !(_TestRestartAuthority $SharedState $Prefix $Profile $pending -Scheduled)){return $true}
 
     if ($attempt -ge $maxAttempts) {
-        _ClearPendingScheduledRestart -Prefix $Prefix -SharedState $SharedState
         Set-ServerRuntimeState -Prefix $Prefix -State 'failed' -Detail ("Scheduled restart recovery exhausted after {0} attempt(s) without a confirmed launch." -f $attempt) -SharedState $SharedState
         _WriteScheduledRestartNotice $SharedState $Profile $Prefix "Scheduled restart recovery exhausted after $attempt attempt(s) without a confirmed launch." WARN -ProgramLog -GameLog -Event scheduled_restart_failed -Values @{
             Attempt = $attempt
@@ -1131,6 +1212,7 @@ function _ProcessPendingScheduledRestart {
     $retryDelaySeconds = 15
     _SchedulePendingScheduledRestart -Prefix $Prefix -Profile $Profile -SharedState $SharedState -DelaySeconds $retryDelaySeconds -Attempt $nextAttempt -MaxAttempts $maxAttempts
     return $true
+    }finally{[Threading.Monitor]::Exit($gate)}
 }
 
 # ---------------------------------------------------------------------------
@@ -1294,46 +1376,6 @@ function Sync-RunningServersFromProcesses {
         return $score
     }
 
-    function _ShouldPreserveRehydratedRuntimeState {
-        param(
-            [string]$PrefixKey
-        )
-
-        if ([string]::IsNullOrWhiteSpace($PrefixKey) -or -not $SharedState) { return $false }
-
-        $runtimeCode = ''
-        $hasObservedPlayers = $false
-        $hasObservedAt = $false
-
-        try {
-            if ($SharedState.ContainsKey('ServerRuntimeState') -and $SharedState.ServerRuntimeState -and $SharedState.ServerRuntimeState.ContainsKey($PrefixKey)) {
-                $runtime = $SharedState.ServerRuntimeState[$PrefixKey]
-                if ($runtime) { $runtimeCode = [string]$runtime.Code }
-            }
-        } catch { $runtimeCode = '' }
-
-        try {
-            if ($SharedState.ContainsKey('LatestPlayerCounts') -and $SharedState.LatestPlayerCounts -and $SharedState.LatestPlayerCounts.ContainsKey($PrefixKey)) {
-                $null = [int]$SharedState.LatestPlayerCounts[$PrefixKey]
-                $hasObservedPlayers = $true
-            }
-        } catch { $hasObservedPlayers = $false }
-
-        try {
-            if ($SharedState.ContainsKey('LatestPlayerObservedAt') -and $SharedState.LatestPlayerObservedAt -and $SharedState.LatestPlayerObservedAt.ContainsKey($PrefixKey)) {
-                $stamp = $SharedState.LatestPlayerObservedAt[$PrefixKey]
-                $hasObservedAt = ($null -ne $stamp -and "$stamp".Trim().Length -gt 0)
-            }
-        } catch { $hasObservedAt = $false }
-
-        $runtimeCode = $runtimeCode.ToLowerInvariant()
-        if ($runtimeCode -in @('online','starting','restarting','stopping','waiting_first_player','idle_wait','idle_shutdown','waiting_restart')) {
-            return $true
-        }
-
-        return ($hasObservedPlayers -or $hasObservedAt)
-    }
-
     foreach ($pfx in @($SharedState.Profiles.Keys)) {
         $staleEntry=$null
         try{
@@ -1362,7 +1404,7 @@ function Sync-RunningServersFromProcesses {
             $lookupUnknown=$false;_DiscoveryCount process_reads
             try {
                 $live = Get-Process -Id $entry.Pid -ErrorAction Stop
-                if($live -and !$live.HasExited -and ((_GetIsolatedGame $profile) -or ($live.ProcessName -in 'java','javaw' -and $entry.Process)) -and
+                if($live -and !$live.HasExited -and
                     !(_TestTrackedServerProcess $SharedState $pfx $entry $live)){
                     $live=$null;$lookupUnknown=$true;_DiscoveryCount identity_failed -Uncertain
                 }
@@ -1452,7 +1494,7 @@ function Sync-RunningServersFromProcesses {
             $candidateStart = Get-Date 0
             try { $candidateStart = $candidate.StartTime } catch { $candidateStart = Get-Date 0;_DiscoveryCount identity_failed -Uncertain }
             if($null -eq $candidateStart){_DiscoveryCount identity_empty -Uncertain;$candidateStart=Get-Date 0}
-            if($game -and $candidateStart -eq (Get-Date 0)){_DiscoveryCount identity_failed -Uncertain;continue}
+            if($candidateStart -eq (Get-Date 0)){_DiscoveryCount identity_failed -Uncertain;continue}
             [pscustomobject]@{
                 Process = $candidate
                 Score   = $score
@@ -1470,50 +1512,64 @@ function Sync-RunningServersFromProcesses {
 
         $startTime = $null
         try { $startTime = $proc.StartTime } catch { _DiscoveryCount identity_failed -Uncertain }
-        if($game -and (!$startTime -or $proc.HasExited)){_DiscoveryCount identity_failed -Uncertain;continue}
-        if($null -eq $startTime){_DiscoveryCount identity_empty -Uncertain;$startTime=Get-Date}
+        if(!$startTime -or $proc.HasExited -or $startTime -ne @($candidates)[0].Start){_DiscoveryCount identity_failed -Uncertain;continue}
 
         $srvLogPath = ''
         if ($null -ne $profile.ServerLogPath -and "$($profile.ServerLogPath)".Trim() -ne '') {
             $srvLogPath = "$($profile.ServerLogPath)".Trim()
         }
 
-        $SharedState.RunningServers[$pfx] = @{
-            Pid           = $proc.Id
-            StartTime     = $startTime
-            Process       = $proc
-            ServerLogPath = $srvLogPath
-        }
-        $preserveRehydratedState = _ShouldPreserveRehydratedRuntimeState -PrefixKey $pfx
-        if (-not $preserveRehydratedState) {
+        $candidateEntry=@{Pid=$proc.Id;StartTime=$startTime;Process=$proc;ServerLogPath=$srvLogPath}
+        # Discovery may overlap a launch, a shutdown or a reused PID.
+        $gate=_GetServerLifecycleGate $pfx
+        if(![Threading.Monitor]::TryEnter($gate)){_DiscoveryCount retained_uncertain -Uncertain;continue}
+        try{
+            $fresh=$null
+            try{
+                $fresh=Get-Process -Id $proc.Id -ErrorAction Stop
+                if(!(_TestTrackedServerProcess $SharedState $pfx $candidateEntry $fresh)){_DiscoveryCount identity_failed -Uncertain;continue}
+            }catch{_DiscoveryCount identity_failed -Uncertain;continue}
+            finally{if($fresh -and ![object]::ReferenceEquals($fresh,$proc)){$fresh.Dispose()}}
+            $running=$SharedState.RunningServers
+            [Threading.Monitor]::Enter($running.SyncRoot)
+            try{
+                if(![object]::ReferenceEquals($running[$pfx],$staleEntry) -or
+                   ![object]::ReferenceEquals($SharedState.Profiles[$pfx],$profile) -or $SharedState.ShutdownFlags[$pfx] -or
+                   ($SharedState.FailedPriorityLaunches -and $SharedState.FailedPriorityLaunches[$pfx+':Server'])){
+                    _DiscoveryCount retained_uncertain -Uncertain;continue
+                }
+                $running[$pfx]=$candidateEntry
+            }finally{[Threading.Monitor]::Exit($running.SyncRoot)}
+            # A prefix or old online badge is not evidence for this new owner.
+            _ClearServerSessionCaches $pfx $SharedState -ObservationsOnly
             _ResetPlayerActivityTracking -Prefix $pfx -SharedState $SharedState
-        }
-        $SharedState.ShutdownFlags[$pfx] = $false
-        _ClearPendingScheduledRestart -Prefix $pfx -SharedState $SharedState
-        if (-not $preserveRehydratedState) {
-            Set-ServerRuntimeState -Prefix $pfx -State 'online' -Detail 'Detected already-running server process.' -SharedState $SharedState
-        }
-        _TraceServerRehydrationDecision -Prefix $pfx -Phase 'sync-running' -Action $(if ($preserveRehydratedState) { 'reattach-preserve' } else { 'reattach-reset' }) -Reason $(if ($preserveRehydratedState) { 'reconciled a live already-running process and preserved prior runtime/player state' } else { 'reconciled a live already-running process and reset runtime state to generic online' }) -Fields @{
-            pid = $proc.Id
-            process = $proc.ProcessName
-            start = $startTime
-            preserve = $preserveRehydratedState
+            if($SharedState.StopRequestedAt){$SharedState.StopRequestedAt.Remove($pfx)}
+            _ClearPendingAutoRestart $pfx $SharedState
+            _ClearPendingScheduledRestart $pfx $SharedState
+            Set-ServerRuntimeState -Prefix $pfx -State 'online' -Detail 'Detected running process. Player readiness is unverified.' -SharedState $SharedState
+        }finally{[Threading.Monitor]::Exit($gate)}
+        _TraceServerRehydrationDecision -Prefix $pfx -Phase 'sync-running' -Action 'reattach-reset' -Reason 'matched live process for profile' -Fields @{
+            pid=$proc.Id;process=$proc.ProcessName;start=$startTime;preserve=$false
         } -SharedState $SharedState
         $count++
         _DiscoveryCount accepted
-
-        if ($preserveRehydratedState) {
-            _Log "[$($profile.GameName)] Reattached to running process '$($proc.ProcessName)' (PID $($proc.Id)) and preserved runtime/player state."
-        } else {
-            _Log "[$($profile.GameName)] Detected running process '$($proc.ProcessName)' (PID $($proc.Id))"
-        }
+        _Log "[$($profile.GameName)] Detected running process '$($proc.ProcessName)' (PID $($proc.Id))"
         }catch{$scope.Uncertain=$true;throw}finally{
             if($staleEntry -and [object]::ReferenceEquals($SharedState.RunningServers[$pfx],$staleEntry)){
                 if($scope.Uncertain){_DiscoveryCount retained_uncertain;_SetDiscoveryRuntimeUnconfirmed $pfx $SharedState}
                 elseif ($null -ne $MonitorExitedEntries -and ($null -eq $profile.EnableAutoRestart -or $profile.EnableAutoRestart)) {
                     # The monitor still owns the decision about this exact registration.
                     $MonitorExitedEntries[$pfx] = $staleEntry
-                } else {$SharedState.RunningServers.Remove($pfx);_DiscoveryCount removed_entries}
+                } else {
+                    $running=$SharedState.RunningServers
+                    [Threading.Monitor]::Enter($running.SyncRoot)
+                    try{
+                        if([object]::ReferenceEquals($running[$pfx],$staleEntry) -and
+                           [object]::ReferenceEquals($SharedState.Profiles[$pfx],$profile) -and !$SharedState.ShutdownFlags[$pfx]){
+                            $running.Remove($pfx);_DiscoveryCount removed_entries
+                        }
+                    }finally{[Threading.Monitor]::Exit($running.SyncRoot)}
+                }
             }
         }
     }
@@ -1762,6 +1818,7 @@ function _ResolveServerRuntimeBadge {
     $normalized = if ([string]::IsNullOrWhiteSpace($State)) { '' } else { $State.Trim().ToLowerInvariant() }
     switch ($normalized) {
         'online'          { return 'ONLINE' }
+        'unknown'         { return 'UNKNOWN' }
         'starting'        { return 'STARTING' }
         'stopping'        { return 'STOPPING' }
         'restarting'      { return 'RESTART' }
@@ -1791,6 +1848,7 @@ function _ResolveServerRuntimeLabel {
         'restarting'          { return 'Restarting' }
         'waiting_restart'     { return 'Waiting to restart' }
         'waiting_first_player'{ return 'Waiting for first player' }
+        'unknown'             { return 'Unknown' }
         'blocked'             { return 'Blocked' }
         'failed'              { return 'Failed' }
         'startup_failed'      { return 'Startup failed' }
@@ -2651,7 +2709,16 @@ function Get-ServerRuntimeState {
 
     $key = $Prefix.ToUpperInvariant()
     if ($SharedState.ServerRuntimeState.ContainsKey($key)) {
-        return $SharedState.ServerRuntimeState[$key]
+        $runtime=$SharedState.ServerRuntimeState[$key]
+        if($runtime.Code -eq 'online' -and $SharedState.Profiles){
+            $game=$SharedState.Profiles[$key].KnownGame
+            if(($game -eq 'Hytale' -and !(Test-EccHytaleJoinable $SharedState $key)) -or
+               ($game -eq 'Palworld' -and !(_TestPalworldRosterReady $SharedState $key))){
+                return [ordered]@{Code='unknown';Badge='UNKNOWN';Level='WARN';Since=$runtime.Since
+                    Detail='Readiness is unconfirmed. Check the current login and player connection.'}
+            }
+        }
+        return $runtime
     }
 
     return $null
@@ -2683,14 +2750,17 @@ function Clear-ServerRuntimeState {
 }
 
 function Assert-EccDesktopFikaOwner($state,$key) {
-    if(!$state.DesktopTrackLaunch){return}
     $binding=if($state.PriorityLaunchJobs){$state.PriorityLaunchJobs[$key+':Fika']}
     $manager=if($state.FikaHeadlessManagers){$state.FikaHeadlessManagers[$key]}
+    # Priority tracking can retire its root row during shutdown. Keep the
+    # original Fika registration on the job, even after its manager exits.
     if(!$binding){
-        if(!$manager){return}
+        if(!$manager -or !$state.DesktopTrackLaunch){return}
     }elseif($binding.Owner -is [Ecc.PriorityLaunchJob] -and !$binding.Owner.IsDisposed -and
         $binding.Pid -eq $binding.Owner.RootProcess.Id -and $binding.StartedUtc -eq $binding.Owner.RootStartedUtc -and
-        (!$manager -or [object]::ReferenceEquals($manager.Process,$binding.Owner.RootProcess)) -and
+        (!$manager -or ($manager.Pid -eq $binding.Pid -and [object]::ReferenceEquals($manager.Process,$binding.Owner.RootProcess))) -and
+        $binding.Generation -and $binding.FikaIdentity.Prefix -eq $key -and
+        $binding.FikaIdentity.Launch -ceq $binding.Generation -and $binding.FikaIdentity.Owner -ceq $binding.Owner.Generation -and
         ![object]::ReferenceEquals($binding.Owner,$state.PriorityLaunchJobs[$key+':Server'].Owner)){
         return
     }
@@ -2714,7 +2784,8 @@ function Start-FikaHeadlessManager {
 
     if ([string]::IsNullOrWhiteSpace($Prefix) -or -not $Profile -or -not $SharedState) { return $false }
     if (-not (_TestProfileGame -Profile $Profile -KnownGame 'SPT')) { return $false }
-    if ($null -eq $Profile.EnableFikaHeadlessManager -or -not [bool]$Profile.EnableFikaHeadlessManager) { return $false }
+    if ($Profile.EnableFikaHeadlessManager -isnot [bool] -or !$Profile.EnableFikaHeadlessManager -or
+        $Profile.FikaAutoEnableSuppressed -or $Profile.Prefix -ne $Prefix) { return $false }
 
     Initialize-ServerManager -SharedState $SharedState
     $fikaGate=_GetFikaLifecycleGate $SharedState
@@ -2727,7 +2798,13 @@ function Start-FikaHeadlessManager {
     # The job can still own children after the manager entry has disappeared.
     $jobBinding=if($SharedState.PriorityLaunchJobs){$SharedState.PriorityLaunchJobs[$key+':Fika']}else{$null}
     if($jobBinding){
-        if(@($jobBinding.Owner.Snapshot()).Count){return $true}
+        if(@($jobBinding.Owner.Snapshot()).Count){
+            $selected=[IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables([string]$Profile.FolderPath))
+            if($jobBinding.FikaIdentity.Path -ne [IO.Path]::Combine($selected,'FikaHeadlessManager.exe')){
+                throw [IO.InvalidDataException]::new('The selected SPT folder changed. Stop the previous Fika job before starting another.')
+            }
+            return $true
+        }
         Stop-EccPriorityLaunchJob $SharedState $key Fika
     }
     if ($SharedState.FikaHeadlessManagers.ContainsKey($key)) {
@@ -2745,10 +2822,23 @@ function Start-FikaHeadlessManager {
         return $false
     }
 
+    $root=[IO.Path]::GetFullPath($root)
     $managerPath = Join-Path $root 'FikaHeadlessManager.exe'
-    if (-not (Test-Path -LiteralPath $managerPath -PathType Leaf)) {
-        _Log "[$($Profile.GameName)] Fika Headless Manager was enabled, but was not found at '$managerPath'." -Level WARN
+    if (-not (Test-Path -LiteralPath $managerPath -PathType Leaf) -or
+        ([IO.File]::GetAttributes($managerPath) -band [IO.FileAttributes]::ReparsePoint)) {
+        _Log "[$($Profile.GameName)] Check FikaHeadlessManager.exe in the selected SPT folder." -Level WARN
         return $false
+    }
+    # A second profile for the same installation must not start another
+    # manager while a headless client survives its original parent.
+    [Threading.Monitor]::Enter($SharedState.PriorityLaunchJobs.SyncRoot)
+    try{$activeJobs=@($SharedState.PriorityLaunchJobs.Keys)}finally{[Threading.Monitor]::Exit($SharedState.PriorityLaunchJobs.SyncRoot)}
+    foreach($other in $activeJobs){
+        if($other -notlike '*:Fika'){continue}
+        $tracked=$SharedState.PriorityLaunchJobs[$other]
+        if($tracked.FikaIdentity.Path -eq $managerPath -and @($tracked.Owner.Snapshot()).Count){
+            throw [IO.InvalidDataException]::new('Another profile already owns Fika in this SPT folder. Stop that manager before starting another.')
+        }
     }
 
     $launchOwner=$null;$process=$null
@@ -2764,10 +2854,13 @@ function Start-FikaHeadlessManager {
             Pid       = $process.Id
             Process   = $process
             Path      = $managerPath
-            StartTime = Get-Date
+            StartTime = $process.StartTime
         }
         [void](Set-EccLaunchedProcessPriority -Process $process -Profile $Profile -SharedState $SharedState -Source Fika -TrackDefaultLaunch)
-        if($launchOwner){Register-EccPriorityLaunchJob $SharedState $key Fika $launchOwner;$launchOwner.Resume()}
+        Register-EccPriorityLaunchJob $SharedState $key Fika $launchOwner
+        $registered=$SharedState.PriorityLaunchJobs[$key+':Fika']
+        $registered.FikaIdentity=@{Prefix=$key;Path=$managerPath;Launch=$registered.Generation;Owner=$launchOwner.Generation}
+        $launchOwner.Resume()
         _Log "[$($Profile.GameName)] Started Fika Headless Manager (PID $($process.Id)) from '$managerPath'."
         return $true
     } catch {
@@ -2854,7 +2947,8 @@ function Set-JoinableServerRuntimeState {
 
     $runtimeCode = $runtimeCode.ToLowerInvariant()
     # A boot message or an empty /who response does not prove Hytale is authenticated.
-    if ($SharedState.Profiles[$key].KnownGame -eq 'Hytale' -and $currentCount -le 0 -and -not (Test-EccHytaleJoinable $SharedState $key)) { return }
+    if ($SharedState.Profiles[$key].KnownGame -eq 'Hytale' -and -not (Test-EccHytaleJoinable $SharedState $key)) { return }
+    if ($SharedState.Profiles[$key].KnownGame -eq 'Palworld' -and !(_TestPalworldRosterReady $SharedState $key)) { return }
     if (-not $Force -and $currentCount -le 0 -and $runtimeCode -in @('waiting_first_player','idle_wait','idle_shutdown','waiting_restart')) {
         return
     }
@@ -2889,6 +2983,9 @@ function Set-ObservedPlayersServerRuntimeState {
 
     $key = $Prefix.ToUpperInvariant()
     $resolvedCount = [Math]::Max(0, [int]$Count)
+    if($SharedState.Profiles[$key].KnownGame -eq 'Hytale' -and !(Test-EccHytaleJoinable $SharedState $key)){return}
+    if($SharedState.Profiles[$key].KnownGame -eq 'Palworld' -and
+       (!(_TestPalworldRosterReady $SharedState $key) -or $resolvedCount -ne $SharedState.PlayerObservationHealth[$key].Receipt.Count)){return}
     if ($resolvedCount -gt 0) {
         try{if($EvidenceSource -eq 'existing_observation' -and $SharedState.Profiles -and (_TestProfileGame -Profile $SharedState.Profiles[$key] -KnownGame 'Palworld')){
             $evidence=New-EccReadinessEvidence reported_players;$evidence.Policy='existing_caller';$evidence.ReportedPlayers=[long]$resolvedCount;Publish-EccReadinessEvidence $evidence $SharedState $key
@@ -2917,6 +3014,7 @@ function _MaybePromoteJoinableFromCommandResponse {
     $key = $Prefix.ToUpperInvariant()
     $profile = _GetProfile $key
     if (-not $profile -or -not (_ProfileUsesDeferredReadySignal -Profile $profile)) { return }
+    if ($profile.KnownGame -eq 'Palworld') { return } # REST owns the ready transition.
     if ($profile.KnownGame -eq 'Hytale' -and -not (Test-EccHytaleJoinable $SharedState $key)) { return }
     if (-not $SharedState.RunningServers.ContainsKey($key)) { return }
 
@@ -3171,10 +3269,11 @@ function _NewLifecycleOutcome {
 }
 
 function _InvokeObservedLifecycleStop {
-    param($Receipt,[string]$Prefix,[hashtable]$SharedState)
+    param($Receipt,[string]$Prefix,[hashtable]$SharedState,$ExpectedAutomaticEntry)
     $Receipt.Phase='stop_call'
     try{
-        $result=Invoke-SafeShutdown -Prefix $Prefix -Quiet -SkipInGameAnnouncements
+        $result=if($ExpectedAutomaticEntry){Invoke-SafeShutdown -Prefix $Prefix -Quiet -SkipInGameAnnouncements -ExpectedAutomaticEntry $ExpectedAutomaticEntry}
+                else{Invoke-SafeShutdown -Prefix $Prefix -Quiet -SkipInGameAnnouncements}
         $Receipt.StopCall=if($result -is [bool]){if($result){'returned_true'}else{'returned_false'}}else{'returned_unknown'}
     }catch{
         $Receipt.StopCall='threw';$Receipt.Error=$_;$Receipt.Failure=Get-EccHttpFailureKind $_;$Receipt.FailurePhase='stop_call'
@@ -3202,7 +3301,7 @@ function _PublishLifecycleOutcome {
 }
 
 function _CompleteIdleLifecycleStop {
-    param([string]$Prefix,[hashtable]$Profile,[hashtable]$SharedState,$Activity,[string]$Reason,[string]$Trigger,$ExpectedEntry)
+    param([string]$Prefix,[hashtable]$Profile,[hashtable]$SharedState,$Activity,[string]$Reason,[string]$Trigger,$ExpectedEntry,$Settings)
     $running = $SharedState.RunningServers
     $dueAt = $Activity.ShutdownDueAt
     $rule = $Activity.PendingRule
@@ -3212,18 +3311,19 @@ function _CompleteIdleLifecycleStop {
         $previous = $ExpectedEntry.IdleShutdownAttempt
         if ($previous.Active) { return $true }
         if ($previous -and $previous.Trigger -eq $Trigger -and $previous.DueAt -eq $dueAt) { return $true }
-        $attempt = @{Trigger=$Trigger; DueAt=$dueAt; Active=$true}
+        $attempt = @{Trigger=$Trigger; DueAt=$dueAt; Active=$true; EvidenceId=$Activity.EvidenceId}
         if ($ExpectedEntry -is [Collections.IDictionary]) { $ExpectedEntry['IdleShutdownAttempt'] = $attempt }
         else { Add-Member -InputObject $ExpectedEntry -NotePropertyName IdleShutdownAttempt -NotePropertyValue $attempt -Force }
     } finally { [Threading.Monitor]::Exit($running.SyncRoot) }
 
     $stillDue = {
         if (-not [object]::ReferenceEquals($running[$Prefix],$ExpectedEntry)) { return $false }
+        if ($SharedState.Profiles -and ![object]::ReferenceEquals($SharedState.Profiles[$Prefix],$Profile)){return $false}
+        if ([string]$Profile.ShutdownIfNoPlayersAfterStartupMinutes -cne $Settings.ShutdownIfNoPlayersAfterStartupMinutes -or
+            [string]$Profile.ShutdownIfEmptyAfterLastPlayerLeavesMinutes -cne $Settings.ShutdownIfEmptyAfterLastPlayerLeavesMinutes){return $false}
         if ($SharedState.PlayerActivityState -and -not [object]::ReferenceEquals($SharedState.PlayerActivityState[$Prefix],$Activity)) { return $false }
         if ($Activity.PendingRule -ne $rule -or $Activity.ShutdownDueAt -ne $dueAt) { return $false }
-        if ($Activity.DetectionAvailable) {
-            if ($Activity.CurrentCount -gt 0) { return $false }
-        } elseif ($Trigger -ne 'idle_7dtd_signal') { return $false }
+        if ($Activity.EvidenceId -ne $attempt.EvidenceId -or !(_TestCurrentPlayerEvidence $SharedState $Prefix $Activity)) {return $false}
         return ($Trigger -eq 'idle_after_leave' -or $null -eq $Activity.FirstPlayerSeenAt)
     }
     $receipt = $null
@@ -3242,7 +3342,7 @@ function _CompleteIdleLifecycleStop {
         if (-not (& $stillDue)) { return $false }
 
         $receipt = _NewLifecycleOutcome $Trigger $SharedState $Prefix
-        _InvokeObservedLifecycleStop $receipt $Prefix $SharedState
+        _InvokeObservedLifecycleStop $receipt $Prefix $SharedState $ExpectedEntry
         $current = $running[$Prefix]
         if ($current -and -not [object]::ReferenceEquals($current,$ExpectedEntry)) {
             $receipt.Outcome = 'handled_unconfirmed'
@@ -3311,7 +3411,16 @@ function _HandleStartupFailure {
         # A new registration or a readiness event can arrive while the warning is being written.
         if (-not [object]::ReferenceEquals($running[$key],$entry) -or
             ($ExpectedEntry -and (Get-ServerRuntimeState -Prefix $key -SharedState $SharedState).Code -ne 'starting')) { return }
-        _InvokeObservedLifecycleStop $receipt $key $SharedState
+        # A startup deadline is not evidence of an empty or dead server.
+        # Late logins and failed probes must not turn a warning into a kill.
+        if($Profile.KnownGame -eq 'ProjectZomboid' -or !$SharedState.PlayerActivityState -or
+           !(_TestCurrentPlayerEvidence $SharedState $key $SharedState.PlayerActivityState[$key]) -or
+           ($Profile.KnownGame -eq 'Hytale' -and !(Test-EccHytaleJoinable $SharedState $key))){
+            $receipt.Outcome='startup_unconfirmed'
+            Set-ServerRuntimeState -Prefix $key -State unknown -Detail 'Startup timed out. Verify login and players manually. No stop or restart was sent.' -SharedState $SharedState
+            return
+        }
+        _InvokeObservedLifecycleStop $receipt $key $SharedState $entry
         $uncertain = $receipt.StopState -ne 'adapter_completed_ownership_clear'
         if ($uncertain) {
             try { _Log 'Startup failure stop/cleanup completion is unconfirmed; recovery status remains qualified.' -Level WARN }
@@ -3568,8 +3677,9 @@ function _PlayerEvidenceOwner($SharedState,$Key) {
     [Threading.Monitor]::Enter($map.SyncRoot)
     try{
         $owner=$map[$Key]
-        if(!$owner -or $owner.SessionTicks -ne $session){
-            $owner=[hashtable]::Synchronized(@{SessionTicks=$session;OwnerId=[guid]::NewGuid().ToString('N');Failures=0L;Reported=$false;Signature='';LastNotice=0L})
+        $entry=$SharedState.RunningServers[$Key]
+        if(!$owner -or $owner.SessionTicks -ne $session -or $owner.ProcessId -ne $entry.Pid -or ![object]::ReferenceEquals($owner.Entry.Target,$entry)){
+            $owner=[hashtable]::Synchronized(@{SessionTicks=$session;ProcessId=$entry.Pid;Entry=[WeakReference]::new($entry);OwnerId=[guid]::NewGuid().ToString('N');Failures=0L;Reported=$false;Signature='';LastNotice=0L})
             $map[$Key]=$owner
         }
         return $owner
@@ -3581,9 +3691,15 @@ function _PlayerPollResult($SharedState,$Key,$Result,$Source,$Attempt) {
     if($Attempt -and $Result -ne 'pending' -and $owner.Poll.RequestId -ne $Attempt.RequestId){return}
     $owner.Poll=@{Result=$Result;Source=$Source;RequestId=$(if($Attempt){$Attempt.RequestId}elseif($Result -eq 'success'){$owner.Receipt.RequestId});At=(Get-Date);Throttled=$false}
 }
-function _StartPlayerPoll($SharedState,$Key,$Source) {
+function _StartPlayerPoll($SharedState,$Key,$Source,$PlayerRequest=$null) {
     $owner=_PlayerEvidenceOwner $SharedState $Key
     $attempt=@{OwnerId=$owner.OwnerId;RequestId=[guid]::NewGuid().ToString('N');Started=(Get-Date)}
+    if($PlayerRequest){
+        if(![object]::ReferenceEquals($SharedState.PlayersRequests[$Key],$PlayerRequest) -or
+           $PlayerRequest.SessionStart -ne $SharedState.RunningServers[$Key].StartTime){throw 'The player request expired.'}
+        $attempt.RequestId=$PlayerRequest.RequestId
+        $attempt.PlayerRequest=$PlayerRequest
+    }
     _PlayerPollResult $SharedState $Key 'pending' $Source $attempt
     return $attempt
 }
@@ -3627,7 +3743,7 @@ function _GetPlayerObservationSnapshot {
             if($age -lt 0){$age=$null;$kind='unknown_age'}
             elseif($kind -eq 'reused'){
                 # These are the existing monitor cadences, not new expiry or polling gates.
-                $window=switch($snapshot.Source){MinecraftHeartbeat {120};HytaleWhoLog {25};'7DaysToDieTelnet' {25};ProjectZomboidLog {25}}
+                $window=switch($snapshot.Source){MinecraftHeartbeat {120};HytaleWhoLog {25};'7DaysToDieTelnet' {25};ProjectZomboidLog {25};PalworldRest {30}}
                 if($window -and $age -gt $window){$kind='stale'}
             }
         }
@@ -3646,6 +3762,10 @@ function _GetPlayerObservationSnapshot {
     # A direct roster may have been empty at acquisition. A subsequent
     # failed poll must never inherit that roster's request ID or freshness.
     $snapshot.ObservedZero=($snapshot.Available -and $count -eq 0 -and $correlation -eq 'direct')
+    # Diagnostics can show historical evidence. Authorization also requires
+    # matching the latest poll and rechecking its age at dispatch.
+    $snapshot.EvidenceId=$observationId
+    $snapshot.EvidenceOwner=$owner.OwnerId
     try{
         $facts=@{throttled=$snapshot.Throttled;ownerId=$owner.OwnerId;requestId=$requestId;source=$source;kind=$kind;pollResult=$result;correlation=$correlation;ageSeconds=$age;count=$snapshot.Count;trustedZero=$snapshot.TrustedZero;available=$snapshot.Available;sessionKnown=($owner.SessionTicks -gt 0);observedUtc=$null}
         $facts.observationId=$observationId
@@ -3708,11 +3828,21 @@ function _SetLatestPlayersSnapshot {
     }
 
     $owner=_PlayerEvidenceOwner $SharedState $key
-    if($Attempt -and ($owner.OwnerId -ne $Attempt.OwnerId -or $owner.Poll.RequestId -ne $Attempt.RequestId)){return}
+    if($Attempt -and ($owner.OwnerId -ne $Attempt.OwnerId -or $owner.Poll.RequestId -ne $Attempt.RequestId -or $owner.Poll.Result -ne 'pending')){return}
+    if($Attempt.PlayerRequest -and ![object]::ReferenceEquals($SharedState.PlayersRequests[$key],$Attempt.PlayerRequest)){return}
+    if($Attempt -and ($Attempt.Started -isnot [datetime] -or $Attempt.Started -gt (Get-Date) -or ((Get-Date)-$Attempt.Started).TotalSeconds -gt 10)){
+        _PlayerPollResult $SharedState $key transport_failed $Source $Attempt
+        return
+    }
     if($Count -lt 0){_PlayerPollResult $SharedState $key invalid_count $Source $Attempt;return}
     $direct=$Source -in 'telnet','rcon','rest'
     if($Attempt){$RequestId=$Attempt.RequestId}
-    if($RequestId -and !$Attempt -and $SharedState.PlayersRequests[$key].RequestId -ne $RequestId){return}
+    if($RequestId -and !$Attempt){
+        $request=$SharedState.PlayersRequests[$key]
+        if($request.RequestId -ne $RequestId){return}
+        if($request.RequestedAt -isnot [datetime] -or $request.SessionStart -ne $owner.Entry.Target.StartTime -or
+           $request.RequestedAt -lt $request.SessionStart -or $request.RequestedAt -gt (Get-Date) -or ((Get-Date)-$request.RequestedAt).TotalSeconds -gt 15){return}
+    }
     $owner.Receipt=$null
     $SharedState.LatestPlayerObservedAt.Remove($key)
     try{
@@ -3720,6 +3850,7 @@ function _SetLatestPlayersSnapshot {
         $SharedState.LatestPlayers[$key] = @($safeNames)
         $SharedState.LatestPlayerCounts[$key] = $resolvedCount
         $at=Get-Date
+        if($resolvedCount -gt 0){$owner.LastPositive=$at}
         $SharedState.LatestPlayerObservedAt[$key]=$at
         $owner.Receipt=@{At=$at;Count=$resolvedCount;Source=$Source;RequestId=$RequestId;ObservationId=$(if($RequestId){$RequestId}else{[guid]::NewGuid().ToString('N')});Correlation=$(if($direct){'direct'}elseif($RequestId){'request_window'}else{'unknown'})}
         _PlayerPollResult $SharedState $key success $Source $Attempt
@@ -3835,7 +3966,7 @@ function _GetInGameAnnouncementMessage {
 
     if (_TestProfileGame -Profile $Profile -KnownGame '7DaysToDie') {
         switch ($Kind) {
-            'save'     { return '[ECC NOTICE] Management has requested a survival record backup. Save starting now.' }
+            'save'     { return '[ECC NOTICE] Management has requested a world save. Save starting now.' }
             'shutdown' {
                 if ($Seconds -eq 30) { return '[ECC NOTICE] This sector will be closed in 30 seconds by order of management. Please conclude all screaming.' }
                 return "[ECC NOTICE] Server shutdown in $Seconds second$(if ($Seconds -ne 1) { 's' } else { '' })."
@@ -3890,6 +4021,17 @@ function _ShouldSendInGameAnnouncement {
 
     $key = $Prefix.ToUpperInvariant()
     if (-not $SharedState.ContainsKey('RunningServers') -or -not $SharedState.RunningServers.ContainsKey($key)) { return $false }
+
+    # The worker already verified this roster for automatic shutdown. A second list
+    # reply during the save wait would invalidate that check. Recheck before stop.
+    $entry=$SharedState.RunningServers[$key]
+    if($SharedState.DesktopTrackLaunch -and $Profile.KnownGame -eq 'Minecraft' -and $entry.DesktopAutomaticGuard){
+        $guard=$entry.DesktopAutomaticGuard
+        $roster=$entry.DesktopRoster
+        return [bool]($roster -and [object]::ReferenceEquals($guard.Roster,$roster) -and
+            $guard.Identity -and $guard.Identity -ceq $entry.DesktopGameIdentity -and $guard.Identity -ceq $roster.gameIdentity -and
+            $guard.Observed -eq $roster.Observed -and $guard.Count -eq $roster.Count -and $guard.Count -gt 0)
+    }
 
     try {
         $activity = _UpdatePlayerActivityState -Prefix $key -Profile $Profile -SharedState $SharedState
@@ -3971,7 +4113,8 @@ function _InvokeInGameAnnouncementCountdown {
         [hashtable]$Profile,
         [ValidateSet('shutdown','restart')]
         [string]$Kind,
-        [hashtable]$SharedState = $script:State
+        [hashtable]$SharedState = $script:State,
+        $ExpectedAutomaticEntry
     )
 
     if (-not (_ShouldSendInGameAnnouncement -Prefix $Prefix -Profile $Profile -SharedState $SharedState)) {
@@ -3987,7 +4130,9 @@ function _InvokeInGameAnnouncementCountdown {
         }
 
         $seconds = [int]$thresholds[$i]
-        [void](_SendInGameAnnouncement -Prefix $key -Profile $Profile -Kind $Kind -Seconds $seconds)
+        if($ExpectedAutomaticEntry -and !(_TestAutomaticServerOwner $SharedState $key $Profile $ExpectedAutomaticEntry)){return $false}
+        $sent=_SendInGameAnnouncement -Prefix $key -Profile $Profile -Kind $Kind -Seconds $seconds
+        if($ExpectedAutomaticEntry -and $sent -ne $true){return $false}
 
         $sleepSeconds = if ($i -lt ($thresholds.Count - 1)) {
             [int]($thresholds[$i] - $thresholds[$i + 1])
@@ -4027,6 +4172,7 @@ function _Parse7DaysToDiePlayersResponse {
     $names = New-Object 'System.Collections.Generic.List[string]'
     $countKnown = $false
     $countValue = 0
+    $unrecognized = $false
 
     foreach ($line in $lines) {
         $normalizedLine = [string]$line
@@ -4038,21 +4184,14 @@ function _Parse7DaysToDiePlayersResponse {
         }
         if ([string]::IsNullOrWhiteSpace($normalizedLine)) { continue }
 
-        if ($normalizedLine -match '(?i)\bno players\b|\bno one\b|\b0 players\b|\btotal of 0 in the game\b') {
+        if ($normalizedLine -match '^(?:>\s*)?(?:listplayers|lp)$'){continue}
+        # Chat, permission errors and partial counts are not roster headers.
+        if ($normalizedLine -match '^total of\s+([0-9]+)\s+in the game\.?$' -or
+            $normalizedLine -match '^players?\s+online\s*:\s*([0-9]+)\.?$' -or
+            $normalizedLine -match '^(?:no players|no one|0 players)(?: online)?\.?$') {
+            if($countKnown){return $result}
             $countKnown = $true
-            $countValue = 0
-            continue
-        }
-
-        if ($normalizedLine -match '(?i)\btotal of\s+(\d+)\s+in the game\b') {
-            $countKnown = $true
-            if(![int]::TryParse($Matches[1],[ref]$countValue)){return $result}
-            continue
-        }
-
-        if ($normalizedLine -match '(?i)\bplayers?\s+online\s*:\s*(\d+)\b') {
-            $countKnown = $true
-            if(![int]::TryParse($Matches[1],[ref]$countValue)){return $result}
+            if($Matches[1] -and ![int]::TryParse($Matches[1],[ref]$countValue)){return $result}
             continue
         }
 
@@ -4084,8 +4223,10 @@ function _Parse7DaysToDiePlayersResponse {
             if ($name -and $names -notcontains $name) { $names.Add($name) | Out-Null }
             continue
         }
+        $unrecognized=$true
     }
 
+    if($countKnown -and $countValue -eq 0 -and ($names.Count -or $unrecognized)){return $result}
     if ($countKnown -or $names.Count -gt 0) {
         $result.Available = $true
         $result.Names = @($names)
@@ -4337,54 +4478,34 @@ function _ParseMinecraftPlayersText {
         Available = $false
         Count     = 0
         Names     = @()
-        Note      = ''
+        Note      = 'Minecraft did not return a complete list response.'
     }
-
-    if ([string]::IsNullOrWhiteSpace($Text)) {
-        $result.Note = 'No Minecraft player text was available.'
-        return $result
-    }
-
-    $lines = @($Text -split "(`r`n|`n|`r)")
-    for ($idx = $lines.Count - 1; $idx -ge 0; $idx--) {
-        $line = [string]$lines[$idx]
-        if ([string]::IsNullOrWhiteSpace($line)) { continue }
-
-        if ($line -match '(?i)\bthere are\s+(\d+)\s+of a max of\s+(\d+)\s+players?\s+online\s*:\s*(.*)$') {
-            $count = 0
-            if(![int]::TryParse($Matches[1],[ref]$count)){return $result}
-            $tail = ''
-            try { $tail = [string]$Matches[3] } catch { $tail = '' }
-
-            $names = New-Object 'System.Collections.Generic.List[string]'
-            $seen = @{}
-            foreach ($part in ($tail -split ',')) {
-                $name = "$part".Trim(" `t[](){}")
-                if ([string]::IsNullOrWhiteSpace($name)) { continue }
-                $key = $name.ToLowerInvariant()
-                if (-not $seen.ContainsKey($key)) {
-                    $seen[$key] = $true
-                    $names.Add($name) | Out-Null
-                }
-            }
-
-            $result.Available = $true
-            $result.Count = [Math]::Max($count, $names.Count)
-            $result.Names = @($names)
-            $result.Note = 'Player count observed from the Minecraft list response.'
-            return $result
-        }
-
-        if ($line -match '(?i)\bno players\b|\bno one online\b') {
-            $result.Available = $true
-            $result.Count = 0
-            $result.Names = @()
-            $result.Note = 'Player count observed from the Minecraft list response.'
-            return $result
+    # Match one complete response only. A denial, chat line, duplicate
+    # summary or partially returned list must never confirm an empty server.
+    if ([string]::IsNullOrWhiteSpace($Text)) {return $result}
+    $line=$Text.Trim()
+    if ($line.Length -gt 8192 -or $line -match '[\r\n]' -or
+        $line -notmatch '^(?:\[[\d:./ -]+\]\s*)?(?:\[(?:Server thread/)?INFO\]\s*:?\s*)?(?:\[minecraft/MinecraftServer\]:\s*)?There are (\d+) of a max of (\d+) players? online:\s*(.*)$') {return $result}
+    $count=0
+    $maximum=0
+    $list=$Matches[3].Trim()
+    if (![int]::TryParse($Matches[1],[ref]$count) -or ![int]::TryParse($Matches[2],[ref]$maximum) -or
+        $maximum -le 0 -or $count -gt $maximum) {return $result}
+    $names = New-Object 'System.Collections.Generic.List[string]'
+    $seen = @{}
+    if ($list) {
+        foreach ($part in ($list -split ',')) {
+            $name=$part.Trim()
+            if ($name -notmatch '^[A-Za-z0-9_]{1,16}$' -or $seen.ContainsKey($name)) {return $result}
+            $seen[$name]=$true
+            $names.Add($name)
         }
     }
-
-    $result.Note = 'Minecraft player text did not include a recognizable list response yet.'
+    if ($names.Count -ne $count) {return $result}
+    $result.Available=$true
+    $result.Count=$count
+    $result.Names=$names.ToArray()
+    $result.Note='Player count observed from the Minecraft list response.'
     return $result
 }
 
@@ -4407,7 +4528,13 @@ function _ParseHytaleWhoText {
     $lastWhoIndex = -1
     $command='^(?:\[\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\s+INFO\]\s*)?\[CommandManager\]\s+Console executed command:\s*'
     for ($i = 0; $i -lt $lines.Count; $i++) {
-        if ($lines[$i].Trim() -match ($command+'who$')) {$lastWhoIndex=$i}
+        if ($lines[$i].Trim() -match ($command+'who$')) {
+            if ($lastWhoIndex -ge 0) {
+                $result.Note='Overlapping Hytale who replies. Refresh the roster.'
+                return $result
+            }
+            $lastWhoIndex=$i
+        }
     }
     if ($lastWhoIndex -lt 0) {
         $result.Note = 'No Hytale who marker. Check STDIN and the active server log.'
@@ -4423,17 +4550,16 @@ function _ParseHytaleWhoText {
     for ($i = $lastWhoIndex + 1; $i -lt $lines.Count; $i++) {
         $line=$lines[$i].Trim()
         if (!$line) {continue}
-        if ($line -match $command) {break}
-        if ($line -match '^\[\d{4}/\d{2}/\d{2}\s+') {continue}
+        # Only explicit world rows belong to a reply. A timestamp alone does
+        # not make a second command, join or partial world safe to skip.
         if ($line -notmatch '^([\p{L}\p{N}_.-][\p{L}\p{N}_. -]{0,127}?)\s*\(\s*([0-9]{1,6})\s*\)\s*:\s*(:?)\s*(.*)$') {return $result}
         $world=$Matches[1].Trim()
         $expected=[int]$Matches[2]
-        $doubleColon=$Matches[3]
         $roster=$Matches[4].Trim()
         if ($worlds.ContainsKey($world)) {return $result}
         $worlds[$world]=$true
         if (!$expected) {
-            if (($doubleColon -and !$roster) -or $roster -notmatch '^(?:\(empty\)|empty)?$') {return $result}
+            if ($roster -notmatch '^(?:\(empty\)|empty)$') {return $result}
             continue
         }
         $parts=$roster -split ','
@@ -4591,7 +4717,7 @@ function _Refresh7DaysToDiePlayers {
     $attempt=_StartPlayerPoll $SharedState $key telnet
     _Trace7DaysToDieDebug -Prefix $key -Message ("poll begin host={0} port={1} force={2}" -f $telnetHost, $telnetPort, $Force.IsPresent)
     try{
-    $t = Invoke-TelnetCommand -Host $telnetHost -Port $telnetPort -Password $telnetPass -Command 'listplayers' -TimeoutMs 5000
+    $t = Invoke-TelnetCommand -Host $telnetHost -Port $telnetPort -Password $telnetPass -Command 'listplayers' -TimeoutMs 5000 -RequireLogin
     }catch{_PlayerPollResult $SharedState $key transport_failed telnet $attempt;throw}
     if (-not $t.Success) {
         _PlayerPollResult $SharedState $key transport_failed telnet $attempt
@@ -4626,6 +4752,8 @@ function _Refresh7DaysToDiePlayers {
     if (-not $parsed.Available -or $usedLogFallback) { return $false }
 
     _SetLatestPlayersSnapshot -Prefix $key -Names @($parsed.Names) -Count ([int]$parsed.Count) -SharedState $SharedState -Source telnet -Attempt $attempt
+    $published=_PlayerEvidenceOwner $SharedState $key
+    if($published.Poll.Result -ne 'success' -or $published.Poll.RequestId -ne $attempt.RequestId -or $published.Receipt.RequestId -ne $attempt.RequestId){return $false}
     _Trace7DaysToDieDebug -Prefix $key -Message ("poll cached count={0} names={1}" -f [Math]::Max(0, [int]$parsed.Count), @($parsed.Names).Count)
     try { _MaybePromoteJoinableFromCommandResponse -Prefix $key -Signal '7dtd-listplayers' -SharedState $SharedState } catch { }
     $pollState.LastSuccessAt = $now
@@ -4653,8 +4781,10 @@ function _RefreshHytalePlayers {
     if ($SharedState.PlayerQueryState.ContainsKey($key)) {
         $pollState = $SharedState.PlayerQueryState[$key]
     }
-    if ($null -eq $pollState) {
+    $owner = _PlayerEvidenceOwner $SharedState $key
+    if ($null -eq $pollState -or $pollState.OwnerId -ne $owner.OwnerId) {
         $pollState = [ordered]@{
+            OwnerId       = $owner.OwnerId
             LastAttemptAt = $null
             LastSuccessAt = $null
             Source        = ''
@@ -4677,6 +4807,8 @@ function _RefreshHytalePlayers {
     $pollState.LastAttemptAt = $now
     $attempt=_StartPlayerPoll $SharedState $key hytale_log
     $sent = Send-ServerStdin -Prefix $key -Command 'who'
+    if ($owner.OwnerId -ne (_PlayerEvidenceOwner $SharedState $key).OwnerId -or
+        $owner.Poll.RequestId -ne $attempt.RequestId) {return $false}
     if (-not $sent) {
         _PlayerPollResult $SharedState $key transport_failed hytale_log $attempt
         $pollState.Source = 'HytaleWhoLog'
@@ -4687,11 +4819,15 @@ function _RefreshHytalePlayers {
     Start-Sleep -Milliseconds 900
     $readStatus='read_failed'
     $recentLogText = _ReadRecentProfileLogText -Profile $Profile -Prefix $key -TailLines 140 -ReadStatus ([ref]$readStatus)
+    if ($owner.OwnerId -ne (_PlayerEvidenceOwner $SharedState $key).OwnerId -or
+        $owner.Poll.RequestId -ne $attempt.RequestId) {return $false}
     _PlayerPollResult $SharedState $key $readStatus hytale_log $attempt
     $parsed = _ParseHytaleWhoText -Text $recentLogText
     $pollState.Source = 'HytaleWhoLog'
-    $pollState.Note = $parsed.Note
     # A tail may predate this request. Preserve the previous observation.
+    $pollState.Note = if ($parsed.Available) {
+        'Hytale who output could not be tied to this request. Player count is unconfirmed.'
+    } else {$parsed.Note}
     return $false
 }
 
@@ -4716,8 +4852,10 @@ function _RefreshMinecraftPlayers {
     if ($SharedState.PlayerQueryState.ContainsKey($key)) {
         $pollState = $SharedState.PlayerQueryState[$key]
     }
-    if ($null -eq $pollState) {
+    $owner=_PlayerEvidenceOwner $SharedState $key
+    if ($null -eq $pollState -or $pollState.OwnerId -ne $owner.OwnerId) {
         $pollState = [ordered]@{
+            OwnerId       = $owner.OwnerId
             LastAttemptAt = $null
             LastSuccessAt = $null
             Source        = ''
@@ -4762,11 +4900,18 @@ function _RefreshMinecraftPlayers {
         try{
         $r = Invoke-RconCommand -Host $rconHost -Port $rconPort -Password $rconPass -Command 'list'
         }catch{_PlayerPollResult $SharedState $key transport_failed rcon $attempt;throw}
+        if ($owner.OwnerId -ne (_PlayerEvidenceOwner $SharedState $key).OwnerId -or
+            $owner.Poll.RequestId -ne $attempt.RequestId -or $owner.Poll.Result -ne 'pending') {return $false}
         $usedSource = 'MinecraftRcon'
         if ($r.Success) {
             $parsed = _ParseMinecraftPlayersText -Text $r.Response
             if ($parsed.Available) {
                 _SetLatestPlayersSnapshot -Prefix $key -Names @($parsed.Names) -Count ([int]$parsed.Count) -SharedState $SharedState -Source rcon -Attempt $attempt
+                # A delayed response can parse correctly while the publisher
+                # rejects it. Only the accepted poll can promote this launch.
+                if ($owner.OwnerId -ne (_PlayerEvidenceOwner $SharedState $key).OwnerId -or
+                    $owner.Poll.RequestId -ne $attempt.RequestId -or $owner.Poll.Result -ne 'success' -or
+                    $owner.Receipt.RequestId -ne $attempt.RequestId) {return $false}
                 _SyncPlayerActivityFromSnapshot -Prefix $key -Profile $Profile -SharedState $SharedState -Count ([int]$parsed.Count)
                 Set-JoinableServerRuntimeState -Prefix $key -Force -Detail 'Minecraft server is joinable and responding to player queries.' -SharedState $SharedState
                 try { _MaybePromoteJoinableFromCommandResponse -Prefix $key -Signal 'minecraft-rcon-list' -SharedState $SharedState } catch { }
@@ -4797,11 +4942,13 @@ function _RefreshMinecraftPlayers {
     Start-Sleep -Milliseconds 900
     $readStatus='read_failed'
     $recentLogText = _ReadRecentProfileLogText -Profile $Profile -Prefix $key -TailLines 120 -ReadStatus ([ref]$readStatus)
+    if ($owner.OwnerId -ne (_PlayerEvidenceOwner $SharedState $key).OwnerId -or
+        $owner.Poll.RequestId -ne $attempt.RequestId) {return $false}
     _PlayerPollResult $SharedState $key $readStatus minecraft_log $attempt
     $parsed = _ParseMinecraftPlayersText -Text $recentLogText
     $pollState.Source = $usedSource
-    $pollState.Note = $parsed.Note
     # A parsed tail cannot establish that this command acquired a new count.
+    $pollState.Note = if ($parsed.Available) {'Minecraft list output could not be tied to this request.'} else {$parsed.Note}
     return $false
 }
 
@@ -5030,11 +5177,16 @@ function _GetPlayerObservationCore {
             }
         } catch { $cachedObservedAt = $null }
 
-        $snapshot.RequestId=[guid]::NewGuid().ToString('N')
+        $attempt=_StartPlayerPoll $SharedState $key SatisfactoryApi
+        $snapshot.RequestId=$attempt.RequestId
         $snapshot.ApiResult='transport_failed'
         $apiSession=_PlayerSessionTicks $SharedState $key
         try {
             $r = Invoke-SatisfactoryApiRequest -Host $sfHost -Port $sfPort -Token $sfToken -Function 'QueryServerState' -TimeoutMs 5000
+            $currentOwner=_PlayerEvidenceOwner $SharedState $key
+            if($currentOwner.Poll.RequestId -ne $attempt.RequestId -or ((Get-Date)-$attempt.Started).TotalSeconds -gt 10 -or $attempt.Started -gt (Get-Date)){
+                throw 'Player query expired.'
+            }
             if ($r.Success) {
                 $players = 0
                 $snapshot.ApiResult='invalid_count'
@@ -5076,7 +5228,7 @@ function _GetPlayerObservationCore {
             }
         } catch {
             $snapshot.Note = 'Satisfactory API player query failed.'
-        }
+        }finally{_PlayerPollResult $SharedState $key $snapshot.ApiResult SatisfactoryApi $attempt}
 
         return $snapshot
     }
@@ -5137,6 +5289,15 @@ function _UpdatePlayerActivityState {
     $state.ObservationKind=$snapshot.ObservationKind
     $state.ObservationAgeSeconds=$snapshot.AgeSeconds
     $state.TrustedZero=$snapshot.TrustedZero
+    $state.EvidenceId=$snapshot.EvidenceId
+    $state.EvidenceOwner=$snapshot.EvidenceOwner
+    $state.EvidenceSource=$snapshot.Source
+    $owner=$SharedState.PlayerObservationHealth[$key]
+    if($owner.LastPositive -and (!$state.LastNonZeroAt -or $owner.LastPositive -gt $state.LastNonZeroAt)){
+        if(!$state.FirstPlayerSeenAt){$state.FirstPlayerSeenAt=$owner.LastPositive}
+        $state.LastNonZeroAt=$owner.LastPositive
+        $state.LastBecameEmptyAt=$null
+    }
     if ($snapshot.Available) {
         $now = Get-Date
         $currentCount = [Math]::Max(0, [int]$snapshot.Count)
@@ -5160,6 +5321,37 @@ function _UpdatePlayerActivityState {
     }
 
     return $state
+}
+
+function _TestCurrentPlayerEvidence {
+    param([hashtable]$SharedState,[string]$Prefix,$Activity,[switch]$AllowOccupied)
+    if(!$Activity.DetectionAvailable -or !$Activity.EvidenceId -or $Activity.LastObservedAt -isnot [datetime] -or
+       ![object]::ReferenceEquals($SharedState.PlayerActivityState[$Prefix],$Activity)){return $false}
+    $count=_PlayerCountValue $Activity.CurrentCount
+    if($null -eq $count -or ($count -gt 0 -and !$AllowOccupied)){return $false}
+    $owner=_PlayerEvidenceOwner $SharedState $Prefix
+    $poll=$owner.Poll
+    if(!$owner.Entry.Target -or !$owner.ProcessId -or !$owner.SessionTicks -or $owner.OwnerId -ne $Activity.EvidenceOwner -or
+       $poll.Result -ne 'success' -or $poll.RequestId -ne $Activity.EvidenceId){return $false}
+    $stamp=$Activity.LastObservedAt
+    $age=((Get-Date)-$stamp).TotalSeconds
+    if($age -lt 0 -or $stamp.ToUniversalTime().Ticks -lt $owner.SessionTicks){return $false}
+    if($Activity.EvidenceSource -eq 'SatisfactoryApi'){
+        return ($age -le 10 -and $poll.Source -eq 'SatisfactoryApi' -and ($count -gt 0 -or $Activity.TrustedZero))
+    }
+    $receipt=$owner.Receipt
+    if(!$receipt -or $receipt.RequestId -ne $Activity.EvidenceId -or $receipt.Count -ne $count -or $receipt.At -ne $stamp -or
+       $SharedState.LatestPlayerObservedAt[$Prefix] -ne $stamp -or $SharedState.LatestPlayerCounts[$Prefix] -ne $count -or
+       ($count -eq 0 -and $SharedState.LatestPlayers[$Prefix].Count)){return $false}
+    # A PZ request window permits only the worker's independent, native query.
+    # Passive logs and prior successes do not confirm a current roster.
+    switch($Activity.EvidenceSource){
+        '7DaysToDieTelnet' {return ($age -le 25 -and $receipt.Source -eq 'telnet')}
+        'MinecraftHeartbeat' {return ($age -le 120 -and $receipt.Source -eq 'rcon')}
+        'PalworldRest' {return ($age -le 30 -and $receipt.Source -eq 'rest')}
+        'ProjectZomboidLog' {return ($age -le 25 -and $receipt.Correlation -eq 'request_window')}
+    }
+    return $false
 }
 
 function _StartAutomaticPzRequest {
@@ -5218,6 +5410,11 @@ function _StartAutomaticPzRequest {
 function _QueuePzIdleShutdown {
     param([string]$Prefix,[datetime]$DueAt,[hashtable]$SharedState,[hashtable]$IdlePolicy)
     if(Test-EccPzLifecyclePending $SharedState $Prefix){return $true}
+    $activity=$IdlePolicy.Window.Activity
+    if(!(_TestCurrentPlayerEvidence $SharedState $Prefix $activity)){return $false}
+    $IdlePolicy.Window.EvidenceId=$activity.EvidenceId
+    $IdlePolicy.Window.EvidenceOwner=$activity.EvidenceOwner
+    $IdlePolicy.Window.ObservedAt=$activity.LastObservedAt
     $entry=$SharedState.RunningServers[$Prefix]
     $identity=([string]$entry.Pid)+'|'+([string]$entry.StartTime)+'|'+$DueAt.Ticks
     try {
@@ -5265,7 +5462,7 @@ function _CheckIdleShutdown {
     $runtimeCode = ''
     try { $runtimeCode = [string]$runtime.Code } catch { $runtimeCode = '' }
     $runtimeCode = $runtimeCode.ToLowerInvariant()
-    if ($runtimeCode -in @('starting','stopping','restarting','waiting_restart','blocked','failed','startup_failed')) {
+    if ($runtimeCode -notin @('online','joinable','waiting_first_player','idle_wait')) {
         return $false
     }
 
@@ -5297,7 +5494,10 @@ function _CheckIdleShutdown {
     try { $previousPendingRule = [string]$activity.PendingRule } catch { $previousPendingRule = '' }
     try { $previousShutdownDueAt = $activity.ShutdownDueAt } catch { $previousShutdownDueAt = $null }
 
-    if (-not $activity.DetectionAvailable) {
+    if (-not $activity.DetectionAvailable -or !(_TestCurrentPlayerEvidence $SharedState $Prefix $activity -AllowOccupied)) {
+        if ($activity.DetectionAvailable -and (_TestProfileGame $Profile ProjectZomboid)) {
+            [void](_RequestProjectZomboidPlayersSnapshot -Prefix $Prefix -Profile $Profile -SharedState $SharedState)
+        }
         $activity.PendingRule = 'signal_wait'
         $signalState = 'waiting_first_player'
         $signalDueAt = $null
@@ -5320,13 +5520,6 @@ function _CheckIdleShutdown {
                     $activity.JoinableAt = $joinableAt
                 }
                 $signalDueAt = ([datetime]$joinableAt).AddMinutes($startupNoPlayersMinutes)
-                if ((Get-Date) -ge $signalDueAt) {
-                    $activity.PendingRule = 'first_player'
-                    $activity.ShutdownDueAt = $signalDueAt
-                    try { _TraceServerTimerDecision -Prefix $Prefix -Timer 'idle_shutdown' -OldRule $previousPendingRule -OldDueAt $previousShutdownDueAt -NewRule $activity.PendingRule -NewDueAt $activity.ShutdownDueAt -Reason '7 Days to Die first-player idle timeout reached after joinable signal' -SharedState $SharedState -Action 'expire' } catch { Set-EccDiagnosticPublication $SharedState ServerManager Failed }
-                    $reason = "No players joined within ${startupNoPlayersMinutes} minute(s) after 7 Days to Die became joinable."
-                    return (_CompleteIdleLifecycleStop $Prefix $Profile $SharedState $activity $reason idle_7dtd_signal $entry)
-                }
             }
         } elseif ($emptyAfterLeaveMinutes -gt 0 -and $null -ne $activity.FirstPlayerSeenAt -and $null -ne $activity.LastBecameEmptyAt) {
             $signalState = 'idle_wait'
@@ -5362,10 +5555,12 @@ function _CheckIdleShutdown {
 
     if ($startupNoPlayersMinutes -gt 0 -and $null -eq $activity.FirstPlayerSeenAt) {
         $dueAt = $startupAt.AddMinutes($startupNoPlayersMinutes)
+        if($activity.JoinableAt -and (_TestProfileGame $Profile 7DaysToDie)){$dueAt=([datetime]$activity.JoinableAt).AddMinutes($startupNoPlayersMinutes)}
         $activity.PendingRule = 'first_player'
         $activity.ShutdownDueAt = $dueAt
 
         if ((Get-Date) -ge $dueAt) {
+            if($activity.LastObservedAt -lt $dueAt -or !(_TestCurrentPlayerEvidence $SharedState $Prefix $activity)){return $false}
             try { _TraceServerTimerDecision -Prefix $key -Timer 'idle_shutdown' -OldRule $previousPendingRule -OldDueAt $previousShutdownDueAt -NewRule $activity.PendingRule -NewDueAt $activity.ShutdownDueAt -Reason 'first-player idle timeout reached' -SharedState $SharedState -Action 'expire' } catch { Set-EccDiagnosticPublication $SharedState ServerManager Failed }
             $reason = "No players joined within ${startupNoPlayersMinutes} minute(s) after startup."
             if (_TestProfileGame -Profile $Profile -KnownGame ProjectZomboid) {
@@ -5375,7 +5570,7 @@ function _CheckIdleShutdown {
                     Window=@{Entry=$entry; Pid=$idlePid; StartTime=$idleStart; Activity=$activity; Rule='first_player'; DueAt=$dueAt}
                 })
             }
-            return (_CompleteIdleLifecycleStop $key $Profile $SharedState $activity $reason idle_first_player $entry)
+            return (_CompleteIdleLifecycleStop $key $Profile $SharedState $activity $reason idle_first_player $entry $settings)
         }
 
         _TraceServerTimerDecision -Prefix $key -Timer 'idle_shutdown' -OldRule $previousPendingRule -OldDueAt $previousShutdownDueAt -NewRule $activity.PendingRule -NewDueAt $activity.ShutdownDueAt -Reason 'arming first-player idle window after startup' -SharedState $SharedState
@@ -5393,6 +5588,7 @@ function _CheckIdleShutdown {
         $activity.ShutdownDueAt = $dueAt
 
         if ((Get-Date) -ge $dueAt) {
+            if($activity.LastObservedAt -lt $dueAt -or !(_TestCurrentPlayerEvidence $SharedState $Prefix $activity)){return $false}
             try { _TraceServerTimerDecision -Prefix $key -Timer 'idle_shutdown' -OldRule $previousPendingRule -OldDueAt $previousShutdownDueAt -NewRule $activity.PendingRule -NewDueAt $activity.ShutdownDueAt -Reason 'empty-server idle timeout reached' -SharedState $SharedState -Action 'expire' } catch { Set-EccDiagnosticPublication $SharedState ServerManager Failed }
             $reason = "Server stayed empty for ${emptyAfterLeaveMinutes} minute(s) after the last player left."
             if (_TestProfileGame -Profile $Profile -KnownGame ProjectZomboid) {
@@ -5402,7 +5598,7 @@ function _CheckIdleShutdown {
                     Window=@{Entry=$entry; Pid=$idlePid; StartTime=$idleStart; Activity=$activity; Rule='empty_after_leave'; DueAt=$dueAt}
                 })
             }
-            return (_CompleteIdleLifecycleStop $key $Profile $SharedState $activity $reason idle_after_leave $entry)
+            return (_CompleteIdleLifecycleStop $key $Profile $SharedState $activity $reason idle_after_leave $entry $settings)
         }
 
         _TraceServerTimerDecision -Prefix $key -Timer 'idle_shutdown' -OldRule $previousPendingRule -OldDueAt $previousShutdownDueAt -NewRule $activity.PendingRule -NewDueAt $activity.ShutdownDueAt -Reason 'arming empty-server idle window after the last player left' -SharedState $SharedState
@@ -7520,16 +7716,12 @@ function _GetHytaleDownloaderPath {
         }
     } catch { $explicit = '' }
 
-    if (-not [string]::IsNullOrWhiteSpace($explicit)) {
-        return $explicit
-    }
-
     $root = _GetHytaleInstallRoot -Profile $Profile
-    if ([string]::IsNullOrWhiteSpace($root)) {
-        return ''
+    if ([string]::IsNullOrWhiteSpace($root)) { return $explicit }
+    if(-not ('Ecc.HytaleTransfers' -as [type])){
+        Import-Module (Join-Path $script:ModuleRoot 'HytaleManagement.psm1') -DisableNameChecking
     }
-
-    return (Join-Path $root 'hytale-downloader-windows-amd64.exe')
+    return [Ecc.HytaleTransfers]::DownloaderPath((Split-Path -Parent $script:ModuleRoot),$root,[string]$explicit)
 }
 
 function _GetHytaleLatestServerZip {
@@ -7638,6 +7830,20 @@ function Update-HytaleServerFiles {
 # -----------------------------------------------------------------------------
 #  PALWORLD REST API HELPER
 # -----------------------------------------------------------------------------
+function Test-EccBackupCommand {
+    param([string]$Command)
+    # Check command boundaries, including multi-line commands. A chat message
+    # such as "say backup" is not itself a backup request.
+    return $Command -match '(?:^|[;|\r\n])\s*/*\s*(?:api\s*[:\s]\s*)?(?:server\.)?backups?(?=[\s;|]|$)'
+}
+
+function Test-EccBackupEndpoint {
+    param([string]$Endpoint)
+    # Reject explicit actions in a route or query, including encoded separators.
+    $decoded = [uri]::UnescapeDataString($Endpoint)
+    return $decoded -match '(?:^|[/\\?&=;])\s*(?:server\.)?backups?(?=[/\\?#&=;+\s]|$)'
+}
+
 function Invoke-PalworldRestRequest {
     param(
         [string]$RestHost,
@@ -7657,6 +7863,11 @@ function Invoke-PalworldRestRequest {
     $apiOutcome=New-EccApiOutcome palworld $Method $DiagnosticRequestId $DiagnosticAttempt
     $callerEvidenceDelegated=$false
     try{
+    if(Test-EccBackupEndpoint $Endpoint){
+        $apiOutcome.Outcome='refused'
+        if($ReturnMeta){return @{Success=$false;Error='ECC does not request server backups.';Status=$null}}
+        return $null
+    }
     _Log 'REST request preparation (endpoint withheld).' -Level DEBUG
 
     $adminPassword = ''
@@ -7774,7 +7985,10 @@ function Invoke-PalworldRestRequest {
             _Log "REST DEBUG: using x-api-key header" -Level DEBUG
         }
 
-        if ($ReturnMeta) {
+        # Preserve the raw roster envelope and HTTP status. Invoke-RestMethod
+        # cannot distinguish HTTP 206 and may unwrap empty or singleton arrays.
+        $rosterRequest=$Method -eq 'GET' -and $Endpoint -in '/v1/api/players','/api/v1/players'
+        if ($ReturnMeta -or $rosterRequest) {
             $apiOutcome.Effective=Get-EccApiMethod $Method
             $apiOutcome.Phase='serialize';$apiOutcome.Preparation='no_body'
             $bodyJson = $null
@@ -7799,9 +8013,18 @@ function Invoke-PalworldRestRequest {
             if($apiHttpStatus -lt 200 -or $apiHttpStatus -ge 300){throw 'Unexpected REST status.'}
             $apiOutcome.Transport='returned';$apiOutcome.Status=$apiHttpStatus;$apiOutcome.Phase='parse'
             $content = $resp.Content
+            if($rosterRequest -and ($apiHttpStatus -ne 200 -or ($resp.Headers -and $resp.Headers['Content-Range']))){
+                $apiOutcome.Outcome='refused'
+                if($ReturnMeta){return @{Success=$false;Status=$apiHttpStatus;Error='Incomplete player response.'}}
+                return $null
+            }
+            if($rosterRequest -and !$ReturnMeta){
+                $apiOutcome.Response='cmdlet_value';$apiOutcome.Outcome='returned';$apiOutcome.Phase='complete'
+                return $content
+            }
             $parsed = $null
             $apiParseErrors=@()
-            try { $parsed = $content | ConvertFrom-Json -ErrorVariable apiParseErrors;$apiOutcome.Response=if($null -eq $content){'unavailable'}elseif($apiParseErrors.Count){'malformed'}elseif([string]::IsNullOrWhiteSpace($content)){'empty'}elseif($null -eq $parsed){'null_json'}else{'json'} } catch { $parsed = $null;$apiOutcome.Response=if($null -eq $content){'unavailable'}else{'malformed'} }
+            try { $parsed = $content | ConvertFrom-Json -ErrorVariable apiParseErrors;$apiOutcome.Response=if($null -eq $content){'unavailable'}elseif($apiParseErrors.Count){'malformed'}elseif([string]::IsNullOrWhiteSpace($content)){'empty'}elseif($null -eq $parsed -and $content.Trim() -ceq 'null'){'null_json'}else{'json'} } catch { $parsed = $null;$apiOutcome.Response=if($null -eq $content){'unavailable'}else{'malformed'} }
             $apiOutcome.Outcome='returned';$apiOutcome.Phase='complete'
             return @{
                 Success  = $true
@@ -7852,7 +8075,7 @@ function Invoke-PalworldRestRequest {
         }finally{Complete-EccHttpResourceScope $httpOwner}
         if ($status) { _Log "REST DEBUG: status=$status responseChars=$($body.Length)" -Level DEBUG }
 
-        if ($status -eq 404 -and (_TestProfileGame -Profile $Profile -KnownGame 'Palworld') -and $RetryAlt) {
+        if ($Method -eq 'GET' -and $status -eq 404 -and (_TestProfileGame -Profile $Profile -KnownGame 'Palworld') -and $RetryAlt) {
             $alt = _GetAltPalEndpoint $Endpoint
             if ($alt -and $alt -ne $Endpoint) {
                 $apiOutcome.Outcome='alternate_route';$apiOutcome.Fallback='bounded_alternate'
@@ -7933,6 +8156,13 @@ function _GetSatisfactoryApiResponseData {
     return $payload
 }
 
+function Test-EccSatisfactorySaveCommand {
+    param([string]$Command)
+    # Authored actions cannot choose a save slot. Only the interactive API
+    # parser can turn an explicit operator name into a SaveGame request.
+    return $Command -match '(?:^|[;|\r\n])\s*/*\s*(?:api\s*[:\s]\s*)?(?:server\.)?save(?:game)?(?=[\s;|]|$)'
+}
+
 function Invoke-SatisfactoryApiRequest {
     param(
         [Alias('Host')][string]$Address = '127.0.0.1',
@@ -7948,6 +8178,25 @@ function Invoke-SatisfactoryApiRequest {
     $apiOutcome.Effective='POST';$apiOutcome.FunctionKind=if($Function -eq 'QueryServerState'){'state_query'}else{'other'}
     try{
     $apiOutcome.Phase='setup'
+
+    $Function=$Function.Trim()
+    if(Test-EccBackupCommand $Function){
+        $apiOutcome.Outcome='refused'
+        return @{Success=$false;Error='ECC does not request server backups.';Status=$null}
+    }
+    if($Function -match '^(?:server\.)?save(?:game)?$'){
+        if($Data.SaveName -isnot [string] -or [string]::IsNullOrWhiteSpace($Data.SaveName) -or $Data.SaveName -match '<saveName>'){
+            $apiOutcome.Outcome='refused'
+            return @{Success=$false;Error='Choose a save name before sending SaveGame.';Status=$null}
+        }
+        $Function='SaveGame'
+        $Data=@{SaveName=$Data.SaveName}
+    }
+    if($Function -notmatch '^[A-Za-z0-9_.]+$' -or
+       ($Data.Command -and ((Test-EccBackupCommand $Data.Command) -or (Test-EccSatisfactorySaveCommand $Data.Command)))){
+        $apiOutcome.Outcome='refused'
+        return @{Success=$false;Error='Use a single API function. Send named saves directly with SaveGame.';Status=$null}
+    }
 
     # PS 5.1 does not support -SkipCertificateCheck on Invoke-RestMethod (PS 7+ only).
     # This HttpWebRequest path supports Satisfactory's self-signed default.
@@ -7995,7 +8244,8 @@ public class SFCertBypass : ICertificatePolicy {
         $req.ContentType      = 'application/json'
         $req.Timeout          = $TimeoutMs
         $req.ReadWriteTimeout = $TimeoutMs
-        if($DesktopLocal){$req.AllowAutoRedirect=$false;$req.Proxy=$null}
+        $req.AllowAutoRedirect=$false
+        if($DesktopLocal){$req.Proxy=$null}
 
         if (-not [string]::IsNullOrWhiteSpace($Token)) {
             $req.Headers['Authorization'] = "Bearer $Token"
@@ -8016,7 +8266,7 @@ public class SFCertBypass : ICertificatePolicy {
         $statusCode = $null
         try { $statusCode = [int]$resp.StatusCode } catch { }
         $apiOutcome.Status=$statusCode;$apiOutcome.Phase='read'
-        if($DesktopLocal -and ($statusCode -lt 200 -or $statusCode -ge 300)){throw 'Unexpected API status.'}
+        if($statusCode -lt 200 -or $statusCode -ge 300){throw 'Unexpected API status.'}
         $responseStream=$resp.GetResponseStream();Add-EccHttpResource $httpOwner responseStream $responseStream
         $reader = New-EccHttpResourceReader $httpOwner reader $responseStream
         $text   = $reader.ReadToEnd()
@@ -8030,7 +8280,7 @@ public class SFCertBypass : ICertificatePolicy {
         $apiOutcome.Phase='parse';$apiOutcome.Response='empty'
         if (-not [string]::IsNullOrWhiteSpace($text)) {
             $apiParseErrors=@()
-            try { $parsed = $text | ConvertFrom-Json -ErrorVariable apiParseErrors;$apiOutcome.Response=if($apiParseErrors.Count){'malformed'}elseif($null -eq $parsed){'null_json'}else{'json'} } catch { $parsed = $text;$apiOutcome.Response='malformed' }
+            try { $parsed = $text | ConvertFrom-Json -ErrorVariable apiParseErrors;$apiOutcome.Response=if($apiParseErrors.Count){'malformed'}elseif($null -eq $parsed -and $text.Trim() -ceq 'null'){'null_json'}else{'json'} } catch { $parsed = $text;$apiOutcome.Response='malformed' }
         }
 
         $apiOutcome.Phase='schema'
@@ -8079,81 +8329,10 @@ function _GetServerLifecycleGate {
 
 function Get-EccOwnedGameView {
     param($Owner,$Entry,$Profile,[string]$Prefix,[object[]]$Members)
-    # Kernel job membership includes the launcher, helper consoles and game.
-    # Never infer that a game exited merely because its launcher is quiet.
-    $stamp=($Members|ForEach-Object {"$($_.Pid):$($_.StartedUtc)"}) -join ','
-    if($Entry.DesktopRoleView -and $Entry.DesktopRoleView.Stamp -ceq $stamp){return $Entry.DesktopRoleView}
     $timer=[Diagnostics.Stopwatch]::StartNew()
-    $expected=switch([string]$Profile.KnownGame){
-        'Minecraft' {if($Profile.EditionId -eq 'bed' -or $Profile.Executable -match '(^|[\\/])bedrock_server\.exe$'){'bedrock_server'}else{'java';'javaw';'minecraft_server'}}
-        'Hytale' {'java';'javaw';'HytaleServer'}
-        'ProjectZomboid' {'java';'javaw';'ProjectZomboid64';'ProjectZomboid32';'ZuluPlatformx64Architecture'}
-        'Palworld' {'PalServer-Win64-Shipping';'PalServer-Win64-Shipping-Cmd'}
-        'Satisfactory' {'FactoryServer-Win64-Shipping';'FactoryServer-Win64-Shipping-Cmd'}
-        '7DaysToDie' {'7DaysToDieServer'}
-        'SPT' {'SPT.Server';'Aki.Server'}
-        'Valheim' {'valheim_server'}
-        'Terraria' {'TerrariaServer';'tModLoaderServer'}
-        'Rust' {'RustDedicated'}
-        'Ark' {if($Profile.Executable -match '(^|[\\/])ArkAscendedServer\.exe$'){'ArkAscendedServer'}elseif($Profile.Executable -match '(^|[\\/])ShooterGameServer\.exe$'){'ShooterGameServer'}}
-    }
-    # A direct JVM is the process ECC launched with the selected arguments.
-    # Never treat a second Java helper as the selected JAR. A BAT controls its
-    # own runtime, so only its named, job-owned child can establish a target.
-    $exe=[string]$Profile.Executable
-    $native=[string]$Entry.DesktopNativeImage
-    $folder=[IO.Path]::GetFullPath($Profile.FolderPath).TrimEnd('\')+'\'
-    $directJava=$exe -in 'java','java.exe' -or $exe -match '\.jar$'
-    $target=if($directJava){
-        if($Profile.DesktopJavaPath){$Profile.DesktopJavaPath}else{$native}
-    }elseif($exe -match '\.exe$'){
-        [IO.Path]::GetFullPath([IO.Path]::Combine($folder,$exe))
-    }elseif($exe -match '\.lnk$'){$native}
-    $shells='cmd','powershell','pwsh','WindowsTerminal','OpenConsole','wscript','cscript','PalServer','FactoryServer'
-    $wrapper=$exe -match '\.(bat|cmd)$' -or ($target -and [IO.Path]::GetFileNameWithoutExtension($target) -in $shells)
-    $names=if($expected){$expected}else{[string]$Profile.ProcessName -replace '\.exe$',''}
-    $starting=$false
-    $games=@();$launchers=@();$unknown=@();$details=@()
-    foreach($m in $Members){
-        $proc=[Diagnostics.Process]::GetProcessById($m.Pid)
-        try{
-            [void]$proc.Handle
-            $birth=$proc.StartTime.ToUniversalTime().Ticks
-            if(($birth-($birth%10L)) -ne $m.StartedUtc -or !$Owner.VerifyMember($m.Pid,$m.StartedUtc)){throw 'Owned process changed during inspection.'}
-            $name=$proc.ProcessName
-            $root=$m.Pid -eq $Owner.RootProcess.Id -and $m.StartedUtc -eq $Owner.RootStartedUtc
-            if($name -eq 'conhost' -or $name -in $shells){
-                $role='launcher';$launchers+=$m
-                if($root -and $name -ne 'conhost'){$starting=$true}
-            }else{
-                $match=$false
-                if($name -ne 'FikaHeadlessManager'){
-                    if($wrapper -and $name -in $names){
-                        $match=$name -in 'java','javaw' -or $proc.MainModule.FileName.StartsWith($folder,[StringComparison]::OrdinalIgnoreCase)
-                    }elseif(!$wrapper -and $target -and ($root -or [IO.Path]::GetFileName($native) -eq 'cmd.exe')){
-                        # ShellRedirect wraps the exact selected EXE in cmd.exe.
-                        $match=$proc.MainModule.FileName -eq $target -and (!$directJava -or ($root -and $name -eq 'java'))
-                    }
-                }
-                if($match){$role='game';$games+=$m}
-                else{$role='unclassified';$unknown+=$m}
-            }
-            $safe=($name -replace '[^a-zA-Z0-9_.-]','_')
-            $details+="$safe.exe PID $($m.Pid) [$role]"
-        }finally{$proc.Dispose()}
-    }
-    if($games.Count -gt 1){
-        $unknown+=$games
-        $games=@()
-        $details=$details -replace '\[game\]','[ambiguous]'
-    }
-    if($games.Count){$Entry.DesktopObservedGame=$true}
-    $starting=$starting -and !$Entry.DesktopObservedGame -and !$unknown.Count
-    # An unclassified member could be a replacement game. Do not grant offline
-    # status until an observed game exited and only identified wrappers remain.
-    $pending=$Entry.DesktopObservedGame -and !$games.Count -and !$unknown.Count -and $launchers.Count
-    $reason=if($games.Count){'Game process verified.'}elseif($pending){'Game exited. Launcher still owned. New starts blocked.'}elseif($starting){'Waiting for the launcher to start a verified game.'}elseif(!$Members.Count){'All owned processes exited.'}else{'Game identity not confirmed. Save and stop withheld.'}
-    $view=@{Stamp=$stamp;Members=$Members;Games=$games;Launchers=$launchers;Pending=$pending;LauncherStarting=$starting;Reason=$reason;Details=($details -join '; ')}
+    $view=Get-EccOwnedGameRoles $Owner $Entry $Profile $Prefix $Members
+    if([object]::ReferenceEquals($Entry.DesktopRoleView,$view)){return $view}
+    if($view.Games.Count){$Entry.DesktopObservedGame=$true}
     $Entry.DesktopRoleView=$view
     if($script:State.DesktopRoleNotice){
         & $script:State.DesktopRoleNotice $Prefix $view $timer.Elapsed.TotalMilliseconds
@@ -8173,6 +8352,18 @@ function Test-EccDesktopShutdownTarget {
     if(!$members.Count -or $view.Pending){return $false}
     if(!$view.Games.Count){throw [IO.InvalidDataException]::new('Game process not verified. Check the launcher before sending another command.')}
     $identity=($view.Games|ForEach-Object {"$($_.Pid):$($_.StartedUtc)"}|Sort-Object) -join ','
+    $guard=$Entry.DesktopAutomaticGuard
+    if($guard){
+        $now=[datetime]::UtcNow
+        $r=$Entry.DesktopRoster
+        if(!$Entry.DesktopReadyConfirmed -or !$r -or ![object]::ReferenceEquals($guard.Roster,$r) -or
+           $identity -cne $guard.Identity -or $r.Observed -ne $guard.Observed -or $guard.Count -ne $r.Count -or
+           $r.Observed -lt $now.AddSeconds(-15) -or $r.Observed -gt $now -or $r.Until -le $now -or
+           ($Entry.DesktopActivityAt -and $Entry.DesktopActivityAt -ge $r.Observed) -or
+           ($Profile.KnownGame -eq 'Hytale' -and !(Test-EccHytaleJoinable $script:State $Prefix))){
+            throw [IO.InvalidDataException]::new('The automatic shutdown check expired or changed. Refresh the roster before retrying.')
+        }
+    }
     if($Entry.DesktopStopIdentity -and $Entry.DesktopStopIdentity -cne $identity){
         throw [IO.InvalidDataException]::new('Server identity changed during shutdown. No command sent to replacement game.')
     }
@@ -8189,6 +8380,10 @@ function _GetNativeServerStatus {
     $binding=if($script:State.PriorityLaunchJobs){$script:State.PriorityLaunchJobs[$prefix+':Server']}else{$null}
     if(-not $binding){return $null}
     $owner=$binding.Owner
+    $tracked=$script:State.RunningServers[$prefix]
+    if($tracked -and $binding.RuntimeEntry -and ![object]::ReferenceEquals($tracked,$binding.RuntimeEntry)){
+        throw 'The tracked server changed after launch. Retained the job and replacement entry for review.'
+    }
     if($owner -isnot [Ecc.PriorityLaunchJob] -or $owner.IsDisposed){throw "Invalid native ownership for $prefix; server tracking retained."}
     if($owner.RootProcess.Id -ne $binding.Pid -or $owner.RootStartedUtc -ne $binding.StartedUtc){throw "Native ownership identity mismatch for $prefix; tracking retained."}
     $members=@($owner.Snapshot())
@@ -8221,7 +8416,10 @@ function _GetNativeServerStatus {
     }
     $current=$entry.Process
     $valid=$false
-    if($current){try{$birth=$current.StartTime.ToUniversalTime().Ticks;$birth-=$birth%10L;$valid=$owner.VerifyMember($current.Id,$birth)}catch{$valid=$false}}
+    if($current){try{
+        $birth=$current.StartTime.ToUniversalTime().Ticks;$birth-=$birth%10L
+        $valid=$current.Id -eq $entry.Pid -and !$current.HasExited -and $current.Id -in $members.Pid -and $owner.VerifyMember($current.Id,$birth)
+    }catch{$valid=$false}}
     if(-not $valid){
         $preferred=[string]$script:State.Profiles[$prefix].ProcessName
         $candidates=[Collections.Generic.List[object]]::new()
@@ -8245,7 +8443,7 @@ function _GetNativeServerStatus {
         }
         } finally {foreach($candidate in $candidates){if(-not $retained -or -not [object]::ReferenceEquals($candidate,$chosen)){$candidate.Dispose()}}}
     }
-    if($script:State.DesktopTrackLaunch -and !$valid -and !$retained -and !$view.Pending){
+    if(!$valid -and !$retained -and (!$script:State.DesktopTrackLaunch -or !$view.Pending)){
         return @{Running=$true;RunningKnown=$false;Pid=$null;StartTime=$entry.StartTime}
     }
     return @{Running=$true;Pid=$entry.Pid;StartTime=$entry.StartTime;Uptime=(Get-Date)-$entry.StartTime}
@@ -8259,7 +8457,7 @@ function _GetNativeStopIdentities {
         try {
             $process=[Diagnostics.Process]::GetProcessById($member.Pid);[void]$process.Handle
             $exact=$process.StartTime.ToUniversalTime().Ticks;$normalized=$exact-($exact%10L)
-            if($normalized -eq $member.StartedUtc -and $Owner.VerifyMember($member.Pid,$normalized)){
+            if(!$process.HasExited -and $normalized -eq $member.StartedUtc -and $Owner.VerifyMember($member.Pid,$normalized)){
                 # Legacy stop guards use exact Process.StartTime ticks, not metrics precision.
                 @{Pid=[int]$member.Pid;StartedUtc=[long]$exact}
             }
@@ -8280,7 +8478,10 @@ function Get-ServerStatus {
     }
 
     $nativeStatus=_GetNativeServerStatus $prefix
-    if($null -ne $nativeStatus){$scope.Decision='native_adapter';$discoveryResult=$nativeStatus;return $discoveryResult}
+    if($null -ne $nativeStatus){
+        if($nativeStatus.RunningKnown -eq $false){$scope.Uncertain=$true}
+        $scope.Decision='native_adapter';$discoveryResult=$nativeStatus;return $discoveryResult
+    }
     if($script:State.RunningServers[$prefix].NativeExitObserved){
         $script:State.RunningServers.Remove($prefix)
         _ClearServerSessionCaches -Prefix $prefix -SharedState $script:State
@@ -8309,9 +8510,9 @@ function Get-ServerStatus {
     $scope.Phase='process_lookup';_DiscoveryCount process_reads
     try {
         $proc = Get-Process -Id $entry.Pid -ErrorAction Stop
-        if($proc -and !$proc.HasExited -and ((_GetIsolatedGame $profile) -or ($proc.ProcessName -in 'java','javaw' -and $entry.Process)) -and
-           !(_TestTrackedServerProcess $script:State $prefix $entry $proc)){
+        if($proc -and !$proc.HasExited -and !(_TestTrackedServerProcess $script:State $prefix $entry $proc)){
             _DiscoveryCount identity_failed -Uncertain
+            if($proc -is [IDisposable] -and ![object]::ReferenceEquals($proc,$entry.Process)){$proc.Dispose()}
             $proc=$null
         }
     } catch {
@@ -8324,22 +8525,17 @@ function Get-ServerStatus {
     # cmd.exe exits after starting the game, so its PID disappears even though
     # the game is still running.
     if ($null -eq $proc -or $proc.HasExited) {
-        $gameProc = if(!$scope.Uncertain -or !(_GetIsolatedGame $profile)){_FindLiveProcessForProfile -Profile $profile}
+        $gameProc = if(!$scope.Uncertain){_FindLiveProcessForProfile -Profile $profile}
         if ($null -ne $gameProc -and -not $gameProc.HasExited) {
-            $effectiveStartTime = $entry.StartTime
-            try {
-                $gameProcStartTime = $gameProc.StartTime
-                if($null -eq $gameProcStartTime){_DiscoveryCount identity_empty -Uncertain}
-                if ($null -eq $effectiveStartTime -or [datetime]$gameProcStartTime -gt [datetime]$effectiveStartTime) {
-                    # When we rebind to a newer real server process, prefer its actual
-                    # start time so uptime resets after genuine restarts instead of
-                    # inheriting the previous session's timer forever.
-                    $effectiveStartTime = [datetime]$gameProcStartTime
-                }
-            } catch { _DiscoveryCount identity_failed -Uncertain }
-
-            if ($null -eq $effectiveStartTime) {
-                $effectiveStartTime = Get-Date
+            # A partial observation cannot replace the tracked object.
+            $effectiveStartTime=$gameProc.StartTime
+            if($scope.Uncertain -or !$effectiveStartTime -or
+                ![object]::ReferenceEquals($script:State.RunningServers[$prefix],$entry) -or
+                (_TestForeignServerPid $script:State $prefix $gameProc.Id)){
+                _DiscoveryCount retained_uncertain -Uncertain
+                $scope.Decision='unconfirmed'
+                $discoveryResult=@{Running=$true;Pid=$gameProc.Id;StartTime=$effectiveStartTime}
+                return $discoveryResult
             }
 
             # Update the stored PID to the real game process so future checks work.
@@ -8393,11 +8589,14 @@ function Get-ServerStatus {
 function _ObserveLegacyServerLiveness($Entry,$Profile,$NativeStatus,$SharedState) {
     $lease=_EnterServerDiscovery monitor;$scope=$lease.Scope;$result=$null
     try{
-        if($null -ne $NativeStatus){$scope.Decision='native_adapter';$result=@{Running=[bool]$NativeStatus.Running};return $result}
+        if($null -ne $NativeStatus){
+            if($NativeStatus.RunningKnown -eq $false){$scope.Uncertain=$true}
+            $scope.Decision='native_adapter';$result=@{Running=[bool]$NativeStatus.Running};return $result
+        }
         $proc=$null;$scope.Phase='process_lookup';_DiscoveryCount process_reads
         try{$proc=Get-Process -Id $Entry.Pid -ErrorAction Stop}
         catch{if(Test-EccExpectedProcessMiss $_){_DiscoveryCount expected_missing}else{_DiscoveryCount process_failed -Uncertain}}
-        if($proc -and !$proc.HasExited -and (_GetIsolatedGame $Profile) -and !(_TestTrackedServerProcess $SharedState $Profile.Prefix $Entry $proc)){
+        if($proc -and !$proc.HasExited -and !(_TestTrackedServerProcess $SharedState $Profile.Prefix $Entry $proc)){
             _DiscoveryCount identity_failed -Uncertain;_SetDiscoveryRuntimeUnconfirmed $Profile.Prefix $SharedState
             $scope.Decision='unconfirmed';$result=@{Running=$false};return $result
         }
@@ -8430,6 +8629,7 @@ function Remove-EccDesktopLaunchCopies($key,$state,[switch]$Detached) {
     $record=$state.DesktopLaunchCopies[$key]
     foreach($file in $record.Files){
         try{
+            if([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($file.Path)) -ine (Get-EccLauncherWork)){throw 'Copy outside launcher work folder.'}
             if(![IO.File]::Exists($file.Path)){continue}
             $item=Get-Item -LiteralPath $file.Path -Force -ErrorAction Stop
             if($item.DirectoryName -ne $record.Directory -or $item.Name -notmatch '^\.ecc-launch-[0-9a-f]{32}\.(bat|ps1)$' -or
@@ -8443,10 +8643,46 @@ function Remove-EccDesktopLaunchCopies($key,$state,[switch]$Detached) {
     $state.DesktopLaunchCopies.Remove($key)
 }
 
-function New-EccDesktopLaunchCopy($key,$path,$profile,$state) {
+function Get-EccLauncherWork {
+    if(-not ('Ecc.ConfigFiles' -as [type])){Add-Type -LiteralPath (Join-Path $script:ModuleRoot 'ConfigFiles.cs') -ErrorAction Stop}
+    [Ecc.ConfigFiles]::GameWork((Split-Path -Parent $script:ModuleRoot),'Launchers')
+}
+function Get-EccSpecialLaunchPlan($profile){
+    # Use the same checked command as Desktop preflight, including on Classic
+    # and scheduled starts. Keep worker helpers out of the module scope.
+    $ErrorActionPreference='Stop'
+    $app=Split-Path -Parent $script:ModuleRoot
+    if(-not ('Ecc.ConfigFiles' -as [type])){Add-Type -LiteralPath (Join-Path $script:ModuleRoot 'ConfigFiles.cs')}
+    . (Join-Path $app 'Desktop\LocalGuards.ps1')
+    . (Join-Path $app 'Desktop\ManagedLauncher.ps1')
+    $plan=Get-DesktopSpecialLauncherPlan -Profile (@{}+$profile) -PortableRoot $app
+    if(!$plan -or !$plan.WorkingDirectory -or ![IO.Directory]::Exists($plan.WorkingDirectory)){
+        Refuse 'Review the vendor launcher and working directory before starting.'
+    }
+    return $plan
+}
+function Write-EccLaunchCopies($key,$state,$files,$bytes){
+    if(!$state.DesktopLaunchCopies){$state.DesktopLaunchCopies=@{}}
+    if($state.DesktopLaunchCopies[$key]){throw 'A previous ECC launcher is still tracked. Verify its server has stopped.'}
+    $folder=Get-EccLauncherWork
+    if($folder -match '[%&|<>^!]'){throw 'The ECC folder contains unsupported batch characters.'}
+    $record=@{Directory=$folder;Files=[Collections.Generic.List[object]]::new()}
+    $state.DesktopLaunchCopies[$key]=$record
+    foreach($name in $files.Keys){
+        if($name -cnotmatch '^\.ecc-launch-[0-9a-f]{32}\.(bat|ps1)\z'){throw 'Invalid generated launcher name.'}
+        $copy=[Ecc.ConfigFiles]::PathFor($folder,$name)
+        $payload=$bytes.GetBytes($files[$name])
+        $hash=Get-EccLaunchCopyHash $payload
+        $stream=[IO.File]::Open($copy,'CreateNew','Write','None')
+        try{$stream.Write($payload,0,$payload.Length)}catch{$stream.Dispose();[IO.File]::Delete($copy);throw}finally{$stream.Dispose()}
+        $record.Files.Add(@{Path=$copy;Hash=$hash;Length=$payload.Length})
+    }
+    return $folder
+}
+function New-EccDesktopLaunchCopy($key,$path,$profile,$state,$workingDirectory,[switch]$RequireWrapper) {
     # Keep the original files intact. Only bypass a known terminal prompt, never
     # a wait on a child, a backup, an installation or a first-run confirmation.
-    if(!$state.DesktopTrackLaunch){return $path}
+    if(!$state.DesktopTrackLaunch -and !$RequireWrapper){return $path}
     $clock=[Diagnostics.Stopwatch]::StartNew()
     try{
         if($state.DesktopLauncherNotice){& $state.DesktopLauncherNotice $key DEBUG 'Checking batch launcher for a final interactive key prompt.'}
@@ -8458,6 +8694,16 @@ function New-EccDesktopLaunchCopy($key,$path,$profile,$state) {
         if($bat.Contains([char]0) -or $bat -match '(?i)%~(?:[a-z]*[fnxs][a-z]*)?0|%0\b'){return $path}
         $stem='.ecc-launch-'+[guid]::NewGuid().ToString('N')
         $folder=$source.DirectoryName
+        # The temporary batch is outside the game. Capture the original
+        # working directory at entry, before any command can change it.
+        $captureFolder=$bat -match '%~dp0'
+        if($captureFolder){
+            if(!$workingDirectory){$workingDirectory=$profile.FolderPath}
+            if(!$workingDirectory -or [IO.Path]::GetFullPath($workingDirectory).TrimEnd('\') -ne $folder.TrimEnd('\') -or
+                $bat -match '^(?:\xEF\xBB\xBF)' -or $bat -match '(?i)%~(?!dp0)[a-z]*0'){return $path}
+            $bat=$bat -replace '(?i)%~dp0','%ECC_ORIGINAL_LAUNCHER_DIR%'
+            $bat='@set "ECC_ORIGINAL_LAUNCHER_DIR=%CD%\"'+"`r`n"+$bat
+        }elseif($bat -match '(?i)%~[a-z]*0'){return $path}
         $files=[ordered]@{}
         $route='(?im)^([ \t]*@?set[ \t]+"?PSSCRIPTPATH=%SCRIPTDIR%)start\.ps1(?="?[ \t]*\r?$)'
         if($profile.KnownGame -eq 'Minecraft' -and [regex]::Matches($bat,$route).Count -eq 1){
@@ -8474,31 +8720,23 @@ function New-EccDesktopLaunchCopy($key,$path,$profile,$state) {
                 [regex]::Matches($vars,'(?im)^\s*(RESTART|WAIT_FOR_USER_INPUT)\s*=').Count -eq 2 -and
                 [regex]::Matches($ps,$assignment).Count -eq 1 -and $ps -match 'RawUI\.ReadKey' -and
                 $ps -match '(?s)WaitForUserInput.{0,64}true.{0,64}PauseScript\s*\}\s*exit 0' -and
-                $ps -notmatch 'SIG # Begin signature block'){
+                $ps -notmatch 'SIG # Begin signature block|\$(?:\{)?(?:PSScriptRoot|PSCommandPath|MyInvocation)\b'){
                 $files["$stem.ps1"]=[regex]::Replace($ps,$assignment,'$$WaitForUserInput = ''false''')
-                $bat=[regex]::Replace($bat,$route,('$1'+$stem+'.ps1'))
+                $bat=[regex]::Replace($bat,$route,('$1'+$stem+'.ps1')).Replace('%SCRIPTDIR%'+$stem+'.ps1','%~dp0'+$stem+'.ps1')
             }
         }
         $finalPause='(?im)^[ \t]*@?pause(?:[ \t]*>[ \t]*nul)?[ \t]*(?=\s*\z)'
         if($bat -match $finalPause){$bat=$bat -replace $finalPause,'@rem ECC terminal pause skipped'}
         elseif(!$files.Count){return $path}
+        if($RequireWrapper -and !$files.Count){throw 'The server pack launcher requires manual review.'}
         $files["$stem.bat"]=$bat
-        if(!$state.DesktopLaunchCopies){$state.DesktopLaunchCopies=@{}}
-        if($state.DesktopLaunchCopies[$key]){return $path}
-        $record=@{Directory=$folder;Files=[Collections.Generic.List[object]]::new()}
-        $state.DesktopLaunchCopies[$key]=$record
-        foreach($name in $files.Keys){
-            $copy=Join-Path $folder $name
-            $payload=$bytes.GetBytes($files[$name])
-            $hash=Get-EccLaunchCopyHash $payload
-            $stream=[IO.File]::Open($copy,'CreateNew','Write','None')
-            try{$stream.Write($payload,0,$payload.Length)}finally{$stream.Dispose()}
-            $record.Files.Add(@{Path=$copy;Hash=$hash;Length=$payload.Length})
-        }
+        if($state.DesktopLaunchCopies -and $state.DesktopLaunchCopies[$key]){return $path}
+        $folder=Write-EccLaunchCopies $key $state $files $bytes
         if($state.DesktopLauncherNotice){& $state.DesktopLauncherNotice $key CONTEXT 'Using a temporary launcher without the final key prompt. Original launcher and backup steps preserved.'}
         return (Join-Path $folder "$stem.bat")
     }catch{
         Remove-EccDesktopLaunchCopies $key $state
+        if($RequireWrapper){throw 'The Minecraft launcher cannot be reproduced safely. Review the server pack scripts before starting.'}
         if($state.DesktopLauncherNotice){& $state.DesktopLauncherNotice $key ERROR 'Could not prepare the unattended launcher. Using the original with process protection enabled.'}
         return $path
     }finally{
@@ -8520,8 +8758,10 @@ function Remove-EccPzHeapLauncher {
     }
     try{
         $path=[IO.Path]::GetFullPath([string]$record.Path)
+        if([IO.Path]::GetDirectoryName($path) -ine (Get-EccLauncherWork)){return}
         if(-not [string]::Equals([IO.Path]::GetDirectoryName($path).TrimEnd('\'),([string]$record.Root).TrimEnd('\'),[StringComparison]::OrdinalIgnoreCase) -or [IO.Path]::GetFileName($path) -notmatch '^\.ecc-pz-[a-f0-9]{32}\.bat$'){return}
         if([IO.File]::Exists($path)){
+            if([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint){return}
             if((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $record.Hash){_Log ('['+$Prefix+'] PZ managed launcher changed externally; retained its file and recovery record.') -Level WARN;return}
             [IO.File]::Delete($path)
         }
@@ -8532,27 +8772,41 @@ function New-EccPzHeapLauncher {
     param([hashtable]$Profile,[hashtable]$SharedState)
     $prefix=([string]$Profile.Prefix).ToUpperInvariant()
     $plan=Get-EccProfileMemoryPlan $Profile
-    if($plan.Mode -ne 'PzBatch' -or -not $plan.Enabled){throw 'PZ heap override is not enabled.'}
+    if($plan.Mode -ne 'PzBatch'){throw 'Unsupported PZ server launcher.'}
     if($plan.Error){throw $plan.Error}
+    # Disabled legacy profiles can have dormant numbers. Generate from the
+    # vendor command in either case without changing the saved profile.
+    if(!$plan.Enabled){
+        $Profile=@{}+$Profile
+        $Profile.MinRamGB=$Profile.MaxRamGB=$null
+        $Profile.PzHeapOverrideEnabled=$true
+    }
     Remove-EccPzHeapLauncher $prefix $SharedState
     if($SharedState.PzHeapLaunchers[$prefix]){throw 'A previous PZ managed launcher is still owned or changed. Resolve it before starting another override.'}
     $root=[IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables([string]$Profile.FolderPath))
-    $source=Join-Path $root $Profile.Executable
+    if(-not ('Ecc.ConfigFiles' -as [type])){Add-Type -LiteralPath (Join-Path $script:ModuleRoot 'ConfigFiles.cs') -ErrorAction Stop}
+    $source=[Ecc.ConfigFiles]::PathFor($root,$Profile.Executable)
     $item=Get-Item -LiteralPath $source -ErrorAction Stop
     if($item.Length -gt 65536 -or $item.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Unsupported PZ launcher file.'}
-    $bytes=[IO.File]::ReadAllBytes($source)
-    foreach($byte in $bytes){if($byte -gt 127 -or $byte -eq 0){throw 'PZ managed launcher currently requires an ASCII BAT file.'}}
-    $converted=ConvertTo-EccPzHeapLauncher $Profile ([Text.Encoding]::ASCII.GetString($bytes))
-    $path=Join-Path $root ('.ecc-pz-'+[guid]::NewGuid().ToString('N')+'.bat')
-    $output=[Text.Encoding]::ASCII.GetBytes($converted.Text)
+    $vendor=[Ecc.ConfigFiles]::Read($source,$null)
+    if($vendor.Text.Length -gt 65536 -or $vendor.Text -match '[^\x09\x0a\x0d\x20-\x7e]' -or
+        $vendor.Hash -cne [Ecc.ConfigFiles]::Hash([Text.Encoding]::ASCII.GetBytes($vendor.Text))){throw 'PZ managed launcher currently requires an ASCII BAT file.'}
+    $converted=ConvertTo-EccPzHeapLauncher $Profile $vendor.Text
+    $work=Get-EccLauncherWork
+    if($work -match '[%&|<>^!]'){throw 'The ECC folder contains unsupported batch characters.'}
+    $path=Join-Path $work ('.ecc-pz-'+[guid]::NewGuid().ToString('N')+'.bat')
+    # The approved PZ batch only uses %~dp0 to set its initial directory.
+    # Launch directly in that directory, preserving all relative game paths.
+    $output=[Text.Encoding]::ASCII.GetBytes(($converted.Text -replace '(?im)^[ \t]*@?cd /d "%~dp0"[ \t]*(?=\r?$)','@rem ECC started in the original launcher directory'))
     $stream=$null;$created=$false
     try{
         $stream=[IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None);$created=$true
         $stream.Write($output,0,$output.Length);$stream.Dispose();$stream=$null
-        $record=@{Root=$root;Path=$path;Hash=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash;Pid=0;StartedUtc=0L}
+        $record=@{Root=$work;Path=$path;Hash=[Ecc.ConfigFiles]::Hash($output);VendorHash=$vendor.Hash;Pid=0;StartedUtc=0L}
         $SharedState.PzHeapLaunchers[$prefix]=$record
     }catch{if($stream){$stream.Dispose()};if($created -and [IO.File]::Exists($path)){[IO.File]::Delete($path)};throw}
-    _Log ('['+$prefix+'] PZ heap override for next launch: initial '+$converted.InitialBytes+' bytes; maximum '+$converted.MaximumBytes+' bytes. Original launcher unchanged.')
+    $initial=if($null -eq $converted.InitialBytes){'JVM default'}else{[string]$converted.InitialBytes+' bytes'}
+    _Log ('['+$prefix+'] PZ ECC launcher: initial '+$initial+'; maximum '+$converted.MaximumBytes+' bytes. Original launcher unchanged.')
     return $path
 }
 function _GetEccJarLaunchArguments {
@@ -8565,8 +8819,19 @@ function _GetEccJarLaunchArguments {
     $parts.Add('-jar "'+$Profile.Executable+'"')
     if($Profile.AssetFile -and $Profile.AssetFile.Trim()){$parts.Add('--assets "'+$Profile.AssetFile+'"')}
     if($LaunchArgs -and $LaunchArgs.Trim()){$parts.Add($LaunchArgs)}
-    if($Profile.BackupDir -and $Profile.BackupDir.Trim()){$parts.Add('--backup-dir "'+$Profile.BackupDir+'"')}
     return ($parts -join ' ')
+}
+function New-EccRuntimeLogPath([string]$Prefix) {
+    # The profile's ServerLogPath is a game log to read, never an ECC output target.
+    if(!$script:ModuleRoot -or $Prefix -notmatch '^[a-z0-9_-]{1,32}\z'){throw 'Invalid ECC capture root or prefix.'}
+    $dir=[IO.Path]::GetFullPath((Split-Path -Parent $script:ModuleRoot))
+    foreach($segment in 'Logs','ServerControl'){
+        $dir=[IO.Path]::Combine($dir,$segment)
+        [Ecc.Diagnostics]::AssertPortableWrite((Split-Path -Parent $script:ModuleRoot),$dir)
+        if(![IO.Directory]::Exists($dir)){[void][IO.Directory]::CreateDirectory($dir)}
+        if([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint){throw 'ECC log directories cannot be redirected.'}
+    }
+    return [IO.Path]::Combine($dir,$Prefix+'-'+[guid]::NewGuid().ToString('N')+'.log')
 }
 function _GetSatisfactoryLogLaunchArgs {
     param([hashtable]$Profile, [string]$LaunchArgs)
@@ -8594,7 +8859,7 @@ function _GetSatisfactoryLogLaunchArgs {
         $logPath = Join-Path ([string]$Profile.FolderPath) $logPath
     }
     $logPath = [IO.Path]::GetFullPath($logPath)
-    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($logPath))
+    # FactoryServer manages the native log directory.
     return ($LaunchArgs + ' -abslog="' + $logPath + '"')
 }
 
@@ -8667,6 +8932,30 @@ function Start-GameServer {
     # Refuse before environment/file/process changes: a later legacy capture
     # attachment must never overwrite an owner retained by failed cleanup.
     _AssertNoRetainedOutputCapture $prefix
+    # Pin Java only for this launch. A discovered runtime must never become
+    # a saved override on a later Classic restart. Keep the Desktop helpers
+    # (including Refuse and LocalPath) private to each validation call.
+    $javaLaunch=$profile.Executable -in 'java','java.exe' -or $profile.Executable -match '\.jar$'
+    if($javaLaunch){
+        $profile=@{}+$profile
+        $checkJava={
+            param($candidate)
+            $ErrorActionPreference='Stop'
+            $guards=Join-Path (Split-Path -Parent $script:ModuleRoot) 'Desktop\LocalGuards.ps1'
+            if(![IO.File]::Exists($guards)){
+                throw [IO.InvalidDataException]::new('Java launch validation is missing. Restore the ECC Desktop files before starting.')
+            }
+            . $guards
+            Assert-EccLaunchJava $candidate
+            $work=Get-EccJavaWorkingDirectory $candidate
+            if($work.issue -or !$work.path -or ![IO.Path]::IsPathRooted($candidate.DesktopJavaPath)){
+                Refuse 'Check the selected Java runtime and working directory before starting.'
+            }
+            $candidate.WorkingDirectory=$work.path
+        }
+        $profile.FolderPath=[Environment]::ExpandEnvironmentVariables([string]$profile.FolderPath)
+        & $checkJava $profile
+    }
     # Classic automatic restarts also receive imported profiles. Check before
     # building the command or attaching the output recorder.
     Assert-EccDesktopServerFiles $profile.FolderPath $profile.Executable $profile.KnownGame {param($path) [IO.Path]::GetFullPath($path)}
@@ -8677,8 +8966,17 @@ function Start-GameServer {
     $exe    = $profile.Executable
     $folder = $profile.FolderPath
     $launchArgs = [string]$profile.LaunchArgs
+    $special=$null
+    if($exe -match '\.(cmd|ps1|vbs|js|wsf|url)\z'){
+        throw [IO.InvalidDataException]::new('This script requires manual review. Select a supported vendor BAT or the dedicated server executable.')
+    }
+    if($exe -match '\.bat\z'){$memory=Get-EccProfileMemoryPlan $profile}
+    if(($exe -match '\.bat\z' -and $memory.Mode -ne 'PzBatch') -or (_TestProfileGame $profile '7DaysToDie')){
+        $special=Get-EccSpecialLaunchPlan $profile
+        $launchArgs=[string]$special.LaunchArgs
+    }
 
-    if (-not (Test-Path $folder)) {
+    if (-not (Test-Path -LiteralPath $folder -PathType Container)) {
         _Log "[$($profile.GameName)] Folder not found: $folder" -Level ERROR
         Set-ServerRuntimeState -Prefix $prefix -State 'failed' -Detail 'Start failed: server folder not found.'
         _Webhook (New-DiscordGameMessage -Profile $profile -Prefix $prefix -Event 'error_start' -Values @{ Reason = 'Server folder not found. Check the profile path.' })
@@ -8742,9 +9040,8 @@ function Start-GameServer {
         }
 
         # --- PER-PROFILE STEAMAPPID INJECTION (e.g. 7 Days to Die = 251570) ---
-        if ($null -ne $profile.SteamAppId -and "$($profile.SteamAppId)".Trim() -ne '' -and
-            "$($profile.SteamAppId)".Trim() -ne '0') {
-            $appId = "$($profile.SteamAppId)".Trim()
+        $appId=if($special.SteamAppId){[string]$special.SteamAppId}else{([string]$profile.SteamAppId).Trim()}
+        if ($appId -and $appId -ne '0') {
             [System.Environment]::SetEnvironmentVariable("SteamAppId", $appId, "Process")
             [System.Environment]::SetEnvironmentVariable("SteamGameId", $appId, "Process")
             _Log "[$($profile.GameName)] SteamAppId=$appId injected into process environment"
@@ -8760,13 +9057,14 @@ function Start-GameServer {
         # The profile stores -logfile "$LOGFILE" in LaunchArgs; expand it to a real path now.
         $expandedLogFile = ''
         if ($launchArgs -match '\$LOGFILE') {
-            $ts              = Get-Date -Format 'yyyy-MM-dd__HH-MM-SS'
-            $expandedLogFile = [System.IO.Path]::Combine([string]$folder, "output_log_dedi__${ts}.txt")
-            $launchArgs      = $launchArgs -replace '\$LOGFILE', $expandedLogFile
+            $expandedLogFile = New-EccRuntimeLogPath $prefix
+            $launchArgs      = $launchArgs -replace '\$LOGFILE', $expandedLogFile.Replace('$','$$')
             _Log "[$($profile.GameName)] Expanded LOGFILE -> $expandedLogFile"
         }
+        $pzBatch=$false
         $psi = [System.Diagnostics.ProcessStartInfo]::new()
         $workingDirectorySetting = [string](_GetProfileValue -Profile $profile -Name 'WorkingDirectory' -Default $folder)
+        if($special){$workingDirectorySetting=$special.WorkingDirectory}
         if ([string]::IsNullOrWhiteSpace($workingDirectorySetting)) {
             $workingDirectory = $folder
         } elseif ([System.IO.Path]::IsPathRooted($workingDirectorySetting)) {
@@ -8775,6 +9073,8 @@ function Start-GameServer {
             $workingDirectory = Join-Path $folder $workingDirectorySetting
         }
         if (-not (Test-Path -LiteralPath $workingDirectory -PathType Container)) {
+            if($special){throw [IO.InvalidDataException]::new('The verified launcher directory disappeared. Review the installation before starting.')}
+            if($javaLaunch){throw [IO.InvalidDataException]::new('The Java working directory disappeared. Check the installation before starting.')}
             if($editionPlan){throw [IO.InvalidDataException]::new('The verified working directory disappeared. Check the installation before starting.')}
             _Log "[$($profile.GameName)] Working directory not found: $workingDirectory. Falling back to profile folder '$folder'." -Level WARN
             $workingDirectory = $folder
@@ -8800,30 +9100,22 @@ function Start-GameServer {
         if ($null -ne $profile.CaptureOutputMode) {
             $captureMode = "$($profile.CaptureOutputMode)".Trim()
         }
-        if ($captureOut -and $profile.ServerLogPath) {
-            $logPath = [string]$profile.ServerLogPath
-            if (-not [string]::IsNullOrWhiteSpace($logPath)) {
-                $logDir = Split-Path -Path $logPath -Parent
-                if ($logDir -and -not (Test-Path $logDir)) {
-                    New-Item -ItemType Directory -Path $logDir -Force | Out-Null
-                }
-                _Log "[$($profile.GameName)] Capture debug: enabled mode='$captureMode' path='$logPath' dirExists=$(Test-Path $logDir)" -Level DEBUG
-                if ($captureMode -ine 'ShellRedirect') {
-                    $psi.RedirectStandardOutput = $true
-                    $psi.RedirectStandardError  = $true
-                }
-            } else {
-                $captureOut = $false
+        if ($captureOut -and !$isShortcut -and $profile.ServerLogPath) {
+            $logPath = New-EccRuntimeLogPath $prefix
+            if ($captureMode -ine 'ShellRedirect' -or $special) {
+                $psi.RedirectStandardOutput = $true
+                $psi.RedirectStandardError  = $true
             }
         }
 
-        # --- WINDOWS SHORTCUTS ---
-        # SPT's supported server entry point is SPT.Server.lnk. Shell execution
-        # is required for .lnk files, and shell-launched shortcuts cannot use
-        # redirected standard streams.
-        if ($isShortcut) {
+        # A verified equivalent can replace a vendor BAT with its exact EXE
+        # command. For SPT shortcuts the tracked branch resolves the target.
+        if ($special.DirectFile) {
+            $psi.FileName=$special.DirectFile
+            $psi.Arguments=$launchArgs
+        }elseif ($isShortcut) {
             $fullShortcut = Join-Path $folder $exe
-            if (-not (Test-Path $fullShortcut)) {
+            if (-not (Test-Path -LiteralPath $fullShortcut -PathType Leaf)) {
                 _Log "[$($profile.GameName)] Shortcut not found: $fullShortcut" -Level ERROR
                 Set-ServerRuntimeState -Prefix $prefix -State 'failed' -Detail 'Start failed: shortcut not found.'
                 _Webhook (New-DiscordGameMessage -Profile $profile -Prefix $prefix -Event 'error_start' -Values @{ Reason = 'Server shortcut not found. Check the profile executable.' })
@@ -8839,9 +9131,57 @@ function Start-GameServer {
         elseif ($exe -match '\.bat$') {
             $psi.FileName  = 'cmd.exe'
             $batPath = Join-Path $folder $exe
-            $memory=Get-EccProfileMemoryPlan $profile
-            if($memory.Mode -eq 'PzBatch' -and $memory.Enabled){$batPath=New-EccPzHeapLauncher $profile $script:State}
-            if($script:State.DesktopTrackLaunch){$batPath=New-EccDesktopLaunchCopy $prefix $batPath $profile $script:State}
+            $pzBatch=$memory.Mode -eq 'PzBatch'
+            if(!$pzBatch -and (_TestProfileGame $profile ProjectZomboid) -and
+                ($profile.PzHeapOverrideEnabled -or [IO.Path]::GetFileName($exe) -match '^(?:StartServer64(?:_nosteam)?|ProjectZomboidServer)\.bat\z')){
+                throw 'Select a supported PZ server BAT inside its vendor folder before setting the heap.'
+            }
+            if($pzBatch){
+                if($memory.Error){throw $memory.Error}
+                if($profile.EccDesktop.launch -eq 'Manual' -and $memory.Enabled){throw 'Manual PZ launch cannot apply a heap override.'}
+                $managed=$profile.EccDesktop.launch -eq 'Managed copy'
+                if(!$managed -and $profile.DesktopManagedBatch){throw 'Stale PZ managed launcher selection. Review the saved launcher.'}
+                # A generated PZ batch always runs the bundled JVM and resolves
+                # the classpath relative to the vendor directory. StartSuspended
+                # consumes the local variable as well as the process settings.
+                $workingDirectory=[IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables([string]$folder))
+                $psi.WorkingDirectory=$workingDirectory
+                if($managed){
+                    $checkManaged={
+                        param($candidate)
+                        $ErrorActionPreference='Stop'
+                        $app=Split-Path -Parent $script:ModuleRoot
+                        . (Join-Path $app 'Desktop\LocalGuards.ps1')
+                        . (Join-Path $app 'Desktop\ManagedLauncher.ps1')
+                        $check=Invoke-DesktopLauncher -Profile $candidate -Operation Inspect -PortableRoot $app
+                        if($check.state -ne 'Ready' -or !$check.managedFile -or
+                            ($candidate.DesktopManagedBatch -and $candidate.DesktopManagedBatch -cne $check.managedFile)){
+                            throw 'PZ managed launcher or settings changed. Review and reapply the managed copy or restore the original.'
+                        }
+                        [Ecc.ConfigFiles]::PathFor((Get-EccLauncherWork),$check.managedFile)
+                    }
+                    $batPath=& $checkManaged $profile
+                    $expectedHash=$profile.EccDesktop.managedLauncher.copyHash
+                }else{
+                    $batPath=New-EccPzHeapLauncher $profile $script:State
+                    $expectedHash=$script:State.PzHeapLaunchers[$prefix].Hash
+                }
+                $pzSource=$batPath
+                if($script:State.DesktopTrackLaunch){$batPath=New-EccDesktopLaunchCopy $prefix $batPath $profile $script:State $psi.WorkingDirectory}
+            }else{
+                $psi.FileName=Join-Path $env:SystemRoot 'System32\cmd.exe'
+                if($special.MinecraftWrapper){
+                    $batPath=New-EccDesktopLaunchCopy $prefix $special.File $profile $script:State $workingDirectory -RequireWrapper
+                    if($batPath -ieq $special.File){throw 'The Minecraft server pack launcher requires manual review.'}
+                }elseif($special.ManagedFile){
+                    if($special.ManagedFile -cnotmatch '^\.ecc-managed-[0-9a-f]{32}\.bat\z'){throw 'Invalid managed launcher receipt.'}
+                    $batPath=[Ecc.ConfigFiles]::PathFor((Get-EccLauncherWork),$special.ManagedFile)
+                }elseif($special.Text -and $special.Text -notmatch '[^\x09\x0a\x0d\x20-\x7e]'){
+                    $leaf='.ecc-launch-'+[guid]::NewGuid().ToString('N')+'.bat'
+                    $work=Write-EccLaunchCopies $prefix $script:State @{$leaf=$special.Text} ([Text.Encoding]::ASCII)
+                    $batPath=[Ecc.ConfigFiles]::PathFor($work,$leaf)
+                }else{throw 'This vendor BAT requires manual review. Select a supported launcher before starting.'}
+            }
             $argTail = if ([string]::IsNullOrWhiteSpace($launchArgs)) { '' } else { " $launchArgs" }
             $psi.Arguments = '/d /s /c ""'+$batPath+'"'+$argTail+'"'
         }
@@ -8850,15 +9190,13 @@ function Start-GameServer {
         elseif ($exe -match '\.jar$') {
             $javaArgs = _GetEccJarLaunchArguments -Profile $profile -LaunchArgs $launchArgs
 
-            $psi.FileName  = 'java'
-            if($script:State['DesktopTrackLaunch'] -and $profile.DesktopJavaPath){$psi.FileName=$profile.DesktopJavaPath}
+            $psi.FileName  = $profile.DesktopJavaPath
             $psi.Arguments = $javaArgs
         }
 
         # --- JAVA EXECUTABLE ---
         elseif ($exe -ieq 'java' -or $exe -ieq 'java.exe') {
-            $psi.FileName  = 'java'
-            if($script:State['DesktopTrackLaunch'] -and $profile.DesktopJavaPath){$psi.FileName=$profile.DesktopJavaPath}
+            $psi.FileName  = $profile.DesktopJavaPath
             $memory = Get-EccProfileMemoryPlan $profile
             if($memory.Error){throw $memory.Error}
             $psi.Arguments = (($memory.JvmArguments+' '+$launchArgs).Trim())
@@ -8879,9 +9217,8 @@ function Start-GameServer {
                 _Log "[$prefix] Checked edition $($editionPlan.edition) launch settings, working directory and local listener conflicts." -Level DEBUG
             }
             if ($captureOut -and $logPath -and $captureMode -ieq 'ShellRedirect') {
-                try { [System.IO.File]::WriteAllText($logPath, '') } catch {
-                    _Log "[$($profile.GameName)] Could not initialize shell redirect log file '$logPath': $($_.Exception.Message)" -Level WARN
-                }
+                if($logPath -match '[%!]'){throw 'Shell capture requires an ECC folder without command expansion characters.'}
+                [IO.File]::Open($logPath,'CreateNew','Write','None').Dispose()
                 $escapedExe = $fullExe.Replace('"','""')
                 $cmdLine = "`"$escapedExe`""
                 if ($launchArgs -and $launchArgs.Trim() -ne '') {
@@ -8901,8 +9238,8 @@ function Start-GameServer {
         # --- START PROCESS ---
         if ($OperationContext) { $OperationContext.Report('Launching server process') }
         $requested=[string]$profile.ProcessPriority
-        $trackWrapper=$script:State['DesktopTrackLaunch'] -eq $true -or $exe -match '(?i)(\.bat$|\.jar$|^(?:java|java\.exe)$)'
-        if($trackWrapper -or $requested -in @('Idle','BelowNormal','Normal','AboveNormal','High','RealTime')) {
+        $trackWrapper=$script:State['DesktopTrackLaunch'] -eq $true -or $isShortcut -or $special -or $exe -match '(?i)(\.bat$|\.jar$|^(?:java|java\.exe)$)'
+        if($trackWrapper -or ($isShortcut -and [Ecc.PriorityLaunchJob]::HasPortableTemp) -or $requested -in @('Idle','BelowNormal','Normal','AboveNormal','High','RealTime')) {
             $nativeExe=$psi.FileName;$nativeArgs=$psi.Arguments;$nativeDir=$workingDirectory;$windowStyle=1
             if($isShortcut){
                 $shell=$null;$shortcut=$null
@@ -8918,8 +9255,9 @@ function Start-GameServer {
                     if($shortcut){[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shortcut)}
                     if($shell){[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)}
                 }
-                if($nativeExe -match '\.(bat|cmd)$'){$nativeArgs='/c "'+$nativeExe+'" '+$nativeArgs;$nativeExe=Join-Path $env:SystemRoot System32/cmd.exe}
-                elseif($nativeExe -notmatch '\.(exe|com)$'){throw 'Priority-enabled shortcut must resolve to an executable or batch target.'}
+                if($nativeExe -notmatch '\.(exe|com)\z' -or [IO.Path]::GetFileNameWithoutExtension($nativeExe) -in 'cmd','powershell','pwsh','wscript','cscript','mshta'){
+                    throw 'This shortcut needs manual review. Select the vendor BAT or dedicated server executable directly.'
+                }
             }
             if(-not [IO.Path]::IsPathRooted($nativeExe)){
                 $command=Get-Command $nativeExe -CommandType Application -ErrorAction Stop | Select-Object -First 1
@@ -8929,9 +9267,60 @@ function Start-GameServer {
             # NUL handles so their output cannot fill or hold open the worker pipes.
             # Explicit capture and server stdin have independent handles.
             $preserveConsole=$script:State['DesktopTrackLaunch'] -ne $true
+            if($special){
+                $review=Get-EccSpecialLaunchPlan $profile
+                foreach($field in 'File','WorkingDirectory','LaunchArgs','EffectiveArguments','Hash','Text','ManagedFile','CopyHash','DirectFile',
+                    'ConfigHash','ConfigPath','Port','Capacity','SteamAppId','JavaArchive','MinecraftWrapper','start.ps1','variables.txt'){
+                    if($special[$field] -cne $review[$field]){throw 'The launcher, settings or active config changed. Review and verify again before starting.'}
+                }
+                if(!$special.DirectFile){
+                    if($special.ManagedFile){
+                        if(([Ecc.ConfigFiles]::Read($batPath,$null)).Hash -cne $special.CopyHash){throw 'Managed launcher changed before start.'}
+                    }else{
+                        $copies=$script:State.DesktopLaunchCopies[$prefix].Files
+                        $required=if($special.MinecraftWrapper){2}else{1}
+                        if($copies.Count -ne $required -or $copies[-1].Path -cne $batPath){throw 'ECC launcher ownership changed before start.'}
+                        foreach($item in $copies){
+                            if(([Ecc.ConfigFiles]::Read($item.Path,$null)).Hash -cne $item.Hash){throw 'ECC launcher changed before start.'}
+                        }
+                    }
+                }
+            }
+            if($pzBatch){
+                # Recheck after the final progress callback, including a
+                # possible unattended copy with its terminal pause removed.
+                if($managed){
+                    if((& $checkManaged $profile) -cne $pzSource){throw 'PZ managed launcher changed before start.'}
+                }else{
+                    $record=$script:State.PzHeapLaunchers[$prefix]
+                    $vendorPath=[Ecc.ConfigFiles]::PathFor($workingDirectory,$exe)
+                    if(([Ecc.ConfigFiles]::Read($vendorPath,$null)).Hash -cne $record.VendorHash){throw 'PZ vendor launcher changed before start.'}
+                    $effective=@{}+$profile
+                    if(!$memory.Enabled){$effective.MinRamGB=$effective.MaxRamGB=$null;$effective.PzHeapOverrideEnabled=$true}
+                    $verified=Get-EccProfileMemoryPlan $effective
+                    if($verified.Error){throw $verified.Error}
+                }
+                if(([Ecc.ConfigFiles]::Read($pzSource,$null)).Hash -cne $expectedHash){throw 'PZ ECC launcher changed before start.'}
+                if($batPath -cne $pzSource){
+                    $copy=$script:State.DesktopLaunchCopies[$prefix].Files
+                    if($copy.Count -ne 1 -or $copy[0].Path -cne $batPath -or
+                        ([Ecc.ConfigFiles]::Read($batPath,$null)).Hash -cne $copy[0].Hash){throw 'PZ unattended launcher changed before start.'}
+                }
+            }
+            if($javaLaunch){
+                # Recheck the pinned runtime, JAR and assets after the last
+                # progress callback. Never substitute another runtime here.
+                & $checkJava $profile
+                if($profile.DesktopJavaPath -ine $nativeExe -or $profile.WorkingDirectory -ine $nativeDir){
+                    throw [IO.InvalidDataException]::new('Java launch paths changed. Run Verify again before starting.')
+                }
+            }
             $nativeOwner=[Ecc.PriorityLaunchJob]::StartSuspended($nativeExe,$nativeArgs,$nativeDir,$psi.RedirectStandardInput,$hideConsoleWindow,$psi.RedirectStandardOutput,$psi.StandardOutputEncoding,$null,$psi.StandardErrorEncoding,$preserveConsole,$windowStyle)
             $proc=$nativeOwner.RootProcess
-        } else {$proc = [System.Diagnostics.Process]::Start($psi)}
+        } else {
+            [Ecc.PriorityLaunchJob]::PrepareGameEnvironment($psi)
+            $proc = [System.Diagnostics.Process]::Start($psi)
+        }
         if (-not $proc) {
             _Log "[$($profile.GameName)] Failed to start process (null proc returned)" -Level ERROR
             Set-ServerRuntimeState -Prefix $prefix -State 'failed' -Detail 'Start failed: process did not launch.'
@@ -8948,10 +9337,11 @@ function Start-GameServer {
             $script:State.PzHeapLaunchers[$prefix].Pid=$proc.Id
             $script:State.PzHeapLaunchers[$prefix].StartedUtc=$proc.StartTime.ToUniversalTime().Ticks
         }
-        [void](Set-EccLaunchedProcessPriority -Process $proc -Profile $profile -SharedState $script:State -TrackDefaultLaunch:$trackWrapper)
+        [void](Set-EccLaunchedProcessPriority -Process $proc -Profile $profile -SharedState $script:State -TrackDefaultLaunch:$trackWrapper -LaunchedImage $nativeExe)
         if($nativeOwner){
             Register-EccPriorityLaunchJob -SharedState $script:State -Prefix $prefix -Source Server -Owner $nativeOwner
-            if($script:State.DesktopTrackLaunch){$script:State.RunningServers[$prefix].DesktopNativeImage=$nativeExe}
+            $script:State.RunningServers[$prefix].DesktopNativeImage=$nativeExe
+            if($special.JavaArchive){$script:State.RunningServers[$prefix].JavaArchive=$special.JavaArchive}
             $script:State.PriorityLaunchJobs[$prefix+':Server'].RuntimeEntry=$script:State.RunningServers[$prefix]
             if($psi.RedirectStandardOutput){_StartNativeCapturedOutput -Prefix $prefix -Owner $nativeOwner -Path $logPath}
             if($nativeOwner.StandardInput){$script:State.StdinHandles[$prefix]=$nativeOwner.StandardInput}
@@ -8981,6 +9371,8 @@ function Start-GameServer {
         $srvLogPath = ''
         if ($expandedLogFile -ne '') {
             $srvLogPath = $expandedLogFile
+        } elseif ($logPath) {
+            $srvLogPath = $logPath
         } elseif ($null -ne $profile.ServerLogPath -and "$($profile.ServerLogPath)".Trim() -ne '') {
             $srvLogPath = "$($profile.ServerLogPath)".Trim()
         }
@@ -9105,7 +9497,8 @@ function _AssertExpectedPzInstance {
     if(-not $Binding -or $Binding.Prefix -ine $Prefix -or -not $Binding.Entry){throw 'Expected PZ instance binding is incomplete.'}
     $entry=$script:State.RunningServers[$Prefix]
     if(_TestForeignServerPid $script:State $Prefix $Binding.ProcessId){throw 'Expected PZ process has another owner.'}
-    if(-not [object]::ReferenceEquals($entry,$Binding.Entry) -or [int]$entry.Pid -ne [int]$Binding.ProcessId -or
+    if(($Binding.Profile -and ![object]::ReferenceEquals($script:State.Profiles[$Prefix],$Binding.Profile)) -or
+        -not [object]::ReferenceEquals($entry,$Binding.Entry) -or [int]$entry.Pid -ne [int]$Binding.ProcessId -or
         -not [object]::ReferenceEquals($script:State.StdinHandles[$Prefix],$Binding.Stdin)){
         throw 'Expected PZ runtime entry or stdin changed; delayed action refused.'
     }
@@ -9119,6 +9512,7 @@ function _AssertExpectedPzInstance {
 
 function _SendExpectedPzCommand {
     param([string]$Prefix,$Binding,[string]$Command)
+    if(Test-EccBackupCommand $Command){throw 'ECC does not request server backups.'}
     _AssertExpectedPzInstance $Prefix $Binding
     if(-not ('Ecc.PzCommandWrite' -as [type])){throw 'Owned PZ command transport is not initialized.'}
     $write=[Ecc.PzCommandWrite]::new($Binding.Stdin,$Command)
@@ -9172,8 +9566,36 @@ function Invoke-PzExpectedLifecycle {
     }
 }
 
+function _TestAutomaticServerOwner($State,$Prefix,$Profile,$Entry){
+    if(!$Entry.Pid -or !$Entry.StartTime -or $State.AppClosing -or $State.StopMonitor -or
+       ![object]::ReferenceEquals($State.Profiles[$Prefix],$Profile) -or
+       ![object]::ReferenceEquals($State.RunningServers[$Prefix],$Entry)){return $false}
+    $live=$null
+    try{
+        $live=Get-Process -Id $Entry.Pid -ErrorAction Stop
+        return (_TestTrackedServerProcess $State $Prefix $Entry $live)
+    }catch{return $false}
+    finally{if($live -and ![object]::ReferenceEquals($live,$Entry.Process)){$live.Dispose()}}
+}
+
+function _AssertAutomaticServerTarget($State,$Prefix,$Profile,$Entry,[bool]$Scheduled,[bool]$AllowOccupied){
+    if(!$Entry){return}
+    $activity=$State.PlayerActivityState[$Prefix]
+    if($Scheduled){
+        if($Profile.ScheduledRestartEnabled -eq $false -or $State.Settings.ScheduledRestartEnabled -eq $false -or
+           ($AllowOccupied -and $Profile.ScheduledRestartEnabled -ne $true -and $State.Settings.ScheduledRestartEnabled -ne $true)){
+            throw 'Scheduled restart settings changed. Automatic shutdown cancelled.'
+        }
+    }else{$AllowOccupied=$false}
+    if(!(_TestCurrentPlayerEvidence $State $Prefix $activity -AllowOccupied:$AllowOccupied) -or
+       !(_TestAutomaticServerOwner $State $Prefix $Profile $Entry)){
+        throw 'The player roster or server owner changed. Automatic shutdown cancelled.'
+    }
+}
+
 function Invoke-SafeShutdown {
-    param([string]$Prefix, [switch]$Quiet, [switch]$SkipInGameAnnouncements, $OperationContext,$ExpectedPzBinding,[string]$ExpectedFailedLaunchOwnerId='', [hashtable]$CommandReply,[switch]$Maintenance)
+    param([string]$Prefix, [switch]$Quiet, [switch]$SkipInGameAnnouncements, $OperationContext,$ExpectedPzBinding,[string]$ExpectedFailedLaunchOwnerId='', [hashtable]$CommandReply,[switch]$Maintenance,
+        $ExpectedAutomaticEntry,[switch]$ScheduledRestart,[switch]$AllowOccupied)
 
     # ECC-DIAGNOSTIC-SPAN
         $__eccDiagSpan9 = [Ecc.Diagnostics]::Begin('function:Invoke-SafeShutdown', 'ServerManager.psm1:7323', $null)
@@ -9197,13 +9619,19 @@ function Invoke-SafeShutdown {
     }
     $profile = _GetProfile $prefix
     if($ExpectedPzBinding){_AssertExpectedPzInstance $prefix $ExpectedPzBinding;$profile=$profile.Clone()}
+    $automaticStopSent=$false
+    $automaticPreparing=$false
+    if($ExpectedAutomaticEntry){
+        _AssertAutomaticServerTarget $script:State $prefix $profile $ExpectedAutomaticEntry $ScheduledRestart $AllowOccupied
+        if($ExpectedAutomaticEntry.ContainsKey('StopProcessIdentities')){throw 'A previous server stop is still unresolved.'}
+        $automaticPreparing=$true
+    }
 
     # Preserve the stop intent through process teardown so the monitor cannot
     # mistake an ECC-requested stop for a crash during a cleanup race.
     if (-not $script:State.ContainsKey('StopRequestedAt')) {
         $script:State['StopRequestedAt'] = [hashtable]::Synchronized(@{})
     }
-    $script:State.StopRequestedAt[$prefix] = Get-Date
 
     if (-not $script:State.RunningServers.ContainsKey($prefix)) {
         try {
@@ -9214,6 +9642,8 @@ function Invoke-SafeShutdown {
     }
 
     $status = if($ExpectedPzBinding){@{Running=$true;Pid=$ExpectedPzBinding.ProcessId}}else{Get-ServerStatus -Prefix $prefix}
+    if($ExpectedAutomaticEntry -and (!$status.Running -or $status.Pid -ne $ExpectedAutomaticEntry.Pid -or
+       ![object]::ReferenceEquals($script:State.RunningServers[$prefix],$ExpectedAutomaticEntry))){throw 'Automatic shutdown target changed.'}
     if($status.RunningKnown -eq $false){throw 'Process discovery is unconfirmed; shutdown cannot be reported complete. Existing tracking was retained.'}
     if (-not $status.Running) {
         if($Maintenance){throw [IO.InvalidDataException]::new('The maintenance target exited before shutdown. Check the game and save files.')}
@@ -9225,6 +9655,15 @@ function Invoke-SafeShutdown {
     }
 
     $stopEntry=$script:State.RunningServers[$prefix]
+    # Refuse before announcing, saving or scheduling an escalation.
+    if(($profile.StopMethod -eq 'stdin' -and (Test-EccBackupCommand $profile.StdinStopCommand)) -or
+       ($profile.StopMethod -eq 'http' -and (Test-EccBackupEndpoint ([uri]$profile.StopHttpUrl).PathAndQuery))){
+        throw [IO.InvalidDataException]::new('ECC does not request server backups. Check the stop command.')
+    }
+    if($profile.StopMethod -eq 'stdin' -and (_TestProfileGame $profile Satisfactory) -and
+       (Test-EccSatisfactorySaveCommand $profile.StdinStopCommand)){
+        throw [IO.InvalidDataException]::new('Satisfactory stop commands cannot select save slots. Use the Shutdown API.')
+    }
     if($profile.StopMethod -eq 'manual'){
         throw [IO.InvalidDataException]::new('Manual shutdown required. Save and exit through the game, then verify it is offline. No automatic stop was attempted.')
     }
@@ -9236,11 +9675,10 @@ function Invoke-SafeShutdown {
     }
     $ownedHytale=$script:State.DesktopTrackLaunch -and $profile.KnownGame -eq 'Hytale'
     if($ownedHytale -and (!$script:State.PriorityLaunchJobs -or !$script:State.PriorityLaunchJobs[$prefix+':Server'].Owner)){
-        throw [IO.InvalidDataException]::new('Hytale console ownership was lost. No backup or stop command was sent.')
+        throw [IO.InvalidDataException]::new('Hytale console ownership was lost. No stop command was sent.')
     }
-    if($ownedHytale -and ($profile.SaveMethod -ne 'stdin' -or $profile.StopMethod -ne 'stdin' -or
-       [string]::IsNullOrWhiteSpace($profile.StdinStopCommand))){
-        throw [IO.InvalidDataException]::new('Hytale requires owned console backup and stop commands. No shutdown command was sent.')
+    if($ownedHytale -and ($profile.StopMethod -ne 'stdin' -or $profile.StdinStopCommand -ne 'stop')){
+        throw [IO.InvalidDataException]::new('Hytale requires an owned console stop command. No shutdown command was sent.')
     }
     if($script:State.DesktopTrackLaunch){
         if(!(Test-EccDesktopShutdownTarget $prefix $profile $stopEntry)){
@@ -9295,14 +9733,16 @@ function Invoke-SafeShutdown {
         if($Maintenance){throw [IO.InvalidDataException]::new('The maintenance target exited before saving.')}
         return $true
     }
-    $saveMethod = _CoalesceStr $profile.SaveMethod 'none'
+    # Legacy Satisfactory profiles requested a named slot before Shutdown.
+    # Leave saving to the game's native lifecycle instead of rotating that slot.
+    $saveMethod = if($profile.KnownGame -eq 'Hytale' -or $profile.SaveMethod -eq 'SatisfactoryApi' -or (_TestProfileGame $profile Satisfactory)){'none'}else{_CoalesceStr $profile.SaveMethod 'none'}
     if ($saveMethod -ne 'none') {
         _Log "[$($profile.GameName)] Attempting save command (method: $saveMethod)..."
         try { _GameLog -Prefix $prefix -Line "[INFO] Attempting save command (method: $saveMethod)" } catch { Set-EccDiagnosticPublication $script:State ServerManager Failed }
         if ($OperationContext) { $OperationContext.Report('Sending the server save request') }
+        if($ExpectedAutomaticEntry){_AssertAutomaticServerTarget $script:State $prefix $profile $ExpectedAutomaticEntry $ScheduledRestart $AllowOccupied}
         $saveResult = _ExecuteSave -Prefix $prefix -Profile $profile -ExpectedPzBinding $ExpectedPzBinding @maintenanceOptions
         if($Maintenance -and !$saveResult){throw [IO.InvalidDataException]::new('The maintenance save request failed. No stop command was sent. Check the game console.')}
-        if($ownedHytale -and !$saveResult){throw [IO.InvalidDataException]::new('The Hytale save request failed. No stop command was sent. Check the game console.')}
         if($ExpectedPzBinding -and -not $saveResult){throw 'PZ save transport did not succeed; expected-instance stop refused.'}
         if ($saveResult) {
             _Log "[$($profile.GameName)] Save command sent successfully. Waiting ${wait}s..."
@@ -9351,6 +9791,15 @@ function Invoke-SafeShutdown {
     }
     if ($OperationContext) { $OperationContext.Report('Stopping the server process') }
     if($isolatedGame -and ($stopPid -ne $stopEntry.Pid -or ![object]::ReferenceEquals($stopEntry,$script:State.RunningServers[$prefix]))){throw 'Server changed during save. Stop refused.'}
+    if($ExpectedAutomaticEntry){
+        _AssertAutomaticServerTarget $script:State $prefix $profile $ExpectedAutomaticEntry $ScheduledRestart $AllowOccupied
+        $automaticStopSent=$true
+    }
+    if($stopEntry -and $stopEntry.Pid -and $stopEntry.StartTime -and [object]::ReferenceEquals($script:State.RunningServers[$prefix],$stopEntry)){
+        $at=Get-Date
+        $stopEntry.StopIntent=@{At=$at;Pid=$stopEntry.Pid;Started=$stopEntry.StartTime;Owner=[WeakReference[object]]::new($stopEntry)}
+        $script:State.StopRequestedAt[$prefix]=$at
+    }
     _ExecuteStop -Prefix $prefix -Profile $profile -ExpectedPzBinding $ExpectedPzBinding @maintenanceOptions
     if($script:State.DesktopTrackLaunch -and $stopEntry.DesktopRoleView.Pending -and $script:State.PriorityLaunchJobs[$prefix+':Server']){
         _Log "[$prefix] Game exited. Launcher retained separately. No additional stop will be sent."
@@ -9368,7 +9817,15 @@ function Invoke-SafeShutdown {
         } catch {
             [Ecc.Diagnostics]::Error($__eccDiagSpan9, $_.Exception.GetType().FullName, $_.FullyQualifiedErrorId)
             throw
-        } finally { [Ecc.Diagnostics]::End($__eccDiagSpan9) }
+        } finally {
+            if($ExpectedAutomaticEntry -and $automaticPreparing -and !$automaticStopSent -and
+               [object]::ReferenceEquals($ExpectedAutomaticEntry,$script:State.RunningServers[$prefix])){
+                $ExpectedAutomaticEntry.Remove('StopProcessIdentities')
+                $ExpectedAutomaticEntry.Remove('DesktopStopIdentity')
+                $script:State.ShutdownFlags[$prefix]=$false
+            }
+            [Ecc.Diagnostics]::End($__eccDiagSpan9)
+        }
     }
 
 # -----------------------------------------------------------------------------
@@ -9451,7 +9908,7 @@ function Restart-GameServer {
 #  SEND STDIN COMMAND
 # -----------------------------------------------------------------------------
 function Send-ServerStdin {
-    param([string]$Prefix, [string]$Command, [switch]$ReturnDetail,[switch]$OwnedOnly)
+    param([string]$Prefix, [string]$Command, [switch]$ReturnDetail,[switch]$OwnedOnly,[hashtable]$ExpectedEntry)
 
     $prefix  = $Prefix.ToUpper()
     $profile = _GetProfile $prefix
@@ -9470,7 +9927,18 @@ function Send-ServerStdin {
 
     $nativeOutcome=New-EccNativeOutcome stdin
     try {
-    $isolatedGame=_GetIsolatedGame $profile
+    if(Test-EccBackupCommand $Command){
+        $nativeOutcome.Outcome='refused'
+        $detail.Error='ECC does not request server backups.'
+        return $(if($ReturnDetail){$detail}else{$false})
+    }
+    $selectedEntry=$script:State.RunningServers[$prefix]
+    if(($ExpectedEntry -and ![object]::ReferenceEquals($ExpectedEntry,$selectedEntry)) -or
+       [string]::IsNullOrWhiteSpace($Command) -or $Command -match '[\p{Cc}\u2028\u2029]'){
+        $nativeOutcome.Outcome='refused';$nativeOutcome.Selection='expected_instance_refused'
+        $detail.Error='Invalid server input or changed target. No command sent.'
+        return $(if($ReturnDetail){$detail}else{$false})
+    }
     # ── Strategy 1: direct stdin handle (works for java/.exe launched directly) ──
     # Palworld's server console is often a separate cmd wrapper and does NOT read redirected stdin.
     $preferWindow = $false
@@ -9487,7 +9955,7 @@ function Send-ServerStdin {
             $locked=[Threading.Monitor]::TryEnter($handle,250)
             $nativeOutcome.Phase='stream_write';$nativeOutcome.Selection='owned_stream';$nativeOutcome.Identity='published_stream'
             if(-not $locked){$nativeOutcome.Outcome='refused';$nativeOutcome.Stream='busy';$detail.Error='Owned server stdin is busy; retry after its current command finishes.';return $(if($ReturnDetail){$detail}else{$false})}
-            if($isolatedGame -or $OwnedOnly){
+            if($locked){
                 $current=$script:State.RunningServers[$prefix]
                 $job=if($script:State.PriorityLaunchJobs){$script:State.PriorityLaunchJobs[$prefix+':Server']}
                 $published=if($job){$job.Owner.StandardInput}else{$current.Process.StandardInput}
@@ -9495,7 +9963,8 @@ function Send-ServerStdin {
                 foreach($key in @($script:State.StdinHandles.Keys)){
                     if($key -ne $prefix -and [object]::ReferenceEquals($handle,$script:State.StdinHandles[$key])){$sharedWriter=$true;break}
                 }
-                if($sharedWriter -or !$current -or ![object]::ReferenceEquals($published,$handle) -or
+                if($sharedWriter -or !$current -or ![object]::ReferenceEquals($selectedEntry,$current) -or
+                   ![object]::ReferenceEquals($published,$handle) -or
                    ![object]::ReferenceEquals($script:State.StdinHandles[$prefix],$handle) -or
                    !(_TestTrackedServerProcess $script:State $prefix $current $current.Process)){
                     $nativeOutcome.Outcome='refused';$nativeOutcome.Selection='expected_instance_refused'
@@ -9516,9 +9985,9 @@ function Send-ServerStdin {
         catch {
             $nativeOutcome.Stream='threw';$nativeOutcome.FailurePhase=$nativeOutcome.Phase;$nativeOutcome.Fallback='stream_failed'
             if(Test-EccPzLifecyclePending $script:State $prefix){$nativeOutcome.Outcome='refused';$nativeOutcome.Selection='expected_instance_refused';$detail.Error='Owned PZ stdin failed during a pending lifecycle action; window fallback refused.';return $(if($ReturnDetail){$detail}else{$false})}
-            if($isolatedGame -or $OwnedOnly){$nativeOutcome.Outcome='refused';$nativeOutcome.Selection='expected_instance_refused';$detail.Error='Stream delivery unconfirmed. Command was not replayed.';return $(if($ReturnDetail){$detail}else{$false})}
-            try { $script:State.StdinHandles.Remove($prefix) | Out-Null } catch { }
-            $detail.Error = 'Owned stdin write or flush failed; window fallback attempted; acknowledgement unobserved.'
+            $nativeOutcome.Outcome='refused';$nativeOutcome.Selection='expected_instance_refused'
+            $detail.Error='Stream delivery unconfirmed. Command was not replayed.'
+            return $(if($ReturnDetail){$detail}else{$false})
         } finally {if($locked){[Threading.Monitor]::Exit($handle)}}
     }
 
@@ -9541,63 +10010,22 @@ function Send-ServerStdin {
         $nativeOutcome.Phase='selection';$nativeOutcome.Identity='unverified'
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
 
-        # Prefer a windowed process
-        $target = $null
-        $verifyWindow=$false
-        $candidateNames = New-Object System.Collections.Generic.List[string]
-        if ($windowProcName) { $candidateNames.Add($windowProcName) | Out-Null }
-        if ($procName) { $candidateNames.Add($procName) | Out-Null }
-
-        # Palworld: the console is commonly the cmd wrapper process
-        if (_TestProfileGame -Profile $profile -KnownGame 'Palworld') {
-            @('PalServer-Win64-Shipping-Cmd','palserver-win64-shipping-cmd','PalServer-Win64-Shipping','palserver-win64-shipping') | ForEach-Object {
-                $candidateNames.Add($_) | Out-Null
-            }
+        # A title or executable name alone never identifies a profile.
+        $tracked=$selectedEntry
+        if($tracked.Process.ProcessName){$procName=$tracked.Process.ProcessName}
+        $windowCandidates=@(Get-Process -Name $procName -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 })
+        $nativeOutcome.Candidates=[long]$windowCandidates.Count
+        $owned=@($windowCandidates | Where-Object {
+            $tracked.Process -and (_TestTrackedServerProcess $script:State $prefix $tracked $_)
+        })
+        if($owned.Count -ne 1){
+            $nativeOutcome.Outcome='refused'
+            $nativeOutcome.Selection=if($windowCandidates.Count){'expected_instance_refused'}else{'no_window'}
+            $detail.Error='Cannot verify one tracked server window. No keys sent.'
+            return $(if($ReturnDetail){$detail}else{$false})
         }
-
-        if($isolatedGame){
-            $bound=$script:State.RunningServers[$prefix]
-            if($bound.Process.ProcessName){
-                $candidateNames.Clear()
-                $candidateNames.Add($bound.Process.ProcessName)
-            }
-        }
-        foreach ($name in $candidateNames) {
-            $windowCandidates = @(Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 })
-            if($isolatedGame -or $name -match '^(javaw?|ZuluPlatformx64Architecture|valheim_server)(\.exe)?$' -or @($windowCandidates | Where-Object {$_.ProcessName -in 'java','javaw','ZuluPlatformx64Architecture','valheim_server'}).Count){
-                $verifyWindow=$true
-                $tracked=$script:State.RunningServers[$prefix]
-                $nativeOutcome.Candidates=[long]$windowCandidates.Count
-                $owned=@($windowCandidates | Where-Object {
-                    $tracked.Process -and (_TestTrackedServerProcess $script:State $prefix $tracked $_)
-                })
-                if($owned.Count -ne 1){
-                    $nativeOutcome.Outcome='refused';$nativeOutcome.Selection='expected_instance_refused'
-                    $detail.Error='Cannot verify one tracked server window. No keys sent.'
-                    return $(if($ReturnDetail){$detail}else{$false})
-                }
-                $target=$owned[0];$procName=$name
-                $nativeOutcome.Identity='creation_checked';$nativeOutcome.Selection='captured_identity'
-                break
-            }
-            $p = $windowCandidates | Select-Object -First 1
-            if ($p) { $target = $p; $procName = $name; $nativeOutcome.Selection='name_first';$nativeOutcome.Candidates=[long]$windowCandidates.Count;break }
-        }
-
-        if (-not $target -and (_TestProfileGame -Profile $profile -KnownGame 'Palworld')) {
-            $windowCandidates = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
-                $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -match 'PalServer|Palworld'
-            })
-            $target = $windowCandidates | Select-Object -First 1
-            if ($target) { $procName = $target.ProcessName;$nativeOutcome.Selection='title_first';$nativeOutcome.Candidates=[long]$windowCandidates.Count }
-        }
-
-        if (-not $target) {
-            $nativeOutcome.Selection='no_window';$nativeOutcome.Outcome='refused'
-            $detail.Error       = "Process '$procName' not found for window stdin."
-            $detail.ProcessName = $procName
-            return $(if ($ReturnDetail) { $detail } else { $false })
-        }
+        $target=$owned[0]
+        $nativeOutcome.Identity='creation_checked';$nativeOutcome.Selection='captured_identity'
 
         # SetForegroundWindow + SendKeys requires the window handle
         if(-not ('WinAPI' -as [type])){
@@ -9631,17 +10059,17 @@ public class WinAPI {
         $nativeOutcome.Phase='focus_wait'
         Start-Sleep -Milliseconds 200
 
-        if($verifyWindow -and (!$focusReturned -or !(_TestTrackedServerProcess $script:State $prefix $tracked $target) -or [WinAPI]::GetForegroundWindow() -ne $hwnd -or
-            ![object]::ReferenceEquals($tracked,$script:State.RunningServers[$prefix]))){
+        if(!$focusReturned -or !(_TestTrackedServerProcess $script:State $prefix $tracked $target) -or [WinAPI]::GetForegroundWindow() -ne $hwnd -or
+            ![object]::ReferenceEquals($tracked,$script:State.RunningServers[$prefix])){
             $nativeOutcome.Outcome='refused';$nativeOutcome.Selection='expected_instance_refused'
             $detail.Error='Tracked Server window focus is unconfirmed. No keys sent.'
             return $(if($ReturnDetail){$detail}else{$false})
         }
         $nativeOutcome.Phase='payload';$nativeOutcome.Payload='attempted'
-        [System.Windows.Forms.SendKeys]::SendWait($Command)
+        [System.Windows.Forms.SendKeys]::SendWait(($Command -replace '([+^%~(){}\[\]])','{$1}'))
         $nativeOutcome.Payload='returned'
-        if($verifyWindow -and (!(_TestTrackedServerProcess $script:State $prefix $tracked $target) -or [WinAPI]::GetForegroundWindow() -ne $hwnd -or
-            ![object]::ReferenceEquals($tracked,$script:State.RunningServers[$prefix]))){
+        if(!(_TestTrackedServerProcess $script:State $prefix $tracked $target) -or [WinAPI]::GetForegroundWindow() -ne $hwnd -or
+            ![object]::ReferenceEquals($tracked,$script:State.RunningServers[$prefix])){
             $nativeOutcome.Outcome='refused';$nativeOutcome.Selection='expected_instance_refused'
             $detail.Error='Server window ownership or focus changed after input. Enter withheld. Inspect before retrying.'
             return $(if($ReturnDetail){$detail}else{$false})
@@ -9689,7 +10117,12 @@ function Invoke-ServerHttp {
     $httpOwner=New-EccHttpResourceScope server_http $script:State
     Write-EccActivityDebug $httpDebug 'request' 'start' 'server-http-start'
     try {
+        if(Test-EccBackupEndpoint ([uri]$Url).PathAndQuery){
+            _Log "[$Prefix] ECC does not request server backups." -Level WARN
+            return $null
+        }
         $webReq = [System.Net.HttpWebRequest]::Create($Url)
+        $webReq.AllowAutoRedirect = $false
         $webReq.Method = $Method
         foreach ($h in $Headers.Keys) { $webReq.Headers[$h] = $Headers[$h] }
 
@@ -9707,6 +10140,10 @@ function Invoke-ServerHttp {
 
         $resp   = $webReq.GetResponse()
         Add-EccHttpResource $httpOwner response $resp
+        if([int]$resp.StatusCode -ge 300 -and [int]$resp.StatusCode -lt 400){
+            _Log "[$Prefix] HTTP redirect refused. Configure the final game endpoint directly." -Level WARN
+            return $null
+        }
         $responseStream=$resp.GetResponseStream();Add-EccHttpResource $httpOwner responseStream $responseStream
         $reader = New-EccHttpResourceReader $httpOwner reader $responseStream
         $result = $reader.ReadToEnd()
@@ -9791,6 +10228,7 @@ function _ExecuteSave {
     param([string]$Prefix, [object]$Profile,$ExpectedPzBinding,[switch]$Maintenance)
     if($script:State.DesktopTrackLaunch -and !(Test-EccDesktopShutdownTarget $Prefix $Profile $script:State.RunningServers[$Prefix])){return $false}
     if($Maintenance){& $script:State.DesktopMaintenanceCheck $Prefix $Profile}
+    if($Profile.KnownGame -eq 'Hytale' -or (_TestProfileGame $Profile Satisfactory)){return $false}
     $saveMethod = _CoalesceStr $Profile.SaveMethod 'none'
     if($ExpectedPzBinding -and $saveMethod -notin @('stdin','none')){throw 'Expected-instance PZ save requires the owned stdin transport.'}
     switch ($saveMethod) {
@@ -9853,29 +10291,6 @@ function _ExecuteSave {
             }
         }
 
-        'SatisfactoryApi' {
-            $sfHost  = if ($null -ne $Profile.SatisfactoryApiHost) { $Profile.SatisfactoryApiHost } else { '127.0.0.1' }
-            $sfPort  = if ($null -ne $Profile.SatisfactoryApiPort) { [int]$Profile.SatisfactoryApiPort } else { 7777 }
-            $sfToken = if ($null -ne $Profile.SatisfactoryApiToken) { $Profile.SatisfactoryApiToken } else { '' }
-
-            # SaveGame requires a SaveName argument — we use 'ecc_autosave' so it's
-            # clearly identifiable in the server's save file list.
-            _Log "[$($Profile.GameName)] Sending SaveGame via Satisfactory API..."
-            $r = Invoke-SatisfactoryApiRequest `
-                -Host     $sfHost `
-                -Port     $sfPort `
-                -Token    $sfToken `
-                -Function 'SaveGame' `
-                -Data     @{ SaveName = 'ecc_autosave' } -DesktopLocal:$Maintenance
-            if ($r.Success) {
-                _Log "[$($Profile.GameName)] SaveGame API call succeeded."
-                return $true
-            } else {
-                _Log "[$($Profile.GameName)] SaveGame API returned no success confirmation." -Level WARN
-                return $false
-            }
-        }
-
         default { return $false }
     }
 }
@@ -9886,6 +10301,7 @@ function _GetProcessTreeIdentities {
     $treeClock=[Diagnostics.Stopwatch]::StartNew();$captured=0;$reused=0
     Write-EccActivityDebug $treeDebug 'capture' 'start' 'process-tree-capture-start'
     try{
+    if($RootPid -le 0 -or $ExpectedStartedUtc -le 0){return @()}
     $root = Get-Process -Id $RootPid -ErrorAction SilentlyContinue
     if (-not $root) { Write-EccActivityDebug $treeDebug 'root' 'missing' 'process-tree-root-missing';return @() }
     # Process objects opened for identity inspection are not the owned launch
@@ -9894,21 +10310,33 @@ function _GetProcessTreeIdentities {
     if($ExpectedStartedUtc -gt 0 -and $rootStarted -ne $ExpectedStartedUtc){Write-EccActivityDebug $treeDebug 'root' 'stale' 'process-tree-root-stale';return @()}
     # Capture creation identities before graceful stop; descendants may outlive a wrapper.
     $snapshot = @(Get-CimInstance Win32_Process -ErrorAction Stop)
-    $ids = [Collections.Generic.HashSet[int]]::new(); [void]$ids.Add($RootPid)
-    do {
-        $added = $false
-        foreach($row in $snapshot) { if($ids.Contains([int]$row.ParentProcessId) -and $ids.Add([int]$row.ProcessId)) { $added=$true } }
-    } while($added)
-    foreach($processId in $ids) {
+    # A parent PID is reusable. Traverse only through a verified parent, never
+    # through a missing or replaced node to its apparent grandchildren.
+    $rows=@{};$children=@{}
+    foreach($row in $snapshot){
+        $number=[int]$row.ProcessId;$parent=[int]$row.ParentProcessId
+        if($rows.ContainsKey($number)){$rows[$number]=$null;continue}
+        $rows[$number]=$row
+        if(!$children.ContainsKey($parent)){$children[$parent]=[Collections.Generic.List[int]]::new()}
+        $children[$parent].Add($number)
+    }
+    $queue=[Collections.Generic.Queue[int]]::new();$queue.Enqueue($RootPid)
+    $validated=@{}
+    while($queue.Count){
+        $processId=$queue.Dequeue()
+        $row=$rows[$processId]
+        if(!$row -or $row.CreationDate -isnot [datetime]){continue}
         $process = Get-Process -Id $processId -ErrorAction SilentlyContinue
         if($process) {
             try{
                 $started=$process.StartTime.ToUniversalTime().Ticks
                 if($processId -eq $RootPid -and $started -ne $rootStarted){Write-EccActivityDebug $treeDebug 'root' 'replaced' 'process-tree-root-replaced';continue}
-                $row=@($snapshot|Where-Object {[int]$_.ProcessId -eq $processId}|Select-Object -First 1)
-                # WMI represents creation time at microsecond precision. Refuse
-                # a reused child PID rather than adopt its unrelated process.
-                if($row.Count -and $row[0].CreationDate -is [datetime] -and [Math]::Abs($row[0].CreationDate.ToUniversalTime().Ticks-$started) -gt 10){$reused++;continue}
+                $observed=$row.CreationDate.ToUniversalTime().Ticks
+                if($process.Id -ne $processId -or $process.HasExited -or
+                    ($observed-$observed%10L) -ne ($started-$started%10L) -or
+                    ($processId -ne $RootPid -and $started -lt $validated[[int]$row.ParentProcessId])){$reused++;continue}
+                $validated[$processId]=$started
+                foreach($child in $children[$processId]){if(!$validated.ContainsKey($child)){$queue.Enqueue($child)}}
                 $captured++
                 @{Pid=$process.Id;StartedUtc=$started}
             }finally{$process.Dispose()}
@@ -9934,7 +10362,7 @@ function _TestProcessIdentityAlive {
       finally {$process.Dispose()}
 }
 function _StopProcessIdentities {
-    param([object[]]$Identities)
+    param([object[]]$Identities,[string]$Prefix,$ExpectedEntry)
     foreach($identity in @($Identities | Sort-Object Pid -Descending)) {
         if(_TestProcessIdentityAlive $identity) {
             $process = Get-Process -Id ([int]$identity.Pid) -ErrorAction SilentlyContinue
@@ -9942,6 +10370,10 @@ function _StopProcessIdentities {
             try {
             [void]$process.Handle
             if(-not $process.HasExited -and $process.StartTime.ToUniversalTime().Ticks -eq [long]$identity.StartedUtc) {
+                if($Prefix -and (!([object]::ReferenceEquals($script:State.RunningServers[$Prefix],$ExpectedEntry)) -or
+                    (_TestForeignServerPid $script:State $Prefix $process.Id))){
+                    throw 'Process ownership changed before termination. Stop refused.'
+                }
                 $process.Kill()
                 if(-not $process.WaitForExit(10000)) { throw "PID $($identity.Pid) did not exit after stop; ECC must remain open." }
             }
@@ -9953,7 +10385,8 @@ function _StopProcessIdentities {
 }
 function _KillProcessTree {
     param([int]$RootPid)
-    _StopProcessIdentities -Identities @(_GetProcessTreeIdentities -RootPid $RootPid)
+    # Historical PID-only caller. A number cannot establish a server owner.
+    throw 'Use the tracked server stop action. A PID alone cannot authorize process termination.'
 }
 
 function _StartNativeCapturedOutput {
@@ -9967,6 +10400,7 @@ function _StartNativeCapturedOutput {
         if($script:State.LogWriters.ContainsKey($prefix)){throw "Previous capture for $prefix must be released before replacement."}
         # Publish ownership first so a failed attachment still has a cleanup path.
         $script:State.LogWriters[$prefix]=@{NativeOwner=$Owner;Process=$Owner.RootProcess;Path=$Path}
+        if($script:ModuleRoot){$Owner.BindPortableGuard((Split-Path -Parent $script:ModuleRoot),('Ecc.Diagnostics' -as [type]))}
         $Owner.BeginCapture($Path)
     } finally {[Threading.Monitor]::Exit($script:State.SyncRoot)}
 }
@@ -9974,6 +10408,7 @@ function _StartNativeCapturedOutput {
 function _StartManagedCapturedOutput {
     param([string]$Prefix,$Process,[string]$Path)
     $owner=[Ecc.ManagedOutputCapture]::new($Process,$Path)
+    if($script:ModuleRoot){$owner.BindPortableGuard((Split-Path -Parent $script:ModuleRoot),('Ecc.Diagnostics' -as [type]))}
     $capture=@{ManagedOwner=$owner;Process=$Process;Path=$Path}
     [Threading.Monitor]::Enter($script:State.SyncRoot)
     try{
@@ -10423,6 +10858,16 @@ function _ExecuteStop {
     try {
     if($ExpectedPzBinding){_AssertExpectedPzInstance $prefix $ExpectedPzBinding}
     $stopMethod = _CoalesceStr $Profile.StopMethod 'processKill'
+    # Reject before any lifecycle work. A transport refusal must not trigger
+    # Classic's process termination fallback or discard ownership.
+    if(($stopMethod -eq 'stdin' -and (Test-EccBackupCommand $Profile.StdinStopCommand)) -or
+       ($stopMethod -eq 'http' -and (Test-EccBackupEndpoint ([uri]$Profile.StopHttpUrl).PathAndQuery))){
+        throw [IO.InvalidDataException]::new('ECC does not request server backups. Check the stop command.')
+    }
+    if($stopMethod -eq 'stdin' -and (_TestProfileGame $Profile Satisfactory) -and
+       (Test-EccSatisfactorySaveCommand $Profile.StdinStopCommand)){
+        throw [IO.InvalidDataException]::new('Satisfactory stop commands cannot select save slots. Use the Shutdown API.')
+    }
     if($stopMethod -eq 'ctrlc'){$nativeStopOutcome=New-EccNativeOutcome console_signal;$nativeStopOutcome.Stop='not_attempted'}
     $nativeBinding=if($script:State.PriorityLaunchJobs){$script:State.PriorityLaunchJobs[$prefix+':Server']}else{$null}
     $ownedEdition=$Profile.KnownGame -in 'Ark','Rust','Terraria' -or $Profile.EditionId -eq 'bed' -or $Profile.Executable -match '(^|[\\/])bedrock_server\.exe$'
@@ -10430,7 +10875,7 @@ function _ExecuteStop {
         throw [IO.InvalidDataException]::new('No verified console stop is available. Save and exit through the game. No process termination attempted.')
     }
     $ownedHytale=$script:State.DesktopTrackLaunch -and $Profile.KnownGame -eq 'Hytale'
-    if($ownedHytale -and (!$nativeBinding.Owner -or $stopMethod -ne 'stdin' -or [string]::IsNullOrWhiteSpace($Profile.StdinStopCommand))){
+    if($ownedHytale -and (!$nativeBinding.Owner -or $stopMethod -ne 'stdin' -or $Profile.StdinStopCommand -ne 'stop')){
         throw [IO.InvalidDataException]::new('Hytale requires an owned console stop. No process termination attempted.')
     }
     if($Maintenance){
@@ -10442,6 +10887,7 @@ function _ExecuteStop {
     }
     if($nativeBinding){
         $nativeStatus=_GetNativeServerStatus $prefix
+        if($nativeStatus.RunningKnown -eq $false){throw 'Game process identity is uncertain. ECC retained ownership and sent no stop command.'}
         if($Maintenance -and (!$nativeStatus.Running -or $nativeStatus.RunningKnown -eq $false -or !$script:State.RunningServers[$prefix])){
             throw [IO.InvalidDataException]::new('The maintenance target exited or became uncertain before the stop command.')
         }
@@ -10470,7 +10916,15 @@ function _ExecuteStop {
 
     if($nativeBinding){$entry.StopProcessIdentities=@(_GetNativeStopIdentities $nativeBinding.Owner)}
     elseif(-not $entry.ContainsKey('StopProcessIdentities')) {
-        $entry['StopProcessIdentities'] = @(_GetProcessTreeIdentities -RootPid ([int]$entry.Pid) -ExpectedStartedUtc $(if($ExpectedPzBinding){[long]$ExpectedPzBinding.StartedUtc}elseif($entry.StartTime){([datetime]$entry.StartTime).ToUniversalTime().Ticks}else{0}))
+        $expectedStart=if($ExpectedPzBinding){[long]$ExpectedPzBinding.StartedUtc}
+            elseif($entry.Process -and $entry.Process.Id -eq $entry.Pid){$entry.Process.StartTime.ToUniversalTime().Ticks}
+            elseif(!$entry.Process -and $entry.StartTime){([datetime]$entry.StartTime).ToUniversalTime().Ticks}
+            else{0L}
+        $entry['StopProcessIdentities'] = @(_GetProcessTreeIdentities -RootPid ([int]$entry.Pid) -ExpectedStartedUtc $expectedStart)
+    }
+    if(!$entry.StopProcessIdentities.Count){
+        $entry.Remove('StopProcessIdentities')|Out-Null
+        throw 'No verified stop identity remains. ECC retained the server entry for review.'
     }
     _Log "[$($Profile.GameName)] Stop debug: method='$stopMethod' pid='$($entry.Pid)'" -Level DEBUG
 
@@ -10487,16 +10941,14 @@ function _ExecuteStop {
     }
     elseif($rootIdentity.Count -and -not $nativeBinding) {
         # Capture descendants created during the save wait before stopping the root.
-        $latest=@(_GetProcessTreeIdentities -RootPid ([int]$entry.Pid) -ExpectedStartedUtc $(if($ExpectedPzBinding){[long]$ExpectedPzBinding.StartedUtc}elseif($entry.StartTime){([datetime]$entry.StartTime).ToUniversalTime().Ticks}else{0}))
+        $latest=@(_GetProcessTreeIdentities -RootPid ([int]$entry.Pid) -ExpectedStartedUtc $rootIdentity[0].StartedUtc)
         $entry.StopProcessIdentities=@($entry.StopProcessIdentities)+$latest
     }
-    if(_GetIsolatedGame $Profile){
-        if(![object]::ReferenceEquals($entry,$script:State.RunningServers[$prefix]) -or (_TestForeignServerPid $script:State $prefix $entry.Pid)){
-            throw 'Stop refused because the tracked server changed or has another owner.'
-        }
-        foreach($member in $entry.StopProcessIdentities){
-            if(_TestForeignServerPid $script:State $prefix $member.Pid){throw 'Stop tree overlaps another server. Stop refused.'}
-        }
+    if(![object]::ReferenceEquals($entry,$script:State.RunningServers[$prefix]) -or (_TestForeignServerPid $script:State $prefix $entry.Pid)){
+        throw 'Stop refused because the tracked server changed or has another owner.'
+    }
+    foreach($member in $entry.StopProcessIdentities){
+        if(_TestForeignServerPid $script:State $prefix $member.Pid){throw 'Stop tree overlaps another server. Stop refused.'}
     }
     if($script:State.DesktopTrackLaunch -and !(Test-EccDesktopShutdownTarget $prefix $Profile $script:State.RunningServers[$prefix])){
         if($Maintenance){throw [IO.InvalidDataException]::new('The maintenance target exited before stop dispatch.')}
@@ -10524,7 +10976,7 @@ function _ExecuteStop {
             })
             if(!$targets.Count -or $targets.Count -ne $verified.Count){throw 'Game target changed. Configured process stop withheld.'}
             _Log "[$prefix] Applying configured process stop to verified game PID(s) $($targets.Pid -join ', '). Launcher and backup processes excluded."
-            _StopProcessIdentities -Identities $targets
+            _StopProcessIdentities -Identities $targets -Prefix $prefix -ExpectedEntry $entry
             Wait-EccGracefulExit -Owner $nativeBinding.Owner -Prefix $prefix -Seconds 180 -Entry $entry -Profile $Profile
         }
         'stdin' {
@@ -10570,7 +11022,7 @@ function _ExecuteStop {
             if ($proc) {
                 try{
                     $proc.WaitForExit(10000) | Out-Null
-                    if (-not $proc.HasExited) {_StopProcessIdentities -Identities @($entry.StopProcessIdentities)}
+                    if (-not $proc.HasExited) {_StopProcessIdentities -Identities @($entry.StopProcessIdentities) -Prefix $prefix -ExpectedEntry $entry}
                 }finally{$proc.Dispose()}
             }
         }
@@ -10607,7 +11059,7 @@ function _ExecuteStop {
                 if (-not $proc.HasExited) {
                     $nativeStopOutcome.Phase='force_fallback'
                     _Log "[$($Profile.GameName)] Process remains after console-signal wait; applying the existing forced-stop fallback. Signal acceptance does not confirm game save or acknowledgement."
-                    _StopProcessIdentities -Identities @($entry.StopProcessIdentities)
+                    _StopProcessIdentities -Identities @($entry.StopProcessIdentities) -Prefix $prefix -ExpectedEntry $entry
                 }
                 }finally{$proc.Dispose()}
             }
@@ -10624,9 +11076,12 @@ function _ExecuteStop {
                     try {
                         [void]$t.Handle
                         if($t.StartTime.ToUniversalTime().Ticks -ne [long]$identity.StartedUtc -or $t.ProcessName -ine $procName){continue}
+                        if(![object]::ReferenceEquals($entry,$script:State.RunningServers[$prefix]) -or (_TestForeignServerPid $script:State $prefix $t.Id)){
+                            throw [IO.InvalidDataException]::new('Server ownership changed before the named process stop.')
+                        }
                         $t.Kill()
                         _Log "[$($Profile.GameName)] Killed process '$procName' (PID $($t.Id))"
-                    } catch {
+                    } catch [IO.InvalidDataException] {throw} catch {
                         _Log "[$($Profile.GameName)] Could not kill '$procName' (PID $($t.Id)): $_" -Level WARN
                     }finally{$t.Dispose()}
                 }
@@ -10671,19 +11126,20 @@ function _ExecuteStop {
             } catch { $shouldKillTrackedPid = $false }finally{if($trackedProc){$trackedProc.Dispose()}}
 
             if ($shouldKillTrackedPid) {
-                _StopProcessIdentities -Identities @($entry.StopProcessIdentities)
+                _StopProcessIdentities -Identities @($entry.StopProcessIdentities) -Prefix $prefix -ExpectedEntry $entry
             } else {
                 _Log "[$($Profile.GameName)] Skipped killing tracked PID $($entry.Pid): it does not match this profile." -Level WARN
             }
         }
         'http' {
             $httpMethod = _CoalesceStr $Profile.StopHttpMethod 'POST'
-            Invoke-ServerHttp -Prefix $prefix -Url $Profile.StopHttpUrl -Method $httpMethod | Out-Null
+            if($null -eq (Invoke-ServerHttp -Prefix $prefix -Url $Profile.StopHttpUrl -Method $httpMethod)){
+                throw [IO.InvalidDataException]::new('HTTP stop was not confirmed. Check the endpoint and server before retrying.')
+            }
             Start-Sleep -Seconds 5
         }
         'SatisfactoryApi' {
-            # Call the Shutdown API — this triggers a final engine save inside the
-            # game before the process exits, then falls back to processKill if needed.
+            # Request shutdown only. The response cannot confirm a native save.
             $sfHost  = if ($null -ne $Profile.SatisfactoryApiHost) { $Profile.SatisfactoryApiHost } else { '127.0.0.1' }
             $sfPort  = if ($null -ne $Profile.SatisfactoryApiPort) { [int]$Profile.SatisfactoryApiPort } else { 7777 }
             $sfToken = if ($null -ne $Profile.SatisfactoryApiToken) { $Profile.SatisfactoryApiToken } else { '' }
@@ -10708,11 +11164,11 @@ function _ExecuteStop {
                 _Log "[$($Profile.GameName)] API Shutdown failed ($($r.Error)) - falling back to processKill." -Level WARN
             }
             # Always clean up with kill in case API shutdown did not fully terminate
-            _StopProcessIdentities -Identities @($entry.StopProcessIdentities)
+            _StopProcessIdentities -Identities @($entry.StopProcessIdentities) -Prefix $prefix -ExpectedEntry $entry
         }
         default {
             # processKill - kill the wrapper PID and its entire child tree
-            _StopProcessIdentities -Identities @($entry.StopProcessIdentities)
+            _StopProcessIdentities -Identities @($entry.StopProcessIdentities) -Prefix $prefix -ExpectedEntry $entry
         }
     }
 
@@ -10722,7 +11178,8 @@ function _ExecuteStop {
         throw 'Owned processes still present. ECC retained ownership.'
     }
     if($nativeStopOutcome){$nativeStopOutcome.Phase='stop_finalize';$nativeStopOutcome.Stop='interrupted'}
-    if(!$gracefulJob){_StopProcessIdentities -Identities @($entry.StopProcessIdentities)}
+    if(!$gracefulJob){_StopProcessIdentities -Identities @($entry.StopProcessIdentities) -Prefix $prefix -ExpectedEntry $entry}
+    if(![object]::ReferenceEquals($entry,$script:State.RunningServers[$prefix])){throw 'Server tracking changed during stop. The replacement entry was preserved.'}
     if($ExpectedPzBinding -and (_TestProcessIdentityAlive @{Pid=$ExpectedPzBinding.ProcessId;StartedUtc=$ExpectedPzBinding.StartedUtc})){
         $entry.Remove('StopProcessIdentities')|Out-Null
         throw 'Expected PZ process is still running; shutdown completion and resource release are refused.'
@@ -10775,6 +11232,61 @@ function _ExecuteStop {
 # -----------------------------------------------------------------------------
 #  PALWORLD REST STATE POLLER
 # -----------------------------------------------------------------------------
+function _GetPalworldRoster($Value) {
+    if($Value -is [string]){
+        # Retain [] and [one] in Windows PowerShell. Repeated JSON keys
+        # otherwise silently replace earlier rows or completeness markers.
+        if($Value.Length -gt 1MB -or $Value -notmatch '^\s*[\[{]' -or
+           $Value -match '"[^"\r\n]*\\u[0-9a-f]{4}[^"\r\n]*"\s*:'){throw 'Invalid REST player list.'}
+        $keys=@{}
+        foreach($m in [regex]::Matches($Value,'(?i)"(players|count|total|totalPlayers|totalCount|playerCount|currentPlayers|numPlayers|partial|isPartial|complete|rosterComplete|truncated|hasMore|success)"\s*:')){
+            $key=$m.Groups[1].Value
+            if($keys.ContainsKey($key)){return}
+            $keys[$key]=$true
+        }
+        if($Value -match '"roster"\s*:'){return}
+        $envelope=ConvertFrom-Json -InputObject ('{"roster":'+$Value+'}') -ErrorAction Stop
+        if(@($envelope.PSObject.Properties).Count -ne 1){return}
+        $Value=$envelope.roster
+    }
+    if($Value -is [array]){$rows=$Value}
+    elseif($Value -is [Collections.IDictionary] -or $Value -is [pscustomobject]){
+        $rows=$Value.players
+        if($rows -isnot [array]){return}
+        $fields=if($Value -is [Collections.IDictionary]){$Value.Keys}else{$Value.PSObject.Properties.Name}
+        foreach($field in $fields){
+            $item=$Value.$field
+            switch($field){
+                'players' {}
+                {$_ -in 'count','total','totalPlayers','totalCount','playerCount','currentPlayers','numPlayers'} {
+                    if(($item -isnot [int] -and $item -isnot [long]) -or $item -ne $rows.Count){return}
+                }
+                {$_ -in 'complete','rosterComplete','success'} {if($item -isnot [bool] -or !$item){return}}
+                {$_ -in 'partial','isPartial','truncated','hasMore'} {if($item -isnot [bool] -or $item){return}}
+                # Unsupported metadata (including cursors, errors and paging)
+                # cannot establish completeness, especially for an empty list.
+                default {return}
+            }
+        }
+    }else{return}
+    foreach($row in $rows){
+        if(($row -isnot [Collections.IDictionary] -and $row -isnot [pscustomobject]) -or
+            $row.name -isnot [string] -or !$row.name.Trim()){return}
+    }
+    @{players=$rows}
+}
+function _TestPalworldPollCurrent($SharedState,$Key,$Attempt){
+    $owner=_PlayerEvidenceOwner $SharedState $Key
+    $owner.OwnerId -eq $Attempt.OwnerId -and $owner.Poll.RequestId -eq $Attempt.RequestId
+}
+function _TestPalworldRosterReady($SharedState,$Key){
+    $owner=_PlayerEvidenceOwner $SharedState $Key
+    if(!$owner.SessionTicks -or $owner.Poll.Result -ne 'success' -or $owner.Poll.Source -ne 'rest' -or
+       !$owner.Poll.RequestId -or $owner.Poll.RequestId -ne $owner.Receipt.RequestId -or
+       $owner.Receipt.At -isnot [datetime] -or $owner.Receipt.At.ToUniversalTime().Ticks -lt $owner.SessionTicks){return $false}
+    $age=((Get-Date)-$owner.Receipt.At).TotalSeconds
+    $age -ge 0 -and $age -le 30
+}
 function Update-PalworldRestState {
     param(
         [object]$Profile,
@@ -10820,20 +11332,20 @@ function Update-PalworldRestState {
             -Method 'GET' `
             -Profile $Profile `
             -RequestEvidence $stateRequestEvidence
+        if(!(_TestPalworldPollCurrent $SharedState $pfx $attempt)){return}
 
         if ($null -ne $stateResp) {
             try {
                 if ($stateResp -is [string]) {
                     $trim = $stateResp.Trim()
                     if ($trim.StartsWith('{') -or $trim.StartsWith('[')) {
-                        $state = $trim | ConvertFrom-Json -ErrorAction Stop
-                        $SharedState.PalworldStateByPrefix[$pfx] = $state
+                        $serverInfo = $trim | ConvertFrom-Json -ErrorAction Stop
                         $stateOk = $true
                     } else {
                         $readiness.StateSchema='invalid_text'
                     }
                 } else {
-                    $SharedState.PalworldStateByPrefix[$pfx] = $stateResp
+                    $serverInfo = $stateResp
                     $stateOk = $true
                 }
             } catch {
@@ -10853,23 +11365,30 @@ function Update-PalworldRestState {
         -Profile $Profile `
         -RequestEvidence $playersRequestEvidence
 
+    if(!(_TestPalworldPollCurrent $SharedState $pfx $attempt)){return}
+    if($stateOk){$SharedState.PalworldStateByPrefix[$pfx]=$serverInfo}
     $playersOk=$false
-    $players=$playersResp
     try{
-        if($playersResp -is [string]){
-            # Wrap JSON so PS 5.1 cannot unwrap an empty or singleton array.
-            $players=(ConvertFrom-Json -InputObject ('{"roster":'+$playersResp+'}') -ErrorAction Stop).roster
-        }
+        $players=_GetPalworldRoster $playersResp
         $shape=Get-EccReadinessShape $players -Roster
         $readiness.PlayersSchema=$shape.Shape
-        if($shape.Shape -eq 'roster_array' -and (_PlayerEvidenceOwner $SharedState $pfx).OwnerId -eq $attempt.OwnerId){
+        $latency=((Get-Date)-$attempt.Started).TotalSeconds
+        if($shape.Shape -eq 'roster_array' -and $latency -ge 0 -and $latency -le 10){
             $playerCount=[int]$shape.Count
-            _SetLatestPlayersSnapshot -Prefix $pfx -Names @() -Count $playerCount -SharedState $SharedState -Source rest -Attempt $attempt
-            $SharedState.PalworldPlayersByPrefix[$pfx]=$players
-            $playersOk=$true
+            $names=@($players.players|ForEach-Object {$_.name})
+            _SetLatestPlayersSnapshot -Prefix $pfx -Names $names -Count $playerCount -SharedState $SharedState -Source rest -Attempt $attempt
+            if(!(_TestPalworldPollCurrent $SharedState $pfx $attempt)){return}
+            if(_TestPalworldRosterReady $SharedState $pfx){
+                $SharedState.PalworldPlayersByPrefix[$pfx]=$players
+                $playersOk=$true
+            }
         }
     }catch{$readiness.PlayersSchema='parse_failed'}
     if(!$playersOk){
+        if(!(_TestPalworldPollCurrent $SharedState $pfx $attempt)){return}
+        if($readiness.PlayersSchema -eq 'roster_array'){$readiness.PlayersSchema='unrecognized'}
+        $SharedState.PalworldPlayersByPrefix.Remove($pfx)
+        if($SharedState.PalworldFeedState){$SharedState.PalworldFeedState.Remove($pfx)}
         $reason=if($null -eq $playersResp){'transport_failed'}else{'invalid_roster'}
         _PlayerPollResult $SharedState $pfx $reason rest $attempt
     }
@@ -10878,6 +11397,20 @@ function Update-PalworldRestState {
     if($playersRequestEvidence.Count){$readiness.PlayersAuth=$playersRequestEvidence.Authentication;$readiness.PlayersStatus=$playersRequestEvidence.Status}
     if($stateOk){$shape=Get-EccReadinessShape $SharedState.PalworldStateByPrefix[$pfx];$readiness.StateSchema=$shape.Shape}
     if($playersOk){$shape=Get-EccReadinessShape $SharedState.PalworldPlayersByPrefix[$pfx] -Roster;$readiness.PlayersSchema=$shape.Shape;$readiness.ReportedPlayers=$shape.Count}
+    if (!$playersOk -and (_TestProfileGame -Profile $Profile -KnownGame 'Palworld')){
+        # A metadata endpoint or listening socket can outlive the game. Keep
+        # that evidence for diagnostics, without dispatching a ready event.
+        if($SharedState.RestJoinableNotified){$SharedState.RestJoinableNotified.Remove($pfx)}
+        if($SharedState.RunningServers[$pfx] -and $SharedState.ServerRuntimeState[$pfx].Code -in 'online','starting','idle_wait','waiting_first_player'){
+            Set-ServerRuntimeState -Prefix $pfx -State unknown -Badge UNKNOWN -Detail 'Waiting for a fresh complete Palworld REST roster. Idle shutdown paused.' -SharedState $SharedState
+        }
+        if($stateOk){
+            $readiness.Source='api_response';$readiness.Policy='no_promotion'
+            Publish-EccReadinessEvidence $readiness $SharedState $pfx
+            $SharedState.RestFailCounts[$pfx]=[int]$SharedState.RestFailCounts[$pfx]+1
+            return
+        }
+    }
     if ($stateOk -or $playersOk) {
         $readiness.Source=if($readiness.PlayersSchema -eq 'roster_array'){'api_roster'}else{'api_response'};$readiness.Policy='rest_response'
         Publish-EccReadinessEvidence $readiness $SharedState $pfx
@@ -10919,23 +11452,12 @@ function Update-PalworldRestState {
         } catch { }
         }
     } else {
-        # Defer clearing notification admission until the existing listener
-        # fallback is known. Repeated fallback ticks are one availability episode.
-        if ($SharedState.ContainsKey('PalworldFeedState') -and $SharedState.PalworldFeedState.ContainsKey($pfx)) {
-            $SharedState.PalworldFeedState.Remove($pfx)
-        }
         if ($SharedState.ContainsKey('PalworldStateByPrefix') -and $SharedState.PalworldStateByPrefix.ContainsKey($pfx)) {
             $SharedState.PalworldStateByPrefix.Remove($pfx)
         }
-        if ($SharedState.ContainsKey('PalworldPlayersByPrefix') -and $SharedState.PalworldPlayersByPrefix.ContainsKey($pfx)) {
-            $SharedState.PalworldPlayersByPrefix.Remove($pfx)
-        }
         $SharedState.RestFailCounts[$pfx] = [int]$SharedState.RestFailCounts[$pfx] + 1
 
-        # A protected API can reject ECC's credentials while the server itself
-        # is already healthy. Do not fail startup in that case if Palworld's
-        # configured REST port is listening; commands can report auth errors
-        # independently after the server is marked joinable.
+        # Listener evidence can help diagnose credential or endpoint failures.
         $restPortListening = $false
         if (_TestProfileGame -Profile $Profile -KnownGame 'Palworld') {
             try {
@@ -10950,20 +11472,10 @@ function Update-PalworldRestState {
             } catch { $restPortListening = $false;$readiness.Listener='query_failed' }
         }
         $readiness.Source=if($restPortListening){'port_listener'}else{'unavailable'}
-        $readiness.Policy=if($restPortListening){'listener_fallback'}else{'no_promotion'}
+        if(!(_TestPalworldPollCurrent $SharedState $pfx $attempt)){return}
+        $readiness.Policy='no_promotion'
         Publish-EccReadinessEvidence $readiness $SharedState $pfx
-        if ($restPortListening) {
-            if (-not $SharedState.ContainsKey('RestJoinableNotified')) {
-                $SharedState['RestJoinableNotified'] = [hashtable]::Synchronized(@{})
-            }
-            if (-not $SharedState.RestJoinableNotified.ContainsKey($pfx)) {
-                $SharedState.RestJoinableNotified[$pfx] = $true
-                $readinessDetail=Get-EccReadinessSummary port_listener
-                Set-JoinableServerRuntimeState -Prefix $pfx -Detail $readinessDetail -SharedState $SharedState
-                _GameLog -Prefix $pfx -Line "[REST] $readinessDetail"
-                _SendDiscordLifecycleWebhook -Profile $Profile -Prefix $pfx -Event 'joinable' -Tag 'JOINABLE' -Values @{ReadinessKind='port_listener'} -SharedState $SharedState | Out-Null
-            }
-        }elseif($SharedState.ContainsKey('RestJoinableNotified') -and $SharedState.RestJoinableNotified.ContainsKey($pfx)){
+        if($SharedState.ContainsKey('RestJoinableNotified') -and $SharedState.RestJoinableNotified.ContainsKey($pfx)){
             $SharedState.RestJoinableNotified.Remove($pfx)
         }
     }
@@ -11014,7 +11526,7 @@ function _CheckAutoSave {
 
     # No save method - nothing to do
     $saveMethod = _CoalesceStr $Profile.SaveMethod 'none'
-    if ($saveMethod -eq 'none') { return }
+    if ($saveMethod -in 'none','SatisfactoryApi' -or $Profile.KnownGame -eq 'Hytale' -or (_TestProfileGame $Profile Satisfactory)) { return }
 
     # Determine interval (profile overrides global)
     $intervalMin = 30
@@ -11172,15 +11684,14 @@ function _CheckScheduledRestart {
     # Warning thresholds in minutes
     $warnThresholds = @(60, 30, 15, 10, 5, 2, 1)
 
-    $playerSummary = ''
+    $playerCount = $null
+    $activity = $null
     try {
         $activity = _UpdatePlayerActivityState -Prefix $Prefix -Profile $Profile -SharedState $SharedState
-        if ($activity -and $activity.DetectionAvailable) {
-            $playerCount = 0
-            try { $playerCount = [int]$activity.CurrentCount } catch { $playerCount = 0 }
-            $playerSummary = " Players online: $playerCount."
-        }
+        if (_TestCurrentPlayerEvidence $SharedState $Prefix $activity -AllowOccupied) {$playerCount=[int]$activity.CurrentCount}
     } catch { }
+    if(![object]::ReferenceEquals($SharedState.RunningServers[$Prefix],$entry) -or
+       !(_TestRestartAuthority $SharedState $Prefix $Profile $null -Scheduled)){return}
 
     # Player polling may take time. Use the post-poll clock and only the current
     # rounded-up minute so a late tick cannot emit overlapping or expired notices.
@@ -11206,6 +11717,18 @@ function _CheckScheduledRestart {
     # Time to restart
     if ($remainingMin -gt 0) { return }
 
+    $allowOccupied=$playerCount -gt 0 -and ($Profile.ScheduledRestartEnabled -eq $true -or $SharedState.Settings.ScheduledRestartEnabled -eq $true)
+    if($null -eq $playerCount -or ($playerCount -gt 0 -and !$allowOccupied) -or
+       !(_TestAutomaticServerOwner $SharedState $Prefix $Profile $entry) -or $entry.StopProcessIdentities){return}
+    $gate=_GetServerLifecycleGate $Prefix
+    if(![Threading.Monitor]::TryEnter($gate)){return}
+    try{
+    if($entry.ScheduledRestartInProgress -or $SharedState.PendingScheduledRestarts[$Prefix] -or
+       ![object]::ReferenceEquals($SharedState.RunningServers[$Prefix],$entry) -or
+       !(_TestRestartAuthority $SharedState $Prefix $Profile $null -Scheduled) -or
+       !(_TestCurrentPlayerEvidence $SharedState $Prefix $activity -AllowOccupied:$allowOccupied)){return}
+    $entry.ScheduledRestartInProgress=$true
+    try{
     if(_TestProfileGame -Profile $Profile -KnownGame ProjectZomboid){
         if(Test-EccPzLifecyclePending $SharedState $Prefix){return}
         $request = _StartAutomaticPzRequest $SharedState $Prefix Scheduled
@@ -11216,21 +11739,18 @@ function _CheckScheduledRestart {
         return
     }
 
-    if ($SharedState.ContainsKey('PendingScheduledRestarts') -and $SharedState.PendingScheduledRestarts.ContainsKey($Prefix)) { return }
-
-    $playerCountNow = $null
-    try {
-        $activity = _UpdatePlayerActivityState -Prefix $Prefix -Profile $Profile -SharedState $SharedState
-        if ($activity -and $activity.DetectionAvailable) {
-            $playerCountNow = [int]$activity.CurrentCount
+    if($allowOccupied){
+        if(!(_InvokeInGameAnnouncementCountdown -Prefix $Prefix -Profile $Profile -Kind restart -SharedState $SharedState -ExpectedAutomaticEntry $entry)){
+            _WriteScheduledRestartNotice $SharedState $Profile $Prefix 'Scheduled restart deferred because the player countdown was unconfirmed.' WARN -ProgramLog
+            return
         }
-    } catch { $playerCountNow = $null }
-
-    try {
-        [void](_InvokeInGameAnnouncementCountdown -Prefix $Prefix -Profile $Profile -Kind 'restart' -SharedState $SharedState)
-    } catch {
-        _WriteScheduledRestartNotice $SharedState $Profile $Prefix 'Scheduled restart countdown announcement was unconfirmed.' WARN -ProgramLog
     }
+    $activity=_UpdatePlayerActivityState -Prefix $Prefix -Profile $Profile -SharedState $SharedState
+    if(!(_TestCurrentPlayerEvidence $SharedState $Prefix $activity -AllowOccupied:$allowOccupied) -or
+       !(_TestRestartAuthority $SharedState $Prefix $Profile $null -Scheduled) -or
+       !(_TestAutomaticServerOwner $SharedState $Prefix $Profile $entry)){return}
+    $playerCountNow=[int]$activity.CurrentCount
+    if(!$playerCountNow){$allowOccupied=$false}
 
     $restartDetail = if ($null -ne $playerCountNow -and $playerCountNow -gt 0) {
         "Scheduled restart in progress. ${playerCountNow} player(s) online; restart will proceed."
@@ -11261,19 +11781,22 @@ function _CheckScheduledRestart {
         $SharedState.LastAutoSave.Remove($Prefix)
     }
 
-    # Safe shutdown then restart
-    # Set shutdown flag BEFORE the sleep so the crash-monitor does not
-    # misread the process exit as a crash during the save-wait window.
+    if(![object]::ReferenceEquals($SharedState.RunningServers[$Prefix],$entry) -or
+       !(_TestRestartAuthority $SharedState $Prefix $Profile $null -Scheduled)){return}
     $SharedState.ShutdownFlags[$Prefix] = $true
     try {
-        Invoke-SafeShutdown -Prefix $Prefix -Quiet -SkipInGameAnnouncements | Out-Null
+        $stopped=Invoke-SafeShutdown -Prefix $Prefix -Quiet -SkipInGameAnnouncements -ExpectedAutomaticEntry $entry -ScheduledRestart -AllowOccupied:$allowOccupied
+        if($stopped -ne $true -or $SharedState.RunningServers.ContainsKey($Prefix)){return}
         Start-Sleep -Seconds 3
-        $launchHandled = _StartScheduledRestartProcess $Prefix $Profile $SharedState
     } finally {
-        $SharedState.ShutdownFlags[$Prefix] = $false
+        if(!$SharedState.RunningServers[$Prefix] -or [object]::ReferenceEquals($SharedState.RunningServers[$Prefix],$entry)){
+            $SharedState.ShutdownFlags[$Prefix] = $false
+        }
     }
-
-    if (-not $launchHandled) {
+    if($SharedState.RunningServers.ContainsKey($Prefix) -or !(_TestRestartAuthority $SharedState $Prefix $Profile $null -Scheduled)){return}
+    $launchHandled=_StartScheduledRestartProcess $Prefix $Profile $SharedState
+    if (!$launchHandled -and !$SharedState.PendingScheduledRestarts[$Prefix] -and !$SharedState.RunningServers.ContainsKey($Prefix) -and
+        (_TestRestartAuthority $SharedState $Prefix $Profile $null -Scheduled)) {
         $maxAttempts = 3
         if ($null -ne $Profile.MaxRestartsPerHour) {
             try {
@@ -11284,6 +11807,8 @@ function _CheckScheduledRestart {
 
         _SchedulePendingScheduledRestart -Prefix $Prefix -Profile $Profile -SharedState $SharedState -DelaySeconds 15 -Attempt 1 -MaxAttempts $maxAttempts
     }
+    }finally{$entry.Remove('ScheduledRestartInProgress')}
+    }finally{[Threading.Monitor]::Exit($gate)}
 }
 
 # -----------------------------------------------------------------------------
@@ -11572,6 +12097,7 @@ function Invoke-EccUiGameEvents {
             switch($item.Kind){
                 Ready {
                     $r.Phase='hytale_gate';if($profile.KnownGame -eq 'Hytale' -and -not (Test-EccHytaleJoinable $SharedState $key)){$r.Outcome='rejected_auth';continue}
+                    if($profile.KnownGame -eq 'Palworld' -and !(_TestPalworldRosterReady $SharedState $key)){$r.Outcome='rejected_auth';continue}
                     if(-not $SharedState.ServerStartNotified){$SharedState.ServerStartNotified=[hashtable]::Synchronized(@{})}
                     $r.Phase='duplicate';if($SharedState.ServerStartNotified.ContainsKey($key)){$r.Outcome='duplicate_ready';continue}
                     $handlerTick=[Diagnostics.Stopwatch]::GetTimestamp();$r.Phase='runtime_promotion'
@@ -11734,7 +12260,10 @@ function Start-ServerMonitor {
                 if($SharedState.GameParserQueue.Count -eq 0){break}
             }
             Invoke-EccDashboardHealthWork $SharedState
-            Start-Sleep -Milliseconds 100
+            # Keep the normal idle cadence. Yield between full parser batches
+            # without charging every 32 pending lines another tenth of a second.
+            $parserDelayMs=if($SharedState.GameParserQueue.Count -gt 0){16}else{100}
+            Start-Sleep -Milliseconds $parserDelayMs
         }
         if($SharedState.StopMonitor -or $SharedState.AppClosing){return}
         $monitorExitedEntries = @{}
@@ -12030,6 +12559,7 @@ function Invoke-RconCommand {
     $dbg    = New-Object 'System.Collections.Generic.List[string]'
 
     try {
+        if(Test-EccBackupCommand $Command){throw 'ECC does not request server backups.'}
         $tcpOutcome.Phase='connect';$tcpOutcome.Connect='attempted'
         if ($CaptureDebug) { $dbg.Add('RCON connect attempted; destination and command withheld.') | Out-Null }
         # Connect
@@ -12216,6 +12746,7 @@ function Invoke-TelnetCommand {
     $dbg = New-Object 'System.Collections.Generic.List[string]'
 
     try {
+        if(Test-EccBackupCommand $Command){throw 'ECC does not request server backups.'}
         $tcpOutcome.Phase='connect';$tcpOutcome.Connect='attempted'
         if ($CaptureDebug) { $dbg.Add('Telnet connect attempted; destination and command withheld.') | Out-Null }
 
@@ -12354,7 +12885,9 @@ function Invoke-ServerCommandText {
         [switch]$VerboseDebug,
         [hashtable]$SharedState = $null,
         [object]$OperationContext = $null,
-        [switch]$DesktopLocal
+        [switch]$DesktopLocal,
+        [hashtable]$DesktopProfile,
+        [scriptblock]$DesktopGuard
     )
     # ECC-DIAGNOSTIC-SPAN
         $__eccDiagSpan11 = [Ecc.Diagnostics]::Begin('function:Invoke-ServerCommandText', 'ServerManager.psm1:9115', $null)
@@ -12383,7 +12916,33 @@ function Invoke-ServerCommandText {
         return $( $__eccDiagResult11 = @{ Success = $false; Message = "[ERROR] Profile '$prefix' not found" }; [Ecc.Diagnostics]::ResultObject($__eccDiagSpan11, $__eccDiagResult11); $__eccDiagResult11 )
     }
 
-    $profile = $state.Profiles[$prefix]
+    $sourceProfile = $state.Profiles[$prefix]
+    $profile = if($DesktopLocal -and $DesktopProfile){$DesktopProfile}else{$sourceProfile}
+    if(($profile.Prefix -and $profile.Prefix -ne $prefix) -or ($sourceProfile.Prefix -and $sourceProfile.Prefix -ne $prefix) -or
+       ($DesktopProfile -and (!$DesktopLocal -or !$DesktopGuard)) -or
+       ($script:State -and ![object]::ReferenceEquals($script:State,$state))){
+        return @{Success=$false;Message='Command target is unavailable. Reopen the selected profile.'}
+    }
+    if($Command -match '[\p{Cc}\u2028\u2029]' -or $Command -match '<(?:user|player)>'){
+        return @{Success=$false;Message='Enter one line and fill in the player target before sending.'}
+    }
+    $selectedProtocol=if($DesktopLocal){$profile.EccDesktop.protocol}
+    $selectedEntry=if($state.RunningServers){$state.RunningServers[$prefix]}
+    $selectedSession=$selectedEntry.StartTime
+    $selectedPid=$selectedEntry.Pid
+    $selectedJob=if($state.PriorityLaunchJobs){$state.PriorityLaunchJobs[$prefix+':Server']}
+    $assertTarget={
+        param([switch]$BeforeSend)
+        if($BeforeSend -and $DesktopLocal -and $DesktopGuard){$null=& $DesktopGuard}
+        $entry=if($state.RunningServers){$state.RunningServers[$prefix]}
+        $job=if($state.PriorityLaunchJobs){$state.PriorityLaunchJobs[$prefix+':Server']}
+        if(![object]::ReferenceEquals($sourceProfile,$state.Profiles[$prefix]) -or
+           ![object]::ReferenceEquals($selectedJob,$job) -or ![object]::ReferenceEquals($selectedEntry,$entry) -or
+           $selectedSession -ne $entry.StartTime -or $selectedPid -ne $entry.Pid -or
+           ($state.ProfileStoreBusy -and $BeforeSend)){
+            throw 'Command target changed. Check server output before retrying.'
+        }
+    }
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
 
@@ -12394,6 +12953,9 @@ function Invoke-ServerCommandText {
     }
 
     $cmd = $Command.Trim()
+    if(((_TestProfileGame $profile Satisfactory) -or $ForceSatisfactoryApi) -and (Test-EccBackupCommand $cmd)){
+        return @{Success=$false;Message='ECC does not request server backups.';Debug=@()}
+    }
     if ($VerboseDebug) { $debug.Add("raw cmd: $Command") | Out-Null }
 
     # If the user typed a REST-style verb, force REST routing immediately
@@ -12433,6 +12995,7 @@ function Invoke-ServerCommandText {
 
         switch ($sfCanonical) {
             'save' { $sfApiCmd = if ($sfArgText) { "SaveGame $sfArgText" } else { 'SaveGame' } }
+            'server.save' { $sfApiCmd = if ($sfArgText) { "SaveGame $sfArgText" } else { 'SaveGame' } }
             'savegame' { $sfApiCmd = if ($sfArgText) { "SaveGame $sfArgText" } else { 'SaveGame' } }
             'server.savegame' { $sfApiCmd = if ($sfArgText) { "SaveGame $sfArgText" } else { 'SaveGame' } }
             'players' { $sfApiCmd = 'QueryServerState' }
@@ -12447,6 +13010,9 @@ function Invoke-ServerCommandText {
             'server.shutdown' { $sfApiCmd = 'Shutdown' }
         }
 
+        if (!$sfApiCmd -and $rawSf -notmatch '^api\s*[:\s]' -and (Test-EccSatisfactorySaveCommand $rawSf)) {
+            return @{Success=$false;Message='Send SaveGame separately with a save name you choose.';Debug=@()}
+        }
         if ($sfApiCmd) {
             $cmd = $sfApiCmd
             $ForceSatisfactoryApi = $true
@@ -12475,10 +13041,14 @@ function Invoke-ServerCommandText {
         }
 
         $raw = ($cmd -replace '^/','').Trim()
-        $parts = _SplitArgs $raw
+        $parts = @(_SplitArgs $raw)
         if ($parts.Count -gt 0 -and -not $alreadyVerb) {
             $name = $parts[0].ToLowerInvariant()
             $restCmd = $null
+            if($name -in 'broadcast','kickplayer','banplayer','unbanplayer' -and
+               ($parts.Count -lt 2 -or $raw -match '^\S+\s+""' -or ($raw.Split('"').Length % 2) -eq 0)){
+                return @{Success=$false;Message='Missing or incomplete Palworld command argument.'}
+            }
 
             switch ($name) {
                 'save'        { $restCmd = 'POST /v1/api/save' }
@@ -12553,6 +13123,11 @@ function Invoke-ServerCommandText {
         $ForceSatisfactoryApi = $true
     }
 
+    if(($ForceRest -and $ForceSatisfactoryApi) -or
+       ($ForceRest -and !(_TestProfileGame $profile Palworld)) -or
+       ($ForceSatisfactoryApi -and !(_TestProfileGame $profile Satisfactory))){
+        return @{Success=$false;Message='Select one transport configured for this game.'}
+    }
     if ($ForceRest) {
         $apiPreparation=New-EccApiOutcome rest_command GET
         try{
@@ -12611,8 +13186,12 @@ function Invoke-ServerCommandText {
         if ($endpoint -match '^(?i)https?://') {
             try { $explicitUrl = [System.Uri]$endpoint } catch { $explicitUrl = $null }
             if ($explicitUrl) {
-                $restHost = $explicitUrl.Host
-                if ($explicitUrl.Port -gt 0) { $restPort = $explicitUrl.Port }
+                $savedScheme=if($profile.RestProtocol){$profile.RestProtocol}else{'http'}
+                if($explicitUrl.Host -ne $restHost -or $explicitUrl.Port -ne $restPort -or $explicitUrl.UserInfo -or
+                   $explicitUrl.Scheme -ne $savedScheme){
+                    $apiPreparation.Outcome='refused';Complete-EccApiOutcome $apiPreparation $state
+                    return @{Success=$false;Message='Use the REST address saved for the selected profile.'}
+                }
                 $endpoint = $explicitUrl.AbsolutePath
                 if ($explicitUrl.Query) { $endpoint = "$endpoint$($explicitUrl.Query)" }
             }
@@ -12645,6 +13224,7 @@ function Invoke-ServerCommandText {
         if($OperationContext){$OperationContext.TraceDecision('command-attempt-rest',1)}
         $apiPreparation.Effective=Get-EccApiMethod $method;$apiPreparation.Outcome='prepared';$apiPreparation.Phase='complete'
         Complete-EccApiOutcome $apiPreparation $state
+        & $assertTarget -BeforeSend
         $restResult = Invoke-PalworldRestRequest `
             -RestHost $restHost `
             -Port $restPort `
@@ -12654,7 +13234,8 @@ function Invoke-ServerCommandText {
             -Profile $profile `
             -Body $bodyObj `
             -DiagnosticRequestId ([guid]$apiPreparation.Id) `
-            -ReturnMeta:($VerboseDebug -or $true) -DesktopLocal:$DesktopLocal
+            -RetryAlt:$false -ReturnMeta:($VerboseDebug -or $true) -DesktopLocal:$DesktopLocal
+        & $assertTarget
 
         if ($restResult -and $restResult.Success) {
             if ($VerboseDebug) {
@@ -12743,10 +13324,11 @@ function Invoke-ServerCommandText {
             if (-not [string]::IsNullOrWhiteSpace($rest)) {
                 $raw = $rest.Trim()
                 # If JSON provided, parse it. Otherwise treat as SaveGame name.
-                if ($raw.StartsWith('{') -and $raw.EndsWith('}')) {
+                if (($raw.StartsWith('{') -and $raw.EndsWith('}')) -or
+                    ($func -in 'SaveGame','server.SaveGame' -and $raw.StartsWith('{'))) {
                     $apiCommandParseErrors=@()
                     try { $data = $raw | ConvertFrom-Json -ErrorVariable apiCommandParseErrors;$apiPreparation.Preparation=if($apiCommandParseErrors.Count){'null_fallback'}else{'json_input'} } catch { $data = $null;$apiPreparation.Preparation='null_fallback' }
-                } elseif ($func -eq 'SaveGame') {
+                } elseif ($func -in 'SaveGame','server.SaveGame') {
                     $data = @{ SaveName = $raw }
                     $apiPreparation.Preparation='named_argument'
                 }else{$apiPreparation.Preparation='ignored_argument'}
@@ -12763,9 +13345,13 @@ function Invoke-ServerCommandText {
             return $( $__eccDiagResult11 = @{ Success = $false; Message = "[ERROR] API function missing. Example: SaveGame or QueryServerState"; Debug = @($debug) }; [Ecc.Diagnostics]::ResultObject($__eccDiagSpan11, $__eccDiagResult11); $__eccDiagResult11 )
         }
 
-        if ($func -eq 'SaveGame' -and -not $data) {
-            $data = @{ SaveName = 'ecc_ui' }
-            $apiPreparation.Preparation=if($apiPreparation.Preparation -eq 'null_fallback'){'default_after_parse_failure'}elseif($apiPreparation.Preparation -eq 'ignored_argument'){'default_after_ignored_argument'}else{'default_argument'}
+        if ($func -eq 'SaveGame') {
+            if ($apiPreparation.Preparation -eq 'null_fallback' -or $data.SaveName -isnot [string] -or [string]::IsNullOrWhiteSpace($data.SaveName) -or $data.SaveName -match '<saveName>') {
+                $apiPreparation.Outcome='refused';Complete-EccApiOutcome $apiPreparation $state
+                return $( $__eccDiagResult11 = @{ Success = $false; Message = '[ERROR] No save sent. Use SaveGame followed by a save name you choose.'; Debug = @($debug) }; [Ecc.Diagnostics]::ResultObject($__eccDiagSpan11, $__eccDiagResult11); $__eccDiagResult11 )
+            }
+            # Pass only the operator's chosen name. JSON input arrives as a PSCustomObject.
+            $data = @{ SaveName = $data.SaveName }
         }
 
         _Log "[$($profile.GameName)] SF API (UI) -> $func" -Level DEBUG
@@ -12779,7 +13365,9 @@ function Invoke-ServerCommandText {
         if($OperationContext){$OperationContext.TraceDecision('command-attempt-api',1)}
         $apiPreparation.FunctionKind=if($func -eq 'QueryServerState'){'state_query'}else{'other'};$apiPreparation.Outcome='prepared';$apiPreparation.Phase='complete'
         Complete-EccApiOutcome $apiPreparation $state
+        & $assertTarget -BeforeSend
         $r = Invoke-SatisfactoryApiRequest -Host $sfHost -Port $sfPort -Token $sfToken -Function $func -Data $data -DiagnosticRequestId ([guid]$apiPreparation.Id) -DesktopLocal:$DesktopLocal
+        & $assertTarget
         if ($r.Success) {
             if ($VerboseDebug) {
                 if ($r.Status) { $debug.Add("status: $($r.Status)") | Out-Null }
@@ -12823,7 +13411,10 @@ function Invoke-ServerCommandText {
     $telnetPort = if ($null -ne $profile.TelnetPort)     { [int]$profile.TelnetPort } else { 8081 }
     $telnetPass = if ($null -ne $profile.TelnetPassword) { $profile.TelnetPassword } else { '' }
 
-    if (-not [string]::IsNullOrWhiteSpace($telnetPass) -and $telnetPort -gt 0) {
+    if(!$selectedProtocol -and ![string]::IsNullOrWhiteSpace($telnetPass) -and ![string]::IsNullOrWhiteSpace($profile.RconPassword)){
+        return @{Success=$false;Message='Choose one command connection for the selected profile.'}
+    }
+    if ((!$selectedProtocol -or $selectedProtocol -eq 'Telnet') -and -not [string]::IsNullOrWhiteSpace($telnetPass) -and $telnetPort -gt 0) {
         if($OperationContext){$OperationContext.TraceDecision('command-route-telnet',1)}
         _Log "[$($profile.GameName)] Telnet (UI) -> ${telnetHost}:${telnetPort} commandCharacters=$($cmd.Length); text withheld" -Level DEBUG
         if ($VerboseDebug) {
@@ -12834,7 +13425,9 @@ function Invoke-ServerCommandText {
         }
 
         if($OperationContext){$OperationContext.TraceDecision('command-attempt-telnet',1)}
-        $t = Invoke-TelnetCommand -Host $telnetHost -Port $telnetPort -Password $telnetPass -Command $cmd -CaptureDebug:($VerboseDebug -eq $true) -RequireLogin:$DesktopLocal
+        & $assertTarget -BeforeSend
+        $t = Invoke-TelnetCommand -Host $telnetHost -Port $telnetPort -Password $telnetPass -Command $cmd -CaptureDebug:($VerboseDebug -eq $true) -RequireLogin
+        & $assertTarget
         if ($t.Success) {
             $resp = if ($t.Response) { $t.Response } else { 'command sent' }
             if ($VerboseDebug -and $t.Debug) {
@@ -12871,14 +13464,19 @@ function Invoke-ServerCommandText {
 
     # Minecraft console commands behave more reliably over stdin than ad-hoc RCON.
     # Keep explicit RCON command definitions intact, but prefer stdin for freeform UI text.
-    if (_TestProfileGame -Profile $profile -KnownGame 'Minecraft') {
+    if($selectedProtocol -in 'Telnet','REST','HTTPS API','Disabled' -or (!$selectedProtocol -and $telnetPass)){
+        return @{Success=$false;Message='No supported command for the selected transport.'}
+    }
+    if ($selectedProtocol -ne 'RCON' -and (_TestProfileGame -Profile $profile -KnownGame 'Minecraft')) {
         if($OperationContext){$OperationContext.TraceDecision('command-route-stdin-preferred',1)}
         if ($VerboseDebug) {
             $debug.Add("transport: STDIN (minecraft preferred)") | Out-Null
             $debug.Add("cmd: $cmd") | Out-Null
         }
         if($OperationContext){$OperationContext.TraceDecision('command-attempt-stdin',1)}
-        $stdinResult = Send-ServerStdin -Prefix $prefix -Command $cmd -ReturnDetail:($VerboseDebug -eq $true)
+        & $assertTarget -BeforeSend
+        $stdinResult = Send-ServerStdin -Prefix $prefix -Command $cmd -ReturnDetail:($VerboseDebug -eq $true) -OwnedOnly:$DesktopLocal -ExpectedEntry $selectedEntry
+        & $assertTarget
         if ($stdinResult -is [System.Collections.IDictionary]) {
             if ($VerboseDebug) {
                 $debug.Add("stdin method: $($stdinResult.Method)") | Out-Null
@@ -12907,7 +13505,7 @@ function Invoke-ServerCommandText {
     $rconPort = if ($null -ne $profile.RconPort)     { [int]$profile.RconPort } else { 25575 }
     $rconPass = if ($null -ne $profile.RconPassword) { $profile.RconPassword } else { '' }
 
-    if (-not [string]::IsNullOrWhiteSpace($rconPass) -and $rconPort -gt 0) {
+    if ($selectedProtocol -ne 'Console' -and -not [string]::IsNullOrWhiteSpace($rconPass) -and $rconPort -gt 0) {
         if($OperationContext){$OperationContext.TraceDecision('command-route-rcon',1)}
         _Log "[$($profile.GameName)] RCON (UI) -> ${rconHost}:${rconPort} commandCharacters=$($cmd.Length); text withheld" -Level DEBUG
         if ($VerboseDebug) {
@@ -12917,8 +13515,10 @@ function Invoke-ServerCommandText {
             $debug.Add("cmd: $cmd") | Out-Null
         }
         if($OperationContext){$OperationContext.TraceDecision('command-attempt-rcon',1)}
-        $r = Invoke-RconCommand -Host $rconHost -Port $rconPort -Password $rconPass -Command $cmd -CaptureDebug:($VerboseDebug -eq $true) -RequireLogin:$DesktopLocal
-        if($DesktopLocal -and $r.Success -and (!$r.Evidence.responseFrames -or $r.Evidence.invalidFrames -or $r.Evidence.responseEnd -in 'deadline','read_error')){
+        & $assertTarget -BeforeSend
+        $r = Invoke-RconCommand -Host $rconHost -Port $rconPort -Password $rconPass -Command $cmd -CaptureDebug:($VerboseDebug -eq $true) -RequireLogin
+        & $assertTarget
+        if($r.Success -and (!$r.Evidence.responseFrames -or $r.Evidence.invalidFrames -or $r.Evidence.responseEnd -in 'deadline','read_error')){
             return @{Success=$false;FailureKind=(Get-EccCommandFailure $r);Message='RCON response unconfirmed.'}
         }
         if ($r.Success) {
@@ -12944,7 +13544,10 @@ function Invoke-ServerCommandText {
         $debug.Add("cmd: $cmd") | Out-Null
     }
     if($OperationContext){$OperationContext.TraceDecision('command-route-stdin',1);$OperationContext.TraceDecision('command-attempt-stdin',1)}
-    $stdinResult = Send-ServerStdin -Prefix $prefix -Command $cmd -ReturnDetail:($VerboseDebug -eq $true)
+    if($selectedProtocol -eq 'RCON' -or (!$selectedProtocol -and $rconPass)){return @{Success=$false;Message='RCON unavailable for the selected profile.'}}
+    & $assertTarget -BeforeSend
+    $stdinResult = Send-ServerStdin -Prefix $prefix -Command $cmd -ReturnDetail:($VerboseDebug -eq $true) -OwnedOnly:$DesktopLocal -ExpectedEntry $selectedEntry
+    & $assertTarget
     if ($stdinResult -is [System.Collections.IDictionary]) {
         if ($VerboseDebug) {
             $debug.Add("stdin method: $($stdinResult.Method)") | Out-Null
@@ -12968,8 +13571,8 @@ function Invoke-ServerCommandText {
     }
     }
     catch {
-        try { _Log "[Invoke-ServerCommandText] Unhandled error: $_" -Level ERROR } catch { }
-        return $( $__eccDiagResult11 = @{ Success = $false; Message = "[ERROR] Command failed: $_"; Debug = @($debug) }; [Ecc.Diagnostics]::ResultObject($__eccDiagSpan11, $__eccDiagResult11); $__eccDiagResult11 )
+        try { _Log "[Invoke-ServerCommandText] Command delivery unconfirmed." -Level ERROR } catch { }
+        return $( $__eccDiagResult11 = @{ Success = $false; Message = "[ERROR] Delivery unconfirmed. Check server output before retrying."; Debug = @() }; [Ecc.Diagnostics]::ResultObject($__eccDiagSpan11, $__eccDiagResult11); $__eccDiagResult11 )
     }
 
         } catch {
@@ -13270,11 +13873,11 @@ function Test-StdInConnection {
 #  Lives here in ServerManager so it has direct access to all server functions
 # -----------------------------------------------------------------------------
 function Invoke-ProfileCommand {
-    param([string]$Prefix,[string]$CommandName,[hashtable]$SharedState=$null,[object]$OperationContext=$null,[switch]$DiscordReply)
+    param([string]$Prefix,[string]$CommandName,[hashtable]$SharedState=$null,[object]$OperationContext=$null,[switch]$DiscordReply,[hashtable]$PlayerRequest)
     $profileCommandClock=[Diagnostics.Stopwatch]::StartNew();$profileCommandResult=$null
     if($OperationContext){$OperationContext.TraceDecision('profile-command-start',1)}
     try{
-        $profileCommandResult=_InvokeEccProfileCommandCore -Prefix $Prefix -CommandName $CommandName -SharedState $SharedState -OperationContext $OperationContext -DiscordReply:$DiscordReply
+        $profileCommandResult=_InvokeEccProfileCommandCore -Prefix $Prefix -CommandName $CommandName -SharedState $SharedState -OperationContext $OperationContext -DiscordReply:$DiscordReply -PlayerRequest $PlayerRequest
         if($OperationContext){$OperationContext.TraceDecision($(if($profileCommandResult -and $profileCommandResult.Success){'profile-command-success'}else{'profile-command-failed'}),1)}
         return $profileCommandResult
     }catch{
@@ -13289,7 +13892,8 @@ function _InvokeEccProfileCommandCore {
         [string]$CommandName,
         [hashtable]$SharedState = $null,
         [object]$OperationContext = $null,
-        [switch]$DiscordReply
+        [switch]$DiscordReply,
+        [hashtable]$PlayerRequest
     )
 
     $prefix = $Prefix.ToUpper()
@@ -13417,6 +14021,18 @@ function _InvokeEccProfileCommandCore {
 
     $result    = $false
     $resultMsg = ''
+
+    if(Test-EccBackupCommand $CommandName){
+        return @{Success=$false; Message='ECC does not request server backups.'}
+    }
+    $sfProfile=($profile.SaveMethod -eq 'SatisfactoryApi' -or (_TestProfileGame $profile Satisfactory))
+    if (($sfProfile -and ($CommandName -eq 'save' -or
+        ($cmdType -in 'SendCommand','stdin','Rcon','Telnet' -and (
+            (Test-EccSatisfactorySaveCommand $CommandName) -or (Test-EccSatisfactorySaveCommand $cmdDef.Command) -or
+            (Test-EccSatisfactorySaveCommand $cmdDef.StdinCommand))))) -or
+        ($cmdType -eq 'SatisfactoryApi' -and (Test-EccSatisfactorySaveCommand $cmdDef.Function))) {
+        return @{ Success=$false; Message='Satisfactory manages autosaves. To save manually, use SaveGame followed by your chosen save name in the console.' }
+    }
 
     # These two templates define an interactive saveworld independently of
     # lifecycle saves. Keep Discord on its existing approved save policy.
@@ -13620,8 +14236,11 @@ function _InvokeEccProfileCommandCore {
             } else {
                 _Log "[$($profile.GameName)] RCON -> ${rconHost}:${rconPort} commandCharacters=$($rconCmd.Length); text withheld" -Level DEBUG
                 if($OperationContext){$OperationContext.TraceDecision('command-attempt-rcon',1)}
-                $playerAttempt=if((_TestProfileGame $profile Minecraft) -and ($CommandName -eq 'players' -or $rconCmd -eq 'list')){_StartPlayerPoll $state $prefix rcon}
-                $rconResult = Invoke-RconCommand -Host $rconHost -Port $rconPort -Password $rconPass -Command $rconCmd -RequireLogin:$manualWorldSave
+                $playerAttempt=if((_TestProfileGame $profile Minecraft) -and ($CommandName -eq 'players' -or $rconCmd -eq 'list')){_StartPlayerPoll $state $prefix rcon $PlayerRequest}
+                $rconResult = Invoke-RconCommand -Host $rconHost -Port $rconPort -Password $rconPass -Command $rconCmd -RequireLogin:($manualWorldSave -or $null -ne $playerAttempt)
+                if($playerAttempt -and $rconResult.Success -and (!$rconResult.Evidence.responseFrames -or $rconResult.Evidence.invalidFrames -or $rconResult.Evidence.responseEnd -in 'deadline','read_error')){
+                    $rconResult=@{Success=$false;Error='RCON player response unconfirmed.'}
+                }
                 if($playerAttempt -and !$rconResult.Success){_PlayerPollResult $state $prefix transport_failed rcon $playerAttempt}
                 if ($rconResult.Success) {
                     $result    = $true
@@ -13711,43 +14330,15 @@ function _InvokeEccProfileCommandCore {
                     if ((_TestProfileGame -Profile $profile -KnownGame 'Palworld') -and $CommandName -eq 'save') {
                         $resultMsg = "[SAVE] $($profile.GameName) - world saved successfully."
                     } elseif ((_TestProfileGame -Profile $profile -KnownGame 'Palworld') -and $CommandName -eq 'players') {
-                        $playerNames = @()
-                        try {
-                            if ($restResult -and $restResult.PSObject.Properties['players']) {
-                                foreach ($entry in @($restResult.players)) {
-                                    $name = $null
-                                    foreach ($candidate in @('name','playerName','nickname','steamName','username')) {
-                                        try {
-                                            if ($entry -and $entry.PSObject.Properties[$candidate] -and -not [string]::IsNullOrWhiteSpace("$($entry.$candidate)")) {
-                                                $name = "$($entry.$candidate)".Trim()
-                                                break
-                                            }
-                                        } catch { }
-                                    }
-                                    if (-not [string]::IsNullOrWhiteSpace($name)) { $playerNames += $name }
-                                }
-                                if (@($playerNames).Count -le 0) {
-                                    $playerCount = @($restResult.players).Count
-                                    if ($playerCount -le 0) {
-                                        $resultMsg = "[PLAYERS] $($profile.GameName) - no players online."
-                                    } else {
-                                        $resultMsg = "[PLAYERS] $($profile.GameName) - players online: $playerCount"
-                                    }
-                                } else {
-                                    $resultMsg = "[PLAYERS] $($profile.GameName) - online: $($playerNames -join ', ')"
-                                }
-                            } elseif ($restResult -is [System.Collections.IEnumerable] -and -not ($restResult -is [string])) {
-                                $playerCount = @($restResult).Count
-                                if ($playerCount -le 0) {
-                                    $resultMsg = "[PLAYERS] $($profile.GameName) - no players online."
-                                } else {
-                                    $resultMsg = "[PLAYERS] $($profile.GameName) - players online: $playerCount"
-                                }
-                            } else {
-                                $resultMsg = "[PLAYERS] $($profile.GameName) - player query completed."
-                            }
-                        } catch {
-                            $resultMsg = "[PLAYERS] $($profile.GameName) - player query completed."
+                        try{$roster=_GetPalworldRoster $restMeta.Body}catch{$roster=$null}
+                        if(!$roster){
+                            $result=$false
+                            $resultMsg="[ERROR] Incomplete Palworld roster. Refresh the player list."
+                        }elseif(!$roster.players.Count){
+                            $resultMsg="[PLAYERS] $($profile.GameName) - no players online."
+                        }else{
+                            $playerNames=@($roster.players|ForEach-Object {$_.name.Trim()})
+                            $resultMsg="[PLAYERS] $($profile.GameName) - online: $($playerNames -join ', ')"
                         }
                     } elseif ((_TestProfileGame -Profile $profile -KnownGame 'Palworld') -and ($CommandName -in @('status','info'))) {
                         $playerCount = $null
@@ -13809,13 +14400,13 @@ function _InvokeEccProfileCommandCore {
             } else {
                 _Log "[$($profile.GameName)] Telnet -> ${telnetHost}:${telnetPort} commandCharacters=$($telnetCmd.Length); text withheld" -Level DEBUG
                 if($OperationContext){$OperationContext.TraceDecision('command-attempt-telnet',1)}
-                $playerAttempt=if((_TestProfileGame $profile 7DaysToDie) -and $telnetCmd -eq 'listplayers'){_StartPlayerPoll $state $prefix telnet}
+                $playerAttempt=if((_TestProfileGame $profile 7DaysToDie) -and $telnetCmd -eq 'listplayers'){_StartPlayerPoll $state $prefix telnet $PlayerRequest}
                 $telnetResult = Invoke-TelnetCommand `
                     -Host      $telnetHost `
                     -Port      $telnetPort `
                     -Password  $telnetPass `
                     -Command   $telnetCmd `
-                    -RequireLogin:$manualWorldSave
+                    -RequireLogin:($manualWorldSave -or $null -ne $playerAttempt)
 
                 if($playerAttempt -and !$telnetResult.Success){_PlayerPollResult $state $prefix transport_failed telnet $playerAttempt}
                 if ($telnetResult.Success) {
@@ -13833,6 +14424,8 @@ function _InvokeEccProfileCommandCore {
                         }
                         if ($parsedPlayers.Available) {
                             _SetLatestPlayersSnapshot -Prefix $prefix -Names @($parsedPlayers.Names) -Count ([int]$parsedPlayers.Count) -SharedState $state -Source telnet -Attempt $playerAttempt
+                            $published=_PlayerEvidenceOwner $state $prefix
+                            if($published.Poll.Result -ne 'success' -or $published.Poll.RequestId -ne $playerAttempt.RequestId -or $published.Receipt.RequestId -ne $playerAttempt.RequestId){throw 'Player list is no longer current. Retry the query.'}
                             if ($state -and $state.ContainsKey('PlayerQueryState')) {
                                 $state.PlayerQueryState[$prefix] = [ordered]@{
                                     LastAttemptAt = Get-Date
@@ -13881,26 +14474,16 @@ function _InvokeEccProfileCommandCore {
             } else {
                 _Log "[$($profile.GameName)] SF API -> $sfFunc" -Level DEBUG
 
-                # SaveGame requires a SaveName parameter
-                $sfData = $null
-                if ($sfFunc -eq 'SaveGame') {
-                    $sfData = @{ SaveName = 'ecc_autosave' }
-                }
-
                 if($OperationContext){$OperationContext.TraceDecision('command-attempt-api',1)}
                 $r = Invoke-SatisfactoryApiRequest `
                     -Host     $sfHost `
                     -Port     $sfPort `
                     -Token    $sfToken `
-                    -Function $sfFunc `
-                    -Data     $sfData
+                    -Function $sfFunc
 
                 if ($r.Success) {
                     $result = $true
                     $resultMsg = switch ($sfFunc) {
-                        'SaveGame' {
-                            "[OK] $($profile.GameName) - world saved successfully."
-                        }
                         'QueryServerState' {
                             $players = 0
                             $sessionName = 'Unknown'

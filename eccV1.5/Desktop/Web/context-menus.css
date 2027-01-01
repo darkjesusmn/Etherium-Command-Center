@@ -20,3 +20,4 @@
 #eccContext .block,#serverActions .block{width:1.3em;height:1.3em;flex:none}
 #serverActions button:last-child:has(.icon){margin-bottom:.1rem}
 #eccContext button:disabled{cursor:default}
+

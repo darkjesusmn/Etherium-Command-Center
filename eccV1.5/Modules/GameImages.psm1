@@ -299,7 +299,9 @@ function Invoke-EccGameImageBuild {
     if (-not (Test-Path -LiteralPath $source -PathType Container)) { throw 'The profile game folder is unavailable. Choose its current folder.' }
     $eccRoot=Split-Path -Parent $script:ImageModuleRoot
     $cacheRoot=Join-Path $eccRoot 'Config\AssetCache'
-    $tempRoot=Join-Path $cacheRoot '_ImageBuild'
+    [Ecc.Diagnostics]::AssertPortableWrite($eccRoot,$cacheRoot)
+    if(-not ('Ecc.ConfigFiles' -as [type])){Add-Type -LiteralPath (Join-Path $script:ImageModuleRoot 'ConfigFiles.cs') -ErrorAction Stop}
+    $tempRoot=[Ecc.ConfigFiles]::GameWork($eccRoot,'Images')
     $stage=Join-Path $tempRoot ([guid]::NewGuid().ToString('N'))
     $items=@{}; $vehicles=@{}; $warnings=[Collections.Generic.List[string]]::new()
     $usedSource=$source
@@ -416,6 +418,8 @@ function Invoke-EccGameImageBuild {
         # Finish this installation once writes start; cancellation must not split image/manifest writes.
         if($State){$State.Committing=$true}
         $destination=Join-Path $cacheRoot $game
+        [Ecc.Diagnostics]::AssertPortableWrite($eccRoot,$destination)
+        [Ecc.Diagnostics]::AssertPortableWrite($cacheRoot,$destination)
         $imageReceipt.Phase='destination'
         [IO.Directory]::CreateDirectory($destination) | Out-Null
         $imageReceipt.Phase='install';$installClock=[Diagnostics.Stopwatch]::StartNew()
@@ -424,6 +428,7 @@ function Invoke-EccGameImageBuild {
             if($State -and $State.Operation){$State.Operation.Report('Installing images (finishing this commit before closing)', $count, $files.Count)}
             $relative=$file.FullName.Substring($stage.Length).TrimStart('\')
             $target=Join-Path $destination $relative
+            [Ecc.Diagnostics]::AssertPortableWrite($destination,$target)
             if ($relative.StartsWith('VehiclePreviews\') -and (Test-Path -LiteralPath $target)) { $imageReceipt.PreservedImages++;continue }
             $imageReceipt.ImageCopyAttempts++
             _ImageCopy $file.FullName $target; $count++;$imageReceipt.ImageCopyReturns++
@@ -437,6 +442,7 @@ function Invoke-EccGameImageBuild {
             $field=if ($kind -eq 'vehicles') { 'VehicleTextureByName' } elseif ($game -eq 'Hytale') { 'ItemIconByName' } else { 'ItemTextureByName' }
             $name=if ($kind -eq 'vehicles') { 'vehicle-texture-manifest.json' } elseif ($game -eq 'Hytale') { 'item-icon-manifest.json' } else { 'item-texture-manifest.json' }
             $manifestPath=Join-Path $destination $name
+            [Ecc.Diagnostics]::AssertPortableWrite($destination,$manifestPath)
             $merged=@{}
             if (Test-Path -LiteralPath $manifestPath) {
                 try { $old=Get-Content -LiteralPath $manifestPath -Raw|ConvertFrom-Json; foreach ($prop in $old.$field.PSObject.Properties) { $merged[$prop.Name]=$prop.Value };_TraceImageDecision $State 'image-manifest-read' $merged.Count } catch { _TraceImageDecision $State 'image-manifest-rebuild';$warnings.Add("Old $name could not be read; rebuilding its mapping.") }

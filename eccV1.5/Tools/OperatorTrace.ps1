@@ -2,16 +2,13 @@
 function Write-EccOperatorLog {
     param([string]$Action,[string]$Level,[string]$Message,[double]$Elapsed=0)
     try {
-        $dir=Join-Path (Split-Path -Parent $PSScriptRoot) 'Logs\Utilities'
+        # This journal can be the very first write, including on refusal.
+        . "$PSScriptRoot\EccUpdateBackup.ps1"
+        $portable=Split-Path -Parent $PSScriptRoot
+        Assert-EccToolRoot $portable
+        $dir=Join-Path $portable 'Logs\Utilities'
         $file=Join-Path $dir ('Operator-'+[datetime]::UtcNow.ToString('yyyyMMdd')+'.jsonl')
-        if($file -notmatch '^[a-z]:\\' -or [IO.DriveInfo]::new($file.Substring(0,3)).DriveType -ne 'Fixed'){return}
-        $part=$file.Substring(0,3)
-        foreach($name in $file.Substring(3).Split('\')){
-            $part=[IO.Path]::Combine($part,$name)
-            try{if([IO.File]::GetAttributes($part) -band [IO.FileAttributes]::ReparsePoint){return}}
-            catch [IO.FileNotFoundException]{continue}
-            catch [IO.DirectoryNotFoundException]{continue}
-        }
+        Assert-EccBackupPath $file
         [void][IO.Directory]::CreateDirectory($dir)
         $line=[ordered]@{utc=[datetime]::UtcNow.ToString('o');pid=$PID;action=$Action;level=$Level;message=$Message;ms=[math]::Round($Elapsed,2)
             request=$script:operatorRequest;parent=$script:operatorParent;source=$script:operatorSource;attempt=1;outcome=$script:operatorResult;queueMs=0;skipped=0;retries=0;drops=$script:operatorDrops}|ConvertTo-Json -Compress

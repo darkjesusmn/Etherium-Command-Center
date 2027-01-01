@@ -135,7 +135,8 @@
     const root=add(body,'section','mv-catalog')
     root.setAttribute('aria-label',title)
     const filters=add(root,'div','mv-filters')
-    const pane=add(root,'div','mv-pane'),left=add(pane,'div','mv-master')
+    const viewportBox=add(root,'div','mv-viewport')
+    const pane=add(viewportBox,'div','mv-pane'),left=add(pane,'div','mv-master')
     const summary=add(left,'div','mv-summary')
     add(summary,'strong','',title)
     const count=add(summary,'span')
@@ -207,11 +208,11 @@
       spacer.replaceChildren()
       lastFirst=lastEnd=-1
     }
-    function draw(force=false){
+    function draw(force=false,viewport){
       if(!visible.length||list.hidden)return
       // Read geometry before writing the spacer or its rows. When resizing
       // shortens the scroll range, account for the browser's pending clamp.
-      const viewport=list.clientHeight
+      viewport ??= list.clientHeight
       // Keep the pixel-to-index mapping stable during a drag. Recomputing
       // the pitch each frame replaced the visible slice at deep scroll offsets.
       const h=lastSize?height:Math.round(Math.max(68,Math.min(86,viewport/5)))
@@ -285,9 +286,17 @@
       return nearEnd
     }
     function showDetails(row){
-      detail.replaceChildren()
-      const banner=add(detail,'div','mv-banner')
-      if(art)mountScene(banner)
+      // Keep the large scene attached across keyboard selections and resizes.
+      // Replace every row-specific node, including any pending thumbnail.
+      let banner=detail.firstElementChild
+      if(banner?.classList.contains('mv-banner')){
+        while(detail.lastElementChild!==banner)detail.lastElementChild.remove()
+        for(const child of Array.from(banner.children))if(child!==scene)child.remove()
+      }else{
+        detail.replaceChildren()
+        banner=add(detail,'div','mv-banner')
+        if(art)mountScene(banner)
+      }
       identity(banner,row)
       const back=add(banner,'button','mv-back','List')
       back.type='button'
@@ -399,11 +408,43 @@
       })
     }
     // The observer is owned by this list. No global collection retains replaced windows.
-    const observer=new ResizeObserver(()=>{
+    let observedHeight=0
+    // Keep the outer frame live during a drag. Coalesce the two grids'
+    // geometry into a single pending update and always apply the latest size.
+    let size,pending
+    function fit(){
+      pending=0
       if(!root.isConnected)return
+      pane.style.width=size.width+'px'
+      pane.style.height=size.height+'px'
+    }
+    const band=w=>w>1000?2:w>710?1:0
+    const observer=new ResizeObserver(entries=>{
+      if(!root.isConnected)return
+      const box=entries.find(item=>item.target===viewportBox)
+      if(box){
+        const last=size
+        size=box.contentRect
+        // A pointer drag can cross a breakpoint twice in one gesture.
+        // Keep the same bounded cadence instead of forcing an extra reflow.
+        if(!last||!last.width||!last.height||
+            (band(last.width)!==band(size.width)&&!root.closest('.is-dragging'))||
+            Math.abs(size.width-last.width)>64||Math.abs(size.height-last.height)>64){
+          clearTimeout(pending)
+          fit()
+        }else if(!pending)pending=setTimeout(fit,32)
+      }
+      // Width changes reflow labels, but the virtual row pitch stays fixed.
+      // Consume the measured height before updating the scene.
+      const entry=entries.find(item=>item.target===list)
+      if(entry){
+        const viewport=Math.round(entry.contentRect.height)
+        if(viewport&&viewport!==observedHeight)draw(false,viewport)
+        observedHeight=viewport
+      }
       prepareScene()
-      if(list.clientHeight)draw()
     })
+    observer.observe(viewportBox)
     observer.observe(list)
     // A narrow reopened window can show only the detail pane.
     observer.observe(detail)

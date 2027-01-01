@@ -17,7 +17,8 @@ function _DiscordRequest {
         $request=ConvertFrom-Json -InputObject $Body
         if($null -eq $request.allowed_mentions.parse -or $request.allowed_mentions.parse.Count){throw 'Unexpected mentions'}
         $script:outgoing++
-        if($request.content -eq 'second channel'){$script:simulateOutage=$true}
+        if($channel -eq '200000000000000002' -and ([string]$request.content).Contains('[STARTING]')){$script:fixtureStarted=$true}
+        if($request.content -eq '[BOT] second channel'){$script:simulateOutage=$true}
         $sent=Row (100+$script:outgoing) $bot $request.content
         if($request.embeds){
             if(!$AttachPatch -or $request.attachments[0].filename -ne 'patchy.png'){throw 'Missing artwork'}
@@ -37,7 +38,10 @@ function _DiscordRequest {
     if($Path -notlike '*&after=*'){
         $rows=@((Row 1 $sender '!FIX start'))
     }elseif($Path.EndsWith('&after=1')){
-        $rows=@((Row 2 $other '!FIX start'),(Row 3 $sender 'hello'),(Row 4 $sender '!FIX start'),(Row 5 $sender '!FIX stop'))
+        $rows=@((Row 2 $other '!FIX start'),(Row 3 $sender 'hello'),(Row 4 $sender '!FIX start'))
+    }elseif($Path.EndsWith('&after=4') -and $script:fixtureStarted){
+        $rows=@((Row 5 $sender '!FIX stop'))
     }else{$rows=@()}
     ConvertTo-Json -InputObject $rows -Depth 5 -Compress
 }
+

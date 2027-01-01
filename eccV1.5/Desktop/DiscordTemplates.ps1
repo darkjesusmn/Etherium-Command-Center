@@ -33,6 +33,9 @@ function New-DesktopDiscordResponse($context,$snapshot){
         $event='save_sent'
     }elseif($kind -eq 'Stop'){
         $event='stopped'
+    }elseif($row.unknown){
+        $context.template='error'
+        return "[STATUS] $key process status is unconfirmed. Check Server Control in ECC."
     }elseif($row.launcherPending){
         $context.template='launcherPending'
         return "[STATUS] $key is offline. ECC is waiting for the launcher to exit before allowing another start."
@@ -49,6 +52,7 @@ function New-DesktopDiscordResponse($context,$snapshot){
         $event='restarted'
     }elseif($kind -eq 'Players'){
         if($null -eq $row.players){$context.template='unknownPlayers';return "[PLAYERS] $name has no recent player count. Refresh Players in ECC."}
+        if($row.rosterComplete -eq $false){$context.template='unknownPlayers';return "[PLAYERS] $name reported $($row.players) connections. Current occupancy is unverified."}
         if(!$row.players){$event='players_none'}
         else{
             $event='players_list'
@@ -63,7 +67,8 @@ function New-DesktopDiscordResponse($context,$snapshot){
         $values.Pid=[int]$row.pid
         $elapsed=[datetimeoffset]::UtcNow-[datetimeoffset]::FromUnixTimeMilliseconds($row.started)
         $values.Uptime=('{0}d {1:00}:{2:00}:{3:00}' -f $elapsed.Days,$elapsed.Hours,$elapsed.Minutes,$elapsed.Seconds)
-        if($null -ne $row.players){$values.StatusDetail="Players: $($row.players)."}
+        if($row.rosterComplete -eq $false){$values.StatusDetail="Reported connections: $($row.players). Current occupancy is unverified."}
+        elseif($null -ne $row.players){$values.StatusDetail="Players: $($row.players)."}
     }
     $context.parts=@{event=$event}
     $text=New-DiscordGameMessage -Profile $public -Prefix $key -Event $event -Values $values -DesktopParts $context.parts
@@ -122,24 +127,38 @@ function Test-DesktopReadyLine($game,[string]$line){
 
 function Update-DesktopDiscordReadiness($packet,[datetime]$now=[datetime]::UtcNow){
     foreach($row in $packet.servers){
-        if(!$row.online -or $row.unknown -or $row.launcherPending){continue}
+        if(!$row.online -or $row.unknown -or $row.launcherPending -or $row.shutdown){continue}
         $key=$row.prefix
         $entry=$state.RunningServers[$key]
         if(!$entry.DesktopReadyDeadline -or $entry.DesktopReadyReported -or $row.pid -ne $entry.Pid){continue}
+        if($null -ne $row.started -and $row.started -ne ([DateTimeOffset]$entry.StartTime).ToUnixTimeMilliseconds()){continue}
+        if($entry.DesktopGameIdentity -and $row.gameIdentity -cne $entry.DesktopGameIdentity){continue}
         if($now -ge $entry.DesktopReadyDeadline){
             $entry.DesktopReadyReported=$true
+            $row.starting=$false
+            $row.readyExpired=$true
+            $row.joinable=$false
             Add-DesktopDiscordNotice $key $entry 'ReadyTimeout' 'Startup readiness timed out. Check ECC before connecting.' $packet
             continue
         }
         $game=$state.Profiles[$key].KnownGame
         # Only confirmed, fresh adapter responses qualify. Observed joins,
         # a running PID and historical log batches cannot establish readiness.
-        $ready=if($game -eq 'Hytale'){$row.login.joinable -eq $true}
-            elseif($game -eq 'Palworld'){$entry.DesktopRoster -and $entry.DesktopRoster.Observed -ge $entry.StartTime -and $entry.DesktopRoster.Until -gt $now}
+        $ready=if($game -eq 'Hytale'){$row.login.state -eq 'Succeeded' -and $row.login.joinable -eq $true}
+            elseif($game -eq 'Palworld'){
+                $roster=$entry.DesktopRoster
+                $roster -is [hashtable] -and $roster.ContainsKey('Count') -and $roster.Count -is [int] -and $roster.Count -ge 0 -and
+                    $roster.Observed -is [datetime] -and $roster.Observed -ge $entry.StartTime -and
+                    $roster.Observed -le $now -and $roster.Observed -gt $now.AddSeconds(-30) -and $roster.Until -is [datetime] -and $roster.Until -gt $now -and
+                    (!$entry.DesktopGameIdentity -or $roster.gameIdentity -ceq $entry.DesktopGameIdentity) -and
+                    (!$entry.DesktopActivityAt -or $entry.DesktopActivityAt -lt $roster.Observed) -and $row.rosterComplete -eq $true
+            }
             else{$entry.DesktopReadyEvidence}
         if(!$ready){continue}
         $entry.DesktopReadyConfirmed=$true
         $entry.DesktopReadyReported=$true
+        $row.starting=$false
+        $row.joinable=$true
         Add-DesktopDiscordNotice $key $entry 'Joinable' '[JOINABLE] Server is ready to join.' $packet
     }
 }

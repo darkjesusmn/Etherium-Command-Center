@@ -75,3 +75,4 @@ assert.deepEqual(renamed.view(),['new','other'])
 renamed.ui.showLogs('Minecraft [C]')
 assert.deepEqual(renamed.view(),['new'])
 console.log('PASS synthetic same-game clear, parked and queued rows, scroll writes, post-reload prefix isolation')
+

@@ -36,6 +36,18 @@ function Start-EccPzLifecycleRequest {
     try {
         if($SharedState.AppClosing){return @{Accepted=$false;Reason='ECC is closing; new PZ requests are refused.'}}
         if($SharedState.PzLifecycleRequest){return @{Accepted=$false;Reason=('PZ '+$SharedState.PzLifecycleRequest.Action+' is already pending. Cancel it in Operations before requesting another action.')}}
+        # Capture the selected launch before yielding to the operation queue.
+        # The worker still validates the native process and writer on each send.
+        $entry=$SharedState.RunningServers[$key]
+        $profile=$SharedState.Profiles[$key]
+        $sourceInfo=if($SharedState.GameLogSources){$SharedState.GameLogSources[$key]}
+        if(!$entry.Pid -or !$profile -or !$entry.Process -or !$SharedState.StdinHandles[$key]){
+            return @{Accepted=$false;Reason='The selected PZ launch is no longer available. Refresh server status.'}
+        }
+        $target=@{Entry=$entry;Process=$entry.Process;ProcessId=$entry.Pid;StartTime=$entry.StartTime;Profile=$profile
+            Stdin=$SharedState.StdinHandles[$key];LogIdentity=$sourceInfo.Identity;Files=@($sourceInfo.Files)
+            ProfileSchedule=$profile.ScheduledRestartEnabled;Schedule=$SharedState.Settings.ScheduledRestartEnabled
+            Interval=$SharedState.Settings.ScheduledRestartHours}
         # Only one long PZ request occupies the two-slot general worker pool. The
         # other slot remains available; competing profiles get explicit feedback.
         $slot=[hashtable]::Synchronized(@{Prefix=$key;Action=$Action;Source=$Source;Operation=$null;NoticePublication='Pending'})
@@ -49,14 +61,14 @@ function Start-EccPzLifecycleRequest {
             Import-Module (Join-Path (Split-Path $Arguments.Module) Logging.psm1) -ErrorAction Stop
             Import-Module (Join-Path (Split-Path $Arguments.Module) ProfileManager.psm1) -ErrorAction Stop
             $Operation.Report('Checking PZ players before the lifecycle request')
-            Invoke-EccPzLifecycleWorker -SharedState $Arguments.State -Prefix $Arguments.Prefix -Action $Arguments.Action -Source $Arguments.Source -Coordinator $Arguments.State.PzLifecycleCoordinator -OperationContext $Operation -IdlePolicy $Arguments.IdlePolicy
+            Invoke-EccPzLifecycleWorker -SharedState $Arguments.State -Prefix $Arguments.Prefix -Action $Arguments.Action -Source $Arguments.Source -Coordinator $Arguments.State.PzLifecycleCoordinator -OperationContext $Operation -IdlePolicy $Arguments.IdlePolicy -ExpectedRequest $Arguments.Target
         }
         if($Source -ne 'Idle'){$IdlePolicy=$null}
         elseif(-not $IdlePolicy){
             $idleProfile=$SharedState.Profiles[$key]
             $idlePolicy=@{Profile=$idleProfile;StartupMinutes=[string]$idleProfile.ShutdownIfNoPlayersAfterStartupMinutes;EmptyMinutes=[string]$idleProfile.ShutdownIfEmptyAfterLastPlayerLeavesMinutes}
         }
-        $requestArgs=@{Module=(Join-Path $PSScriptRoot PzLifecycleWorker.psm1);State=$SharedState;Prefix=$key;Action=$Action;Source=$Source;IdlePolicy=$idlePolicy}
+        $requestArgs=@{Module=(Join-Path $PSScriptRoot PzLifecycleWorker.psm1);State=$SharedState;Prefix=$key;Action=$Action;Source=$Source;IdlePolicy=$idlePolicy;Target=$target}
         $admission=$SharedState.EccOperations.Manager.Submit(($Action+' '+$SharedState.Profiles[$key].GameName),'server:'+$key,$work.ToString(),$requestArgs,$true,[Ecc.Diagnostics]::CurrentId)
         if(-not $admission.Accepted){return @{Accepted=$false;Reason=$admission.Reason}}
         $operation=$admission.Operation

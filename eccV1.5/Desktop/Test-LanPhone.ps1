@@ -1,6 +1,12 @@
 # Isolated protocol fixture. Synthetic LAN accounts only. No listener, worker, game or network.
 $ErrorActionPreference='Stop'
 $phone=Get-Content -LiteralPath "$PSScriptRoot/Host/LanPhone.cs" -Raw
+$adapter=Get-Content -LiteralPath "$PSScriptRoot/Host/MaintenanceAdapter.cs" -Raw
+$identity=$adapter.Substring($adapter.IndexOf('internal static MaintenanceTarget MaintenanceIdentity')).Split('internal async Task<MaintenanceTarget[]> MaintenanceTargets')[0]
+$exclusive=$adapter.Substring($adapter.IndexOf('private static MaintenanceTarget ExclusiveTarget')).Split('private async Task<JsonElement> MaintenanceRequest')[0]
+$storage=(Get-Content "$PSScriptRoot/../Docs/Names-06/Endpoint/Storage.cs" -Raw).Split('namespace Ecc.Desktop;')[1]
+$env:TEST_ECC_ASSEMBLY=(Resolve-Path "$PSScriptRoot/Host/bin/Portable/Ecc.Desktop.dll").Path
+$agentUpdate=(Get-Content -LiteralPath "$PSScriptRoot/Host/AgentUpdate.cs" -Raw).Split('namespace Ecc.Desktop;')[1]
 $accounts=(Get-Content -LiteralPath "$PSScriptRoot/Host/LanAccounts.cs" -Raw).Split('namespace Ecc.Desktop;')[1]
 $records=(Get-Content -LiteralPath "$PSScriptRoot/Host/MaintenancePlan.cs" -Raw).Split('namespace Ecc.Desktop;')[1].Split('internal sealed record MaintenanceView')[0]
 Add-Type -IgnoreWarnings -WarningAction SilentlyContinue -TypeDefinition (@"
@@ -14,25 +20,31 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 $phone
+$agentUpdate
 $accounts
 $records
+$storage
+internal sealed class MaintenanceRefusal(string reason):InvalidOperationException(reason);
+internal sealed partial class ServerChannel {
+    $identity
+    $exclusive
+}
 "@ + @'
 internal enum MaintenanceReadiness {Ready}
 internal static class DesktopTrace {internal static void Log(string a,string b,string c,double d=0){}}
 internal sealed partial class ServerChannel {
     bool MaintenanceHeld,Exiting,PausedForRecovery,UpdateClosing,LostWorker,planningClosed;
     string[] recoveryKeys=[];
-    List<string> stagedUpdates=[];
-    int pending=1,stops,installs;
+    int pending=1,stops,requests;
     CancellationToken shutdown;
-    bool changed,failed,occupied;
+    bool changed,occupied,shared;
     Action? afterCheck;
     int occupiedPolls;
     bool InUse(string key)=>false;
     MaintenanceReadiness CheckMaintenanceAccess()=>MaintenanceReadiness.Ready;
     string revision=new('A',64);
-    MaintenanceTarget MaintenanceIdentity(JsonElement row)=>new("PZ",revision,row.GetProperty("pid").GetInt32(),4);
     Task<JsonElement> MaintenanceRequest(object request,CancellationToken token,Action<JsonElement>? observe=null,Action? beforeDispatch=null){
+        requests++;
         beforeDispatch?.Invoke();
         var args=JsonSerializer.SerializeToElement(request);
         if(occupied&&args.GetProperty("action").ValueEquals("Players"))occupiedPolls++;
@@ -42,16 +54,12 @@ internal sealed partial class ServerChannel {
             stops++;
         }
         observe?.Invoke(JsonSerializer.SerializeToElement(new{result=new{pending=false}}));
-        if(args.GetProperty("action").GetString() is "Players" or "Preflight")afterCheck?.Invoke();
+        if(args.GetProperty("action").ValueEquals("Players"))afterCheck?.Invoke();
         long now=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        return Task.FromResult(JsonSerializer.SerializeToElement(new[]{new{knownGame="ProjectZomboid",prefix="PZ",pid=changed?2:1,
-            players=occupied?1:0,rosterComplete=true,playersObserved=now,playersUntil=now+10000}}));
-    }
-    Task MaintenanceHytale(MaintenanceStep step,bool install,string area,CancellationToken token){
-        if(!install||step.Prefix!="HY"||step.Revision!=revision)throw new Exception();
-        installs++;
-        if(failed)throw new Exception();
-        return Task.CompletedTask;
+        return Task.FromResult(JsonSerializer.SerializeToElement(new object[]{new{knownGame="ProjectZomboid",prefix="PZ",pid=changed?2:1,
+            online=true,started=4,gameIdentity=changed?"2:4":"1:4",profileRevision=revision,
+            players=occupied?1:0,rosterComplete=true,playersObserved=now,playersUntil=now+10000},
+            new{prefix="OTHER",pid=3,gamePids=new[]{shared?1:3}}}));
     }
     internal async Task CheckFixture(string root){
         var store=new LanAccounts(root);
@@ -77,6 +85,14 @@ internal sealed partial class ServerChannel {
         await Refused(()=>Call("review",new{mode="empty",revision=new string('B',64)}));
         await Refused(()=>Call("review",new{mode="command",revision}));
         async Task<string> Review()=> (await Call("review",empty)).GetProperty("id").GetString()!;
+        shared=true;
+        await Refused(()=>Call("review",empty));
+        shared=false;
+        var collision=await Review();
+        shared=true;
+        if(!(await Call("approve",new{id=collision})).GetProperty("state").ValueEquals("unconfirmed")||stops!=0)
+            throw new Exception("Shared process accepted");
+        shared=false;
         var expired=await Review();
         var id=await Review();
         await Refused(()=>Call("approve",new{id=expired}));
@@ -106,20 +122,37 @@ internal sealed partial class ServerChannel {
         if(stops!=0||occupiedPolls!=1||!(await Call("result",new{})).GetProperty("state").ValueEquals("cancelled"))
             throw new Exception("Cancelled last-player stop was replayed");
         await Refused(()=>Call("approve",new{id}));
-        // Revoke an approved device after the worker checks the roster or
-        // package target, immediately before a stop or install could start.
-        foreach(var mode in new[]{"empty","update"}){
-            var prefix=mode=="empty"?"PZ":"HY";
-            id=(await Call("review",new{mode,revision},prefix)).GetProperty("id").GetString()!;
-            afterCheck=Revoke;
-            var result=await Call("approve",new{id},prefix);
-            afterCheck=null;
-            if(store.Resolve(token)!=null||stops!=0||installs!=0||!result.GetProperty("state").ValueEquals("unconfirmed"))
-                throw new Exception("Revocation during "+mode);
-            token=SignIn();
-            owner=store.Resolve(token)!;
-        }
+        // Revoke after the roster check, immediately before the PZ stop.
         id=await Review();
+        afterCheck=Revoke;
+        var result=await Call("approve",new{id});
+        afterCheck=null;
+        if(store.Resolve(token)!=null||stops!=0||!result.GetProperty("state").ValueEquals("unconfirmed"))
+            throw new Exception("Revocation during PZ stop");
+        token=SignIn();
+        owner=store.Resolve(token)!;
+        id=await Review();
+        // A retired update cannot create a review, reuse a real PZ ticket
+        // on HY, or affect the pending stop on the original profile.
+        var before=requests;
+        try{
+            await Call("review",new{mode="update",revision},"HY");
+            throw new Exception("Hytale review accepted");
+        }catch(InvalidDataException ex)when(ex.Message==HytaleManualUpdate&&ex.Message.Contains("official downloader")){}
+        await Refused(()=>Call("approve",new{id},"HY"));
+        if(!(await Call("result",new{},"HY")).GetProperty("state").ValueEquals("none")||requests!=before||stops!=0)
+            throw new Exception("Hytale request created a job or contacted the worker");
+        // Simulate a matching legacy review that cannot be created by today's UI or backend.
+        var stale=new PhoneJob(owner.Username,owner.Device,"update",new MaintenanceTarget("HY",revision,0,0));
+        phoneJobs["HY"]=stale;
+        try{
+            var rejected=await Call("approve",new{id=stale.Id},"HY");
+            if(!rejected.GetProperty("state").ValueEquals("unconfirmed"))
+                throw new Exception("Legacy update approval was not rejected");
+        }catch(InvalidDataException ex)when(ex.Message==HytaleManualUpdate){}
+        catch(InvalidOperationException){}
+        if(requests!=before||stops!=0||stale.State is "waiting" or "running" or "confirmed")
+            throw new Exception("Stale Hytale ticket caused a worker request or action");
         await Call("approve",new{id});
         await Refused(()=>Call("approve",new{id}));
         if(stops!=1)throw new Exception("Stop count");
@@ -127,14 +160,6 @@ internal sealed partial class ServerChannel {
             if(PhoneEmptyRoster(JsonSerializer.SerializeToElement(new{players=count,rosterComplete=complete,playersObserved=at,playersUntil=until}),1,20000,out _))
                 throw new Exception("Unsafe empty roster");
         }
-        foreach(var fail in new[]{true,false}){
-            failed=fail;
-            id=(await Call("review",new{mode="update",revision},"HY")).GetProperty("id").GetString()!;
-            await Call("approve",new{id},"HY");
-            await Refused(()=>Call("approve",new{id},"HY"));
-            if(!(await Call("result",new{},"HY")).GetProperty("state").ValueEquals(fail?"unconfirmed":"confirmed"))throw new Exception("Update result");
-        }
-        if(installs!=2)throw new Exception("Update count");
     }
 }
 public static class PhoneFixture {public static void Run(string root)=>new ServerChannel().CheckFixture(root).GetAwaiter().GetResult();}
@@ -148,4 +173,6 @@ try {
     if(Test-Path -LiteralPath "$root/Config"){[IO.Directory]::Delete("$root/Config")}
     [IO.Directory]::Delete($root)
 }
-'PASS LAN owner review, roles, replay, session binding, device revocation before stop/install, cancellation, pinned roster, failed update and reviewed retry'
+'PASS LAN PZ owner review, roles, replay, session binding, device revocation before stop, cancellation and pinned roster'
+'PASS Shared process refused both at review and after approval'
+'PASS LAN Hytale review requires manual download, no job or worker requests, cross-profile and seeded legacy approvals blocked, pending PZ stop preserved'

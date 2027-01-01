@@ -390,3 +390,8 @@ Recover ECC.cmd
 Desktop/Host/StorageGameFolders.cs
 Desktop/Host/StorageInventory.cs
 Desktop/Host/StoragePolicy.cs
+Desktop/Host/LanMdns.cs
+Desktop/Host/LanPublication.cs
+Desktop/Host/PortableWrites.cs
+Desktop/Test-StorageGuards.ps1
+Docs/Hytale-02/Classic/Fixture.cs

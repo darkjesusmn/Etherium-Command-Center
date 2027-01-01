@@ -16,7 +16,7 @@ window.eccFieldHelp?.register('layout',{
   const layoutKey=p=>window.eccLan?'ecc.lan.layout.'+JSON.stringify([window.eccLan.state.username,p.id,p.prefix]):id(p)
   const log=(level,detail,duration)=>window.eccDiagnostic(level,'Desktop personalization',detail,duration)
   function failure(){
-    log('CONTEXT','ECC could not confirm the saved desktop positions. Changes may last only until this window closes.');log('ERROR','Layout storage unavailable. Check Config folder access or browser storage and reopen Desktop personalization.')
+    log('CONTEXT','ECC could not confirm the saved desktop positions. Changes may last only until this window closes.');log('ERROR','Layout storage unavailable. Check Config folder access and reopen Desktop personalization.')
     record('Desktop layout storage unavailable. Changes may only last until this window closes.','ERROR','Program')
   }
   async function load(bridge){
@@ -34,13 +34,7 @@ window.eccFieldHelp?.register('layout',{
   }
   function get(p=sim){
     const key=layoutKey(p)
-    if(!layouts.has(key)){
-      let value
-      if(window.eccLan||!nativeProfiles){
-        try{value=JSON.parse(window.eccLan?sessionStorage.getItem(key):localStorage.getItem('ecc.layout.'+key))}catch{failure()}
-      }
-      layouts.set(key,value&&typeof value==='object'&&!Array.isArray(value)?value:{})
-    }
+    if(!layouts.has(key))layouts.set(key,{})
     return layouts.get(key)
   }
   async function save(p=sim){
@@ -48,10 +42,10 @@ window.eccFieldHelp?.register('layout',{
     log('DEBUG','Saving the changed profile layout.')
     try{
       const key=layoutKey(p), layout=get(p)
-      if(window.eccLan)sessionStorage.setItem(key,JSON.stringify(layout))
-      else if(nativeProfiles)await request('layout.save',{id:key,layout})
-      else localStorage.setItem('ecc.layout.'+key,JSON.stringify(layout))
-      log('CONTEXT','Saved the profile layout.')
+      if(!window.eccLan&&nativeProfiles){
+        await request('layout.save',{id:key,layout})
+        log('CONTEXT','Saved the profile layout.')
+      }else log('CONTEXT','Layout changes last until this page closes or reloads.')
     }catch{failure()}
     finally{log('PERF','Profile layout save attempt.',performance.now()-start)}
   }
@@ -77,7 +71,7 @@ window.eccFieldHelp?.register('layout',{
       <button>Auto-arrange icons</button><button>Reset desktop layout</button>
       <p>Reset restores icon visibility, size and placement, plus window positions and sizes for this profile.</p></article>
       <article><h3>Visible shortcuts</h3><div class="personal-tools"></div></article></div>
-      <p>${window.eccLan?'Changes last for this browser tab and account.':nativeProfiles?'Changes save automatically in ECC.':'Preview changes save in this browser.'} Drag icons or use Alt + arrow keys on the desktop. Right-click the wallpaper for quick settings.</p>`
+      <p>${window.eccLan?'Changes last until you reload or close this page.':nativeProfiles?'Changes save automatically in ECC.':'Preview changes last until you reload or close this page.'} Drag icons or use Alt + arrow keys on the desktop. Right-click the wallpaper for quick settings.</p>`
     const [picker,size,wallpaper]=settingsPage.querySelectorAll('select')
     const [open,arrange,restore]=settingsPage.querySelectorAll('button')
     const snap=settingsPage.querySelector('input'), list=settingsPage.querySelector('.personal-tools')
@@ -90,7 +84,7 @@ window.eccFieldHelp?.register('layout',{
     for(const profile of profiles)picker.add(new Option(profile.name+' · '+profile.profile,id(profile)))
     picker.value=id(profiles.includes(sim)?sim:profiles[0])
     const guidance=window.eccFieldHelp
-    guidance?.(picker,'layoutServer',{note:window.eccLan?'Changes last for this account and browser tab.':'Changes save automatically.'})
+    guidance?.(picker,'layoutServer',{note:window.eccLan||!nativeProfiles?'Changes last until you reload or close this page.':'Changes save automatically.'})
     guidance?.(size,'layoutSize')
     guidance?.(snap,'layoutSnap')
     guidance?.(wallpaper,'layoutWallpaper')

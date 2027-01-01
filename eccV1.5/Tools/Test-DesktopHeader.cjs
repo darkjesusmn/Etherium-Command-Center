@@ -46,3 +46,4 @@ assert.equal(picker.disabled,true)
 send()
 assert.equal(picker.disabled,false)
 console.log('PASS desktop host strip fixture')
+

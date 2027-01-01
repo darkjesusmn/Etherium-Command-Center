@@ -18,10 +18,8 @@ internal sealed partial class ServerChannel
     {
         if(planningClosed||Exiting||UpdateClosing||PausedForRecovery||LostWorker)
             return MaintenanceReadiness.Unavailable;
-        // A staged update can require a manual stop. Holding the server while
-        // waiting for that operation would make both workflows wait forever.
         if(Volatile.Read(ref delayed)!=0||manualTargets.Count!=0||updating.Count!=0||
-           stagedUpdates.Count!=0||recoveryKeys.Length!=0)return MaintenanceReadiness.Conflict;
+           recoveryKeys.Length!=0)return MaintenanceReadiness.Conflict;
         return DispatchBusy||toolSlots.CurrentCount!=3||hytaleJobs.Count!=0?
             MaintenanceReadiness.Wait:MaintenanceReadiness.Ready;
     }
@@ -60,7 +58,9 @@ internal sealed partial class ServerChannel
         foreach(var row in rows.EnumerateArray()){
             if(!selected.Remove(row.GetProperty("prefix").GetString()??"",out var actual)||
                actual.Revision!=row.GetProperty("revision").GetString()||actual.Pid!=row.GetProperty("pid").GetInt32()||
-               actual.Started!=row.GetProperty("started").GetInt64())throw new InvalidOperationException(issue);
+               actual.Started!=row.GetProperty("started").GetInt64()||
+               !row.TryGetProperty("gameIdentity",out var identity)||identity.GetString()!=actual.GameIdentity)
+                throw new InvalidOperationException(issue);
         }
     }
 

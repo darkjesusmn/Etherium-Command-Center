@@ -76,11 +76,7 @@
           notice.textContent=receipt?.saved?'Exported '+exported.length+' custom replies.':'Export canceled.'
           return
         }
-        const url=URL.createObjectURL(new Blob([JSON.stringify({format:'ecc-replies-v1',rules:exported})],{type:'application/json'}))
-        const a=document.createElement('a');a.href=url;a.download='ECC-replies.json';a.click()
-        setTimeout(()=>URL.revokeObjectURL(url),30000)
-        notice.textContent='Prepared '+exported.length+' rules for download. Keep private replies in a safe location.'
-        log('CONTEXT','Prepared a custom reply export without bot settings.')
+        notice.textContent='Use ECC Desktop to export replies into ECC Exports.'
       }catch{notice.textContent='Could not prepare the reply file.';log('ERROR','Reply export failed.')}
       finally{root.inert=false;log('PERF','Prepared reply export',performance.now()-started)}
     }).disabled=!items.length

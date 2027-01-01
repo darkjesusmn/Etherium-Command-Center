@@ -4,10 +4,19 @@ using System.Text.RegularExpressions;
 
 namespace Ecc.Desktop;
 
-internal sealed record MaintenanceTarget(string Prefix,string Revision,int Pid,long Started);
+internal sealed record MaintenanceTarget(string Prefix,string Revision,int Pid,long Started,string GameIdentity="")
+{
+    // A wrapper and its child may coincide within one profile only.
+    internal int GamePid=>int.TryParse(GameIdentity?.Split(':')[0],out var pid)?pid:Pid;
+    internal bool Owns(int pid)=>pid==Pid||pid==GamePid;
+    internal bool Overlaps(MaintenanceTarget other)=>Owns(other.Pid)||Owns(other.GamePid);
+}
 internal sealed record MaintenanceStep(string Prefix,string Revision,string Kind,int Minutes,
-    bool Discord,bool Players,bool Update,bool Backup,int Pid,long Started);
-internal sealed record MaintenanceResult(bool Ok,string Message,int Pid=0,long Started=0,bool NoSaveCommand=false);
+    bool Discord,bool Players,bool Update,bool Backup,int Pid,long Started,string GameIdentity="")
+{
+    internal const string ManualUpdate="Use the game vendor installer outside ECC, then refresh the existing server files.";
+}
+internal sealed record MaintenanceResult(bool Ok,string Message,int Pid=0,long Started=0,bool NoSaveCommand=false,string GameIdentity="");
 internal sealed record MaintenanceView(string id,string status,string prefix,long due,int minutes,string[] targets,
     string step,string current,int completed,int total,long waitUntil,string message,
     bool discord,bool players,bool update,bool backup,int confirmedStops,int confirmedStarts,string[] noSaveCommand);
@@ -48,6 +57,7 @@ internal sealed class MaintenancePlan(string dataRoot,
         if(p.Players)list.Add("Notice");
         list.AddRange(["Save","Stop"]);
         if(p.Backup)list.Add("Backup");
+        // Keep historical step positions and shutdown counts when reviewing old receipts.
         if(p.Update)list.Add("Update");
         list.AddRange(["Verify","Start","Joinable"]);
         if(p.Discord)list.Add("Complete");
@@ -84,7 +94,7 @@ internal sealed class MaintenancePlan(string dataRoot,
     };
 
     private static string PreflightAdvice(string reason)=>reason switch{
-        "Select Hytale for automatic game updates."=>"Automatic updates require Hytale. Turn off updates or select a Hytale server.",
+        MaintenanceStep.ManualUpdate=>MaintenanceStep.ManualUpdate,
         "Backup checks need an existing local Hytale backup folder."=>"Backup verification requires a configured local Hytale backup folder.",
         "This game has no supported joinability check."=>"ECC cannot verify this game's startup. Use manual server control.",
         "Player notices are unavailable for this server."=>"Configure a supported chat command or turn off player notices.",
@@ -125,7 +135,9 @@ internal sealed class MaintenancePlan(string dataRoot,
             });
             plan=prior;
             if(prior is {Status:"Scheduled" or "Running" or "Countdown" or "Cancelling"})
-                await Commit(Review(prior,"Desktop session ended. Check the current step, server processes and notices. No action will repeat automatically."));
+                await Commit(Review(prior,prior.Update?
+                    "Legacy update paused. Check server processes, notices and installed files before recovery. "+MaintenanceStep.ManualUpdate:
+                    "Desktop session ended. Check the current step, server processes and notices. No action will repeat automatically."));
         }catch(Exception ex){Block(ex);}
         finally{loaded=true;}
     }
@@ -143,6 +155,7 @@ internal sealed class MaintenancePlan(string dataRoot,
         try{
             saved=await Task.Run(()=>{
                 var bytes=JsonSerializer.SerializeToUtf8Bytes(next);
+                StorageInventory.CheckOwnership(dataRoot);
                 var old=Read();
                 if(saved==null?old!=null:old==null||!old.AsSpan().SequenceEqual(saved))throw new IOException();
                 Directory.CreateDirectory(Path.GetDirectoryName(file)!);
@@ -152,6 +165,7 @@ internal sealed class MaintenancePlan(string dataRoot,
                         stream.Write(bytes);
                         stream.Flush(true);
                     }
+                    StorageInventory.CheckOwnership(dataRoot);
                     File.Move(temp,file,overwrite:old!=null);
                 }finally{if(File.Exists(temp))File.Delete(temp);}
                 return bytes;
@@ -170,20 +184,30 @@ internal sealed class MaintenancePlan(string dataRoot,
     private Plan Schedule(JsonElement input,MaintenanceTarget[] running)
     {
         const string issue="Choose a running profile, a start within one year and a countdown of 1 to 1440 whole minutes.";
+        static bool Allowed(JsonElement row,params string[] fields){
+            if(row.ValueKind!=JsonValueKind.Object)return false;
+            var remaining=new HashSet<string>(fields,StringComparer.Ordinal);
+            return row.EnumerateObject().All(pair=>remaining.Remove(pair.Name));
+        }
         bool Flag(string name,bool fallback)=>!input.TryGetProperty(name,out var value)?fallback:
             value.ValueKind is JsonValueKind.True or JsonValueKind.False?value.GetBoolean():throw new InvalidOperationException(issue);
         long now=Now;
-        if(input.ValueKind!=JsonValueKind.Object||
+        if(!Allowed(input,"op","prefix","due","minutes","discord","players","update","backup","targets")||
+           input.TryGetProperty("op",out var op)&&!op.ValueEquals("Schedule")||
+           input.TryGetProperty("targets",out var rows)&&(rows.ValueKind!=JsonValueKind.Array||
+               rows.EnumerateArray().Any(row=>!Allowed(row,"prefix","revision","pid","started","gameIdentity")))||
            !input.TryGetProperty("prefix",out var key)||key.ValueKind!=JsonValueKind.String||key.GetString() is not string prefix||
            !input.TryGetProperty("due",out var date)||date.ValueKind!=JsonValueKind.Number||!date.TryGetInt64(out long due)||
            due<now-60_000||due>now+365L*86_400_000||
            !input.TryGetProperty("minutes",out var time)||time.ValueKind!=JsonValueKind.Number||
            !time.TryGetInt32(out int minutes)||minutes is <1 or >1440)throw new InvalidOperationException(issue);
+        if(Flag("update",false))throw new InvalidOperationException(MaintenanceStep.ManualUpdate);
         var targets=running.Where(t=>prefix=="*"||t.Prefix==prefix).OrderBy(t=>t.Prefix,StringComparer.Ordinal).ToArray();
-        if(targets.Length is <1 or >256||!targets.All(Valid)||targets.DistinctBy(t=>t.Prefix).Count()!=targets.Length)
+        if(targets.Length is <1 or >256||!targets.All(Valid)||targets.DistinctBy(t=>t.Prefix).Count()!=targets.Length||
+           targets.Any(t=>running.Any(other=>t.Prefix!=other.Prefix&&t.Overlaps(other))))
             throw new InvalidOperationException("Refresh the running server list and check profile ownership before scheduling.");
         return new(Guid.NewGuid().ToString("N"),"Scheduled",prefix,due,minutes,targets,
-            Flag("discord",true),Flag("players",true),Flag("update",false),Flag("backup",false),0,0,
+            Flag("discord",true),Flag("players",true),false,Flag("backup",false),0,0,
             "Keep this ECC session running. The countdown begins after preflight and selected notices.");
     }
 
@@ -257,13 +281,13 @@ internal sealed class MaintenancePlan(string dataRoot,
             int n=p.Targets.Length,index=p.Done%n;
             var target=p.Targets[index];
             string kind=phases[p.Done/n];
-            var step=new MaintenanceStep(target.Prefix,target.Revision,kind,p.Minutes,p.Discord,p.Players,p.Update,p.Backup,target.Pid,target.Started);
+            var step=new MaintenanceStep(target.Prefix,target.Revision,kind,p.Minutes,p.Discord,p.Players,p.Update,p.Backup,target.Pid,target.Started,target.GameIdentity);
             executing=claimed=true;
             DesktopTrace.Log("DEBUG",Area,$"Claiming {kind} for [{target.Prefix}] before dispatch.");
             await Commit(p with {Status="Running",WaitUntil=0,Message="Checking the current step. Cancellation waits for its result."});
-            // Backup checks, joinability polling and updates can stop cooperatively. Other
+            // Backup checks and joinability polling can stop cooperatively. Other
             // effects, especially a graceful exit, must settle without interruption.
-            if(kind is "Backup" or "Joinable" or "Update")stopWaiting=CancellationTokenSource.CreateLinkedTokenSource(shutdown);
+            if(kind is "Backup" or "Joinable")stopWaiting=CancellationTokenSource.CreateLinkedTokenSource(shutdown);
             gate.Release();
             MaintenanceResult? result=null;
             string? refusal=null;
@@ -292,7 +316,7 @@ internal sealed class MaintenancePlan(string dataRoot,
                 return;
             }
             if(!result.Ok||kind=="Start"&&(result.Pid<=0||result.Started<=target.Started||
-                p.Targets.Take(index).Any(t=>t.Pid==result.Pid))){
+                p.Targets.Take(index).Any(t=>t.Overlaps(target with {Pid=result.Pid,GameIdentity=result.GameIdentity})))){
                 string label=kind=="Save"?"Save policy check":kind;
                 var advice=kind=="Preflight"?PreflightAdvice(result.Message):Unconfirmed(kind);
                 await Commit(Review(p,(Cancelling?"Cancellation requested. ":"")+$"{label} unconfirmed for {target.Prefix}. "+advice));
@@ -302,7 +326,7 @@ internal sealed class MaintenancePlan(string dataRoot,
                 p=p with {NoSaveCommand=[..p.NoSaveCommand??[],target.Prefix]};
             if(kind=="Start"){
                 var targets=p.Targets.ToArray();
-                targets[index]=target with {Pid=result.Pid,Started=result.Started};
+                targets[index]=target with {Pid=result.Pid,Started=result.Started,GameIdentity=result.GameIdentity};
                 p=p with {Targets=targets};
             }
             p=p with {Done=p.Done+1,Message=kind=="Save"?

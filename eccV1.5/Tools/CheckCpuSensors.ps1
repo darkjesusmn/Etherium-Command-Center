@@ -30,6 +30,10 @@ function New-EccCpuDiagnosticLegacy { New-Object LibreHardwareMonitor.PawnIo.Amd
 function Wait-EccCpuDiagnosticSample { Start-Sleep -Milliseconds 500 }
 function Write-EccCpuDiagnosticText {
     param([string]$Path,[object]$Text)
+    $portable=Split-Path -Parent $PSScriptRoot
+    Assert-EccToolRoot $portable
+    if([IO.Path]::GetDirectoryName($Path) -ine "$portable\Logs"){throw 'Use the portable ECC Logs folder.'}
+    Assert-EccBackupPath $Path
     $Text | Set-Content -LiteralPath $Path -Encoding UTF8 -ErrorAction Stop
 }
 
@@ -117,6 +121,14 @@ function Invoke-EccCpuSensorDiagnostic {
 }
 
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\EccUpdateBackup.ps1"
+$root = Split-Path -Parent $PSScriptRoot
+Assert-EccToolRoot $root
+Assert-EccBackupPath "$root\Modules\HardwareSensors\LibreHardwareMonitorLib.dll"
+$logDir = Join-Path $root 'Logs'
+foreach($name in 'cpu-detection-report.txt','cpu-sensor-registers.txt','cpu-sensor-diagnostic.json'){
+    Assert-EccBackupPath "$logDir\$name"
+}
 $operatorTraceFile=Join-Path $PSScriptRoot OperatorTrace.ps1
 $operatorAction='Check processor temperature sensors'
 $operatorClock=$null
@@ -126,15 +138,14 @@ if(Test-Path -LiteralPath $operatorTraceFile){
     $operatorClock=Start-EccOperatorLog $operatorAction
 }
 try {
-$root = Split-Path -Parent $PSScriptRoot
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $admin) {
-    Start-Process powershell.exe -Verb RunAs -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $PSCommandPath)
+    Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -WorkingDirectory $root -Verb RunAs -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $PSCommandPath)
     $script:operatorResult='elevation-requested'
     exit
 }
-$logDir = Join-Path $root 'Logs'
-$null = New-Item -ItemType Directory -Path $logDir -Force
+Initialize-EccUpdateTemp $root
+[void][IO.Directory]::CreateDirectory($logDir)
 $report = Invoke-EccCpuSensorDiagnostic -Root $root -ReportDirectory $logDir -Admin $admin
 if($operatorClock -and (!$report.ReportWrite.Completed -or $report.CollectionOutcome -eq 'failed' -or $report.LegacyCollectionOutcome -eq 'failed' -or $report.Cleanup.Computer.CloseOutcome -eq 'unconfirmed' -or $report.Cleanup.LegacyAmd.CloseOutcome -eq 'unconfirmed')){
     $script:operatorResult='incomplete'

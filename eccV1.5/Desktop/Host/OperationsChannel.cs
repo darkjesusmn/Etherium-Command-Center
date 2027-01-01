@@ -33,12 +33,45 @@ internal sealed partial class ServerChannel
         catch(Exception ex){DesktopTrace.Log("ERROR","Operations","Scheduler stopped ("+ex.GetType().Name+"). Reopen ECC to resume checks.");}
     }
 
+    private static bool ValidScheduleRequest(JsonElement body,JsonElement input,string? op)
+    {
+        // Refuse extra instructions before projection. Never silently drop a
+        // requested backup or file operation and run the remaining action.
+        var names=new HashSet<string>(StringComparer.Ordinal);
+        foreach(var field in body.EnumerateObject())
+            if(!names.Add(field.Name)||field.Name is not ("type" or "requestId" or "profile"))return false;
+        names.Clear();
+        foreach(var field in input.EnumerateObject()){
+            if(!names.Add(field.Name)||field.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)return false;
+            if(field.Name=="op")continue;
+            if(field.Name=="lanWorkspace"){
+                if(op=="Run"||field.Value.ValueKind!=JsonValueKind.String||string.IsNullOrWhiteSpace(field.Value.GetString()))return false;
+                continue;
+            }
+            if(op is "List")return false;
+            if(field.Name is "id" or "version")continue;
+            if(op is not ("Save" or "Run"))return false;
+            if(field.Name is "prefix" or "profileRevision")continue;
+            if(field.Name=="kind"){
+                if(field.Value.ValueKind!=JsonValueKind.String||field.Value.GetString() is not ("Start" or "Stop" or "Restart"))return false;
+                continue;
+            }
+            if(op=="Run" ? field.Name is not ("pid" or "started" or "gameIdentity")
+                         : field.Name is not ("due" or "repeat" or "minutes" or "enabled"))return false;
+        }
+        return op is "List" or "Save" or "Pause" or "Resume" or "Delete" or "Run";
+    }
+
     private async Task HandleSchedule(CoreWebView2 core,Uri home,JsonElement body,int generation)
     {
         int id=body.GetProperty("requestId").GetInt32();
-        var input=body.GetProperty("profile");
+        var input=body.TryGetProperty("profile",out var profile)?profile:default;
         JsonElement? Field(string k)=>input.TryGetProperty(k,out var v)?v:null;
-        var op=Field("op")?.GetString();
+        var op=input.ValueKind==JsonValueKind.Object&&Field("op") is {ValueKind:JsonValueKind.String} operation?operation.GetString():null;
+        if(op==null||!ValidScheduleRequest(body,input,op)){
+            core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId=id,ok=false,error="Unknown schedule action."}));
+            return;
+        }
         if(op=="Run"&&MaintenanceBusy){
             core.PostWebMessageAsJson(JsonSerializer.Serialize(new{requestId=id,ok=false,error="Wait for maintenance to finish or cancel it in Operations."}));
             return;
@@ -47,17 +80,13 @@ internal sealed partial class ServerChannel
             core.PostWebMessageAsJson(JsonSerializer.Serialize(new{requestId=id,ok=false,error="Wait for the current profile change before updating schedules."}));
             return;
         }
-        if(op is not ("List" or "Save" or "Pause" or "Resume" or "Delete" or "Run")){
-            core.PostWebMessageAsJson(JsonSerializer.Serialize(new {requestId=id,ok=false,error="Unknown schedule action."}));
-            return;
-        }
         var line=JsonSerializer.Serialize(new {action="Operations",op,enqueued=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),id=Field("id"),version=Field("version"),
             prefix=Field("prefix"),profileRevision=Field("profileRevision"),kind=Field("kind"),pid=Field("pid"),started=Field("started"),
             gameIdentity=Field("gameIdentity"),due=Field("due"),repeat=Field("repeat"),minutes=Field("minutes"),enabled=Field("enabled")});
-        await ScheduleExchange(core,home,id,op,line,generation);
+        await ScheduleExchange(core,home,id,op,line,generation,Field("lanWorkspace")?.GetString());
     }
 
-    private async Task ScheduleExchange(CoreWebView2 core,Uri home,int id,string op,string line,int generation)
+    private async Task ScheduleExchange(CoreWebView2 core,Uri home,int id,string op,string line,int generation,string? workspace=null)
     {
         bool tick=op=="Tick",canLaunch=tick||op=="Run";
         var area=tick?"Operations · Tick":DesktopTrace.Context("Operations · "+op,id,default);
@@ -80,11 +109,17 @@ internal sealed partial class ServerChannel
             await gate.WaitAsync(shutdown);
             acquired=true;
             if(!tick && generation!=page)return;
-            if((Exiting||PausedForRecovery||MaintenanceHeld)&&tick)return;
+            if((Exiting||PausedForRecovery||MaintenanceHeld||UpdateClosing)&&tick)return;
+            if(UpdateClosing||updating.Count!=0&&op!="List")throw new InvalidOperationException();
             if((Exiting||PausedForRecovery||MaintenanceBusy)&&op=="Run")throw new InvalidOperationException();
             if(tick && scheduleReady && nextDue>DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() && clock.ElapsedMilliseconds>500)return;
             if(failed || worker is {HasExited:true})throw new IOException();
-            if(canLaunch && updating.Count!=0)throw new InvalidOperationException();
+            // A browser grant can change while the native worker gate is busy.
+            if(workspace!=null&&BrowserTickets?.AllowsSchedule(workspace,op)!=true){
+                DesktopTrace.Log("WARN",area,"Browser schedule access expired before dispatch.");
+                Post(JsonSerializer.Serialize(new {requestId=id,type="operations.reply",ok=false,error="Refresh browser access and review the schedule again."}));
+                return;
+            }
             long waited=clock.ElapsedMilliseconds;
             if(op!="List"&&!tick)DesktopTrace.Log("DEBUG",area,"Checking the saved schedule and profile version.");
             var delivery=await Task.Run(async ()=>{

@@ -2976,10 +2976,23 @@ if (-not $SharedState.ContainsKey('ValheimPlayerCapture')) { $SharedState['Valhe
         $modNotesPath = if ($hytaleRoot) { Join-Path $hytaleRoot 'mod_notes.json' } else { '' }
         $modsFeatureReady = -not [string]::IsNullOrWhiteSpace($hytaleRoot)
 
-        $cfApiKey = '$2a$10$OAqNZqZBBGveZ8SnmJ4d6.FeLQMtC0DdkrLOSGA3RJjH1vPjWPKaK'
         $cfApiBase = 'https://api.curseforge.com/v1'
         $cfGameId = 70216
         $cfClassId = 9137
+        $cfApiKey = $Profile.CurseForgeApiKey
+        if (-not $cfApiKey) { $cfApiKey = $script:SharedState.Settings.CurseForgeApiKey }
+        # Limit credential use to the configured provider. Never follow redirects or relay remote errors.
+        $readCfJson = {
+            param([string]$Route)
+            if ($cfApiKey -isnot [string] -or $cfApiKey -cnotmatch '\A[!-~]{1,512}\z') {
+                throw 'CurseForge API key is missing or invalid. Configure a valid key for this profile or in Classic settings, then reopen Hytale Manager.'
+            }
+            try {
+                $response = Invoke-WebRequest -Uri ($cfApiBase + '/' + $Route) -Headers @{'x-api-key'=$cfApiKey; Accept='application/json'} -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 30 -ErrorAction Stop
+                if ([int]$response.StatusCode -ne 200 -or ([string]$response.Content).Contains($cfApiKey)) { throw 'Unexpected provider response.' }
+                $response.Content | ConvertFrom-Json -ErrorAction Stop
+            } catch { throw 'CurseForge request failed. Check the configured key, permissions and connection.' }
+        }.GetNewClosure()
         try { Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction Stop | Out-Null } catch { }
         $modDeleteColor = [System.Drawing.Color]::FromArgb(232, 106, 106)
         $modLinkColor = [System.Drawing.Color]::FromArgb(74, 170, 255)
@@ -3595,19 +3608,8 @@ if (-not $SharedState.ContainsKey('ValheimPlayerCapture')) { $SharedState['Valhe
         $getCurseForgeProject = {
             param([int]$ProjectId)
             try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
-            $wc = New-Object System.Net.WebClient
-            try {
-                $wc.Headers['x-api-key'] = $cfApiKey
-                $wc.Headers['Accept'] = 'application/json'
-                $projectUrl = ('{0}/mods/{1}' -f $cfApiBase, $ProjectId)
-                $filesUrl = ('{0}/mods/{1}/files?pageSize=20&sortDescending=true' -f $cfApiBase, $ProjectId)
-                $projectJson = $wc.DownloadString($projectUrl)
-                $filesJson = $wc.DownloadString($filesUrl)
-            } finally {
-                $wc.Dispose()
-            }
-            $project = if (-not [string]::IsNullOrWhiteSpace([string]$projectJson)) { $projectJson | ConvertFrom-Json -ErrorAction Stop } else { $null }
-            $files = if (-not [string]::IsNullOrWhiteSpace([string]$filesJson)) { $filesJson | ConvertFrom-Json -ErrorAction Stop } else { $null }
+            $project = & $readCfJson "mods/$ProjectId"
+            $files = & $readCfJson "mods/$ProjectId/files?pageSize=20&sortDescending=true"
             $latest = @($files.data) | Where-Object { $_ -and ([string]$_.fileName).ToLowerInvariant().EndsWith('.jar') } | Select-Object -First 1
             [pscustomobject]@{
                 ProjectId      = $ProjectId
@@ -3628,8 +3630,7 @@ if (-not $SharedState.ContainsKey('ValheimPlayerCapture')) { $SharedState['Valhe
             if ([string]::IsNullOrWhiteSpace($SearchQuery)) { return @() }
             $encodedQuery = [System.Uri]::EscapeDataString($SearchQuery.Trim())
             try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
-            $rawResponse = Invoke-WebRequest -Uri ('{0}/mods/search?gameId={1}&classId={2}&searchFilter={3}&pageSize={4}' -f $cfApiBase, $cfGameId, $cfClassId, $encodedQuery, $PageSize) -Headers @{ 'x-api-key' = $cfApiKey; Accept = 'application/json' } -Method Get -UseBasicParsing -ErrorAction Stop
-            $response = if ($rawResponse -and -not [string]::IsNullOrWhiteSpace([string]$rawResponse.Content)) { $rawResponse.Content | ConvertFrom-Json -ErrorAction Stop } else { $null }
+            $response = & $readCfJson "mods/search?gameId=$cfGameId&classId=$cfClassId&searchFilter=$encodedQuery&pageSize=$PageSize"
             @($response.data)
         }.GetNewClosure()
 
@@ -3750,8 +3751,7 @@ if (-not $SharedState.ContainsKey('ValheimPlayerCapture')) { $SharedState['Valhe
                 return
             }
 
-            $dialogCfApiKey = [string]$cfApiKey
-            $dialogCfApiBase = [string]$cfApiBase
+            $dialogReadCfJson = $readCfJson
             $dialogCfGameId = [int]$cfGameId
             $dialogCfClassId = [int]$cfClassId
             $dialogSaveCurseForgeLink = $saveCurseForgeLink
@@ -3762,20 +3762,8 @@ if (-not $SharedState.ContainsKey('ValheimPlayerCapture')) { $SharedState['Valhe
             $dialogGetCurseForgeProject = {
                 param([int]$ProjectId)
                 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
-                $wc = New-Object System.Net.WebClient
-                try {
-                    $wc.Headers['x-api-key'] = $dialogCfApiKey
-                    $wc.Headers['Accept'] = 'application/json'
-                    $projectUrl = ('{0}/mods/{1}' -f $dialogCfApiBase, $ProjectId)
-                    $filesUrl = ('{0}/mods/{1}/files?pageSize=20&sortDescending=true' -f $dialogCfApiBase, $ProjectId)
-                    $projectJson = $wc.DownloadString($projectUrl)
-                    $filesJson = $wc.DownloadString($filesUrl)
-                } finally {
-                    $wc.Dispose()
-                }
-
-                $project = if (-not [string]::IsNullOrWhiteSpace([string]$projectJson)) { $projectJson | ConvertFrom-Json -ErrorAction Stop } else { $null }
-                $files = if (-not [string]::IsNullOrWhiteSpace([string]$filesJson)) { $filesJson | ConvertFrom-Json -ErrorAction Stop } else { $null }
+                $project = & $dialogReadCfJson "mods/$ProjectId"
+                $files = & $dialogReadCfJson "mods/$ProjectId/files?pageSize=20&sortDescending=true"
                 $latest = @($files.data) | Where-Object { $_ -and ([string]$_.fileName).ToLowerInvariant().EndsWith('.jar') } | Select-Object -First 1
                 [pscustomobject]@{
                     ProjectId      = $ProjectId
@@ -3977,18 +3965,7 @@ if (-not $SharedState.ContainsKey('ValheimPlayerCapture')) { $SharedState['Valhe
                     $lvResults.Items.Clear()
                     $safeQuery = if ($null -ne $query) { [string]$query } else { '' }
                     $encodedQuery = [System.Uri]::EscapeDataString($safeQuery.Trim())
-                    $searchUrl = ''
-                    try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
-                    $wc = New-Object System.Net.WebClient
-                    try {
-                        $wc.Headers['x-api-key'] = $dialogCfApiKey
-                        $wc.Headers['Accept'] = 'application/json'
-                        $searchUrl = ('{0}/mods/search?gameId={1}&classId={2}&searchFilter={3}&pageSize={4}' -f $dialogCfApiBase, $dialogCfGameId, $dialogCfClassId, $encodedQuery, 15)
-                        $rawJson = $wc.DownloadString($searchUrl)
-                    } finally {
-                        $wc.Dispose()
-                    }
-                    $response = if (-not [string]::IsNullOrWhiteSpace([string]$rawJson)) { $rawJson | ConvertFrom-Json -ErrorAction Stop } else { $null }
+                    $response = & $dialogReadCfJson "mods/search?gameId=$dialogCfGameId&classId=$dialogCfClassId&searchFilter=$encodedQuery&pageSize=15"
                     $results = @()
                     try {
                         if ($null -ne $response -and $null -ne $response.data) {

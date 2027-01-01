@@ -5,7 +5,7 @@ using static Ecc.Desktop.AgentDelegation;
 var clock=new FakeClock();
 var policy=new AgentDelegation(clock);
 var owner=new Scope("DesktopOwner","local","PZ","Assistant",true,true);
-var pin=new Pin(new string('A',64),123,10000);
+var pin=new Pin(new string('A',64),123,10000,"123:10010");
 string Key()=>Guid.NewGuid().ToString("N");
 int count=0;
 Decision Verify(Decision result,bool allowed,string status){
@@ -169,7 +169,7 @@ foreach(bool revoke in new[]{false,true}){
         await scoped.AgentTool("local","PZ","InspectActivity","",(_,_)=>throw new Exception("Unexpected provider request"));
         throw new Exception("Released history after scope changed");
     }catch(InvalidDataException){count++;}
-    if(scoped.Stops!=0||scoped.Installs!=0)throw new Exception("Inspection mutated state");
+    if(scoped.Stops!=0||scoped.WorkerRequests!=0)throw new Exception("Inspection mutated state");
 }
 {
     var inspect=new ServerChannel(clock);
@@ -324,6 +324,10 @@ foreach(var role in new[]{"Observer","Assistant","Operator","Autonomous","Admini
     scoped.Launch=pin;
     await Reject(()=>Approve(id));
     id=Receipt(await Review(),"pending");
+    scoped.Launch=pin with {GameIdentity="123:10020"};
+    await Reject(()=>Approve(id));
+    scoped.Launch=pin;
+    id=Receipt(await Review(),"pending");
     scoped.DuringStatus=()=>clock.Advance(60);
     await Reject(()=>Approve(id));
     scoped.DuringStatus=null;
@@ -338,7 +342,7 @@ foreach(var role in new[]{"Observer","Assistant","Operator","Autonomous","Admini
     var receipt=JsonSerializer.SerializeToElement(await Approve(id));
     Receipt(receipt,"authorized");
     if(receipt.GetProperty("pid").GetInt32()!=pin.Pid||receipt.GetProperty("started").GetInt64()!=pin.Started||
-        receipt.GetProperty("expires").GetInt64()!=Now()+10000||scoped.ApprovalReads!=4)
+        receipt.GetProperty("expires").GetInt64()!=Now()+10000||scoped.ApprovalReads!=5)
         throw new Exception("Review lost process identity, grant deadline or worker revision check");
     await Reject(()=>Approve(id));
 }
@@ -353,61 +357,30 @@ foreach(var role in new[]{"Observer","Assistant","Operator","Autonomous","Admini
         try{invalid();throw new Exception("Accepted contradictory permissions");}
         catch(InvalidDataException){count++;}
     }
-    scoped.GrantTools("local","HY","Administrator",false,allowUpdate:true);
+    try{
+        scoped.GrantTools("local","HY","Administrator",false,allowUpdate:true);
+        throw new Exception("Accepted Hytale update grant");
+    }catch(InvalidDataException ex)when(ex.Message.Contains("official downloader")&&ex.Message.Contains("Hytale Manager")){count++;}
     await Reject(()=>scoped.AgentTool("local","HY","Inspect","",NoPrompt));
     await Reject(()=>scoped.AgentTool("local","HY","RefreshPlayers","",NoPrompt));
-    if(scoped.StatusReads!=0)throw new Exception("Update grant exposed online tools");
+    if(scoped.HasGrant||scoped.WorkerRequests!=0)throw new Exception("Update grant exposed online tools");
+
+    // Even a valid offline file grant must never authorize a stale update ticket.
+    var grant=JsonSerializer.SerializeToElement(scoped.GrantTools("local","HY","Administrator",false,allowFiles:true));
+    if(grant.GetProperty("canUpdate").GetBoolean())throw new Exception("Update capability advertised");
+    var ticket=Key();
+    foreach(var op in new[]{"PreviewUpdate","ApproveUpdate","CancelUpdate","ApproveUpdate"}){
+        try{
+            await scoped.AgentUpdate("local","HY",op,ticket,op=="PreviewUpdate"?pin.Revision:"");
+            throw new Exception("Retired agent action accepted: "+op);
+        }catch(InvalidDataException ex)when(ex.Message.Contains("official downloader")&&ex.Message.Contains("Hytale Manager")){count++;}
+    }
+    await Reject(()=>scoped.AdminTask("local","HY","ReviewTask","Update","",Guid.NewGuid().ToString(),NoPrompt,pin.Revision));
+    await Reject(()=>scoped.AdminTask("local","HY","ApproveTask","",ticket,"",NoPrompt));
+    if(!scoped.HasGrant||scoped.HasReview||scoped.WorkerRequests!=0||scoped.Stops!=1)
+        throw new Exception("Update request changed delegation or contacted the worker");
+    Console.WriteLine("PASS agent Hytale update grant, preview, approval, cancellation, replay and admin fallback refused without worker requests");
 }
-async Task<string> Update(string op,string id,string expected){
-    try{
-        var result=JsonSerializer.SerializeToElement(await channel.AgentUpdate("local","HY",op,id,op=="PreviewUpdate"?pin.Revision:""));
-        if(result.GetProperty("status").GetString()!=expected)throw new Exception($"Unexpected {op} result {result}");
-        count++;
-        return result.TryGetProperty("id",out var ticket)?ticket.GetString()!:"";
-    }catch(InvalidDataException)when(expected=="denied"){count++;return "";}
-}
-await Update("PreviewUpdate",Key(),"denied");
-void Admin()=>channel.GrantTools("local","HY","Administrator",false,true);
-Admin();
-var request=Key();
-var ticket=await Update("PreviewUpdate",request,"pending");
-await Update("ApproveUpdate",Key(),"denied");
-await Update("CancelUpdate",ticket,"cancelled");
-await Update("ApproveUpdate",ticket,"denied");
-await Update("PreviewUpdate",request,"denied");
-ticket=await Update("PreviewUpdate",Key(),"pending");
-clock.Advance(60);
-await Update("ApproveUpdate",ticket,"denied");
-ticket=await Update("PreviewUpdate",Key(),"pending");
-channel.DisableTools();
-Admin();
-await Update("ApproveUpdate",ticket,"denied");
-ticket=await Update("PreviewUpdate",Key(),"pending");
-channel.FailPreflight=true;
-await Update("ApproveUpdate",ticket,"denied");
-channel.FailPreflight=false;
-await Update("ApproveUpdate",ticket,"denied");
-if(channel.Installs!=0)throw new Exception("Premature install");
-ticket=await Update("PreviewUpdate",Key(),"pending");
-channel.FailInstall=true;
-await Update("ApproveUpdate",ticket,"denied");
-channel.FailInstall=false;
-await Update("ApproveUpdate",ticket,"denied");
-ticket=await Update("PreviewUpdate",Key(),"pending");
-await Update("ApproveUpdate",ticket,"confirmed");
-await Update("ApproveUpdate",ticket,"denied");
-if(channel.Installs!=2)throw new Exception("Unexpected retry count");
-clock.Advance(60);
-ticket=await Update("PreviewUpdate",Key(),"pending");
-channel.DuringPreflight=()=>channel.DisableTools();
-await Update("ApproveUpdate",ticket,"denied");
-channel.DuringPreflight=null;
-Admin();
-if(channel.Installs!=2)throw new Exception("Revoked update dispatched");
-ticket=await Update("PreviewUpdate",Key(),"pending");
-channel.DuringInstall=()=>Update("CancelUpdate",ticket,"cancelling").GetAwaiter().GetResult();
-await Update("ApproveUpdate",ticket,"denied");
-if(!channel.CancellationObserved)throw new Exception("Cancellation did not reach installer");
 foreach(var (game,action) in new[]{("Minecraft","Flight"),("Minecraft","Nether"),("Hytale","HytaleMod"),("SPT","SptMod"),("ProjectZomboid","Mod")}){
     var files=new ServerChannel(clock){Stops=1,ExpectedGame=game};
     files.GrantTools("local","OFF","Administrator",false,allowFiles:true);
@@ -460,47 +433,31 @@ namespace Ecc.Desktop
     {
         private readonly TimeProvider clock;
         internal ServerChannel(TimeProvider time){clock=updateClock=time;delegation=new(time);}
-        internal bool FailPreflight,FailInstall;
-        internal Action? DuringPreflight,DuringInstall,DuringStatus,BeforeStop;
-        internal bool CancellationObserved;
-        internal int Installs;
+        internal Action? DuringStatus,BeforeStop;
+        internal int WorkerRequests;
+        internal bool HasGrant=>delegated!=null;
         private enum MaintenanceReadiness{Ready}
         private MaintenanceReadiness CheckMaintenanceAccess()=>MaintenanceReadiness.Ready;
-        private sealed record MaintenanceStep(string Prefix,string Revision,string Kind,int Minutes,bool Discord,bool Players,bool Update,bool Backup,int Pid,long Started);
         private bool restoringConfig=false;
-        private Task<string?> MaintenanceHytale(MaintenanceStep step,bool install,string area,CancellationToken token,string? downloaderReview=null){
-            if(downloaderReview!=(install?new string('B',64):""))throw new Exception("Unpinned downloader");
-            token.ThrowIfCancellationRequested();
-            if(step.Prefix!="HY"||step.Revision!=new string('A',64)||!step.Update||step.Kind!="Update")
-                throw new Exception("Unpinned update");
-            if(install){
-                Installs++;
-                DuringInstall?.Invoke();
-                CancellationObserved=token.IsCancellationRequested;
-                token.ThrowIfCancellationRequested();
-                if(FailInstall)throw new InvalidOperationException("secret");
-            }
-            return Task.FromResult<string?>(new string('B',64));
-        }
         private const bool Exiting=false,PausedForRecovery=false,UpdateClosing=false,LostWorker=false,
             planningClosed=false,MaintenanceHeld=false,Working=false;
         private readonly string[] running=["PZ"],recoveryKeys=[];
-        private readonly Dictionary<string,(string Prefix,EventWaitHandle Ready)> stagedUpdates=[];
         private readonly HashSet<string> manualTargets=["PZ"],updating=["HY"];
         internal string ExpectedGame="Hytale";
-        internal sealed record MaintenanceTarget(string Prefix,string Revision,int Pid,long Started);
+        internal sealed record MaintenanceTarget(string Prefix,string Revision,int Pid,long Started,string GameIdentity="");
         internal bool HasReview=>taskReview!=null;
         private readonly CancellationToken shutdown=default;
         private readonly string dataRoot=AppContext.BaseDirectory;
         private int pending;
         internal int Players=1,Stops,StatusReads,ApprovalReads;
         internal bool Pending,Trusted=true,Unknown,LauncherPending;
-        internal Pin Launch=new(new string('A',64),123,10000);
+        internal Pin Launch=new(new string('A',64),123,10000,"123:10010");
         private bool InUse(string prefix)=>Stops==0;
         private static MaintenanceTarget MaintenanceIdentity(JsonElement row)=>new(row.GetProperty("prefix").GetString()!,
-            row.GetProperty("profileRevision").GetString()!,row.GetProperty("pid").GetInt32(),row.GetProperty("started").GetInt64());
+            row.GetProperty("profileRevision").GetString()!,row.GetProperty("pid").GetInt32(),row.GetProperty("started").GetInt64(),row.GetProperty("gameIdentity").GetString()!);
         private Task<JsonElement> MaintenanceRequest(object request,CancellationToken token,
             Action<JsonElement>? observe=null,Action? beforeDispatch=null){
+            WorkerRequests++;
             pending++;
             try{
                 var command=JsonSerializer.SerializeToElement(request);
@@ -509,9 +466,8 @@ namespace Ecc.Desktop
                 var now=clock.GetUtcNow().ToUnixTimeMilliseconds();
                 switch(command.GetProperty("action").GetString()){
                     case "Preflight":
-                        DuringPreflight?.Invoke();
                         if(!command.GetProperty("requiredGame").ValueEquals(ExpectedGame)||
-                            !command.GetProperty("profileRevision").ValueEquals(new string('A',64))||FailPreflight)
+                            !command.GetProperty("profileRevision").ValueEquals(new string('A',64)))
                             throw new InvalidOperationException("secret");
                         break;
                     case "Status":
@@ -523,17 +479,19 @@ namespace Ecc.Desktop
                         }
                         DuringStatus?.Invoke();
                         break;
-                    case "Players":break;
+                    case "Players":
+                        if(!command.GetProperty("gameIdentity").ValueEquals(Launch.GameIdentity))throw new Exception("Missing roster identity");
+                        break;
                     case "Stop":
                         if(!command.GetProperty("maintenance").GetBoolean()||
-                           MaintenanceIdentity(command)!=new MaintenanceTarget("PZ",Launch.Revision,Launch.Pid,Launch.Started)||
+                           MaintenanceIdentity(command)!=new MaintenanceTarget("PZ",Launch.Revision,Launch.Pid,Launch.Started,Launch.GameIdentity)||
                            command.GetProperty("requireEmpty").GetBoolean()&&command.GetProperty("emptyObserved").GetInt64()!=now)
                             throw new Exception("Missing worker guard");
                         Stops++;
                         break;
                     default:throw new Exception("Unknown command");
                 }
-                var servers=new[]{new{prefix="PZ",players=Players,profileRevision=Launch.Revision,pid=Launch.Pid,started=Launch.Started,
+                var servers=new[]{new{prefix="PZ",players=Players,profileRevision=Launch.Revision,pid=Launch.Pid,started=Launch.Started,gameIdentity=Launch.GameIdentity,
                     online=true,unknown=Unknown,launcherPending=LauncherPending,playersObserved=now,playersUntil=now+30000,rosterComplete=Trusted}};
                 observe?.Invoke(JsonSerializer.SerializeToElement(new{ok=true,servers,result=new{pending=Pending},
                     logs=new[]{new{prefix="PZ",level="INFO",text="secret STOP"}}}));
@@ -541,8 +499,14 @@ namespace Ecc.Desktop
             }finally{pending--;}
         }
     }
+    // DiagnosticExports supplies the real read checks. No export is allowed here.
+    internal static class StorageInventory
+    {
+        internal static void CheckOwnership(string root)=>throw new Exception("Unexpected storage operation");
+    }
     internal static class DesktopTrace
     {
+        internal static object JournalSummary()=>throw new Exception("Unexpected journal export");
         internal static readonly HashSet<string> Levels=[];
         internal static bool Secret;
         internal static void Log(string level,string area,string detail,double? ms=null){

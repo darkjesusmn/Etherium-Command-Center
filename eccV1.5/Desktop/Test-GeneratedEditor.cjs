@@ -1,7 +1,7 @@
 // Disposable browser fixtures only. No ECC host or profile files.
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os')
 const {spawnSync}=require('node:child_process')
-const chrome=process.env.ECC_TEST_CHROME||process.env.CHROME||path.join(process.env.ProgramFiles,'Google','Chrome','Application','chrome.exe')
+const chrome=process.env.CHROME||'C:/Program Files/Google/Chrome/Application/chrome.exe'
 const temp=fs.mkdtempSync(path.join(os.tmpdir(),'ecc-fields-'))
 const src=fs.readFileSync(path.join(__dirname,'Web','editors.js'),'utf8')
   .replace('const fieldViews=', 'window.fixture={parse,renderDocument,templates};const fieldViews=')

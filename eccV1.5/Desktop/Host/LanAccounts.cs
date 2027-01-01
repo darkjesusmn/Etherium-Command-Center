@@ -90,11 +90,22 @@ internal sealed class LanAccounts(string root)
     private static byte[] Derive(string password,byte[] salt)=>Rfc2898DeriveBytes.Pbkdf2(password,salt,600000,HashAlgorithmName.SHA256,32);
     private static string Digest(string token)=>Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
 
+    private void CheckAccountPath()
+    {
+        for(string? part=Path.GetFullPath(file);part!=null;part=Path.GetDirectoryName(part)){
+            try{
+                if((File.GetAttributes(part)&FileAttributes.ReparsePoint)!=0)
+                    throw new IOException("Linked LAN account storage is unavailable.");
+            }catch(FileNotFoundException){}catch(DirectoryNotFoundException){}
+        }
+    }
+
     private Account[] Accounts
     {
         get{
             if(state!=null)return state;
             try{
+                CheckAccountPath();
                 var rows=JsonSerializer.Deserialize<Account[]>(File.ReadAllBytes(file));
                 if(rows==null||!rows.Any(Owner)||rows.Select(a=>a.Username).Distinct(StringComparer.OrdinalIgnoreCase).Count()!=rows.Length||
                     rows.Any(a=>!ValidName(a.Username)||!ValidRole(a.Role)||!a.Profiles.All(ValidProfile)||
@@ -117,18 +128,25 @@ internal sealed class LanAccounts(string root)
     private void Commit(Account[] next)
     {
         var temp=file+"."+Guid.NewGuid().ToString("N")+".tmp";
+        bool created=false;
         try{
+            StorageInventory.CheckOwnership(root);
+            CheckAccountPath();
             Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+            CheckAccountPath();
             var persisted=next.Select(a=>a with {Devices=a.Devices.Where(s=>s.Remember&&Active(s)).ToArray()});
             using(var stream=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
+                created=true;
                 JsonSerializer.Serialize(stream,persisted);
                 stream.Flush(true);
             }
+            StorageInventory.CheckOwnership(root);
+            CheckAccountPath();
             File.Move(temp,file,overwrite:Accounts.Length>0);
             state=next;
         }catch(Exception e){
             DesktopTrace.Log("ERROR",Area,"Unable to save accounts ("+e.GetType().Name+").");
-            try{File.Delete(temp);}catch(IOException){}catch(UnauthorizedAccessException){}
+            if(created)try{CheckAccountPath();File.Delete(temp);}catch(IOException){}catch(UnauthorizedAccessException){}
             throw new LanAccountException("Cannot save LAN accounts. Check the local Config folder.");
         }
     }

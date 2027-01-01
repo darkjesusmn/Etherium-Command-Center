@@ -25,8 +25,14 @@ window.chrome.webview.addEventListener('message',e=>reply=e.data)
 Set-Content -Path "$fixture\Server\game.ini" -Value '[test]'
 $sdk=Join-Path $root 'Requirements\WebView2\SDK\1.0.4402.50'
 $runtime=Get-ChildItem "$root\Requirements\WebView2\Runtime" -Directory | Select-Object -First 1
-dotnet build "$hostPath\Ecc.Desktop.csproj" "-p:WebViewSdk=$sdk" -p:StartupObject=Ecc.Desktop.PickerTests -p:OutputType=Exe --verbosity quiet -clp:ErrorsOnly
-if($LASTEXITCODE){throw 'Picker test build failed'}
+$previousAddGlobalTools=$env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH
+try {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH='false'
+    dotnet build "$hostPath\Ecc.Desktop.csproj" "-p:WebViewSdk=$sdk" -p:StartupObject=Ecc.Desktop.PickerTests -p:OutputType=Exe --verbosity quiet -clp:ErrorsOnly
+    if($LASTEXITCODE){throw 'Picker test build failed'}
+} finally {
+    $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=$previousAddGlobalTools
+}
 dotnet "$hostPath\bin\Debug\net10.0-windows\Ecc.Desktop.dll" $runtime.FullName $fixture
 if($LASTEXITCODE){throw "Picker test exited $LASTEXITCODE. Fixture retained at $base"}
 $journal=Get-Content "$fixture\Logs\Desktop\*" | Where-Object { $_ -like '*Profile path picker*' }

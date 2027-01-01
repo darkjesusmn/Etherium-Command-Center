@@ -3,8 +3,10 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32.SafeHandles;
 
 namespace Ecc {
     public sealed class ManagedCaptureFault {
@@ -24,16 +26,52 @@ namespace Ecc {
     // Flush/Dispose cannot replay buffered payload during later explicit cleanup.
     // Keep the prior legacy UTF-8 preamble and platform newline behavior.
     internal sealed class CaptureUtf8Writer : TextWriter {
+        readonly Action<string,string> portableGuard;
+        readonly string applicationRoot;
+        string capturePath;
+        int remaining;
+        long checkedAt;
+        internal CaptureUtf8Writer(string root,Action<string,string> guard) {
+            applicationRoot=root;portableGuard=guard;
+        }
+        // Managed capture also compiles without the GUI log writer.
+        [StructLayout(LayoutKind.Sequential)] struct FileInformation {
+            public uint Attributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME Created,Accessed,Written;
+            public uint Volume,SizeHigh,SizeLow,Links,IndexHigh,IndexLow;
+        }
+        [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetFileInformationByHandle(SafeFileHandle handle,out FileInformation information);
         FileStream stream;
         readonly byte[] buffer=new byte[4096];
         static readonly byte[] newline=Encoding.UTF8.GetBytes(Environment.NewLine);
         public override Encoding Encoding {get{return Encoding.UTF8;}}
         internal void Open(string path) {
+            capturePath=path;
+            if(portableGuard!=null)portableGuard(applicationRoot,path);
+            if(!Path.IsPathRooted(path) || path.IndexOf(':',2)>=0)throw new IOException("Invalid capture path.");
+            for(string item=Path.GetFullPath(path);!String.IsNullOrEmpty(item);item=Path.GetDirectoryName(item)){
+                try {if((File.GetAttributes(item)&FileAttributes.ReparsePoint)!=0)throw new IOException("Linked capture storage is excluded.");}
+                catch(FileNotFoundException){}
+                catch(DirectoryNotFoundException){}
+            }
             stream=new FileStream(path,FileMode.Append,FileAccess.Write,FileShare.Read,1);
+            FileInformation info;
+            if(!GetFileInformationByHandle(stream.SafeFileHandle,out info) || info.Links!=1 ||
+               (info.Attributes&(uint)(FileAttributes.Directory|FileAttributes.ReparsePoint))!=0)
+                throw new IOException("Cannot verify single-file capture ownership.");
             if(stream.Length==0){byte[] bom=Encoding.UTF8.GetPreamble();stream.Write(bom,0,bom.Length);}
         }
         public override void WriteLine(string value) {
             if(stream==null)throw new ObjectDisposedException("CaptureUtf8Writer");
+            // A later profile edit can claim a running server's output folder.
+            // On refusal Drain continues consuming both pipes without replay.
+            if(portableGuard!=null){
+                if(remaining==0 || Stopwatch.GetTimestamp()-checkedAt>=Stopwatch.Frequency/4){
+                    portableGuard(applicationRoot,capturePath);
+                    remaining=32;checkedAt=Stopwatch.GetTimestamp();
+                }
+                remaining--;
+            }
             int offset=0;
             while(offset<value.Length) {
                 int count=Math.Min(1024,value.Length-offset);
@@ -52,6 +90,17 @@ namespace Ecc {
         protected override void Dispose(bool disposing){if(disposing && stream!=null){stream.Dispose();stream=null;}base.Dispose(disposing);}
     }
     public sealed class ManagedOutputCapture {
+        Action<string,string> portableGuard;
+        string applicationRoot;
+        public void BindPortableGuard(string root,Type diagnostics) {
+            if(diagnostics==null)throw new InvalidOperationException("Capture storage policy unavailable.");
+            var method=diagnostics.GetMethod("AssertPortableWrite",new[]{typeof(string),typeof(string)});
+            lock(gate){
+                if(startAttempted)throw new InvalidOperationException("Capture guard must be set before startup.");
+                portableGuard=(Action<string,string>)Delegate.CreateDelegate(typeof(Action<string,string>),method);
+                applicationRoot=root;
+            }
+        }
         readonly object gate=new object(),outputGate=new object();
         readonly Process process;
         readonly string path;
@@ -146,7 +195,7 @@ namespace Ecc {
                 if(startAttempted || IsReleased)throw new InvalidOperationException("Capture start was already attempted; retain this owner for cleanup.");
                 startAttempted=true;startedUtc=DateTime.UtcNow;startedStamp=Stopwatch.GetTimestamp();
                 try {
-                    if(writer==null){var file=new CaptureUtf8Writer();writer=file;file.Open(path);}
+                    if(writer==null){var file=new CaptureUtf8Writer(applicationRoot,portableGuard);writer=file;file.Open(path);}
                     if(output==null)output=process.StandardOutput;
                     if(error==null)error=process.StandardError;
                     outputThread=new Thread(delegate(){Drain(output,"stdout");});outputThread.IsBackground=true;

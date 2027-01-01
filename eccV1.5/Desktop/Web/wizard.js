@@ -1,7 +1,7 @@
 'use strict';
 ;globalThis.eccScriptTrace?.('start','wizard.js');
 window.eccFieldHelp?.register('profile',{
-  guideFolder:{purpose:'Browse to the dedicated server folder on this PC.',rule:'Use a full path on a fixed drive. Avoid links and backup folders.',blank:'Choose a folder before checking.',default:'None',example:'D:\\Servers\\Survival',effect:'The check creates and removes a temporary test file. Existing files stay unchanged.',source:'Desktop/ProfileBridge.ps1 · Inspect-Setup'},
+  guideFolder:{purpose:'Browse to the dedicated server folder on this PC.',rule:'Use a full path on a fixed drive. Avoid links and backup folders.',blank:'Choose a folder before checking.',default:'None',example:'D:\\Servers\\Survival',effect:'ECC checks permissions without creating files or changing the folder.',source:'Desktop/ProfileBridge.ps1 · Inspect-Setup'},
   guideSpace:{purpose:'Add room for saves and backups to the provider’s remaining space requirement.',rule:'Optional positive GiB, including decimals.',blank:'Blank leaves capacity unverified.',default:'No target',example:'12.5',effect:'ECC compares the target with available space during the folder check.',source:'Desktop/Web/wizard.js · spaceProblem, Desktop/ProfileBridge.ps1 · Inspect-Setup'},
   setupRoute:{purpose:'Choose how you are setting up a dedicated server.',rule:'Choose Install, Connect or Custom.',blank:'Keep Install if starting from scratch.',example:'Connect',default:'Install',effect:'No files change.',source:'Desktop/Web/wizard.js · render'},
   id:{purpose:'Match the installed server to a template.',rule:'Choose one game or Custom.',blank:'Keep the selected game.',example:'Minecraft',default:'First template',effect:'Changing games resets the draft.',source:'Desktop/Web/wizard.js · render'},
@@ -36,7 +36,6 @@ window.eccFieldHelp?.register('profile',{
   warning:{purpose:'Allow time for players to leave before a scheduled restart.',rule:'Required whole minutes, 0–1440. Below the restart interval when auto is on.',blank:'Use 0 for no custom warning.',example:'5 minutes',default:'5 minutes',effect:'Next scheduled restart.',source:'Desktop/RoutinePolicy.ps1 · Invoke-DesktopRoutine',depends:'Without override, ECC uses its standard warning times.'},
   save:{purpose:'Choose how often ECC asks the game to save.',rule:'Required whole minutes, 1–2147483647.',blank:'Keep a value even when inherited.',example:'5 minutes',default:'5 minutes',effect:'Next server session.',source:'Desktop/RoutinePolicy.ps1 · Invoke-DesktopRoutine',depends:'Needs global autosave, interval override and a supported save method.'},
   retries:{purpose:'Limit automatic restarts after crashes per calendar hour.',rule:'Required integer, 0–50 attempts.',blank:'Use 0 to disable recovery.',example:'3',default:'Game preset',effect:'Next recovery cycle.',source:'Desktop/CrashPolicy.ps1 · Set-DesktopCrashExit',depends:'Only used with automatic restart.'},
-  backup:{purpose:'Record a preference for a backup before restarting.',rule:'Optional switch.',blank:'Off requests no automatic backup.',example:'On',default:'On',effect:'Saved preference. Verify a backup before restarting.',source:'Desktop/ProfileBridge.ps1 · CreateProfile'},
   monitor:{purpose:'Record whether this profile should collect performance readings.',rule:'Optional switch.',blank:'Off clears this preference.',example:'On',default:'On',effect:'Saved preference. Confirm readings in Performance.',source:'Desktop/ProfileBridge.ps1 · CreateProfile'},
   poll:{purpose:'Choose the preferred time between performance samples.',rule:'Required whole seconds, 1–300.',blank:'Keep a value when monitoring is off.',example:'5 seconds',default:'5 seconds',effect:'Saved preference. Check actual cadence in Performance.',source:'Desktop/ProfileBridge.ps1 · CreateProfile'},
   cpu:{purpose:'Choose a CPU use level worth reviewing.',rule:'Required whole percent, 1–100.',blank:'Keep a value when monitoring is off.',example:'90%',default:'90%',effect:'Saved preference. Check CPU use in Performance.',source:'Desktop/ProfileBridge.ps1 · CreateProfile'},
@@ -356,7 +355,7 @@ function buildInstallGuide(api){
    input.value=folder
    input.required=true
    if(!window.eccFieldHelp?.(input,'guideFolder',{host:folderHelp}))
-     folderHelp.append(' Select a local server folder. The access test briefly creates and removes its own temporary file. It leaves existing files unchanged.')
+     folderHelp.append(' Select a local server folder. ECC checks existing files, permissions and free space without writing to this folder.')
    input.oninput=()=>{
      input.removeAttribute('aria-invalid')
      folder=input.value
@@ -468,7 +467,7 @@ function buildInstallGuide(api){
        const p=savedProfile
        row(right,'Profile',p?'Saved':'Unconfirmed')
        row(right,'Server',p?.unknown||!p?'Unknown':p.online?'Running':'Stopped')
-       row(right,'Ready to join',p?.online&&!p.unknown&&p.login?.joinable?'Confirmed':'Unverified')
+       row(right,'Ready to join',p?.online&&serverState(p).startsWith('Joinable')?'Confirmed':'Unverified')
        row(right,'Internet access',game==='spt'?'Local only':'Untested')
        make(right,'p','Status when opened. Check Server Control and Live Logs before joining.')
      }else{
@@ -594,14 +593,23 @@ function buildInstallGuide(api){
    }
    const background=type==='server.status'||type==='server.players'||(type==='server.operations'||type==='server.planning')&&profile?.op==='List'||
      type==='settings.request'&&['Health','UpdateStatus'].includes(profile?.op)
-   const report=(level,description)=>window.eccDiagnostic?.(level,'Desktop bridge · '+type,
-     type+' · request '+requestId+' · '+description,performance.now()-start)
+   const bridgeArea='Desktop bridge · '+type
+   const report=(level,description)=>window.eccDiagnostic?.(level,bridgeArea,
+     type+' · request '+requestId+' · '+description,performance.now()-start,requestId)
+   // Only redirect the Journal link when this bridge can report the failure.
+   function bridgeFailure(error,interrupted){
+     failure(error,interrupted)
+     if(typeof window.eccDiagnostic!=='function')return error
+     error.reported=true
+     if(error.journal)error.journal=bridgeArea+' · request '+requestId
+     return error
+   }
    if(!background)report('DEBUG','Submitting a request to the desktop host.')
    if(['layout.save','profiles.create','profiles.update','profiles.rename','profiles.remove','profiles.restore','profiles.launcher','profiles.credentials','config.save','config.revert','profiles.export','server.send','server.priority','server.fika','server.transport'].includes(type)||
      type==='tools.game'||type==='tools.key'&&profile.action!=='Read'||
      type==='server.planning'&&['Schedule','Cancel','Recover'].includes(profile.op)||
-     type==='discord.request'&&profile.op!=='Get'||type==='agent.request'&&['Save','SaveWebsite','PickApp','UnlinkApp','ApproveStop','CheckStop','ApproveUpdate','StopWhenEmpty'].includes(profile.op)||
-     type==='settings.request'&&['Save','Incident','JournalExport','Private','Sanitized','Cleanup','HistoryArchive','VerifyOffline','SaveUpdatePreferences','CheckRelease','DownloadRelease'].includes(profile.op)||type==='server.operations'&&profile.op!=='List')pendingChanges.add(requestId)
+     type==='discord.request'&&profile.op!=='Get'||type==='agent.request'&&['Save','SaveWebsite','PickApp','UnlinkApp','ApproveStop','CheckStop','StopWhenEmpty'].includes(profile.op)||
+     type==='settings.request'&&['Save','Incident','JournalExport','Private','Sanitized','Cleanup','HistoryArchive','HistoryDelete','HistoryArchiveCopy','VerifyOffline','SaveUpdatePreferences','CheckRelease','DownloadRelease'].includes(profile.op)||type==='server.operations'&&profile.op!=='List')pendingChanges.add(requestId)
    return new Promise((resolve,reject)=>{
      const done=()=>{
        pendingChanges.delete(requestId)
@@ -621,12 +629,17 @@ function buildInstallGuide(api){
        done()
        if(server)appendServerLogs(data.logs)
        if(server&&data.serverLost===true)statusFailed(data)
+       const localError=data.error&&!data.serverLost&&type!=='server.status'&&type!=='profiles.join'&&data.reported!==true
        if(data.error){
-         if(!data.serverLost&&type!=='server.status'&&type!=='profiles.join')report(data.reported===true?'DEBUG':'ERROR','The worker rejected this request. Review the related journal entry.')
+         if(!background)report('CONTEXT','The desktop request did not complete successfully. No automatic retry was issued.')
+         if(localError)report('ERROR','The worker rejected this request. Review the related journal entry.')
        }
        else if(!background)report('CONTEXT','The desktop host returned a response to the interface.')
        if(!background||data.error||performance.now()-start>200)report('PERF','Round trip from submission to reply.')
-       if(data.error)reject(failure(Object.assign(Error(data.error),{servers:data.servers,serverLost:data.serverLost,reported:data.reported===true||type==='agent.request'&&!data.serverLost}),data.serverLost===true))
+       if(data.error){
+         const error=Object.assign(Error(data.error),{servers:data.servers,serverLost:data.serverLost,reported:data.reported===true})
+         reject(localError?bridgeFailure(error,false):failure(error,data.serverLost===true))
+       }
        else resolve(data)
      }
      const expire=()=>{
@@ -641,11 +654,20 @@ function buildInstallGuide(api){
        report('CONTEXT','ECC stopped waiting for the desktop reply. The operation may still be running and was not repeated.');report('ERROR','No response before the deadline. Check the current state and matching Journal request before retrying.')
        report('PERF','Time waiting for the missing reply.')
        done()
-       reject(failure(type==='agent.request'?Object.assign(Error('AI request timed out. Check the connection.'),{reported:true}):Error(type==='settings.request'?'Settings request timed out. Review diagnostics before retrying.':type.startsWith('tools.')?'Tool timed out. Check the operation before retrying.':server?'Server request timed out. Checking current process status.':type.startsWith('config.')?'Config request timed out. Check the file on disk before retrying.':'Profile service timed out. Reload ECC to check saved profiles before retrying.'),true))
+       reject(bridgeFailure(Error(type==='agent.request'?'AI request timed out. Check the connection.':type==='settings.request'?'Settings request timed out. Review diagnostics before retrying.':type.startsWith('tools.')?'Tool timed out. Check the operation before retrying.':server?'Server request timed out. Checking current process status.':type.startsWith('config.')?'Config request timed out. Check the file on disk before retrying.':'Profile service timed out. Reload ECC to check saved profiles before retrying.'),true))
      }
-     let timeout=setTimeout(expire,type==='agent.request'&&profile.op==='ApproveUpdate'||type==='profiles.export'||type==='profiles.browse'||type==='discord.request'&&profile.op==='ExportReplies'||type==='agent.request'&&['PickApp','LaunchApp'].includes(profile.op)||type==='settings.request'&&['Private','Sanitized','HistoryArchive','HistoryPreview','VerifyOffline','InstallUpdate','RollbackUpdate'].includes(profile.op)?3600000:game?40*60*1000:server||type==='agent.request'&&['ApproveStop','CheckStop','ApproveUpdate'].includes(profile.op)?15*60*1000:type==='agent.request'?130000:90000)
+     let timeout=setTimeout(expire,type==='profiles.export'||type==='profiles.browse'||type==='discord.request'&&profile.op==='ExportReplies'||type==='agent.request'&&['PickApp','LaunchApp'].includes(profile.op)||type==='settings.request'&&['Private','Sanitized','HistoryArchive','HistoryDelete','HistoryArchiveCopy','HistoryPreview','HistoryClassicPreview','VerifyOffline','InstallUpdate','RollbackUpdate'].includes(profile.op)?3600000:game?40*60*1000:server||type==='agent.request'&&['ApproveStop','CheckStop'].includes(profile.op)?15*60*1000:type==='agent.request'?130000:90000)
      bridge.addEventListener('message',receive)
-     try{if(files)bridge.postMessageWithAdditionalObjects({type,requestId,profile},files);else bridge.postMessage({type,requestId,profile})}catch(err){done();report('ERROR','Could not submit to the desktop host.');report('PERF','Time before submission failed.');reject(type==='agent.request'?Object.assign(Error('AI request could not reach the desktop host. Reopen AI Agents.'),{reported:true}):err)}
+     try{
+       if(files)bridge.postMessageWithAdditionalObjects({type,requestId,profile},files)
+       else bridge.postMessage({type,requestId,profile})
+     }catch{
+       done()
+       report('CONTEXT','No desktop submission was confirmed. ECC did not retry the request.')
+       report('ERROR','Could not submit to the desktop host. Check the current state and reopen the tool before retrying.')
+       report('PERF','Time before submission failed.')
+       reject(bridgeFailure(Error(type==='agent.request'?'AI request could not reach the desktop host. Reopen AI Agents.':'Desktop submission unconfirmed. Check the current state before retrying.'),true))
+     }
    })
  }
  if(nativeProfiles){
@@ -780,8 +802,9 @@ function buildInstallGuide(api){
    if(!window.eccLan)window.discordRequest('Get').catch(()=>window.eccDiagnostic('ERROR','Discord','Could not restore local Discord settings'))
    window.planningRequest=async(op,payload={})=>(await request('server.planning',{...payload,op})).result
    window.operationRequest=async(op,payload={})=>{
+     const sequence=acceptServers.sequence,start=performance.now()
      const reply=await request('server.operations',{...payload,op})
-     if(Array.isArray(reply.servers))acceptServers(reply.servers)
+     if(Array.isArray(reply.servers)&&sequence===acceptServers.sequence&&performance.now()-start<6000)acceptServers(reply.servers)
      return reply.result
    }
    window.chrome?.webview?.addEventListener('message',({data})=>{
@@ -813,15 +836,24 @@ function buildInstallGuide(api){
      if(!opsPage.hidden&&(h||data.error))window.eccOperations.refresh()
    })
    window.toolRequest=async(tool,p,payload={},progress,files)=>{
-     const send=onStage=>request('tools.'+tool,{...payload,prefix:p.prefix,profileRevision:p.setup.revision},
+     const prefix=p.prefix,profileRevision=p.setup.revision
+     const send=onStage=>request('tools.'+tool,{...payload,prefix,profileRevision},
        onStage?event=>{onStage(event.stage);progress?.(event)}:progress,files)
      const reply=await (tool==='game'&&window.eccOperations?.trackMod
        ?window.eccOperations.trackMod(p.prefix,payload?.operation,payload?.op,send,payload?.job):send())
      const {operation,op}=payload
+     if(tool==='catalog'&&!payload.imageAction){
+       const result=reply?.result,game={pz:'ProjectZomboid',mc:'Minecraft',hy:'Hytale',pw:'Palworld',vh:'Valheim',
+         sf:'Satisfactory',dz:'7DaysToDie',spt:'SPT',terraria:'Terraria',rust:'Rust',ark:'Ark'}[p.id]
+       if(!result||!profiles.includes(p)||prefix!==p.prefix||profileRevision!==p.setup.revision||
+           result.prefix!=null&&String(result.prefix).toUpperCase()!==prefix||result.profileRevision!=null&&result.profileRevision!==profileRevision||
+           game&&result.game!=null&&String(result.game).toLowerCase()!==game.toLowerCase())
+         throw Error('The catalog or profile changed. Refresh the selected server.')
+     }
      if(tool==='game'&&(operation==='FikaPreference'||operation==='LocalMods'&&op!=='List'||
          ({Mod:['Apply','Restore','Manage'],SptMod:['Download','Install','Enable','Disable'],
            PzMod:['Enable','Disable','Uninstall','Add','Import'],
-           Hytale:['Toggle','Notes','Add','Delete','Link','CheckMods','UpdateMod','ServerUpdate']})[operation]?.includes(op)))
+           Hytale:['Toggle','Notes','Add','Delete','Link','CheckMods','UpdateMod']})[operation]?.includes(op)))
        window.eccProfilesLibrary?.invalidate(p)
      return reply
    }
@@ -832,18 +864,40 @@ function buildInstallGuide(api){
    if(action==='send'){
      const {mode,text}=payload
      const permission=mode==='chat'?'chat':mode==='command'?'commands':null
-     if(!permission||!p?.online||serverLocked(p)||!p.lan.tools?.includes(permission))throw Error('Delivery unavailable for this server.')
-     const version=p.lan.revision||(await lan.task('game','overview',p.prefix,{})).version
+     if(!permission||!profiles.includes(p)||!p?.online||serverLocked(p)||!p.lan?.tools?.includes(permission))throw Error('Delivery unavailable for this server.')
+     const version=p.lan.revision
      if(!version||serverLocked(p)||!p.online)throw Error('Check server status before sending.')
      const result=await lan.task('game',mode,p.prefix,{text,version,confirmed:true})
-     if(result?.outcome!=='adapter_returned')throw Error('Delivery unconfirmed. Check the server before retrying.')
+     if(result?.outcome!=='adapter_returned'||!profiles.includes(p)||version!==p.lan.revision||serverLocked(p)||!p.online)
+       throw Error('Delivery unconfirmed. Check the server before retrying.')
      return {result}
    }
    return request('server.'+action.toLowerCase(),{...payload,prefix:p?.prefix})
  }
- else if(nativeProfiles)window.serverRequest=(action,p,payload={})=>request('server.'+action.toLowerCase(),p?{
-   ...payload,prefix:p.prefix,profileRevision:p.setup.revision,pid:p.pid,started:action==='cancelrecovery'?p.recoveryDue:p.started
- }:{})
+ else if(nativeProfiles){
+   const sending=new WeakSet()
+   window.serverRequest=async(action,p,payload={})=>{
+     const type='server.'+action.toLowerCase()
+     const targeted=['server.send','server.players','server.transport'].includes(type)
+     const pin=p?{...payload,prefix:p.prefix,profileRevision:p.setup.revision,pid:p.pid,started:action==='cancelrecovery'?p.recoveryDue:p.started}:{}
+     if(!targeted)return request(type,pin)
+     pin.gameIdentity=p.gameIdentity
+     if(!profiles.includes(p)||!p.online||serverLocked(p)||typeof pin.gameIdentity!=='string'||!pin.gameIdentity.trim())
+       throw Error('Refresh the running game before sending or querying this server.')
+     const send=type==='server.send'
+     if(send&&sending.has(p))throw Error('A message is already being sent to this server. Check the result before retrying.')
+     if(send)sending.add(p)
+     try{
+       const reply=await request(type,pin)
+       const row=reply?.servers?.find(s=>s.prefix===pin.prefix)
+       if(!profiles.includes(p)||p.prefix!==pin.prefix||p.setup.revision!==pin.profileRevision||
+          p.pid!==pin.pid||p.started!==pin.started||p.gameIdentity!==pin.gameIdentity||
+          !row?.online||row.unknown||row.shutdown||row.pid!==pin.pid||row.started!==pin.started||row.gameIdentity!==pin.gameIdentity)
+         throw Error('Stale response ignored. Check the current server and its output before retrying.')
+       return reply
+     }finally{if(send)sending.delete(p)}
+   }
+ }
  if(nativeProfiles)window.configRequest=async(operation,p,payload={})=>{
    const reply=await request('config.'+operation,{...payload,prefix:p.prefix,profileRevision:p.setup.revision})
    if(operation==='save'||operation==='revert')window.eccProfilesLibrary?.invalidate(p)
@@ -1034,6 +1088,11 @@ function buildInstallGuide(api){
    if(d.launch==='Managed copy')return ['Managed batch · ECC overrides','ECC arguments for the managed copy','The BAT provides the base command. ECC can apply supported argument and RAM changes in a separate copy. After saving, use Server Manager → Launcher → Apply managed copy before starting.']
    return ['Original batch · Script arguments','Additional BAT parameters','The BAT contains its own server command. These parameters only take effect if the script uses them. For RAM or argument changes, choose Managed copy and check launcher support.']
  }
+ const provisionalTemplate=id=>['terraria','rust','ark'].includes(id)
+ function restrictManualSetup(){
+   if(!provisionalTemplate(d.id))return
+   Object.assign(d,{boot:false,auto:false,protocol:d.protocol==='Disabled'?'Disabled':'Console',readback:false,waiting:false,address:'',remote:''})
+ }
  function choose(g,trial=null){
    activeGuide=''
    activeSpace=''
@@ -1060,6 +1119,7 @@ function buildInstallGuide(api){
      d.overrideArgs=false
    }
    if(nativeProfiles&&!defaults.get(g.id)?.directory)d.directory=''
+   if(!trial)restrictManualSetup()
    if(trial){
      Object.assign(d,trial,{prefix,profile:i===1?name:name+' '+i,ram:'',minRam:'',DesktopJavaPath:'',
        protocol:'Console',address:'',remote:'',launch:'Original',auto:false,boot:false,readback:false,waiting:false,
@@ -1074,7 +1134,7 @@ function buildInstallGuide(api){
    preset={}
    for(const key of ['port','capacity','ram','remote','launch','priority','protocol','boot','readback','waiting',
      'restart','save','warning','retries','restartDelay','idleFirst','idleEmpty','monitor','poll','cpu','memory',
-     'auto','drain','backup','useIntervals']){
+     'auto','drain','useIntervals']){
      const value=d[key]
      preset[key]=typeof value==='boolean'?(value?'On':'Off'):value
    }
@@ -1292,7 +1352,7 @@ function buildInstallGuide(api){
    }
    for(const key of flags){
      if(typeof source[key]!=='boolean')throw Error('Check the '+key+' setting before continuing.')
-     settings[key]=source[key]
+     settings[key]=key==='backup'?false:source[key]
    }
    if(!priorities.includes(source.priority)||!protos.includes(source.protocol))throw Error('Unsupported priority or protocol.')
    return {...settings,priority:source.priority,protocol:source.protocol}
@@ -1322,6 +1382,7 @@ function buildInstallGuide(api){
    choose(game)
    if(!duplicate&&/^[A-Z0-9]{1,12}$/.test(t.prefix)&&!profiles.some(p=>p.prefix===t.prefix))d.prefix=t.prefix
    Object.assign(d,settings,{profile:duplicate?t.profile.slice(0,23)+' copy':t.profile.slice(0,28),boot:false})
+   restrictManualSetup()
    fromTemplate=true
    if(nativeProfiles)d.directory=''
    welcome.hide()
@@ -1366,13 +1427,10 @@ function buildInstallGuide(api){
        if(result.cancelled){output.textContent='Export cancelled.';return}
        if(result.ok!==true)throw Error('Could not confirm profile template export.')
      }else{
-       const a=document.createElement('a')
-       a.href=URL.createObjectURL(new Blob([template],{type:'application/json'}))
-       a.download=filename
-       a.click()
-       setTimeout(()=>URL.revokeObjectURL(a.href),30000)
+       output.textContent='Use ECC Desktop to save templates in ECC Exports.'
+       return
      }
-     output.textContent=(nativeProfiles?'Saved':'Requested download of')+' portable template. Paths, arguments and credentials excluded.'
+     output.textContent='Saved portable template in ECC Exports. Paths, arguments and credentials excluded.'
      window.eccDiagnostic?.('CONTEXT','Profiles','Portable template export requested.')
    }catch(err){problem(err)}
    finally{
@@ -1850,10 +1908,12 @@ function buildInstallGuide(api){
    picker.type='file'
    picker.accept='.json'
    picker.onchange=async()=>{
+     if(!picker.isConnected)return
+     const serial=++importSerial
      const file=picker.files[0]
      if(!file)return
      picker.value=''
-     const serial=++importSerial,trace=setupTrace('Import template')
+     const trace=setupTrace('Import template')
      const current=()=>serial===importSerial&&picker.isConnected&&!page.hidden&&canCreate()
      if(!current()){
        trace('DEBUG','Checking whether this picker can still open a draft.')
@@ -1877,8 +1937,12 @@ function buildInstallGuide(api){
        trace('ERROR','Import stopped before saving. Check the exported template and review the correction in Profiles.')
      }finally{trace('PERF','Read and checked the selected template.')}
    }
-   picker.oncancel=()=>window.eccDiagnostic?.('CONTEXT','Profiles','Canceled template selection. No profile was created.')
-   action(heading,'Import',()=>{if(canCreate())picker.click()},'pl-new').disabled=!!issues.length
+   picker.oncancel=()=>{
+     if(picker.isConnected)++importSerial
+     window.eccDiagnostic?.('CONTEXT','Profiles','Canceled template selection. No profile was created.')
+   }
+   // Invalidate a pending read as soon as the picker reopens, even if cancelled.
+   action(heading,'Import',()=>{if(canCreate()){++importSerial;picker.click()}},'pl-new').disabled=!!issues.length
    action(heading,'＋ Create profile',()=>window.openProfileWizard(true),'primary pl-new').disabled=!!issues.length
    if(issues.length){
      const warning=element(page,'div','','profile-warning')
@@ -1940,14 +2004,14 @@ function buildInstallGuide(api){
  })
  const steamGuides={
    vh:{steps:[
-     'Check for valheim_server.exe. If you only see valheim.exe, return to Steam Tools and open Valheim Dedicated Server. In the server folder, copy start_headless_server.bat and paste it alongside the original. Rename the copy FirstWorld.bat. Keep the original for updates.',
-     'Right-click FirstWorld.bat and choose Edit in Notepad. On the valheim_server line, keep the quotes. Set -name to the public name, -world to your save name and -password to a private password. Leave -port at 2456 if ports 2456 and 2457 are free. Save the copy as a BAT, never as a TXT file.',
-     'Run FirstWorld.bat once. Wait for “Game server connected”, then press Ctrl+C and wait for exit. If it closes early, recheck the filename and settings before continuing. Copy the folder path from File Explorer into ECC. Choose FirstWorld.bat and Original launch mode. Leave the additional parameters blank. Keep -world unchanged to reopen this save. The default admin list is %USERPROFILE%\\AppData\\LocalLow\\IronGate\\Valheim\\adminlist.txt.'
+     'Check for valheim_server.exe. If you only see valheim.exe, open Valheim Dedicated Server in Steam Tools. Keep start_headless_server.bat intact. ECC stores generated launchers in its own folder.',
+     'Choose a supported BAT in the server folder to inherit settings, or choose valheim_server.exe with Original mode and explicit arguments. Check -name, -world, -password and -port privately. Keep the existing world name. Check that both the game port and the next port are free.',
+     'For Managed copy, apply the launcher in Server Manager before starting. Wait for “Game server connected” and verify the intended world. The default admin list is %USERPROFILE%\\AppData\\LocalLow\\IronGate\\Valheim\\adminlist.txt.'
    ],links:[['Valheim server guide','https://www.valheimgame.com/support/a-guide-to-dedicated-servers/']]},
    dz:{steps:[
-     'Back up serverconfig.xml in the server folder. Check ServerName, ServerPort, GameWorld and GameName. Keep the world and save name consistent for an existing game.',
-     'Run startdedicated.bat from that folder. Check its -configfile argument points to your XML. Wait for world generation to finish. Use shutdown in the server console or an authorized admin console and wait for exit.',
-     'In ECC keep the tested BAT and its -configfile path together. Check SandboxCode migration on older settings before applying a managed copy. Verify the XML, save name and base port again before starting.'
+     'Identify the XML named by -configfile. On build 27247313 startdedicated.bat deletes older logs and uses serverconfig.xml. Check ServerName, ServerPort, GameWorld and GameName before starting. Preserve existing saves.',
+     'Choose 7DaysToDieServer.exe with Original mode or a supported BAT in the server folder. Keep startdedicated.bat intact. Confirm the launcher uses the intended XML.',
+     'For Managed copy, apply the launcher in Server Manager. Check SandboxCode migration on older settings. Verify the XML, save name and base port before starting.'
    ],links:[['Server config discussion · The Fun Pimps forum','https://community.thefunpimps.com/threads/pc-a20-the-setup-server-is-missing-somefile-xml-xml-files.25852/'],
      ['Launch and shutdown example · community','https://community.thefunpimps.com/threads/botman-server-manager-official-support-thread.17793/']]},
    pw:{steps:[
@@ -1959,13 +2023,13 @@ function buildInstallGuide(api){
    sf:{steps:[
      'Run FactoryServer.exe once or reuse the running instance. In Satisfactory → Server Manager choose Add Server, enter the address and game port and verify the host. Claim only an unclaimed server and set an admin password. Keep existing ownership.',
      'Use the Server Manager console command quit and wait for the server to exit. Some INI files only appear after the first clean shutdown.',
-     'Check FactoryGame\\Saved\\Config\\WindowsServer under the installation folder for Game.ini and Engine.ini. Back up files before editing. Use FactoryServer.exe in ECC and keep the same game port. Verify the bound reliable TCP port. In 1.1 automatic selection starts at 8888.'
+     'Check FactoryGame\\Saved\\Config\\WindowsServer under the installation folder for Game.ini and Engine.ini. Back up files before editing. Use FactoryServer.exe in ECC and keep the same game port. Verify the bound reliable TCP port. On 1.2.6 confirm availability before using the ECC default -ReliablePort=8888.'
    ],links:[['Satisfactory server setup · official wiki','https://satisfactory.wiki.gg/wiki/Dedicated_servers'],
      ['Configuration files','https://satisfactory.wiki.gg/wiki/Dedicated_servers/Configuration_files']]},
    pz:{steps:[
-     'Match the client and server branch. Check the launcher and heap for that build. Run StartServer64.bat from the server folder. Create and confirm the admin password privately if prompted. Wait for startup to finish, type quit into the server console and wait for the save and exit.',
-     'Open %USERPROFILE%\\Zomboid\\Server under the Windows account that ran the server. With default settings, check servertest.ini and servertest_SandboxVars.lua. A custom -servername changes the filename stem.',
-     'Select the folder containing StartServer64.bat in ECC. Use the same account, server name and INI so the intended world loads. Check your branch and give players the configured game port, normally UDP 16261.'
+     'Match the client and server branch. Build 27379959 sets both heap limits to 16 GB. Check RAM before running StartServer64.bat for Steam. Use StartServer64_nosteam.bat only for non-Steam. Use ProjectZomboidServer.bat only if supplied. Complete any admin prompt privately. After startup type quit, wait for saving and dismiss the pause.',
+     'Open %USERPROFILE%\\Zomboid\\Server under the Windows account that ran the server. With default settings, check servertest.ini and servertest_SandboxVars.lua. Check the actual filename stem. On build 27379959 the Steam BAT forwards two arguments and the nosteam BAT forwards none.',
+     'Select the folder containing the same server BAT in ECC. Use the same account, server name and INI so the intended world loads. Check your branch and give players the configured game port, normally UDP 16261.'
    ],links:[['Windows setup · The Indie Stone forum','https://theindiestone.com/forums/topic/20462-server-has-stopped-during-launch-normaltermination/'],
      ['Settings location · community','https://theindiestone.com/forums/topic/17983-server-settings-after-install-winsteam-enabled/']]}
  }
@@ -1981,7 +2045,7 @@ function buildInstallGuide(api){
    return {title,links:steamGuides[id].links,steps:[
      'Choose a Steam library with space for a clean, separate server installation. Back up any existing world and settings first.',
      'Open Steam → Library. In the library filter enable Tools. Search for “'+title+'”, select that entry and click Install. Choose the library and let the download finish.',
-     'For ECC setup, skip Steam’s Play button. Right-click the dedicated server → Manage → Browse local files. Keep this folder open and run the server from here so you can confirm which launcher and settings ECC should use.',
+     'For ECC setup, skip Steam’s Play button. Right-click the dedicated server → Manage → Browse local files. Keep this folder open. Read the launcher and settings instructions below before starting anything.',
      ...steamGuides[id].steps,
      'Wait for the first run to stop completely before starting from ECC. Choose this same server folder below. After creation, review the offline result. For a managed BAT, use Server Manager → Launcher → Apply managed copy or Restore original. Verify again and resolve blockers before Server Control → Start. Check Live Logs for readiness. '+(id==='vh'?'For Steam LAN use the host LAN IP and game port. For crossplay use a join code, listed server or public endpoint.':'Join using the game IP and port from a matching client.')+' Confirm that Players changes when you join and leave.'
    ]}
@@ -2054,6 +2118,7 @@ function buildInstallGuide(api){
  }
  function render(n){
    const trial=guides.provisional(activeGuide)?trialDefaults[activeGuide]:null
+   const restricted=!!trial||provisionalTemplate(d.id)
    if(trial&&n===0)n=1
    // A route, template or credential change replaces the focused control.
    const redraw=w.open&&n===step, active=document.activeElement
@@ -2079,6 +2144,7 @@ function buildInstallGuide(api){
    const prefs=window.eccPreferences
    const explain=(input,key=input.name)=>{
      const notes=[]
+     if(key==='port'&&d.id==='vh')notes.push('Valheim also uses the next UDP port. Choose a base port from 1 to 65534.')
      if(fromTemplate&&(key in limits||flags.includes(key)||['protocol','priority'].includes(key)))notes.push('This draft started from a template. Review its values.')
      if(key==='priority'&&prefs?.DesktopProcessPriority&&prefs.DesktopProcessPriority!=='Default')
        notes.push('Global priority sets the starting choice for new profiles.')
@@ -2121,6 +2187,8 @@ function buildInstallGuide(api){
      const input=event.target
      const label=input.getAttribute('aria-label')||input.name
      const guide=window.eccFieldHelp?.get(input.name)
+     if(input.name==='port'&&d.id==='vh'&&!input.validity.valueMissing)
+       return correction(input,label+' · Use a whole number from 1 to 65534. Valheim also needs the next UDP port.')
      correction(input,label+' · '+(input.validationMessage&&input.validity.customError?input.validationMessage:
        input.validity.valueMissing?'Enter a value before continuing.':guide?.rule||input.validationMessage))
    },true)
@@ -2154,7 +2222,7 @@ function buildInstallGuide(api){
    q('#prev').onclick=()=>render(n-1)
    steps.forEach((t,j)=>{const b=btn(`${j<n?'✓':j+1}   ${t}`,()=>render(j),side);b.disabled=j>n||trial&&j===0;b.setAttribute('aria-current',String(n===j))})
    add('h3',steps[n])
-   if(trial)note('Provisional · '+trial.profile+'. Test on a separate installation. Confirm the world, port and launch settings before starting. Automatic startup and restart are off.')
+   if(restricted)note('Provisional · '+(trial?.profile||games.find(g=>g.id===d.id).name)+'. Test on a separate installation. Confirm the world, port and launch settings before starting. Automatic startup and restart are off.')
    if(n===0){
      if(scan?.problem)error.textContent=scan.problem+' Clear detection or choose the server folder to continue.'
      note('ECC runs dedicated servers. Choose the server files separately from the game you play.')
@@ -2236,7 +2304,7 @@ function buildInstallGuide(api){
        btn('Browse folder…',event=>window.browseProfileFolder(event.currentTarget,folder,message=>{error.textContent=message}))
      }
      field('config','Config path · optional')
-     num('port','Game port');num('capacity','Player limit',1,9999)
+     num('port','Game port',1,d.id==='vh'?65534:65535);num('capacity','Player limit',1,9999)
      note('Use a separate installation and free ports for servers that run together.')
    }
    if(n===2){
@@ -2284,12 +2352,12 @@ function buildInstallGuide(api){
      if(nativeProfiles&&d.id!=='custom'&&!trial)note('ECC detects the launcher and arguments at creation unless you edit those fields. Verify detected values in Server Manager before starting.')
      if(!trial)num('ram','RAM limit · GiB (optional)',1,512)
      field('priority','Process priority',priorities)
-     check('boot','Start with ECC').disabled=!!trial
+     check('boot','Start with ECC').disabled=restricted
      if(!nativeProfiles)note('This preview does not copy scripts or start processes.')
      if(nativeProfiles)note('Launch arguments are saved in the profile. Do not enter passwords or tokens.')
    }
    if(n===3){
-     field('protocol','Command protocol',trial?['Console','Disabled']:protos).onchange=e=>{d.protocol=e.target.value;d.credential='';credentialMode='defer';render(n)}
+     field('protocol','Command protocol',restricted?['Console','Disabled']:protos).onchange=e=>{d.protocol=e.target.value;d.credential='';credentialMode='defer';render(n)}
      if(hasSecret(d.protocol)){
        field('address','Host address');num('remote','Command port')
        if(!nativeProfiles){
@@ -2324,10 +2392,10 @@ function buildInstallGuide(api){
      num('idleFirst','No joins after start (min)',0,10080)
      num('idleEmpty','Empty after last departure (min)',0,10080)
      note('Zero disables idle shutdown. Global automation switches control scheduled saves and restarts.')
-     check('auto','Automatic restart').disabled=!!trial;check('drain','Wait for players')
+     check('auto','Automatic restart').disabled=restricted;check('drain','Wait for players')
      num('restart','Restart every (min)',1,2147483647);num('warning','Warning (min)',0,1440)
      num('save','Save every (min)',1,2147483647);num('retries','Retry limit',0,50)
-     check('backup','Back up before restart');check('monitor','Enable monitoring')
+     check('monitor','Enable monitoring')
      num('poll','Sample interval (sec)',1,300);num('cpu','CPU alert (%)',1,100);num('memory','RAM alert (%)',1,100)
    }
    if(n===5){
@@ -2376,9 +2444,15 @@ function buildInstallGuide(api){
        return error.textContent='Choose a Java server JAR or its startup script. Bedrock needs its own setup and cannot use Java defaults.'
      if(n>=2&&activeGuide&&(trial?serverEditionHint(d.executable)!==activeGuide:serverEditionHint(d.executable)&&serverEditionHint(d.executable)!==d.id))
        return error.textContent='The selected launcher belongs to another game or edition. Choose the launcher for this server.'
-     if(n>=2&&['vh','dz'].includes(activeGuide)&&(!/\.bat$/i.test(d.executable)||
-       /(?:^|[\\/])(?:start_headless_server|startdedicated)\.bat$/i.test(d.executable)&&d.launch!=='Managed copy'))
-       return error.textContent='Select the working BAT for this world or choose Managed copy for the original BAT. Preserve the vendor launcher.'
+     if(n>=2&&['vh','dz'].includes(activeGuide)){
+       const direct=activeGuide==='vh'?'valheim_server.exe':'7DaysToDieServer.exe'
+       const wrongBatch=activeGuide==='vh'?'startdedicated.bat':'start_headless_server.bat'
+       const file=d.executable.toLowerCase()
+       const batch=/^(?!\.ecc-)[^\\/:*?"<>|]+\.bat$/.test(file)&&file!==wrongBatch&&
+         !/^(?:startserver64(?:_nosteam)?|projectzomboidserver)\.bat$/.test(file)
+       if(file===direct.toLowerCase()?d.launch!=='Original':!batch||!['Original','Managed copy'].includes(d.launch))
+         return error.textContent='In the server folder, select '+direct+' with Original mode or a supported BAT with Original or Managed copy.'
+     }
      for(const input of f.querySelectorAll('input[name]')){
        if(input.required&&!input.value.trim())return correction(input,(input.getAttribute('aria-label')||input.name)+' · Enter a nonblank value.')
        if(input.type==='text'&&(input.value.length>4096||/[\x00-\x1f]/.test(input.value)))
@@ -2627,8 +2701,7 @@ function buildInstallGuide(api){
      activeGuide=game
      activeSpace=spaceGiB
      d.directory=folder
-     // Require a deliberate choice of the working BAT, never an implicit
-     // handoff to the vendor original or a different dedicated server.
+     // Require a deliberate choice of the executable or BAT for this world.
      if(game==='vh'||game==='dz'){
        d.executable=''
        d.overrideExecutable=true
@@ -2743,6 +2816,7 @@ function buildInstallGuide(api){
        showProfiles()
        const picker=lookup('.pl-heading input[type=file]')
        if(!picker||!canCreate())throw Error('Picker unavailable')
+       ++importSerial
        picker.click()
        trace('CONTEXT','Opened Profiles to review an exported ECC template.')
      }else{

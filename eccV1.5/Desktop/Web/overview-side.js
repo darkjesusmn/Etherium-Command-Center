@@ -53,7 +53,7 @@ function buildOverviewSide(element,profiles,openProfile){
     for(const p of missing){
       const button=document.createElement('button')
       button.type='button'
-      button.innerHTML=icon(p.id)+'<span><b></b><small>Install server files</small></span><span aria-hidden="true">›</span>'
+      button.innerHTML=icon(p.id)+'<span><b></b><small>Review manual setup</small></span><span aria-hidden="true">›</span>'
       button.querySelector('b').textContent=(p.gameName??p.name)+' · '+p.prefix
       button.dataset.tip='Open Hytale Manager for '+p.profile
       if(nativeProfiles){

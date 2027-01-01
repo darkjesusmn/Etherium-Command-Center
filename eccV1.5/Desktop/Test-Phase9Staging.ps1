@@ -7,7 +7,7 @@ $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $fixture=Join-Path $PSScriptRoot ('Host\obj\stage9-'+[guid]::NewGuid().ToString('N'))
-$stagePath="$fixture\Requirements\Downloads\ModStaging\$([guid]::NewGuid().ToString('N'))"
+$stagePath="$fixture\Requirements\GameWork\ModStaging\$([guid]::NewGuid().ToString('N'))"
 $sample="$fixture\sample.jar"
 $package="$fixture\sample.zip"
 $argsFile=@{EccRoot=$fixture;StageRoot=$stagePath;Source=$sample;Kind='File'}
